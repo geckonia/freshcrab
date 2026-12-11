@@ -293,6 +293,7 @@ pub(crate) fn http_to_geectl(e: &HttpError) -> geectl::error::GeectlError {
     use geectl::error::{ErrorKind, GeectlError};
     match e {
         HttpError::AuthRejected(msg) => GeectlError::new(ErrorKind::AuthFailed, msg.clone()),
+        HttpError::BadRequest(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
         HttpError::NotFound(msg) => GeectlError::new(ErrorKind::NotFound, msg.clone()),
         HttpError::RateLimited(msg) => {
             GeectlError::new(ErrorKind::ServerError, msg.clone()).with_status(429)
