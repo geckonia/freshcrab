@@ -144,12 +144,14 @@ pub enum Execution {
     Planned,
     /// Live: the update steps were performed and the SR may be filed.
     /// The steps the executor attests it performed, and the OCR verdict
-    /// it reported for the exact final diff, if it ran the grader
-    /// (`None` when it did not): the gate stamps a check Pass only for
-    /// an attested step, and reads every other executor-bound check
-    /// Unknown — a bare Completed with no attested steps proves
-    /// nothing, so the run stays NOT-PROVEN.
-    Completed(CompletedSteps, Option<OcrVerdict>),
+    /// it reported for the exact final diff. The verdict is mandatory
+    /// in Completed (#279): an executor that ran no grader reports no
+    /// Completed, it errors instead — a verdict-less filing never
+    /// reaches the submitter, so it can never loop as Stale. The gate
+    /// stamps a check Pass only for an attested step, and reads every
+    /// other executor-bound check Unknown — a bare Completed with no
+    /// attested steps proves nothing, so the run stays NOT-PROVEN.
+    Completed(CompletedSteps, OcrVerdict),
 }
 
 /// The update steps an executor attests it performed, for the gate
@@ -390,17 +392,19 @@ impl TryFrom<OcrVerdictShape> for OcrVerdict {
 /// Executes the update steps for a plan (branch, bump, spec-cleaner,
 /// OBS build, rpmcrab, adversarial audit). The SR is filed only after
 /// the executor reports [`Execution::Completed`], with the steps it
-/// performed and the OCR verdict it reported for the exact final diff,
-/// if it ran the grader (see [`CompletedSteps`], [`OcrVerdict`]): the
-/// gate stamps a check Pass only for an attested step. A plan alone
-/// files nothing.
+/// performed and the OCR verdict it reported for the exact final diff
+/// (see [`CompletedSteps`], [`OcrVerdict`]): the verdict is mandatory
+/// in Completed (#279) — an executor that ran no grader reports no
+/// Completed, it errors instead. The gate stamps a check Pass only for
+/// an attested step. A plan alone files nothing.
 pub trait UpdateExecutor {
     /// Execute the update steps for `plan`. Returns [`Execution::Planned`]
     /// in dry-run (steps logged, nothing executed) or
     /// [`Execution::Completed`] with the steps it performed in live mode
     /// when the update is really done, and the OCR verdict it reported
-    /// for the exact final diff, if it ran the grader. Err when the
-    /// update cannot be performed (with the reason).
+    /// for the exact final diff — mandatory in Completed (#279); an
+    /// executor that ran no grader errors instead of completing.
+    /// Err when the update cannot be performed (with the reason).
     ///
     /// `report` is the progress surface: the executor calls it at
     /// every step boundary it reaches, with the step name (branch,
@@ -694,13 +698,13 @@ pub enum WorkerOutcome {
     /// dispatcher records the filing as pending and the submitter
     /// files it after re-checking the stamp for the exact tree.
     /// `ocr_verdict` is the OCR verdict the executor reported for
-    /// the exact tree, if it ran the grader. Boxed: the verdict is a
+    /// the exact tree (mandatory, #279). Boxed: the verdict is a
     /// heap record, and inline it makes this variant trip
     /// `clippy::large_enum_variant`.
     ReadyToFile {
         plan: UpdatePlan,
         filing: PendingFiling,
-        ocr_verdict: Option<Box<OcrVerdict>>,
+        ocr_verdict: Box<OcrVerdict>,
     },
 }
 
@@ -961,7 +965,7 @@ impl<'a> Worker<'a> {
                 plan,
                 payload: payload.map(FilingPayload::Submit),
             },
-            Execution::Completed(steps, ocr_verdict) => {
+            Execution::Completed(steps, verdict) => {
                 // Dry-run never records a gate run or hands a filing
                 // to the submitter: a completed executor in dry-run
                 // stays Planned, like the executor's own Planned.
@@ -1022,7 +1026,7 @@ impl<'a> Worker<'a> {
                 WorkerOutcome::ReadyToFile {
                     plan,
                     filing,
-                    ocr_verdict: ocr_verdict.map(Box::new),
+                    ocr_verdict: Box::new(verdict),
                 }
             }
         }
@@ -1228,7 +1232,7 @@ impl<'a> Worker<'a> {
                 plan,
                 payload: target.map(FilingPayload::Maintenance),
             },
-            Execution::Completed(steps, ocr_verdict) => {
+            Execution::Completed(steps, verdict) => {
                 // Dry-run never records a gate run or hands a filing
                 // to the submitter: a completed executor in dry-run
                 // stays Planned, like the executor's own Planned.
@@ -1435,7 +1439,7 @@ impl<'a> Worker<'a> {
                 WorkerOutcome::ReadyToFile {
                     plan,
                     filing,
-                    ocr_verdict: ocr_verdict.map(Box::new),
+                    ocr_verdict: Box::new(verdict),
                 }
             }
         }
@@ -2729,7 +2733,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         let dry = DryRun::new(false);
@@ -2759,7 +2763,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         let dry = DryRun::new(false);
@@ -3006,7 +3010,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         // A completed executor in dry-run mode: the worker takes the
@@ -3132,7 +3136,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         let dry = DryRun::new(false);
@@ -3223,7 +3227,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         let dry = DryRun::new(false);
@@ -3302,7 +3306,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         let dry = DryRun::new(false);
@@ -3478,7 +3482,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         let dry = DryRun::new(false);
@@ -3869,7 +3873,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         let dry = DryRun::new(false);
@@ -3964,7 +3968,7 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
-                    Some(self.verdict.clone()),
+                    self.verdict.clone(),
                 ))
             }
         }
@@ -4039,7 +4043,7 @@ mod tests {
             } => {
                 assert_eq!(plan.package, "foo");
                 assert_eq!(filing.kind, "maintenance-obs");
-                let verdict = ocr_verdict.expect("verdict carried to the filing");
+                let verdict = ocr_verdict;
                 assert_eq!(*verdict, test_verdict());
             }
             other => panic!("expected ReadyToFile, got {other:?}"),
@@ -4112,7 +4116,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         let dry = DryRun::new(false);
@@ -4187,7 +4191,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         let dry = DryRun::new(false);
@@ -4219,7 +4223,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         let dry = DryRun::new(false);
@@ -4536,7 +4540,7 @@ mod tests {
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
             ) -> Result<Execution, String> {
-                Ok(Execution::Completed(CompletedSteps::all(), None))
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
         }
         // A completed executor in dry-run mode: the worker takes the
@@ -4814,7 +4818,7 @@ mod tests {
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
-                    Some(self.verdict.clone()),
+                    self.verdict.clone(),
                 ))
             }
         }
@@ -4839,7 +4843,7 @@ mod tests {
             verdict: test_verdict(),
         };
         match executor.execute(&plan, &gateway, &dry, &mut |_, _| Ok(())) {
-            Ok(Execution::Completed(steps, Some(verdict))) => {
+            Ok(Execution::Completed(steps, verdict)) => {
                 assert_eq!(steps, CompletedSteps::all());
                 assert_eq!(verdict, test_verdict());
             }
