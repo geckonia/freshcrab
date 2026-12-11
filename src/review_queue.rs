@@ -9703,7 +9703,9 @@ struct CanaryArm<'a> {
 /// a canary is outstanding at all: with nothing outstanding
 /// `verify_canary` would return before reading anything, so
 /// resolving the identity first is a wasted server call per
-/// arm (Gitea `whoami`), and an idle deployment issues zero.
+/// arm (Gitea `whoami`); the joined pass itself then issues
+/// none. (The stage's own per-arm pass still resolves the
+/// identity when the arm has targets of its own.)
 fn verify_canary_for_arms(
     arms: &[CanaryArm<'_>],
     queue: &ReviewQueue,
@@ -9712,10 +9714,6 @@ fn verify_canary_for_arms(
     ruleset: &Ruleset,
     freshness: Option<&str>,
 ) {
-    // No canary outstanding for the kind: nothing below would
-    // read anything (`verify_canary` returns first), so skip
-    // the pass outright instead of resolving an acting
-    // identity per arm.
     // No canary outstanding for the kind: nothing below would
     // read anything (`verify_canary` returns first), so skip
     // the pass outright instead of resolving an acting
