@@ -163,7 +163,9 @@ pub struct ForgeDispatchCounts {
     /// Entries stopped by the daily SR cap: the same events the
     /// `cap_stopped` total counts, counted apart from `skipped`
     /// so cap exhaustion is visible per leg, not folded into
-    /// skips.
+    /// skips. Queue files written before this field existed load
+    /// with zero (see `LastCycleDispatch::cap_stopped`).
+    #[serde(default)]
     pub cap_stopped: usize,
 }
 
@@ -730,6 +732,13 @@ impl<'a> Dispatcher<'a> {
         queue: &mut Queue,
         observer: Option<&mut Observer>,
     ) -> Result<DispatchReport, QueueError> {
+        // A run starts with no cap slot reserved: the daemon
+        // reuses one Queue across cycles, so a reservation that
+        // survived its run (a dispatch error, a deferred filing)
+        // must not shrink the next run's cap until restart — a
+        // run's reservations never outlive the run (see
+        // `Queue::reset_sr_reservations`).
+        queue.reset_sr_reservations();
         // Lock recovery ran before this dispatch, once per
         // pipeline run (`reclaim_for_cycle` in `pipeline.rs`):
         // the reset below clears `in_progress` entries back to
@@ -1567,6 +1576,11 @@ impl<'a> Dispatcher<'a> {
             // neither leaks on an early return. The AuthRejected arm
             // used to do this inline; the shared cleanup is the same
             // pattern for every arm.
+            // Whether this entry's handoff reserved a daily-SR-cap
+            // slot: set when the ReadyToFile arm reserves one, read
+            // by the shared cleanup below so a failed outcome
+            // recording releases exactly the slot this entry holds.
+            let mut sr_slot_reserved = false;
             let outcome_result: Result<(), QueueError> = (|| {
                 match self.worker.run(&entry, queue) {
                     WorkerOutcome::Skipped { reason } => {
@@ -1837,6 +1851,7 @@ impl<'a> Dispatcher<'a> {
                                 queue.reserve_sr_slot(self.config.daily_sr_cap, &entry),
                                 "cap reservation cannot fail for a pre-check-passed entry"
                             );
+                            sr_slot_reserved = true;
                         }
                         queue.record_pending_filing_for(
                             &entry.package,
@@ -1883,6 +1898,16 @@ impl<'a> Dispatcher<'a> {
                 // (`set_status`, `escalate`, and `mark_filed` clear it
                 // on success) is a no-op here.
                 release_reservation(&mut observer, reservation);
+                // A failed outcome recording after the handoff
+                // leaves the entry's cap slot reserved too: release
+                // it, or the daemon's shared Queue carries the
+                // reservation into the next run and the daily cap
+                // shrinks by one per failed handoff until restart.
+                // Only the slot this entry reserved is released —
+                // the other arms never reserve one.
+                if sr_slot_reserved {
+                    queue.release_sr_slot(&entry);
+                }
                 if let Err(unlock_err) =
                     queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)
                 {
@@ -2537,6 +2562,19 @@ mod tests {
         assert_eq!(queue.find("foo").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn forge_dispatch_counts_loads_pre_cap_stopped_rows() {
+        // Queue files written before `cap_stopped` existed carry
+        // only `dispatched`/`skipped`: the field defaults to zero
+        // instead of failing the load (see
+        // `LastCycleDispatch::cap_stopped`).
+        let counts: ForgeDispatchCounts =
+            serde_json::from_str(r#"{"dispatched":2,"skipped":1}"#).unwrap();
+        assert_eq!(counts.dispatched, 2);
+        assert_eq!(counts.skipped, 1);
+        assert_eq!(counts.cap_stopped, 0);
     }
 
     #[test]
@@ -7533,6 +7571,64 @@ mod tests {
         assert!(found.testing);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_failed_outcome_releases_reserved_cap_slot() {
+        // A failed outcome recording after the handoff releases
+        // the cap slot the handoff reserved: without the release
+        // the daemon's shared Queue carries the reservation into
+        // the next run and the daily cap shrinks by one per failed
+        // handoff until restart.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = format!(
+            "{}/freshcrab-dispatch-save-fail-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        // A crashed earlier run may have left the dir read-only:
+        // reopen it for writing before setting up.
+        if std::path::Path::new(&dir).exists() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let path = format!("{dir}/queue.json");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        // Read-only queue directory: the outcome's save cannot
+        // create its tmp file, so the dispatch errors after the
+        // reserve.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = ReadyWorker {
+            verdict: go_verdict("tree"),
+        };
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let result = dispatcher.dispatch(&mut queue, None);
+        assert!(result.is_err(), "the outcome save must fail: {result:?}");
+        // The filing was recorded before the failed save, so the
+        // reserve was reached — and the cleanup released it.
+        assert!(queue.find("foo").unwrap().pending_filing.is_some());
+        assert_eq!(queue.sr_slots_remaining(1), 1);
+        drop(queue);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_dir(&dir);
     }
 
     fn go_verdict(tree: &str) -> OcrVerdict {

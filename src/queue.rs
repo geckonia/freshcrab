@@ -1699,9 +1699,12 @@ fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
     kept
 }
 
-/// Move a dropped duplicate's lock-carried action intent onto the
-/// kept entry when the kept entry has no intent of its own —
-/// entry or lock. Without this, the intent on a compact-discarded
+/// Move a dropped duplicate's action intent onto the kept entry
+/// when the kept entry has no intent of its own — entry or lock.
+/// The dropped duplicate may carry its intent on the entry itself
+/// (migrated from its lock on load) or still on its lock; the
+/// entry-level intent is the canonical one, so it wins when both
+/// are set. Without this, the intent on a compact-discarded
 /// duplicate is dropped with the duplicate instead of surviving
 /// onto the kept entry: the load migration runs after compaction
 /// and only moves intents that survived it. First-wins: an intent
@@ -1717,11 +1720,12 @@ fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
     {
         return;
     }
-    if let Some(intent) = dropped
-        .lock
-        .as_ref()
-        .and_then(|lock| lock.action_intent.clone())
-    {
+    if let Some(intent) = dropped.action_intent.clone().or_else(|| {
+        dropped
+            .lock
+            .as_ref()
+            .and_then(|lock| lock.action_intent.clone())
+    }) {
         kept.action_intent = Some(intent);
     }
 }
@@ -2594,6 +2598,11 @@ impl Queue {
             existing.sr_id = None;
             existing.filed_at = None;
             existing.pending_filing = None;
+            // A refresh is a new update: the old action intent
+            // names the old version's filing, so it must not
+            // survive — without the clear the submitter escalates
+            // the new version as a duplicate without filing.
+            existing.action_intent = None;
             existing.testing = false;
             existing.cves = entry.cves.clone();
             existing.escalation_reason = None;
@@ -3326,6 +3335,10 @@ impl Queue {
             entry.handoff_decision = None;
         }
         entry.lock = None;
+        // The human owns the entry now: the intent is consumed by
+        // this escalation, so a later run never re-escalates over
+        // the residue (see `ReviewQueue::escalate`).
+        entry.action_intent = None;
         entry.updated_at = now_iso();
         let event = NotifyEvent::blocked_package(entry, reason);
         self.notifier.notify(&event);
@@ -4265,6 +4278,16 @@ impl Queue {
         self.reserved_sr_slots = self.reserved_sr_slots.saturating_sub(1);
     }
 
+    /// Drop every daily-SR-cap reservation: a dispatch run starts
+    /// with none reserved. The daemon reuses one Queue across
+    /// cycles, so a reservation that survived its run (a dispatch
+    /// error, a deferred filing) must not shrink the next run's
+    /// cap until restart — a run's reservations never outlive the
+    /// run.
+    pub fn reset_sr_reservations(&mut self) {
+        self.reserved_sr_slots = 0;
+    }
+
     /// SR slots still free this run: the cap minus what was filed
     /// today and what the dispatcher has reserved for handoffs.
     pub fn sr_slots_remaining(&self, cap: u32) -> u32 {
@@ -5175,6 +5198,31 @@ mod tests {
         assert!(refreshed.pending_filing.is_none());
         assert!(!refreshed.testing);
         assert!(!q.find("foo").unwrap().testing);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalate_clears_action_intent() {
+        // An escalated entry keeps no action intent: the human
+        // owns the triage now, and the residue would make the next
+        // submitter pass return Duplicate and re-escalate without
+        // ever filing (see `ReviewQueue::escalate`).
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_action_intent("foo", "file SR 1401757 for foo", &live())
+            .unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1401757 for foo")
+        );
+        q.escalate_with_handoff("foo", "build failure needs judgment", None, &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.action_intent, None);
         let _ = fs::remove_file(&path);
     }
 
@@ -6893,6 +6941,14 @@ mod tests {
         // A release with nothing reserved stays put, never underflows.
         q.release_sr_slot(&factory);
         assert_eq!(q.sr_slots_remaining(1), 1);
+        // A new run starts with none reserved: the reset drops a
+        // reservation a failed run left behind (a dispatch error,
+        // a deferred filing) instead of shrinking the next run's
+        // cap until restart.
+        assert!(q.reserve_sr_slot(1, &factory));
+        assert_eq!(q.sr_slots_remaining(1), 0);
+        q.reset_sr_reservations();
+        assert_eq!(q.sr_slots_remaining(1), 1);
         // Reservations are run-local: a save and reload drops them,
         // so a restart never inherits a spent slot.
         assert!(q.reserve_sr_slot(1, &factory));
@@ -7048,6 +7104,48 @@ mod tests {
         // The cleared SR id does not count toward the daily cap.
         assert_eq!(q.srs_filed_today(), 0);
         drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refresh_clears_action_intent() {
+        // A newer upstream version refreshes the entry in place:
+        // the old version's action intent names the old version's
+        // filing, so it must not survive — without the clear the
+        // submitter escalates the new version as a duplicate
+        // without filing. The intent reaches the refresh on a
+        // blocked entry: the block clears the lock but not the
+        // intent.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_action_intent("foo", "file SR 1401757 for foo", &live())
+            .unwrap();
+        q.set_status("foo", "blocked", &live()).unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1401757 for foo")
+        );
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "2.0",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.status, "pending");
+        assert_eq!(refreshed.action_intent, None);
+        assert_eq!(q.find("foo").unwrap().action_intent, None);
         let _ = fs::remove_file(&path);
     }
 
@@ -8925,6 +9023,56 @@ mod tests {
         assert_eq!(
             q.find("foo").unwrap().action_intent.as_deref(),
             Some("file SR 1401758 for foo")
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn load_carries_entry_intent_from_compact_discarded_duplicate() {
+        // An entry-level intent on a compact-discarded duplicate
+        // survives onto the kept entry too — the duplicate may
+        // already have migrated its lock intent onto the entry
+        // before compaction dropped it. First-wins: an intent
+        // already on the kept entry stands, and an entry-level
+        // intent on the dropped duplicate wins over its lock's.
+        let older_with_intent = r#"{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"1000","updated_at":"1000","action_intent":"file SR 1401757 for foo"}"#;
+        let newer_without = r#"{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"2000","updated_at":"2000"}"#;
+        // The duplicate is the older entry, replaced by the newer.
+        let path = tmp_path();
+        fs::write(&path, format!("[{older_with_intent},{newer_without}]")).unwrap();
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1401757 for foo")
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        // The duplicate is the older entry, kept out by the newer.
+        let path = tmp_path();
+        fs::write(&path, format!("[{newer_without},{older_with_intent}]")).unwrap();
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1401757 for foo")
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        // An entry-level intent on the dropped duplicate wins over
+        // its lock's when both are set.
+        let older_both = r#"{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"in_progress","created_at":"1000","updated_at":"1000","action_intent":"file SR 1401757 for foo","lock":{"locked_by":"worker-1","locked_at":"1000","last_progress_at":"1000","action_intent":"file SR 1401756 for foo"}}"#;
+        let path = tmp_path();
+        fs::write(&path, format!("[{older_both},{newer_without}]")).unwrap();
+        let q = Queue::open(&path).unwrap();
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(
+            q.find("foo").unwrap().action_intent.as_deref(),
+            Some("file SR 1401757 for foo")
         );
         drop(q);
         let _ = fs::remove_file(&path);
