@@ -645,8 +645,57 @@ impl Config {
     /// `jira_projects` list admits them. An empty list admits
     /// nothing: Jira is off unless keys are configured.
     pub fn watched_jira_project(&self, target: &str) -> bool {
-        !target.is_empty() && self.jira_projects.iter().any(|p| p == target)
+        self.admits_target(ForgeKind::Jira, target)
     }
+
+    /// The per-forge scope rule: the single place that says which
+    /// scope governs a forge. The poll scope and the ingest filter
+    /// both read it — `scope_for_forge` derives the poll scope
+    /// from it and `admits_target` is the ingest predicate — so
+    /// landing a forge's scope means extending one match, never
+    /// two.
+    pub(crate) fn forge_scope(&self, forge: ForgeKind) -> ForgeScope<'_> {
+        match forge {
+            ForgeKind::Bugwarden => ForgeScope::ExclusionsOnly,
+            ForgeKind::Jira => ForgeScope::Listed(&self.jira_projects),
+            _ => ForgeScope::Shared,
+        }
+    }
+
+    /// True when `target` on `forge` is in scope: the ingest-side
+    /// reading of the one per-forge scope rule (`forge_scope`) —
+    /// the poll side reads the same rule through
+    /// `scope_for_forge`, so the two halves cannot disagree about
+    /// which list governs a forge. The JQL stays the server-side
+    /// selection and `watched_jira_project` the named Jira gate.
+    pub fn admits_target(&self, forge: ForgeKind, target: &str) -> bool {
+        match self.forge_scope(forge) {
+            ForgeScope::ExclusionsOnly => self.watched_bug(target),
+            ForgeScope::Listed(projects) => {
+                !target.is_empty() && projects.iter().any(|p| p == target)
+            }
+            ForgeScope::Shared => self.watched_repository(target),
+        }
+    }
+}
+
+/// Which scope rule governs one forge: the single per-forge
+/// scope mapping the poll scope and the ingest filter both read.
+/// A bug target is a `product/component` the package list cannot
+/// name, so only the exclusions apply; a Jira target is a bare
+/// project key, so only the configured key list admits it; every
+/// other forge polls and ingests in the shared watch scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ForgeScope<'a> {
+    /// Exclusions only (Bugwarden): the poll is broad, the
+    /// ingest filter is `watched_bug`.
+    ExclusionsOnly,
+    /// Only the listed keys are in scope (Jira): the poll scope
+    /// is just this list, the ingest filter is membership in it.
+    Listed(&'a [String]),
+    /// The shared watch scope: the poll scope is the shared one,
+    /// the ingest filter is `watched_repository`.
+    Shared,
 }
 
 /// Strip a trailing comment (`# ...`) that is preceded by whitespace and
@@ -2801,6 +2850,34 @@ mod tests {
         // are configured, whatever the package list says.
         let cfg = load_config_text("packages:\n  - devel:foo/foo\n").unwrap();
         assert!(!cfg.watched_jira_project("FACTORY"));
+    }
+
+    #[test]
+    fn admits_target_dispatches_per_forge() {
+        // The one per-forge scope rule: Jira admits only its
+        // configured keys, Bugwarden only the exclusions, every
+        // other forge the shared watch scope — the poll scope and
+        // the ingest filter both read this, so the dispatch is
+        // pinned here, not in either half.
+        let cfg = load_config_text(
+            "packages:\n  - devel:foo/foo\nexclusions:\n  - gcc\njira_projects:\n  - FACTORY\n",
+        )
+        .unwrap();
+        assert!(cfg.admits_target(ForgeKind::Jira, "FACTORY"));
+        assert!(!cfg.admits_target(ForgeKind::Jira, "OTHER"));
+        assert!(!cfg.admits_target(ForgeKind::Jira, ""));
+        assert!(cfg.admits_target(ForgeKind::Bugwarden, "openSUSE Tumbleweed/foo"));
+        assert!(!cfg.admits_target(ForgeKind::Bugwarden, "openSUSE Tumbleweed/gcc"));
+        assert!(cfg.admits_target(ForgeKind::Obs, "devel:foo/foo"));
+        assert!(!cfg.admits_target(ForgeKind::Obs, "home:alice/foo"));
+        assert!(!cfg.admits_target(ForgeKind::GitHub, "owner/repo"));
+        // The broad default: with no `packages:` list the shared
+        // forges admit any repository that names a package.
+        let cfg = load_config_text("exclusions:\n  - gcc\njira_projects:\n  - FACTORY\n").unwrap();
+        assert!(cfg.admits_target(ForgeKind::Obs, "devel:foo/foo"));
+        assert!(!cfg.admits_target(ForgeKind::Obs, "devel:gcc/gcc"));
+        assert!(cfg.admits_target(ForgeKind::Jira, "FACTORY"));
+        assert!(!cfg.admits_target(ForgeKind::Jira, "OTHER"));
     }
 
     #[test]
