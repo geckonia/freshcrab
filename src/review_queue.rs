@@ -261,8 +261,8 @@ use crate::forward::ForwardDecision;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
 use crate::queue::{
-    is_today, now_unix, unreadable_wait, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord,
-    ItemLock, Queue, QueueEntry, ReclaimReport, UpdateKind,
+    is_today, now_iso, now_unix, unreadable_wait, DedupChecks, HandoffKind, HandoffProgress,
+    HandoffRecord, ItemLock, Queue, QueueEntry, ReclaimReport, UpdateKind,
 };
 use crate::sources::ForgeKind;
 use crate::target::Target;
@@ -288,24 +288,6 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use tempfile::TempDir;
-
-/// Seconds since the epoch, as a plain string. The queue files are
-/// machine-read first, so an epoch timestamp is enough for ordering
-/// (same convention as `crate::queue`).
-fn now_iso() -> String {
-    // Under a pinned test clock the stamp is the pinned
-    // instant, so it lands in the same day the day-window
-    // reads see (see `observer`).
-    #[cfg(test)]
-    if let Some(now) = crate::observer::pinned_now() {
-        return format!("{now}");
-    }
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    format!("{secs}")
-}
 
 /// Grace periods for the trivial-fix tiers, decided 2026-11-27:
 /// package maintainer 7 days, project maintainer 3 days, factory
