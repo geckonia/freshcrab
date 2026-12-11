@@ -1514,6 +1514,23 @@ impl QueueEntry {
         testing_graduation_fingerprint_for(&self.package)
     }
 
+    /// Reset the consecutive clean-GO run: a decline or a NO-GO
+    /// breaks it. The one transition, called from the decide path
+    /// and the verdict path alike, so a third break-event lands
+    /// here instead of a third bare `= 0` (R2-L9).
+    pub fn reset_graduation_streak(&mut self) {
+        self.testing_graduation_streak = 0;
+    }
+
+    /// Count one more consecutive clean GO toward graduation: an
+    /// approve on a clean GO for the held filing's tree. The
+    /// replay guard lives at the call site — one clean-GO run is
+    /// one streak step, however many times the operator re-runs
+    /// the same decide.
+    pub fn bump_graduation_streak(&mut self) {
+        self.testing_graduation_streak = self.testing_graduation_streak.saturating_add(1);
+    }
+
     /// Whether the entry is eligible for graduation: it has not
     /// graduated already and its consecutive clean-GO streak meets
     /// the threshold. The threshold is the configured
@@ -3250,7 +3267,7 @@ impl Queue {
         let is_no_go = verdict.kind() == OcrVerdictKind::NoGo;
         entry.ocr_verdict = Some(verdict);
         if is_no_go {
-            entry.testing_graduation_streak = 0;
+            entry.reset_graduation_streak();
             // A NO-GO also breaks the run the recorded approve
             // counted: clear a stale approve for this filing's
             // tree, so a re-approve after a fresh clean GO counts
@@ -3802,9 +3819,9 @@ impl Queue {
             }
             let entry = &mut self.entries[at];
             if !is_approve {
-                entry.testing_graduation_streak = 0;
+                entry.reset_graduation_streak();
             } else if clean_go && !already_approved {
-                entry.testing_graduation_streak = entry.testing_graduation_streak.saturating_add(1);
+                entry.bump_graduation_streak();
             }
             return Ok(false);
         }
@@ -9043,6 +9060,26 @@ mod tests {
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.testing_graduation_streak, 0);
         assert!(!entry.testing_review_approved());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn graduation_streak_transitions_live_on_the_entry() {
+        // R2-L9: the streak transitions are entry methods — a
+        // decline or NO-GO resets through reset_graduation_streak
+        // and a clean-GO approve bumps through
+        // bump_graduation_streak — so the decide path and the
+        // verdict path share the one transition instead of each
+        // spelling a bare assignment.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let mut entry = q.find("foo").unwrap().clone();
+        entry.bump_graduation_streak();
+        entry.bump_graduation_streak();
+        assert_eq!(entry.testing_graduation_streak, 2);
+        entry.reset_graduation_streak();
+        assert_eq!(entry.testing_graduation_streak, 0);
         let _ = fs::remove_file(&path);
     }
 
