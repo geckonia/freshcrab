@@ -8875,6 +8875,16 @@ pub fn today_action_usage(records: &[ReviewRecord]) -> TodayActionUsage {
     usage
 }
 
+/// The reason the cap-then-canary gate stops one more action
+/// of a kind: a binding cap, or a pending canary.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GateHit {
+    /// A cap binds: the reason `cap_hit_reason` names.
+    Cap(&'static str),
+    /// The kind's canary is outstanding and unverified this run.
+    CanaryPending,
+}
+
 impl ActionBudget {
     /// The production budget from the loaded config: the totals,
     /// per-kind caps and canary size come from `config.yaml`
@@ -9290,7 +9300,22 @@ impl ActionBudget {
     /// timestamp counts as today's, so the cap fails closed,
     /// like the retention rule keeps unparsable `updated_at`.
     pub fn can_spend(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> bool {
-        self.cap_hit_reason(kind, queue).is_none() && !self.canary_pending(kind, queue)
+        self.gate(kind, queue).is_none()
+    }
+
+    /// The cap-then-canary gate for one more action of `kind`: a
+    /// binding cap stops it first, then a pending canary. None
+    /// when the action may be spent. The same two checks
+    /// `can_spend` answers, in the same order, so a cap-hit never
+    /// pays for a canary history read.
+    pub fn gate(&self, kind: ReviewActionKind, queue: &ReviewQueue) -> Option<GateHit> {
+        if let Some(reason) = self.cap_hit_reason(kind, queue) {
+            return Some(GateHit::Cap(reason));
+        }
+        if self.canary_pending(kind, queue) {
+            return Some(GateHit::CanaryPending);
+        }
+        None
     }
 
     /// The reason another action of `kind` may not be spent, or
@@ -10986,27 +11011,29 @@ pub fn comment_on(
                 continue;
             }
         }
-        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Comment, queue) {
-            eprintln!(
-                "warning: {reason}; skipping comment on {} on {instance_alias}",
-                record.reference
-            );
+        if let Some(hit) = budget.gate(ReviewActionKind::Comment, queue) {
+            match hit {
+                GateHit::Cap(reason) => {
+                    eprintln!(
+                        "warning: {reason}; skipping comment on {} on {instance_alias}",
+                        record.reference
+                    );
+                    report.cap_stopped += 1;
+                }
+                GateHit::CanaryPending => {
+                    // Canary (gap 9 leaf 3): the kind pauses until the
+                    // run verifies the canary — skip without acting,
+                    // counted as canary-stopped, apart from skipped and
+                    // cap-stopped: no cap binds here, the pause is the
+                    // verification gate.
+                    eprintln!(
+                        "warning: comment canary pending verification; skipping comment on {} on {instance_alias}",
+                        record.reference
+                    );
+                    report.canary_stopped += 1;
+                }
+            }
             queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.cap_stopped += 1;
-            continue;
-        }
-        if budget.canary_pending(ReviewActionKind::Comment, queue) {
-            // Canary (gap 9 leaf 3): the kind pauses until the
-            // run verifies the canary — skip without acting,
-            // counted as canary-stopped, apart from skipped and
-            // cap-stopped: no cap binds here, the pause is the
-            // verification gate.
-            eprintln!(
-                "warning: comment canary pending verification; skipping comment on {} on {instance_alias}",
-                record.reference
-            );
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.canary_stopped += 1;
             continue;
         }
         if !dry_run.allow(&format!(
@@ -11617,27 +11644,29 @@ pub fn request_changes_on(
                 continue;
             }
         }
-        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::RequestChanges, queue) {
-            eprintln!(
-                "warning: {reason}; skipping request-changes on {} on {instance_alias}",
-                record.reference
-            );
+        if let Some(hit) = budget.gate(ReviewActionKind::RequestChanges, queue) {
+            match hit {
+                GateHit::Cap(reason) => {
+                    eprintln!(
+                        "warning: {reason}; skipping request-changes on {} on {instance_alias}",
+                        record.reference
+                    );
+                    report.cap_stopped += 1;
+                }
+                GateHit::CanaryPending => {
+                    // Canary (gap 9 leaf 3): the kind pauses until the
+                    // run verifies the canary — skip without acting,
+                    // counted as canary-stopped, apart from skipped and
+                    // cap-stopped: no cap binds here, the pause is the
+                    // verification gate.
+                    eprintln!(
+                        "warning: request-changes canary pending verification; skipping request-changes on {} on {instance_alias}",
+                        record.reference
+                    );
+                    report.canary_stopped += 1;
+                }
+            }
             queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.cap_stopped += 1;
-            continue;
-        }
-        if budget.canary_pending(ReviewActionKind::RequestChanges, queue) {
-            // Canary (gap 9 leaf 3): the kind pauses until the
-            // run verifies the canary — skip without acting,
-            // counted as canary-stopped, apart from skipped and
-            // cap-stopped: no cap binds here, the pause is the
-            // verification gate.
-            eprintln!(
-                "warning: request-changes canary pending verification; skipping request-changes on {} on {instance_alias}",
-                record.reference
-            );
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.canary_stopped += 1;
             continue;
         }
         if !dry_run.allow(&format!(
@@ -12527,27 +12556,29 @@ pub fn accept_trivial_on(
                     continue;
                 }
             }
-            if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::Accept, queue) {
-                eprintln!(
-                    "warning: {reason}; skipping accept-trivial on {} on {instance_alias}",
-                    record.reference
-                );
+            if let Some(hit) = budget.gate(ReviewActionKind::Accept, queue) {
+                match hit {
+                    GateHit::Cap(reason) => {
+                        eprintln!(
+                            "warning: {reason}; skipping accept-trivial on {} on {instance_alias}",
+                            record.reference
+                        );
+                        report.cap_stopped += 1;
+                    }
+                    GateHit::CanaryPending => {
+                        // Canary (gap 9 leaf 3): the kind pauses until the
+                        // run verifies the canary — skip without acting,
+                        // counted as canary-stopped, apart from skipped and
+                        // cap-stopped: no cap binds here, the pause is the
+                        // verification gate.
+                        eprintln!(
+                            "warning: accept canary pending verification; skipping accept-trivial on {} on {instance_alias}",
+                            record.reference
+                        );
+                        report.canary_stopped += 1;
+                    }
+                }
                 queue.unlock_record(instance_alias, &record.reference, dry_run);
-                report.cap_stopped += 1;
-                continue;
-            }
-            if budget.canary_pending(ReviewActionKind::Accept, queue) {
-                // Canary (gap 9 leaf 3): the kind pauses until the
-                // run verifies the canary — skip without acting,
-                // counted as canary-stopped, apart from skipped and
-                // cap-stopped: no cap binds here, the pause is the
-                // verification gate.
-                eprintln!(
-                    "warning: accept canary pending verification; skipping accept-trivial on {} on {instance_alias}",
-                    record.reference
-                );
-                queue.unlock_record(instance_alias, &record.reference, dry_run);
-                report.canary_stopped += 1;
                 continue;
             }
             if !dry_run.allow(&format!(
@@ -13143,27 +13174,29 @@ pub fn follow_up_trivial_on(
                 continue;
             }
         }
-        if let Some(reason) = budget.cap_hit_reason(ReviewActionKind::FollowUp, queue) {
-            eprintln!(
-                "warning: {reason}; skipping follow-up on {} on {instance_alias}",
-                record.reference
-            );
+        if let Some(hit) = budget.gate(ReviewActionKind::FollowUp, queue) {
+            match hit {
+                GateHit::Cap(reason) => {
+                    eprintln!(
+                        "warning: {reason}; skipping follow-up on {} on {instance_alias}",
+                        record.reference
+                    );
+                    report.cap_stopped += 1;
+                }
+                GateHit::CanaryPending => {
+                    // Canary (gap 9 leaf 3): the kind pauses until the
+                    // run verifies the canary — skip without acting,
+                    // counted as canary-stopped, apart from skipped and
+                    // cap-stopped: no cap binds here, the pause is the
+                    // verification gate.
+                    eprintln!(
+                        "warning: follow-up canary pending verification; skipping follow-up on {} on {instance_alias}",
+                        record.reference
+                    );
+                    report.canary_stopped += 1;
+                }
+            }
             queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.cap_stopped += 1;
-            continue;
-        }
-        if budget.canary_pending(ReviewActionKind::FollowUp, queue) {
-            // Canary (gap 9 leaf 3): the kind pauses until the
-            // run verifies the canary — skip without acting,
-            // counted as canary-stopped, apart from skipped and
-            // cap-stopped: no cap binds here, the pause is the
-            // verification gate.
-            eprintln!(
-                "warning: follow-up canary pending verification; skipping follow-up on {} on {instance_alias}",
-                record.reference
-            );
-            queue.unlock_record(instance_alias, &record.reference, dry_run);
-            report.canary_stopped += 1;
             continue;
         }
         if !dry_run.allow(&format!(
@@ -27326,6 +27359,11 @@ mod tests {
         );
         assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
         assert!(!budget.can_spend(ReviewActionKind::Accept, &queue));
+        assert_eq!(
+            budget.gate(ReviewActionKind::Accept, &queue),
+            Some(GateHit::Cap("accept cap reached (per run)"))
+        );
+        assert_eq!(budget.gate(ReviewActionKind::Comment, &queue), None);
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
