@@ -19,6 +19,13 @@
 //! snapshot and the config, and the last-cycle dispatch line —
 //! all rendered from one per-request panel, HTML and JSON alike.
 //!
+//! Leaf 3 adds the one mutation (§2.6): `POST /api/priority`
+//! stores a priority override through the same
+//! `config::set_priority_override` the CLI uses, with the §2.7
+//! auth rule (loopback-or-token, 403 + log otherwise), the
+//! unknown-handle warning, and one stderr audit line per
+//! adjustment.
+//!
 //! Leaf 6 is the activity view (issue #39): `GET /activity` (the
 //! server-rendered page) and `GET /api/activity` (the same stats
 //! as JSON). The stats are an aggregation over the snapshot's
@@ -57,8 +64,9 @@ use std::time::{Duration, Instant, SystemTime};
 use geectl::config as geectl_config;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 
-use crate::config::{load_config, Config, Priority};
+use crate::config::{load_config, set_priority_override, valid_override_handle, Config, Priority};
 use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
@@ -105,7 +113,6 @@ const STORE_READ_NOTE: &str = "values reflect the last poll, not a fresh forge r
 /// The longest value a log line may carry from request- or
 /// remote-derived data: a crafted response is still diagnosable
 /// from its prefix, and it cannot flood the log.
-#[cfg(test)]
 const MAX_LOG_VALUE_CHARS: usize = 500;
 
 /// Render a value that may carry remote or request-derived bytes
@@ -116,10 +123,10 @@ const MAX_LOG_VALUE_CHARS: usize = 500;
 /// overrides) pass through unchanged: they cannot start a new
 /// log line, so they are outside this helper's scope. All
 /// request-fed log sites go through this — never interpolate
-/// raw remote data into a log message. Test-scoped:
-/// no production log site interpolates request data, so the
-/// helper's only callers are the socket smoke tests below.
-#[cfg(test)]
+/// raw remote data into a log message. Its production caller is
+/// the priority-mutation audit line, which interpolates the
+/// request-supplied handle through this helper; the socket smoke
+/// tests below are the other callers.
 fn sanitize_for_log(value: &str) -> String {
     let mut out = String::with_capacity(value.len().min(MAX_LOG_VALUE_CHARS));
     for ch in value.chars().take(MAX_LOG_VALUE_CHARS) {
@@ -506,7 +513,16 @@ fn handle_connection(
                 config,
                 config_cache.config_error(),
             );
-            route(&request, &snapshot, &panel, config, &mut *scan_cache)
+            route(
+                &request,
+                &snapshot,
+                &panel,
+                config,
+                &mut *scan_cache,
+                &state.config_path,
+                stream.peer_addr().ok(),
+                ui_token().as_deref(),
+            )
         }
         Err(ParseError::Oversized(target)) => {
             Response::payload_too_large(is_api_target(target.as_deref()))
@@ -595,6 +611,11 @@ struct HttpRequest {
     path: String,
     query: Vec<(String, String)>,
     body: Vec<u8>,
+    /// The `Authorization` header value, if one was sent
+    /// (trimmed, scheme included). Only the priority mutation
+    /// reads it; every other route ignores it. The value is a
+    /// credential: it is compared, never logged.
+    authorization: Option<String>,
 }
 
 /// Why a request could not be parsed: malformed (a bad request
@@ -712,7 +733,7 @@ fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpReques
             break end + 4;
         }
     };
-    let (_, target, content_length) = parse_head(&head[..head_end])?;
+    let (_, target, content_length, _) = parse_head(&head[..head_end])?;
     if content_length > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target.clone())));
     }
@@ -741,7 +762,7 @@ fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpReques
 /// tests pin this directly; `read_request` feeds it.
 fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
     let end = find_subslice(bytes, b"\r\n\r\n").ok_or(ParseError::Incomplete)?;
-    let (method, target, expected) = parse_head(&bytes[..end + 4])?;
+    let (method, target, expected, authorization) = parse_head(&bytes[..end + 4])?;
     if expected > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target)));
     }
@@ -758,15 +779,18 @@ fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
         path: path.to_string(),
         query: parse_query(query),
         body: body[..expected].to_vec(),
+        authorization,
     })
 }
 
 /// Parse the request line and the headers of one head (including
-/// its trailing blank line): the method, the target, and the
-/// Content-Length (0 when absent). A duplicate Content-Length,
-/// a non-numeric one, a bad version, or a malformed line is a
-/// 400, never a guess.
-fn parse_head(bytes: &[u8]) -> Result<(String, String, usize), ParseError> {
+/// its trailing blank line): the method, the target, the
+/// Content-Length (0 when absent), and the `Authorization`
+/// header value (None when absent). A duplicate Content-Length
+/// or `Authorization`, a non-numeric Content-Length, a bad
+/// version, or a malformed line is a 400, never a guess: an
+/// ambiguous auth header must not be resolved by picking one.
+fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), ParseError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ParseError::Malformed(None))?;
     let mut lines = text.lines();
     let request_line = lines.next().ok_or(ParseError::Malformed(None))?;
@@ -783,6 +807,7 @@ fn parse_head(bytes: &[u8]) -> Result<(String, String, usize), ParseError> {
         return Err(ParseError::Malformed(Some(target.to_string())));
     }
     let mut content_length: Option<usize> = None;
+    let mut authorization: Option<String> = None;
     for line in lines {
         if line.is_empty() {
             // The blank line terminates the headers.
@@ -800,12 +825,18 @@ fn parse_head(bytes: &[u8]) -> Result<(String, String, usize), ParseError> {
                 .parse::<usize>()
                 .map_err(|_| ParseError::Malformed(Some(target.to_string())))?;
             content_length = Some(len);
+        } else if name.eq_ignore_ascii_case("authorization") {
+            if authorization.is_some() {
+                return Err(ParseError::Malformed(Some(target.to_string())));
+            }
+            authorization = Some(value.trim().to_string());
         }
     }
     Ok((
         method.to_string(),
         target.to_string(),
         content_length.unwrap_or(0),
+        authorization,
     ))
 }
 
@@ -954,6 +985,43 @@ impl Response {
         )
     }
 
+    /// A 405 for a POST-only route: the message names POST, so a
+    /// GET against the mutation is never told to use GET.
+    fn method_not_allowed_post(json: bool) -> Self {
+        Self::error(
+            405,
+            "Method Not Allowed",
+            json,
+            "{\"error\":\"method not allowed, use POST\"}",
+            "method not allowed, use POST",
+        )
+    }
+
+    /// A 403 for a mutation refused by the auth rule: loopback
+    /// or a valid token, nothing else.
+    fn forbidden(json: bool) -> Self {
+        Self::error(
+            403,
+            "Forbidden",
+            json,
+            "{\"error\":\"forbidden\"}",
+            "forbidden",
+        )
+    }
+
+    /// A 500 for a mutation the server could not store: the
+    /// detail goes to stderr, never into the response — the store
+    /// error can name config content.
+    fn internal_error(json: bool) -> Self {
+        Self::error(
+            500,
+            "Internal Server Error",
+            json,
+            "{\"error\":\"internal error\"}",
+            "internal error",
+        )
+    }
+
     fn payload_too_large(json: bool) -> Self {
         Self::error(
             413,
@@ -989,6 +1057,170 @@ fn respond<W: Write>(writer: &mut W, response: &Response) {
     let _ = writer.flush();
 }
 
+/// The environment variable carrying the UI mutation token
+/// (§2.7): env-only, never a config key, like the webhook URLs.
+const UI_TOKEN_ENV: &str = "FRESHCRAB_UI_TOKEN";
+
+/// The configured mutation token, if one is set: an empty value
+/// counts as unset (loopback-only mutation), never as an empty
+/// token that any empty bearer would match.
+fn ui_token() -> Option<String> {
+    std::env::var(UI_TOKEN_ENV)
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
+/// Whether a mutation request is authorized (§2.7), and how:
+/// loopback needs no token; anything else needs a bearer token
+/// whose sha256 matches the configured token's sha256. The
+/// configured token is a parameter so tests pin the rule
+/// without touching the process environment. Returns
+/// (authorized, via) with via "loopback" or "token".
+fn mutation_authorized(
+    remote: Option<SocketAddr>,
+    authorization: Option<&str>,
+    configured_token: Option<&str>,
+) -> (bool, &'static str) {
+    if remote.is_some_and(|addr| addr.ip().is_loopback()) {
+        return (true, "loopback");
+    }
+    let Some(configured) = configured_token.filter(|token| !token.is_empty()) else {
+        return (false, "token");
+    };
+    let Some((_, presented)) = authorization
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+    else {
+        return (false, "token");
+    };
+    let presented_hash = Sha256::digest(presented.trim().as_bytes());
+    let configured_hash = Sha256::digest(configured.as_bytes());
+    (presented_hash == configured_hash, "token")
+}
+
+/// Parse the priority body: `{"handle": ..., "priority": ...}`
+/// with both fields present strings. Anything else — malformed
+/// JSON, missing or mistyped fields — is a 400, never a guess.
+fn parse_priority_body(body: &[u8]) -> Option<(String, String)> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    let handle = object.get("handle")?.as_str()?.to_string();
+    let priority = object.get("priority")?.as_str()?.to_string();
+    Some((handle, priority))
+}
+
+/// The one mutation (§2.6): `POST /api/priority
+/// {handle, priority}` stores a priority override through the
+/// same `config::set_priority_override` the CLI uses — one path,
+/// not two. Auth (§2.7) runs before the body is read: loopback
+/// or a valid token, else 403 + log. The response is
+/// `{handle, priority, effective}` after read-back, plus the
+/// next-cycle bound; a handle matching no current item warns,
+/// never refuses. Each adjustment is logged to stderr (handle,
+/// old → new effective priority, remote address,
+/// loopback-or-token). A store failure is a 500 with the detail
+/// on stderr, never in the response — the store error can name
+/// config content.
+fn handle_priority(
+    request: &HttpRequest,
+    snapshot: &QueueSnapshot,
+    config: &Config,
+    config_path: &str,
+    remote: Option<SocketAddr>,
+    ui_token: Option<&str>,
+) -> Response {
+    let remote_str = remote
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let (authorized, via) = mutation_authorized(remote, request.authorization.as_deref(), ui_token);
+    if !authorized {
+        eprintln!(
+            "freshcrab-ui: refused priority mutation from {remote_str} (not loopback, no valid token)"
+        );
+        return Response::forbidden(true);
+    }
+    let Some((handle, word)) = parse_priority_body(&request.body) else {
+        return Response::bad_request(true);
+    };
+    let Some(priority) = Priority::parse(&word) else {
+        return Response::bad_request(true);
+    };
+    if !valid_override_handle(&handle) {
+        return Response::bad_request(true);
+    }
+    // The handle's current item, if any: an updater entry by
+    // package, or a review record by reference. The old
+    // effective priority is the pre-mutation one for that item;
+    // a handle with no current item has no old effective, only
+    // a previous override (or none).
+    let default = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.package == handle)
+        .map(|entry| entry.kind.default_priority())
+        .or_else(|| {
+            snapshot
+                .reviews
+                .iter()
+                .find(|record| record.reference == handle)
+                .map(|record| {
+                    if record.hotfix {
+                        Priority::Hotfix
+                    } else {
+                        Priority::Routine
+                    }
+                })
+        });
+    let unknown = default.is_none();
+    let old = match default {
+        Some(default) => config
+            .effective_priority(&handle, default)
+            .as_str()
+            .to_string(),
+        None => config
+            .priority_override(&handle)
+            .map(|priority| priority.as_str().to_string())
+            .unwrap_or_else(|| "none".to_string()),
+    };
+    let stored = match set_priority_override(std::path::Path::new(config_path), &handle, priority) {
+        Ok(stored) => stored,
+        Err(e) => {
+            eprintln!(
+                "freshcrab-ui: priority update failed for {}: {e}",
+                sanitize_for_log(&handle)
+            );
+            return Response::internal_error(true);
+        }
+    };
+    // The override wins, so the read-back confirmation inside
+    // `set_priority_override` is the effective confirmation:
+    // the handle now dispatches as the stored priority.
+    let mut body = serde_json::json!({
+        "handle": handle,
+        "priority": stored.as_str(),
+        "effective": stored.as_str(),
+        "next_cycle_within_secs": config.planner.poll_interval_seconds,
+    });
+    if unknown {
+        body["warning"] = serde_json::json!("no current item matches this handle");
+    }
+    eprintln!(
+        "freshcrab-ui: priority {}: {old} -> {} from {remote_str} via {via}{}",
+        sanitize_for_log(&handle),
+        stored.as_str(),
+        if unknown {
+            " (unknown handle: no current item matches)"
+        } else {
+            ""
+        }
+    );
+    Response::ok(
+        "application/json",
+        serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string()),
+    )
+}
+
 /// Route one request (§2.2): `GET /` is the dashboard, `GET
 /// /api/queue` the same list as JSON, `GET /api/budget` the
 /// budget panel as JSON, `GET /item?...` and `GET /api/item?...`
@@ -999,22 +1231,44 @@ fn respond<W: Write>(writer: &mut W, response: &Response) {
 /// path with anything but GET is 405. A route 404 and an item
 /// 404 are different errors ("no such route" vs "no such item").
 /// The error shape follows the path: `/api/*` errors are JSON,
-/// page errors are HTML or text.
+/// page errors are HTML or text. `config_path` is the config file
+/// the mutation writes; `remote` is the peer address for the
+/// mutation's auth rule and audit line (None when unknown —
+/// treated as non-loopback, so it needs a token); `ui_token` is
+/// the configured mutation token (None when unset — loopback-only
+/// mutation). The mutation's inputs ride as parameters so tests
+/// pin them without touching the process environment.
+#[allow(clippy::too_many_arguments)]
 fn route(
     request: &HttpRequest,
     snapshot: &QueueSnapshot,
     panel: &BudgetPanel,
     config: &Config,
     scan_cache: &mut ScanCache,
+    config_path: &str,
+    remote: Option<SocketAddr>,
+    ui_token: Option<&str>,
 ) -> Response {
     let json = is_api_target(Some(&request.path));
     // The path is matched before the method: POST to an unknown
     // path is a 404 (there is no such route), not a 405.
     if !matches!(
         request.path.as_str(),
-        "/" | "/api/queue" | "/api/budget" | "/item" | "/api/item" | "/activity" | "/api/activity"
+        "/" | "/api/queue"
+            | "/api/budget"
+            | "/item"
+            | "/api/item"
+            | "/activity"
+            | "/api/activity"
+            | "/api/priority"
     ) {
         return Response::not_found_route(json);
+    }
+    if request.path == "/api/priority" {
+        if request.method != "POST" {
+            return Response::method_not_allowed_post(json);
+        }
+        return handle_priority(request, snapshot, config, config_path, remote, ui_token);
     }
     if request.method != "GET" {
         return Response::method_not_allowed(json);
@@ -3410,7 +3664,76 @@ mod tests {
             path: path.to_string(),
             query: parse_query(query),
             body: Vec::new(),
+            authorization: None,
         }
+    }
+
+    /// Build a priority-mutation request in tests: a POST to
+    /// `/api/priority` with a JSON body and an optional
+    /// `Authorization` header.
+    fn post_priority(body: &str, authorization: Option<&str>) -> HttpRequest {
+        HttpRequest {
+            method: "POST".to_string(),
+            path: "/api/priority".to_string(),
+            query: Vec::new(),
+            body: body.as_bytes().to_vec(),
+            authorization: authorization.map(|value| value.to_string()),
+        }
+    }
+
+    /// Route a priority mutation in tests, with an explicit
+    /// config file, peer address, and configured token: the
+    /// production route with the mutation's inputs made explicit.
+    fn route_priority_test(
+        request: &HttpRequest,
+        snapshot: &QueueSnapshot,
+        config: &Config,
+        config_path: &str,
+        remote: Option<SocketAddr>,
+        ui_token: Option<&str>,
+    ) -> Response {
+        let panel = BudgetPanel::from_snapshots(&canned_budget(), snapshot, config, None);
+        route(
+            request,
+            snapshot,
+            &panel,
+            config,
+            &mut ScanCache::default(),
+            config_path,
+            remote,
+            ui_token,
+        )
+    }
+
+    fn loopback_addr() -> SocketAddr {
+        "127.0.0.1:54321".parse().unwrap()
+    }
+
+    fn remote_addr() -> SocketAddr {
+        "192.0.2.1:54321".parse().unwrap()
+    }
+
+    /// A priority mutation through the route, over a temp config
+    /// file: the response plus the file's text after the call.
+    fn post_priority_on_temp_config(
+        body: &str,
+        initial: &str,
+        remote: Option<SocketAddr>,
+        ui_token: Option<&str>,
+    ) -> (Response, String, tempfile::TempDir) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, initial).unwrap();
+        let response = route_priority_test(
+            &post_priority(body, None),
+            &canned_snapshot(),
+            &canned_config(),
+            path.to_str().unwrap(),
+            remote,
+            ui_token,
+        );
+        let text = std::fs::read_to_string(&path).unwrap();
+        (response, text, dir)
     }
 
     /// Route one request in tests, with a fresh scan cache: the
@@ -3426,7 +3749,16 @@ mod tests {
         config: &Config,
     ) -> Response {
         let panel = BudgetPanel::from_snapshots(budget, snapshot, config, None);
-        route(request, snapshot, &panel, config, &mut ScanCache::default())
+        route(
+            request,
+            snapshot,
+            &panel,
+            config,
+            &mut ScanCache::default(),
+            "config.yaml",
+            None,
+            None,
+        )
     }
 
     /// A canned budget take for the handler tests: a fixed
@@ -4233,6 +4565,267 @@ mod tests {
         let response = route_test(&get("/item?kind=review&ref=obs:1"), &ambiguous, &config);
         assert_eq!(response.status, 400);
         assert_eq!(response.body, "ambiguous item\n");
+    }
+
+    #[test]
+    fn priority_auth_loopback_needs_no_token() {
+        assert_eq!(
+            mutation_authorized(Some(loopback_addr()), None, None),
+            (true, "loopback")
+        );
+        assert_eq!(
+            mutation_authorized(Some(loopback_addr()), None, Some("s3cret")),
+            (true, "loopback")
+        );
+        assert_eq!(
+            mutation_authorized(Some(loopback_addr()), Some("Bearer nope"), Some("s3cret")),
+            (true, "loopback")
+        );
+    }
+
+    #[test]
+    fn priority_auth_token_allows_a_remote_client() {
+        assert_eq!(
+            mutation_authorized(Some(remote_addr()), Some("Bearer s3cret"), Some("s3cret")),
+            (true, "token")
+        );
+        // The scheme match is case-insensitive; the token itself
+        // is not.
+        assert_eq!(
+            mutation_authorized(Some(remote_addr()), Some("bearer s3cret"), Some("s3cret")),
+            (true, "token")
+        );
+    }
+
+    #[test]
+    fn priority_auth_refuses_a_remote_client_without_a_valid_token() {
+        // No header, no token configured.
+        assert_eq!(
+            mutation_authorized(Some(remote_addr()), None, None),
+            (false, "token")
+        );
+        // No header, token configured.
+        assert_eq!(
+            mutation_authorized(Some(remote_addr()), None, Some("s3cret")),
+            (false, "token")
+        );
+        // Wrong token.
+        assert_eq!(
+            mutation_authorized(Some(remote_addr()), Some("Bearer wrong"), Some("s3cret")),
+            (false, "token")
+        );
+        // Wrong scheme.
+        assert_eq!(
+            mutation_authorized(Some(remote_addr()), Some("Basic s3cret"), Some("s3cret")),
+            (false, "token")
+        );
+        // Bare scheme, no token.
+        assert_eq!(
+            mutation_authorized(Some(remote_addr()), Some("Bearer"), Some("s3cret")),
+            (false, "token")
+        );
+        // An empty configured token counts as unset: no bearer
+        // can match it.
+        assert_eq!(
+            mutation_authorized(Some(remote_addr()), Some("Bearer "), Some("")),
+            (false, "token")
+        );
+        // An unknown peer address is non-loopback: it needs a
+        // token, like any remote client.
+        assert_eq!(
+            mutation_authorized(None, None, Some("s3cret")),
+            (false, "token")
+        );
+    }
+
+    #[test]
+    fn priority_parser_captures_the_authorization_header() {
+        let request = parse_request(
+            b"POST /api/priority HTTP/1.1\r\nAuthorization: Bearer s3cret\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert_eq!(request.authorization.as_deref(), Some("Bearer s3cret"));
+        let request = parse_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        assert_eq!(request.authorization, None);
+        // A duplicate Authorization header is ambiguous: 400,
+        // never a guess at which one the client meant.
+        assert_eq!(
+            parse_request(
+                b"POST /api/priority HTTP/1.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\nContent-Length: 2\r\n\r\n{}",
+            ),
+            Err(ParseError::Malformed(Some("/api/priority".to_string())))
+        );
+    }
+
+    #[test]
+    fn priority_round_trip_stores_through_the_shared_fn() {
+        let (response, text, _dir) = post_priority_on_temp_config(
+            r#"{"handle":"alpha","priority":"security"}"#,
+            "",
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["handle"], "alpha");
+        assert_eq!(body["priority"], "security");
+        assert_eq!(body["effective"], "security");
+        assert_eq!(body["next_cycle_within_secs"], 600);
+        assert!(body.get("warning").is_none(), "body was: {body}");
+        // The file carries the override, and a fresh load reads
+        // it back at the stored priority: the handler stores
+        // through the same `set_priority_override` the CLI uses.
+        assert!(text.contains("priority_overrides:"), "config was: {text}");
+        assert!(text.contains("alpha:security"), "config was: {text}");
+        assert_eq!(
+            crate::config::load_config_text(&text)
+                .unwrap()
+                .priority_override("alpha"),
+            Some(crate::config::Priority::Security)
+        );
+    }
+
+    #[test]
+    fn priority_round_trip_on_a_record_handle() {
+        // obs:2 is a hotfix record by default, so the override
+        // demotes it to routine.
+        let (response, text, _dir) = post_priority_on_temp_config(
+            r#"{"handle":"obs:2","priority":"routine"}"#,
+            "",
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["handle"], "obs:2");
+        assert_eq!(body["effective"], "routine");
+        assert!(text.contains("obs:2:routine"), "config was: {text}");
+    }
+
+    #[test]
+    fn priority_read_back_refusal_leaves_the_file_untouched() {
+        // The existing entry names an invalid priority word, so
+        // the upsert result would not validate: the shared fn
+        // refuses, the handler answers 500, and the file is
+        // byte-identical.
+        let initial = "priority_overrides:\n  - vim:urgent\n";
+        let (response, text, _dir) = post_priority_on_temp_config(
+            r#"{"handle":"kernel","priority":"hotfix"}"#,
+            initial,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 500);
+        assert_eq!(text, initial);
+    }
+
+    #[test]
+    fn priority_missing_config_file_is_500() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("missing.yaml");
+        let response = route_priority_test(
+            &post_priority(r#"{"handle":"alpha","priority":"security"}"#, None),
+            &canned_snapshot(),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 500);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn priority_unknown_handle_warns_but_stores() {
+        let (response, text, _dir) = post_priority_on_temp_config(
+            r#"{"handle":"not-queued","priority":"hotfix"}"#,
+            "",
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["warning"], "no current item matches this handle");
+        assert!(text.contains("not-queued:hotfix"), "config was: {text}");
+    }
+
+    #[test]
+    fn priority_remote_client_needs_a_valid_token() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "").unwrap();
+        let path_str = path.to_str().unwrap();
+        // No header, no token configured: 403.
+        let response = route_priority_test(
+            &post_priority(r#"{"handle":"alpha","priority":"security"}"#, None),
+            &canned_snapshot(),
+            &canned_config(),
+            path_str,
+            Some(remote_addr()),
+            None,
+        );
+        assert_eq!(response.status, 403);
+        // Wrong token: 403.
+        let response = route_priority_test(
+            &post_priority(
+                r#"{"handle":"alpha","priority":"security"}"#,
+                Some("Bearer wrong"),
+            ),
+            &canned_snapshot(),
+            &canned_config(),
+            path_str,
+            Some(remote_addr()),
+            Some("s3cret"),
+        );
+        assert_eq!(response.status, 403);
+        // Valid token: 200, and the override is stored.
+        let response = route_priority_test(
+            &post_priority(
+                r#"{"handle":"alpha","priority":"security"}"#,
+                Some("Bearer s3cret"),
+            ),
+            &canned_snapshot(),
+            &canned_config(),
+            path_str,
+            Some(remote_addr()),
+            Some("s3cret"),
+        );
+        assert_eq!(response.status, 200);
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("alpha:security"),
+            "config was not stored"
+        );
+    }
+
+    #[test]
+    fn priority_malformed_bodies_are_400() {
+        for body in [
+            "{not json",
+            "{}",
+            r#"{"handle":"alpha"}"#,
+            r#"{"priority":"security"}"#,
+            r#"{"handle":"alpha","priority":"urgent"}"#,
+            r#"{"handle":"my pkg","priority":"security"}"#,
+            r#"{"handle":"","priority":"security"}"#,
+            r#"{"handle":42,"priority":"security"}"#,
+        ] {
+            let (response, _text, _dir) =
+                post_priority_on_temp_config(body, "", Some(loopback_addr()), None);
+            assert_eq!(response.status, 400, "body was: {body}");
+        }
+    }
+
+    #[test]
+    fn priority_get_is_405_naming_post() {
+        let response = route_test(&get("/api/priority"), &canned_snapshot(), &canned_config());
+        assert_eq!(response.status, 405);
+        assert!(
+            response.body.contains("use POST"),
+            "body was: {}",
+            response.body
+        );
     }
 
     #[test]
