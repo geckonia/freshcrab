@@ -310,10 +310,24 @@ impl OcrVerdict {
 
     /// The construction invariant (Tom, option A): a GO carries
     /// zero Lows (nits allowed); a NO-GO carries at least one Low
-    /// (nits may ride along). The single enforcement point — the
-    /// constructors, deserialization, and `record_ocr_verdict` all
-    /// route through it.
+    /// (nits may ride along). A verdict with no grader is refused
+    /// at the same point: the grader identity is what the
+    /// independence rule compares, so a verdict that cannot name
+    /// its grader cannot gate a filing (R-M1). The grader-vs-fixer
+    /// comparison itself waits on the live executor supplying the
+    /// fixer identity through the executor return (testing-operation
+    /// Q9b); until then the gate enforces the identity is present.
+    /// The single enforcement point — the constructors (except
+    /// `go`, whose findings invariant is vacuous by construction),
+    /// deserialization, and `record_ocr_verdict` all route through
+    /// it.
     pub fn validate(&self) -> Result<(), String> {
+        if self.grader.trim().is_empty() {
+            return Err(
+                "an OCR verdict names its grader: a verdict with no grader cannot be proven independent"
+                    .to_string(),
+            );
+        }
         match self.verdict {
             OcrVerdictKind::Go => {
                 if self.findings.iter().any(|f| f.grade == OcrGrade::Low) {
@@ -5010,6 +5024,29 @@ mod tests {
         )
         .expect_err("a Low on GO is refused");
         assert!(err.contains("no lows"), "{err}");
+    }
+
+    #[test]
+    fn ocr_verdict_empty_grader_is_rejected() {
+        // R-M1: a verdict that cannot name its grader cannot gate
+        // a filing — the grader identity is what the independence
+        // rule compares.
+        assert!(OcrVerdict::go_with_nits(
+            "abc123".to_string(),
+            String::new(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 1,
+                evidence: "nit".to_string(),
+                grade: OcrGrade::Nit,
+            }],
+        )
+        .is_err());
+        let mut shape = serde_json::to_value(test_verdict()).expect("verdict serializes");
+        shape["grader"] = serde_json::json!("   ");
+        assert!(serde_json::from_value::<OcrVerdict>(shape).is_err());
     }
 
     #[test]
