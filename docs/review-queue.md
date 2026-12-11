@@ -764,7 +764,8 @@ review_canary_size: 3
 
 They validate like `daily_sr_cap` (a non-negative int; a bad
 value refuses the run) and default to the values above when
-absent. The ruleset carries no cap fields: it is signal to
+absent. An explicit 0 means unlimited for that cap, like the
+observer budget caps. The ruleset carries no cap fields: it is signal to
 action only, so a tuning change never forces a ruleset version
 bump.
 

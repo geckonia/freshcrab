@@ -42,7 +42,7 @@ use crate::queue::{
 };
 use crate::review_queue::{
     act_accept_trivial, act_follow_up, acting_login, classify_records, discover, effective_obs_url,
-    enumerate_instances, freshness_token, human_handoff_report, instance_clients,
+    enumerate_instances, format_cap, freshness_token, human_handoff_report, instance_clients,
     is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
     post_comments, reconcile_parked, record_pending_verdicts, refresh_signals, request_changes,
     review_stage_ready, route_hotfix_fix_work, ActionBudget, Instance, InstanceScan,
@@ -130,7 +130,7 @@ pub struct PipelineReport {
 fn fold_submitter_report(
     report: &mut crate::dispatcher::DispatchReport,
     submitter: &crate::submitter::SubmitterReport,
-    cap_remaining: u32,
+    cap_remaining: Option<u32>,
 ) {
     report.filed += submitter.direct_filed + submitter.forwards_filed;
     report.planned += submitter.direct_planned + submitter.forwards_planned;
@@ -1154,10 +1154,10 @@ pub fn run_pipeline_once(
                 report.cap_stopped,
                 report.canary_stopped,
                 report.failed,
-                action_budget.per_kind_run_limit(ReviewActionKind::Comment),
-                action_budget.per_kind_day_limit(ReviewActionKind::Comment),
-                action_budget.per_run_limit(),
-                action_budget.per_day_limit()
+                format_cap(action_budget.per_kind_run_limit(ReviewActionKind::Comment)),
+                format_cap(action_budget.per_kind_day_limit(ReviewActionKind::Comment)),
+                format_cap(action_budget.per_run_limit()),
+                format_cap(action_budget.per_day_limit())
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
@@ -1228,10 +1228,10 @@ pub fn run_pipeline_once(
                 report.cap_stopped,
                 report.canary_stopped,
                 report.failed,
-                action_budget.per_kind_run_limit(ReviewActionKind::RequestChanges),
-                action_budget.per_kind_day_limit(ReviewActionKind::RequestChanges),
-                action_budget.per_run_limit(),
-                action_budget.per_day_limit()
+                format_cap(action_budget.per_kind_run_limit(ReviewActionKind::RequestChanges)),
+                format_cap(action_budget.per_kind_day_limit(ReviewActionKind::RequestChanges)),
+                format_cap(action_budget.per_run_limit()),
+                format_cap(action_budget.per_day_limit())
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
@@ -1301,10 +1301,10 @@ pub fn run_pipeline_once(
                 report.cap_stopped,
                 report.canary_stopped,
                 report.failed,
-                action_budget.per_kind_run_limit(ReviewActionKind::Accept),
-                action_budget.per_kind_day_limit(ReviewActionKind::Accept),
-                action_budget.per_run_limit(),
-                action_budget.per_day_limit()
+                format_cap(action_budget.per_kind_run_limit(ReviewActionKind::Accept)),
+                format_cap(action_budget.per_kind_day_limit(ReviewActionKind::Accept)),
+                format_cap(action_budget.per_run_limit()),
+                format_cap(action_budget.per_day_limit())
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
@@ -1369,10 +1369,10 @@ pub fn run_pipeline_once(
                 report.cap_stopped,
                 report.canary_stopped,
                 report.failed,
-                action_budget.per_kind_run_limit(ReviewActionKind::FollowUp),
-                action_budget.per_kind_day_limit(ReviewActionKind::FollowUp),
-                action_budget.per_run_limit(),
-                action_budget.per_day_limit()
+                format_cap(action_budget.per_kind_run_limit(ReviewActionKind::FollowUp)),
+                format_cap(action_budget.per_kind_day_limit(ReviewActionKind::FollowUp)),
+                format_cap(action_budget.per_run_limit()),
+                format_cap(action_budget.per_day_limit())
             );
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
@@ -7022,7 +7022,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 1,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
                 "obs/default".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
@@ -7098,7 +7098,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 1,
         };
-        fold_submitter_report(&mut report, &submitter, 7);
+        fold_submitter_report(&mut report, &submitter, Some(7));
         assert_eq!(report.dispatched, 2);
         assert_eq!(report.filed, 2);
         assert_eq!(report.planned, 1);
@@ -7125,7 +7125,7 @@ mod gate_tests {
         // is neither filed nor escalated, so the fold must not
         // drop it or count it twice.
         assert_eq!(report.stuck, 1);
-        assert_eq!(report.cap_remaining, 7);
+        assert_eq!(report.cap_remaining, Some(7));
         // A direct filing replaces the dispatcher's pending-filing
         // outcome for the same package; a forward filing appends.
         assert_eq!(report.outcomes.len(), 3);
@@ -7177,7 +7177,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([
                 (
                     "obs/instance-a".to_string(),
@@ -7243,7 +7243,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 7);
+        fold_submitter_report(&mut report, &submitter, Some(7));
         assert_eq!(report.skipped, 1);
         assert_eq!(report.filed, 1);
         // The instance-a skip survives: its row and its count.
@@ -7295,7 +7295,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([
                 (
                     "obs/instance-a".to_string(),
@@ -7361,7 +7361,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 7);
+        fold_submitter_report(&mut report, &submitter, Some(7));
         // Both dispatcher skips survive: their rows and counts.
         assert_eq!(report.skipped, 2);
         assert_eq!(report.filed, 1);
@@ -7406,7 +7406,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
                 "obs/instance-a".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
@@ -7451,7 +7451,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 7);
+        fold_submitter_report(&mut report, &submitter, Some(7));
         assert_eq!(report.skipped, 0);
         assert_eq!(report.filed, 1);
         assert_eq!(report.outcomes.len(), 1);
@@ -7486,7 +7486,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
                 "obs/instance-a".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
@@ -7531,7 +7531,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 7);
+        fold_submitter_report(&mut report, &submitter, Some(7));
         // The instance-a skip survives: its row and its count.
         assert_eq!(report.skipped, 1);
         assert_eq!(report.filed, 1);
@@ -7586,7 +7586,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &second, 7);
+        fold_submitter_report(&mut report, &second, Some(7));
         assert_eq!(report.skipped, 1);
         assert_eq!(report.filed, 2);
         assert_eq!(report.outcomes.len(), 3);
@@ -7621,7 +7621,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([
                 (
                     "obs/instance-a".to_string(),
@@ -7687,7 +7687,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 7);
+        fold_submitter_report(&mut report, &submitter, Some(7));
         // Both dispatcher skips survive: the legless outcome
         // guesses no row.
         assert_eq!(report.skipped, 2);
@@ -7712,7 +7712,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
                 "obs/instance-a".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
@@ -7757,7 +7757,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 7);
+        fold_submitter_report(&mut report, &submitter, Some(7));
         assert_eq!(report.skipped, 0);
         assert_eq!(report.held, 1);
         assert!(
@@ -7791,7 +7791,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
                 "obs/default".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
@@ -7836,10 +7836,10 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 10);
+        fold_submitter_report(&mut report, &submitter, Some(10));
         assert_eq!(report.held, 1);
         assert_eq!(report.filed, 0);
-        assert_eq!(report.cap_remaining, 10);
+        assert_eq!(report.cap_remaining, Some(10));
         assert_eq!(report.outcomes.len(), 1);
         let foo = report
             .outcomes
@@ -7865,7 +7865,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
                 "obs/default".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
@@ -7910,10 +7910,10 @@ mod gate_tests {
             direct_waiting_nits: 1,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 10);
+        fold_submitter_report(&mut report, &submitter, Some(10));
         assert_eq!(report.stuck, 1);
         assert_eq!(report.filed, 0);
-        assert_eq!(report.cap_remaining, 10);
+        assert_eq!(report.cap_remaining, Some(10));
         assert_eq!(report.outcomes.len(), 1);
         let foo = report
             .outcomes
@@ -7939,7 +7939,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
                 "obs/default".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
@@ -7984,7 +7984,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 10);
+        fold_submitter_report(&mut report, &submitter, Some(10));
         assert_eq!(report.held, 1);
         assert_eq!(report.outcomes.len(), 2);
         let bar = report
@@ -8023,7 +8023,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 0,
+            cap_remaining: Some(0),
             dispatch_by_forge: std::collections::BTreeMap::from([(
                 "obs/default".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
@@ -8068,7 +8068,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 0);
+        fold_submitter_report(&mut report, &submitter, Some(0));
         assert_eq!(report.skipped, 0);
         // The superseded skipped row's count leaves the map with it.
         assert_eq!(
@@ -8099,7 +8099,7 @@ mod gate_tests {
             save_failed: true,
             stuck: 0,
             held: 0,
-            cap_remaining: 0,
+            cap_remaining: Some(0),
             dispatch_by_forge: std::collections::BTreeMap::new(),
             outcomes: Vec::new(),
         };
@@ -8122,7 +8122,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
                 "obs/default".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
@@ -8167,7 +8167,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 10);
+        fold_submitter_report(&mut report, &submitter, Some(10));
         assert_eq!(report.skipped, 1);
         // One event, one row, one per-forge count.
         assert_eq!(
@@ -8199,7 +8199,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 0,
+            cap_remaining: Some(0),
             dispatch_by_forge: std::collections::BTreeMap::from([(
                 "obs/default".to_string(),
                 crate::dispatcher::ForgeDispatchCounts {
@@ -8267,13 +8267,13 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 0);
+        fold_submitter_report(&mut report, &submitter, Some(0));
         // The direct cap stop is the same event both stages
         // recorded, so it counts once; the two forward cap stops
         // count apart from skipped. Nothing is a skip anymore.
         assert_eq!(report.skipped, 0);
         assert_eq!(report.cap_stopped, 3);
-        assert_eq!(report.cap_remaining, 0);
+        assert_eq!(report.cap_remaining, Some(0));
         assert_eq!(report.outcomes.len(), 3);
         assert_eq!(
             report
@@ -8308,7 +8308,7 @@ mod gate_tests {
             save_failed: false,
             stuck: 0,
             held: 0,
-            cap_remaining: 10,
+            cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::new(),
             outcomes: Vec::new(),
         };
@@ -8349,7 +8349,7 @@ mod gate_tests {
             direct_waiting_nits: 0,
             escalated: 0,
         };
-        fold_submitter_report(&mut report, &submitter, 7);
+        fold_submitter_report(&mut report, &submitter, Some(7));
         assert_eq!(report.filed, 2);
         assert_eq!(report.outcomes.len(), 2);
         let direct = report
