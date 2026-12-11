@@ -36,6 +36,7 @@ use crate::validate::{
     is_email_like, is_owner_repo, is_project_key, no_whitespace, trimmed_nonempty,
 };
 use noyalib::compat::serde_yaml;
+use serde::Serialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -119,7 +120,8 @@ pub struct ModelPrice {
 /// `PriorityOverride`) promotes or demotes one item's class; the
 /// class is scheduling only — it never changes authorization,
 /// accept, or direct-commit rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Priority {
     Security,
     Hotfix,
@@ -535,6 +537,18 @@ impl Config {
     /// reorders the queue with no restart.
     pub fn effective_priority(&self, handle: &str, default: Priority) -> Priority {
         self.priority_override(handle).unwrap_or(default)
+    }
+
+    /// The effective priority of one item and whether a config
+    /// override names it — one lookup, so the caller never reads
+    /// the override twice (once for the class, once for the flag).
+    pub fn effective_priority_with_override(
+        &self,
+        handle: &str,
+        default: Priority,
+    ) -> (Priority, bool) {
+        let overridden = self.priority_override(handle).is_some();
+        (self.effective_priority(handle, default), overridden)
     }
 
     /// The GitHub repo list for `host`: the default host reads
