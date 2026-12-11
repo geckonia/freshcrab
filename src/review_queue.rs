@@ -7512,7 +7512,7 @@ fn reconcile_with_scan(
 /// the recorded one, or the read failure the branch counts.
 enum ReconcileInputs {
     /// The fresh request and whether its binding matches the record's.
-    Ready(PullRequest, bool),
+    Ready(Box<PullRequest>, bool),
     /// The forge is unreachable: the branch counts skipped_down.
     SkippedDown(GeectlError),
     /// The request cannot be re-read: the branch counts inconclusive.
@@ -7535,7 +7535,7 @@ fn reconcile_inputs(
                 .binding
                 .as_ref()
                 .is_some_and(|stored| binding_of(&fresh) == *stored);
-            ReconcileInputs::Ready(fresh, binding_matches)
+            ReconcileInputs::Ready(Box::new(fresh), binding_matches)
         }
         Err(e) if matches!(e.kind(), ErrorKind::NetworkError | ErrorKind::Timeout) => {
             ReconcileInputs::SkippedDown(e)
@@ -10931,6 +10931,21 @@ where
     run_arms(http, scan, config, own_filings, queue, dry_run, arm)
 }
 
+/// The driver a public stage delegates to: the full scan callback
+/// as one named type, so the stage-entry signature stays readable.
+type StageScan<S> = fn(
+    &Config,
+    &[OwnFiling],
+    &dyn geectl::http::HttpClient,
+    &mut ReviewQueue,
+    &DryRun,
+    InstanceScan,
+    &Ruleset,
+    &ActionBudget,
+    Option<&str>,
+    u64,
+) -> Result<S, ReviewQueueError>;
+
 /// Run one public review stage: the stage-entry prelude lives here
 /// and nowhere else — the readiness check, the ruleset load, the
 /// queue wrap, and the instance enumeration — so the four public
@@ -10949,18 +10964,7 @@ fn run_stage_entry<S>(
     freshness: Option<&str>,
     now: u64,
     stage: ReviewStage,
-    with_scan: fn(
-        &Config,
-        &[OwnFiling],
-        &dyn geectl::http::HttpClient,
-        &mut ReviewQueue,
-        &DryRun,
-        InstanceScan,
-        &Ruleset,
-        &ActionBudget,
-        Option<&str>,
-        u64,
-    ) -> Result<S, ReviewQueueError>,
+    with_scan: StageScan<S>,
 ) -> Result<S, ReviewQueueError>
 where
     S: Default,
