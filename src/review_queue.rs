@@ -1206,6 +1206,16 @@ impl ReviewRecord {
         format!("{} {}", self.instance, self.reference)
     }
 
+    /// Whether this record is the (`instance`, `reference`) record
+    /// (R3c-L1): the instance is part of the record key — the same
+    /// ref on two instances is two records — so both parts must
+    /// match. The one (instance, reference) match: the store's
+    /// `find_review`/`find_review_mut` both read it through here,
+    /// so the key is spelled once instead of once per caller.
+    pub fn matches_review(&self, instance: &str, reference: &str) -> bool {
+        self.instance == instance && self.reference == reference
+    }
+
     /// The forward fingerprint for this record: the
     /// classification fingerprint of the signal snapshot the
     /// forward decision reads (ruleset version + snapshot +
@@ -36638,6 +36648,17 @@ mod tests {
         assert!(bare.forward_withheld());
         assert_eq!(bare.testing_review_fingerprint(), None);
         assert!(!bare.testing_review_approved());
+    }
+
+    #[test]
+    fn matches_review_needs_both_key_parts() {
+        // R3c-L1: the (instance, reference) match lives on the
+        // record — both parts must match, so the same ref on
+        // another instance is another record.
+        let record = review_record("obs:42");
+        assert!(record.matches_review("default", "obs:42"));
+        assert!(!record.matches_review("other", "obs:42"));
+        assert!(!record.matches_review("default", "obs:43"));
     }
 
     #[test]
