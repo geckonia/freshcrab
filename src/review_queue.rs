@@ -8768,6 +8768,14 @@ pub struct ActionBudget {
     /// backend): the note prints once per run, not once per
     /// stage driver.
     retired_arms_noted: std::cell::RefCell<HashSet<(usize, String, String)>>,
+    /// The (instance, backend) arms this run cannot verify: the
+    /// arm carries credentials, so `set_live_arms` counts it live,
+    /// but its client failed to build, so no verification pass
+    /// ever re-reads its canary. A canary action on such an arm
+    /// neither consumes the canary slot nor pauses the kind — the
+    /// arm cannot verify this run, and its stage reports the
+    /// failed build when `run_arms` reaches it.
+    unverifiable_arms: std::cell::RefCell<HashSet<(String, String)>>,
 }
 
 /// The pacing delay between two posted actions.
@@ -9050,7 +9058,10 @@ impl ActionBudget {
     /// instance has no live arm on either backend. A
     /// canary action on a dropped arm is noted once per run: the
     /// kind no longer pauses on it, and the note names the arm
-    /// so the retirement is visible.
+    /// so the retirement is visible. An arm whose client fails to
+    /// build stays live here — the joined verification pass marks
+    /// it unverifiable (see `verify_canary_on_scan`), so its
+    /// canary neither consumes the slot nor pauses the kind.
     pub fn set_live_arms(&self, scan: &InstanceScan, queue: &ReviewQueue) {
         let mut live: HashSet<(String, String)> = HashSet::new();
         for instance in &scan.instances {
@@ -9092,6 +9103,17 @@ impl ActionBudget {
             }
         }
         *self.live_arms.borrow_mut() = Some(live);
+    }
+
+    /// Mark one arm as unable to verify this run: its client
+    /// failed to build, so no verification pass can re-read its
+    /// canary. The joined pass calls this for every arm without a
+    /// client (see `verify_canary_on_scan`); the gate then treats
+    /// the arm like one this run does not enumerate.
+    pub(crate) fn mark_arm_unverifiable(&self, instance: &str, backend: &str) {
+        self.unverifiable_arms
+            .borrow_mut()
+            .insert((instance.to_string(), backend.to_string()));
     }
 
     /// The kind's canary this UTC day: the first `canary_size`
@@ -9149,7 +9171,8 @@ impl ActionBudget {
     /// arms this run enumerates, earliest first, before the
     /// canary size truncates them. A retired arm's action never
     /// consumes the canary slot: the window is chosen over live
-    /// actions, so the live arm's first action is the canary.
+    /// actions, so the live arm's first action is the canary. An
+    /// arm whose client failed to build drops out the same way.
     /// Without an installed live set every arm counts, like
     /// before.
     fn canary_candidates(
@@ -9162,9 +9185,10 @@ impl ActionBudget {
 
     /// The kind's canary candidates this UTC day, with or without
     /// the live-arm filter: the gate reads them filtered, so a
-    /// retired arm's action never consumes the canary slot; the
-    /// retired-note loop reads them unfiltered, so an action on an
-    /// arm in neither live set still gets its one-per-run note.
+    /// retired arm's action — and an arm whose client failed to
+    /// build — never consumes the canary slot; the retired-note
+    /// loop reads them unfiltered, so an action on an arm in
+    /// neither live set still gets its one-per-run note.
     fn canary_candidates_filtered(
         &self,
         kind: ReviewActionKind,
@@ -9181,6 +9205,17 @@ impl ActionBudget {
                     if !live.contains(&(record.instance.clone(), record.backend.clone())) {
                         continue;
                     }
+                }
+                // An arm whose client failed to build cannot verify
+                // this run: its action neither consumes the canary
+                // slot nor pauses the kind (see
+                // `mark_arm_unverifiable`).
+                if self
+                    .unverifiable_arms
+                    .borrow()
+                    .contains(&(record.instance.clone(), record.backend.clone()))
+                {
+                    continue;
                 }
             }
             actions.push((
@@ -9230,6 +9265,7 @@ impl ActionBudget {
             canary_verified_arms: std::cell::RefCell::new(HashSet::new()),
             live_arms: std::cell::RefCell::new(None),
             retired_arms_noted: std::cell::RefCell::new(HashSet::new()),
+            unverifiable_arms: std::cell::RefCell::new(HashSet::new()),
         }
     }
 
@@ -9697,7 +9733,10 @@ fn verify_canary_for_arms(
 /// not starvation. Arms without a client — no credentials, or a
 /// client that failed to build — are skipped: they cannot verify,
 /// and their stage reports the failure when `run_arms` reaches
-/// them.
+/// them. An arm skipped because its client failed to build is
+/// marked unverifiable first, so its canary action neither
+/// consumes the canary slot nor keeps the kind paused for the
+/// rest of the day.
 fn verify_canary_on_scan(
     http: &dyn geectl::http::HttpClient,
     scan: &InstanceScan,
@@ -9714,6 +9753,21 @@ fn verify_canary_on_scan(
         .iter()
         .map(|instance| instance_clients(http, instance))
         .collect();
+    // An arm whose client failed to build cannot verify this run:
+    // mark it before any gate read, so its canary action neither
+    // consumes the canary slot nor keeps the kind paused. The
+    // stage still reports the failed build when `run_arms`
+    // reaches the arm — the mark only drops it from the canary
+    // gate.
+    for (index, store) in stores.iter().enumerate() {
+        let alias = &scan.instances[index].alias;
+        if store.obs.is_none() && store.obs_error.is_some() {
+            budget.mark_arm_unverifiable(alias, PullRequestBackend::Obs.as_str());
+        }
+        if store.gitea.is_none() && store.gitea_error.is_some() {
+            budget.mark_arm_unverifiable(alias, PullRequestBackend::Gitea.as_str());
+        }
+    }
     let mut clients: Vec<PullRequestClient<'_>> = Vec::new();
     let mut arm_backends: Vec<(PullRequestBackend, usize)> = Vec::new();
     for (index, store) in stores.iter().enumerate() {
@@ -26296,6 +26350,81 @@ mod tests {
             )],
         };
         budget.set_live_arms(&unscannable_scan, &queue);
+        assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn canary_pending_ignores_an_arm_whose_client_failed_to_build() {
+        // A canary action on an arm whose client fails to build
+        // never verifies — the joined verification pass skips arms
+        // without a client, and the stage drivers skip them too —
+        // so it must not keep the kind paused for the rest of the
+        // day. The arm carries credentials, so `set_live_arms`
+        // counts it live; only the failed build drops it from the
+        // gate. The control: a live arm whose client builds keeps
+        // its unverified canary pausing the kind.
+        let path = tmp_path("canary-client-failed-to-build");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action(
+            "default",
+            "obs:123",
+            "follow-up",
+            "r123",
+            &follow_up_fingerprint()
+        ));
+        queue.save(&live_run).unwrap();
+        let http = FakeHttpClient::new();
+        let ruleset = test_reject_ruleset();
+        // The control: the default instance's clients build, the
+        // joined pass runs, and the unverified canary still pauses
+        // the kind (the fake answers no read, so verification fails
+        // closed).
+        let live_scan = InstanceScan {
+            instances: vec![test_instance()],
+            unscannable: vec![],
+        };
+        budget.set_live_arms(&live_scan, &queue);
+        verify_canary_on_scan(
+            &http,
+            &live_scan,
+            &queue,
+            &budget,
+            ReviewActionKind::FollowUp,
+            &ruleset,
+            None,
+        );
+        assert!(budget.canary_pending(ReviewActionKind::FollowUp, &queue));
+        assert!(!budget.can_spend(ReviewActionKind::FollowUp, &queue));
+        // A base URL with a path: neither client builds, so the
+        // joined pass skips the arm and the kind no longer pauses
+        // on its canary.
+        let mut broken = test_instance();
+        broken.url = "https://api.opensuse.org/evil".to_string();
+        let broken_scan = InstanceScan {
+            instances: vec![broken],
+            unscannable: vec![],
+        };
+        budget.set_live_arms(&broken_scan, &queue);
+        verify_canary_on_scan(
+            &http,
+            &broken_scan,
+            &queue,
+            &budget,
+            ReviewActionKind::FollowUp,
+            &ruleset,
+            None,
+        );
         assert!(!budget.canary_pending(ReviewActionKind::FollowUp, &queue));
         assert!(budget.can_spend(ReviewActionKind::FollowUp, &queue));
         let _ = fs::remove_file(&path);
