@@ -101,8 +101,10 @@ pub struct NotifyItem {
     /// dedup key, so the same reference on two different instances
     /// notifies twice instead of the second notify being suppressed.
     pub instance_url: String,
-    /// The handle: `obs:<id>` / `gitea:<owner>/<repo>#<number>` for
-    /// review records, the package name for updater entries.
+    /// The handle: `obs:<id>` / `gitea:<owner>/<repo>#<number>` /
+    /// `github:<owner>/<repo>#<number>` /
+    /// `gitlab:<project-path>!<iid>` for review records, the package
+    /// name for updater entries.
     pub reference: String,
     pub title: String,
     pub author: String,
@@ -113,8 +115,8 @@ pub struct NotifyItem {
 
 impl NotifyItem {
     /// The item for a review record: the handle, title, author, and
-    /// the submission link from the record's reference and instance
-    /// URL.
+    /// the submission link from the record's reference, instance
+    /// label, and instance URL.
     pub fn from_record(record: &ReviewRecord) -> Self {
         NotifyItem {
             instance: record.instance.clone(),
@@ -122,7 +124,7 @@ impl NotifyItem {
             reference: record.reference.clone(),
             title: record.title.clone(),
             author: record.author.clone(),
-            url: submission_url(&record.reference, &record.instance_url),
+            url: submission_url(&record.reference, &record.instance, &record.instance_url),
         }
     }
 
@@ -143,26 +145,12 @@ impl NotifyItem {
                 // page; a Gitea handle has no derivable host here
                 // (the entry carries no instance URL), so it falls
                 // through to the package page below.
-                submission_url(sr_id, "").or_else(|| {
+                submission_url(sr_id, "", "").or_else(|| {
                     (!sr_id.is_empty() && sr_id.chars().all(|c| c.is_ascii_digit()))
                         .then(|| format!("{OBS_WEB_BASE}/request/show/{sr_id}"))
                 })
             })
-            .or_else(|| {
-                // The project and package are built straight into
-                // the link line: a space, `?`, `#`, or newline in
-                // either would yield a malformed URL appended raw,
-                // so an unparsable pair links nothing.
-                let project = entry.target.obs_project();
-                if is_url_path_segment(&project) && is_url_path_segment(&entry.package) {
-                    Some(format!(
-                        "{OBS_WEB_BASE}/package/show/{project}/{}",
-                        entry.package
-                    ))
-                } else {
-                    None
-                }
-            });
+            .or_else(|| obs_package_url(&entry.target.obs_project(), &entry.package));
         NotifyItem {
             instance: "default".to_string(),
             instance_url: String::new(),
@@ -187,7 +175,16 @@ impl NotifyItem {
 /// stored), so it links like the default. The default-instance
 /// comparison is by instance (`same_api_url`), so a trailing slash
 /// or a default port on the stored base still matches.
-pub fn submission_url(reference: &str, instance_url: &str) -> Option<String> {
+/// GitHub references link to `{web}/{owner}/{repo}/pull/{number}`
+/// and GitLab references to `{web}/{project}/-/merge_requests/{iid}`;
+/// the web base comes from the instance URL when one is stored (an
+/// API base loses its `/api/v3` or `/api/v4` suffix; the cloud
+/// GitHub API host maps to the cloud web host), else from the
+/// instance label, which for GitHub/GitLab records is the normalized
+/// host the registry polls. An empty or `default` label names the
+/// cloud host, like the legacy rule above. Jira has no arm yet:
+/// the source has not landed, so a `jira:` handle links nothing.
+pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Option<String> {
     if let Some(id) = reference.strip_prefix("obs:") {
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
             return None;
@@ -223,7 +220,94 @@ pub fn submission_url(reference: &str, instance_url: &str) -> Option<String> {
         }
         return Some(format!("{host}/{repo}/pulls/{number}"));
     }
+    if let Some(rest) = reference.strip_prefix("github:") {
+        let (repo, number) = rest.rsplit_once('#')?;
+        let repo = repo.trim_matches('/');
+        if repo.is_empty() || number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        // The repo is two path segments built straight into the
+        // link line, like the Gitea arm above: only the
+        // characters an owner/repo name can carry link.
+        let mut segments = repo.split('/');
+        let owner = segments.next().unwrap_or_default();
+        let name = segments.next().unwrap_or_default();
+        if segments.next().is_some() || !is_url_path_segment(owner) || !is_url_path_segment(name) {
+            return None;
+        }
+        let web = forge_web_base(
+            instance_url,
+            instance,
+            "/api/v3",
+            "api.github.com",
+            "https://github.com",
+        )?;
+        return Some(format!("{web}/{repo}/pull/{number}"));
+    }
+    if let Some(rest) = reference.strip_prefix("gitlab:") {
+        let (project, iid) = rest.rsplit_once('!')?;
+        if project.is_empty() || iid.is_empty() || !iid.chars().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        // The project path is one or more path segments (a group
+        // path nests); every segment must be a safe path
+        // segment, like the Gitea owner/repo check above.
+        if !project.split('/').all(is_url_path_segment) {
+            return None;
+        }
+        let web = forge_web_base(instance_url, instance, "/api/v4", "", "https://gitlab.com")?;
+        return Some(format!("{web}/{project}/-/merge_requests/{iid}"));
+    }
     None
+}
+
+/// The web base for a GitHub/GitLab instance: the stored instance
+/// URL when one is present — an API base with its API suffix
+/// stripped (`/api/v3` for GitHub, `/api/v4` for GitLab), the cloud
+/// GitHub API host mapped to the cloud web host — else the instance
+/// label, which for GitHub/GitLab records is the normalized host
+/// the registry polls. An empty or `default` label names the cloud
+/// host. Anything unparsable links nothing.
+fn forge_web_base(
+    instance_url: &str,
+    instance: &str,
+    api_suffix: &str,
+    cloud_api_host: &str,
+    cloud_web_base: &str,
+) -> Option<String> {
+    if !instance_url.is_empty() {
+        let base = instance_url.trim_end_matches('/');
+        let base = base.strip_suffix(api_suffix).unwrap_or(base);
+        let base = base.trim_end_matches('/');
+        if !is_http_base(base) {
+            return None;
+        }
+        if !cloud_api_host.is_empty() && canonical_url(base) == format!("https://{cloud_api_host}")
+        {
+            return Some(cloud_web_base.to_string());
+        }
+        return Some(base.to_string());
+    }
+    if instance.is_empty() || instance == "default" {
+        return Some(cloud_web_base.to_string());
+    }
+    let base = format!("https://{instance}");
+    if !is_http_base(&base) {
+        return None;
+    }
+    Some(base)
+}
+
+/// The package page on the default OBS web UI. The project and
+/// package are built straight into the link line: a space, `?`,
+/// `#`, or newline in either would yield a malformed URL appended
+/// raw, so an unparsable pair links nothing.
+fn obs_package_url(project: &str, package: &str) -> Option<String> {
+    if is_url_path_segment(project) && is_url_path_segment(package) {
+        Some(format!("{OBS_WEB_BASE}/package/show/{project}/{package}"))
+    } else {
+        None
+    }
 }
 
 /// True when `text` is a safe URL path segment: ASCII letters,
@@ -483,11 +567,11 @@ impl NotifyEvent {
     /// like `for_package`.
     fn hygiene_item(project: &str, name: &str, is_package: bool, reason: &str) -> NotifyItem {
         let url = if is_url_path_segment(project) && is_url_path_segment(name) {
-            Some(if is_package {
-                format!("{OBS_WEB_BASE}/package/show/{project}/{name}")
+            if is_package {
+                obs_package_url(project, name)
             } else {
-                format!("{OBS_WEB_BASE}/project/show/{project}")
-            })
+                Some(format!("{OBS_WEB_BASE}/project/show/{project}"))
+            }
         } else {
             None
         };
@@ -1103,7 +1187,7 @@ mod tests {
     #[test]
     fn submission_url_obs_default_instance() {
         assert_eq!(
-            submission_url("obs:1401757", "https://api.opensuse.org"),
+            submission_url("obs:1401757", "", "https://api.opensuse.org"),
             Some("https://build.opensuse.org/request/show/1401757".to_string())
         );
     }
@@ -1111,7 +1195,7 @@ mod tests {
     #[test]
     fn submission_url_obs_legacy_record_without_instance_url() {
         assert_eq!(
-            submission_url("obs:1401757", ""),
+            submission_url("obs:1401757", "", ""),
             Some("https://build.opensuse.org/request/show/1401757".to_string())
         );
     }
@@ -1119,35 +1203,165 @@ mod tests {
     #[test]
     fn submission_url_obs_other_instance_links_nothing() {
         assert_eq!(
-            submission_url("obs:1401757", "https://api.example.com"),
+            submission_url("obs:1401757", "", "https://api.example.com"),
             None
         );
     }
 
     #[test]
     fn submission_url_obs_unparsable_id_links_nothing() {
-        assert_eq!(submission_url("obs:abc", ""), None);
-        assert_eq!(submission_url("obs:", ""), None);
+        assert_eq!(submission_url("obs:abc", "", ""), None);
+        assert_eq!(submission_url("obs:", "", ""), None);
     }
 
     #[test]
     fn submission_url_gitea() {
         assert_eq!(
-            submission_url("gitea:openSUSE/factory#42", "https://src.opensuse.org"),
+            submission_url("gitea:openSUSE/factory#42", "", "https://src.opensuse.org"),
             Some("https://src.opensuse.org/openSUSE/factory/pulls/42".to_string())
         );
     }
 
     #[test]
     fn submission_url_gitea_without_instance_url_links_nothing() {
-        assert_eq!(submission_url("gitea:openSUSE/factory#42", ""), None);
+        assert_eq!(submission_url("gitea:openSUSE/factory#42", "", ""), None);
     }
 
     #[test]
     fn submission_url_unparsable_links_nothing() {
-        assert_eq!(submission_url("weird", ""), None);
-        assert_eq!(submission_url("gitea:openSUSE/factory", ""), None);
-        assert_eq!(submission_url("gitea:openSUSE/factory#x", ""), None);
+        assert_eq!(submission_url("weird", "", ""), None);
+        assert_eq!(submission_url("gitea:openSUSE/factory", "", ""), None);
+        assert_eq!(submission_url("gitea:openSUSE/factory#x", "", ""), None);
+    }
+
+    #[test]
+    fn submission_url_github_cloud() {
+        assert_eq!(
+            submission_url("github:geckonia/freshcrab#12", "github.com", ""),
+            Some("https://github.com/geckonia/freshcrab/pull/12".to_string())
+        );
+    }
+
+    #[test]
+    fn submission_url_github_legacy_record_without_instance_label_links_cloud() {
+        // A GitHub record with no instance label is from the
+        // default instance, like the legacy OBS rule.
+        assert_eq!(
+            submission_url("github:geckonia/freshcrab#12", "", ""),
+            Some("https://github.com/geckonia/freshcrab/pull/12".to_string())
+        );
+    }
+
+    #[test]
+    fn submission_url_github_enterprise_by_label_and_by_api_base() {
+        assert_eq!(
+            submission_url("github:acme/widgets#7", "ghe.example.com", ""),
+            Some("https://ghe.example.com/acme/widgets/pull/7".to_string())
+        );
+        assert_eq!(
+            submission_url(
+                "github:acme/widgets#7",
+                "ghe.example.com",
+                "https://ghe.example.com/api/v3"
+            ),
+            Some("https://ghe.example.com/acme/widgets/pull/7".to_string())
+        );
+    }
+
+    #[test]
+    fn submission_url_github_cloud_api_base_maps_to_web_host() {
+        assert_eq!(
+            submission_url(
+                "github:geckonia/freshcrab#12",
+                "github.com",
+                "https://api.github.com"
+            ),
+            Some("https://github.com/geckonia/freshcrab/pull/12".to_string())
+        );
+    }
+
+    #[test]
+    fn submission_url_github_unparsable_links_nothing() {
+        assert_eq!(
+            submission_url("github:geckonia/freshcrab", "github.com", ""),
+            None
+        );
+        assert_eq!(
+            submission_url("github:geckonia/freshcrab#x", "github.com", ""),
+            None
+        );
+        assert_eq!(submission_url("github:geckonia#12", "github.com", ""), None);
+        assert_eq!(
+            submission_url("github:owner/repo with space#12", "github.com", ""),
+            None
+        );
+        assert_eq!(
+            submission_url("github:owner/repo/extra#12", "github.com", ""),
+            None
+        );
+    }
+
+    #[test]
+    fn submission_url_gitlab_cloud_and_nested_path() {
+        assert_eq!(
+            submission_url("gitlab:group/project!3", "gitlab.com", ""),
+            Some("https://gitlab.com/group/project/-/merge_requests/3".to_string())
+        );
+        assert_eq!(
+            submission_url("gitlab:group/sub/project!3", "gitlab.com", ""),
+            Some("https://gitlab.com/group/sub/project/-/merge_requests/3".to_string())
+        );
+    }
+
+    #[test]
+    fn submission_url_gitlab_enterprise_by_api_base() {
+        assert_eq!(
+            submission_url(
+                "gitlab:group/project!3",
+                "gitlab.example.com",
+                "https://gitlab.example.com/api/v4"
+            ),
+            Some("https://gitlab.example.com/group/project/-/merge_requests/3".to_string())
+        );
+    }
+
+    #[test]
+    fn submission_url_gitlab_unparsable_links_nothing() {
+        assert_eq!(
+            submission_url("gitlab:group/project", "gitlab.com", ""),
+            None
+        );
+        assert_eq!(
+            submission_url("gitlab:group/project!x", "gitlab.com", ""),
+            None
+        );
+        assert_eq!(submission_url("gitlab:!3", "gitlab.com", ""), None);
+        assert_eq!(
+            submission_url("gitlab:group with space/project!3", "gitlab.com", ""),
+            None
+        );
+    }
+
+    #[test]
+    fn submission_url_jira_links_nothing_until_the_source_lands() {
+        assert_eq!(submission_url("jira:FOO-123", "", ""), None);
+    }
+
+    #[test]
+    fn from_record_links_a_github_review() {
+        let record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "github.com",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        let item = NotifyItem::from_record(&record);
+        assert_eq!(
+            item.url.as_deref(),
+            Some("https://github.com/geckonia/freshcrab/pull/12")
+        );
     }
 
     #[test]
@@ -1623,11 +1837,11 @@ mod tests {
         // The stored base is compared by instance, not by string:
         // a trailing slash (or a default port) still matches.
         assert_eq!(
-            submission_url("obs:1401757", "https://api.opensuse.org/"),
+            submission_url("obs:1401757", "", "https://api.opensuse.org/"),
             Some("https://build.opensuse.org/request/show/1401757".to_string())
         );
         assert_eq!(
-            submission_url("obs:1401757", "https://api.opensuse.org:443"),
+            submission_url("obs:1401757", "", "https://api.opensuse.org:443"),
             Some("https://build.opensuse.org/request/show/1401757".to_string())
         );
     }
@@ -1635,9 +1849,12 @@ mod tests {
     #[test]
     fn submission_url_gitea_empty_repo_links_nothing() {
         // An empty repo would build `host//pulls/42`: link nothing.
-        assert_eq!(submission_url("gitea:#42", "https://gitea.example"), None);
         assert_eq!(
-            submission_url("gitea:/owner/repo#42", "https://gitea.example"),
+            submission_url("gitea:#42", "", "https://gitea.example"),
+            None
+        );
+        assert_eq!(
+            submission_url("gitea:/owner/repo#42", "", "https://gitea.example"),
             Some("https://gitea.example/owner/repo/pulls/42".to_string())
         );
     }
@@ -1974,40 +2191,44 @@ mod tests {
         // A space, `?`, `#`, or newline in the repo would yield a
         // malformed URL appended raw as the link line.
         assert_eq!(
-            submission_url("gitea:owner/repo with space#42", "https://gitea.example"),
+            submission_url(
+                "gitea:owner/repo with space#42",
+                "",
+                "https://gitea.example"
+            ),
             None
         );
         assert_eq!(
-            submission_url("gitea:owner/repo?x=1#42", "https://gitea.example"),
+            submission_url("gitea:owner/repo?x=1#42", "", "https://gitea.example"),
             None
         );
         assert_eq!(
-            submission_url("gitea:owner/repo#extra#42", "https://gitea.example"),
+            submission_url("gitea:owner/repo#extra#42", "", "https://gitea.example"),
             None
         );
         assert_eq!(
-            submission_url("gitea:owner/repo\n#42", "https://gitea.example"),
+            submission_url("gitea:owner/repo\n#42", "", "https://gitea.example"),
             None
         );
         assert_eq!(
-            submission_url("gitea:owner/repo/sub#42", "https://gitea.example"),
+            submission_url("gitea:owner/repo/sub#42", "", "https://gitea.example"),
             None
         );
         assert_eq!(
-            submission_url("gitea:owner#42", "https://gitea.example"),
+            submission_url("gitea:owner#42", "", "https://gitea.example"),
             None
         );
         assert_eq!(
-            submission_url("gitea:../..#42", "https://gitea.example"),
+            submission_url("gitea:../..#42", "", "https://gitea.example"),
             None
         );
         assert_eq!(
-            submission_url("gitea:./repo#42", "https://gitea.example"),
+            submission_url("gitea:./repo#42", "", "https://gitea.example"),
             None
         );
         // A well-formed repo still links.
         assert_eq!(
-            submission_url("gitea:owner/repo-name.js#42", "https://gitea.example"),
+            submission_url("gitea:owner/repo-name.js#42", "", "https://gitea.example"),
             Some("https://gitea.example/owner/repo-name.js/pulls/42".to_string())
         );
     }
@@ -2015,23 +2236,30 @@ mod tests {
     #[test]
     fn submission_url_gitea_rejects_unsafe_host() {
         assert_eq!(
-            submission_url("gitea:owner/repo#42", "https://gitea.example/x y"),
+            submission_url("gitea:owner/repo#42", "", "https://gitea.example/x y"),
             None
         );
-        assert_eq!(submission_url("gitea:owner/repo#42", "gitea.example"), None);
+        assert_eq!(
+            submission_url("gitea:owner/repo#42", "", "gitea.example"),
+            None
+        );
         // Userinfo in the host would point the link at the host
         // after the `@`, not the one before it.
         assert_eq!(
-            submission_url("gitea:owner/repo#42", "https://gitea.example@evil.example"),
+            submission_url(
+                "gitea:owner/repo#42",
+                "",
+                "https://gitea.example@evil.example"
+            ),
             None
         );
         // The scheme is case-insensitive (geectl accepts it too).
         assert_eq!(
-            submission_url("gitea:owner/repo#42", "HTTPS://gitea.example"),
+            submission_url("gitea:owner/repo#42", "", "HTTPS://gitea.example"),
             Some("HTTPS://gitea.example/owner/repo/pulls/42".to_string())
         );
         assert_eq!(
-            submission_url("gitea:owner/repo#42", "https://gitea.example"),
+            submission_url("gitea:owner/repo#42", "", "https://gitea.example"),
             Some("https://gitea.example/owner/repo/pulls/42".to_string())
         );
     }
