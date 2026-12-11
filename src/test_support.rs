@@ -998,6 +998,17 @@ impl FakeSource {
 
 impl PullRequestSource for FakeSource {
     fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
+        // Every production search scopes to one backend (the
+        // discovery legs and the registry sources all pass
+        // `backend: Some(...)`), so an unscoped search is a test
+        // bug: fail loudly instead of silently answering with the
+        // default results.
+        if query.backend.is_none() {
+            return Err(GeectlError::new(
+                ErrorKind::InvalidInput,
+                "unscoped search: pass a backend",
+            ));
+        }
         // A per-backend answer wins for its backend: the
         // discovery tests scope a search to one backend.
         if let Some(backend) = query.backend {
@@ -1128,10 +1139,11 @@ impl PullRequestSource for FakeSource {
                 };
             }
         }
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            format!("fake source has no maintainers answer for {key}"),
-        ))
+        // No can for this package: the package has no maintainers
+        // on record, which reads No — never UNKNOWN. A failed read
+        // must be canned explicitly (see `user_maintains_package`:
+        // a read error reads UNKNOWN, an empty list reads No).
+        Ok(Vec::new())
     }
 
     fn project_maintainers(&self, project: &str) -> Result<Vec<NamedRole>, GeectlError> {
@@ -1326,10 +1338,11 @@ impl PullRequestSource for FakeSource {
         if let Some(members) = self.team_members.get(&team_id) {
             return Ok(members.iter().any(|member| member == login));
         }
-        Err(GeectlError::new(
-            ErrorKind::NotFound,
-            format!("fake source has no team member answer for team {team_id} user {login}"),
-        ))
+        // No can for this team: nobody is recorded as a member,
+        // which reads false — matching the real client, which maps
+        // a NotFound membership read to Ok(false). A failing read
+        // must be canned explicitly.
+        Ok(false)
     }
 
     fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
@@ -1472,5 +1485,48 @@ mod tests {
     #[test]
     fn tmp_paths_are_unique() {
         assert_ne!(tmp_path("a"), tmp_path("a"));
+    }
+
+    #[test]
+    fn fake_source_search_requires_a_backend() {
+        // Every production search scopes to one backend, so an
+        // unscoped search is a test bug: the fake fails loudly
+        // instead of silently answering with the default results.
+        let source = FakeSource::new(vec![]);
+        let query = PullRequestSearch {
+            backend: None,
+            ..PullRequestSearch::default()
+        };
+        let error = source.search(&query).unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("unscoped search: pass a backend"));
+        // A scoped search still answers with the default results.
+        let query = PullRequestSearch {
+            backend: Some(PullRequestBackend::Obs),
+            ..PullRequestSearch::default()
+        };
+        assert!(source.search(&query).unwrap().is_empty());
+    }
+
+    #[test]
+    fn fake_source_uncanned_maintainers_reads_no() {
+        // An uncanned package has no maintainers on record, which
+        // reads No — never UNKNOWN. A failing read must be canned
+        // explicitly.
+        let source = FakeSource::new(vec![]);
+        assert!(source
+            .maintainers("openSUSE:Factory", "foo")
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn fake_source_unknown_team_reads_not_a_member() {
+        // An unknown team reads false, matching the real client
+        // (a NotFound membership read maps to Ok(false)). A
+        // failing read must be canned explicitly.
+        let source = FakeSource::new(vec![]);
+        assert!(!source.is_team_member(7, "someone").unwrap());
     }
 }
