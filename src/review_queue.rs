@@ -255,7 +255,7 @@
 //! failed re-check leaves the record as it is.
 
 use crate::config::{Config, Priority};
-use crate::discovery::expand_maintainer_logins;
+use crate::discovery::{expand_maintainer_logins, GroupDirectory};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardDecision;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
@@ -5657,20 +5657,22 @@ pub struct SignalInstanceReport {
 /// a failed group read, the reason joining the read errors —
 /// membership can only be proven, never disproven, so a failed
 /// expansion reads unknown, never "not a maintainer". The group
-/// list is read here per call.
+/// list comes from the arm's shared directory, read once on first
+/// need.
 fn maintainer_logins(
     source: &dyn PullRequestSource,
+    directory: &mut GroupDirectory<'_>,
     roles: Vec<NamedRole>,
     read_errors: &mut Vec<String>,
 ) -> Option<Vec<String>> {
-    let groups: BTreeSet<String> = match source.group_list() {
-        Ok(groups) => groups.into_iter().collect(),
-        Err(e) => {
-            read_errors.push(format!("group list: {e}"));
+    let groups = match directory.get() {
+        Ok(groups) => groups,
+        Err(reason) => {
+            read_errors.push(reason.clone());
             return None;
         }
     };
-    match expand_maintainer_logins(roles, &groups, |group| source.group_members(group)) {
+    match expand_maintainer_logins(roles, groups, |group| source.group_members(group)) {
         Ok(logins) => Some(logins),
         Err(e) => {
             read_errors.push(format!("maintainer group expansion: {e}"));
@@ -5685,6 +5687,7 @@ pub fn read_signals(
     config: &Config,
     own_filings: &[OwnFiling],
     freshness: &str,
+    directory: &mut GroupDirectory<'_>,
 ) -> SignalSnapshot {
     let reference: PullRequestRef = match record.reference.parse() {
         Ok(reference) => reference,
@@ -5821,7 +5824,12 @@ pub fn read_signals(
                         if maintainers.is_empty() {
                             Some(false)
                         } else {
-                            match maintainer_logins(source, maintainers, &mut read_errors) {
+                            match maintainer_logins(
+                                source,
+                                directory,
+                                maintainers,
+                                &mut read_errors,
+                            ) {
                                 Some(logins) => {
                                     if logins.iter().any(|login| login == &pr.author) {
                                         Some(true)
@@ -6783,6 +6791,9 @@ fn refresh_on(
         })
         .cloned()
         .collect();
+    // The group directory, read once on first need and shared by
+    // every signal read on the arm, instead of re-read per record.
+    let mut directory = GroupDirectory::new(source);
     for mut record in targets {
         // A legacy record carries no instance URL: stamp the
         // arm's URL on the owned record so the own-filing check
@@ -6791,7 +6802,14 @@ fn refresh_on(
         if record.instance_url.is_empty() {
             record.instance_url = instance.url.clone();
         }
-        let snapshot = read_signals(source, &record, config, own_filings, freshness);
+        let snapshot = read_signals(
+            source,
+            &record,
+            config,
+            own_filings,
+            freshness,
+            &mut directory,
+        );
         if !snapshot.target_repository.is_empty() {
             if let Ok(reference) = record.reference.parse::<PullRequestRef>() {
                 if !in_scope(
@@ -11107,6 +11125,11 @@ pub fn comment_on(
         return report;
     };
     let ArmSetup { targets, acting } = setup;
+    // The arm's shared group reads, read once on first need
+    // and shared by every grace-tier resolution on it, instead
+    // of re-read per record: the group list and each group's
+    // members are each read at most once per arm.
+    let mut memberships = GroupMemberships::new(source);
     for (i, record) in targets.iter().enumerate() {
         let pre = match pre_act_check(record, ruleset, "comment", freshness, now, instance_alias) {
             Ok(pre) => pre,
@@ -12119,6 +12142,100 @@ fn grace_tier_unprovable(
     true
 }
 
+/// The arm's shared group reads: the group list plus each
+/// group's members, each read at most once per arm and shared
+/// by every grace-tier resolution on it, instead of re-read
+/// per record. The group list is read on first need; a group's
+/// members are read on first need for that group — a record
+/// whose lists name no group never pays for a member read, and
+/// a group in both lists, or named by two records, reads once.
+/// A failed read is cached as the raw error, so a later
+/// resolution naming the same group fails the same way without
+/// a second read — and the caller still names the side whose
+/// pass attempted the read then (issue #372). The group-list
+/// failure reads the same reason every time, like
+/// `GroupDirectory` (which the signal path keeps using).
+struct GroupMemberships<'a> {
+    source: &'a dyn PullRequestSource,
+    groups: Option<Result<BTreeSet<String>, String>>,
+    members: BTreeMap<String, Result<Vec<String>, String>>,
+}
+
+/// The group reads one tier resolution needs: the group set
+/// plus each named group's members.
+type GroupReads = (BTreeSet<String>, BTreeMap<String, Vec<String>>);
+
+impl<'a> GroupMemberships<'a> {
+    fn new(source: &'a dyn PullRequestSource) -> Self {
+        GroupMemberships {
+            source,
+            groups: None,
+            members: BTreeMap::new(),
+        }
+    }
+
+    /// The group list, read on first need and reused. The error
+    /// text is the per-item reason, formatted once here.
+    fn groups(&mut self) -> &Result<BTreeSet<String>, String> {
+        self.groups.get_or_insert_with(|| {
+            self.source
+                .group_list()
+                .map(|names| names.into_iter().collect())
+                .map_err(|error| format!("group list read failed: {error}"))
+        })
+    }
+
+    /// A group's members, read on first need for that group and
+    /// reused. The error is the raw read error: the caller names
+    /// the side that attempted the read.
+    fn members(&mut self, group: &str) -> &Result<Vec<String>, String> {
+        self.members.entry(group.to_string()).or_insert_with(|| {
+            self.source
+                .group_members(group)
+                .map_err(|error| error.to_string())
+        })
+    }
+
+    /// The group reads one tier resolution needs: the group list
+    /// plus the members of every group the two role lists name,
+    /// as owned copies of the cached reads — the set is names
+    /// only, and the copy is what lets the member reads share
+    /// the same struct. The error names the side whose pass
+    /// attempted the read and the group (issue #372): the side
+    /// is the pass, not which list owns the group — a group in
+    /// both lists is read on the package pass, so a package-side
+    /// failure can be a shared group.
+    fn reads_for(
+        &mut self,
+        maintainers: &[NamedRole],
+        project_maintainers: &[NamedRole],
+    ) -> Result<GroupReads, String> {
+        let groups = match self.groups() {
+            Ok(groups) => groups.clone(),
+            Err(reason) => return Err(reason.clone()),
+        };
+        let mut members_by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (side, roles) in [("package", maintainers), ("project", project_maintainers)] {
+            for role in roles.iter() {
+                if groups.contains(&role.name) && !members_by_group.contains_key(&role.name) {
+                    match self.members(&role.name) {
+                        Ok(members) => {
+                            members_by_group.insert(role.name.clone(), members.clone());
+                        }
+                        Err(error) => {
+                            return Err(format!(
+                                "{side} maintainer group expansion failed for group {}: {error}",
+                                role.name
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        Ok((groups, members_by_group))
+    }
+}
+
 /// Resolve the trivial-fix grace tier for a snapshot from the
 /// authority indexes: the maintainers of the target package and
 /// of the target project. Returns the tier and its days from
@@ -12129,8 +12246,8 @@ fn grace_tier_unprovable(
 /// and the expanded project list is non-empty; the factory tier
 /// when both lists are empty (a project held only by groups
 /// expanding to no members is factory, not project). Both lists flatten persons and groups
-/// into one name list, so each expands through the group
-/// directory to member logins before the comparison: a group id
+/// into one name list, so each expands through the arm's shared
+/// group reads to member logins before the comparison: a group id
 /// never counts as a login, and a package maintainer reached
 /// only through a project group still counts as a project
 /// maintainer. The expansion drops a colliding entry it cannot
@@ -12151,6 +12268,7 @@ fn resolve_grace_tier(
     source: &dyn PullRequestSource,
     snapshot: &SignalSnapshot,
     grace_periods: &GracePeriods,
+    memberships: &mut GroupMemberships<'_>,
 ) -> Result<(&'static str, u64), String> {
     let Some((project, package)) = split_repository(forge, &snapshot.target_repository) else {
         return Err(format!(
@@ -12181,36 +12299,11 @@ fn resolve_grace_tier(
     // list can lengthen the grace — so a package tier the drop
     // reading gives is only kept when no reading of the
     // colliding entries could shorten it (see below).
-    let groups: BTreeSet<String> = match source.group_list() {
-        Ok(groups) => groups.into_iter().collect(),
-        Err(e) => return Err(format!("group list read failed: {e}")),
-    };
-    // Each group reads its members once, up front: the
-    // expansion below and the unprovability check after it
-    // share the reads (a group in both lists reads once, not
-    // once per list). The side names the pass that attempted
-    // the read, not which list owns the group: a group in both
-    // lists is read on the package pass, so a package-side
-    // failure can be a shared group. The error names the group
-    // so triage sees which read failed (issue #372).
-    let mut members_by_group: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (side, roles) in [("package", &maintainers), ("project", &project_maintainers)] {
-        for role in roles.iter() {
-            if groups.contains(&role.name) && !members_by_group.contains_key(&role.name) {
-                match source.group_members(&role.name) {
-                    Ok(members) => {
-                        members_by_group.insert(role.name.clone(), members);
-                    }
-                    Err(e) => {
-                        return Err(format!(
-                            "{side} maintainer group expansion failed for group {}: {e}",
-                            role.name
-                        ));
-                    }
-                }
-            }
-        }
-    }
+    // The group reads are shared across the arm: the caller
+    // owns one `GroupMemberships` and every resolution on it
+    // reads each group's members at most once, so a second
+    // record naming the same group pays no second read.
+    let (groups, members_by_group) = memberships.reads_for(&maintainers, &project_maintainers)?;
     // The check below still needs the role lists after the
     // expansion moves them.
     let maintainers_for_check = maintainers.clone();
@@ -12587,6 +12680,7 @@ pub fn accept_trivial_on(
             source,
             &snapshot,
             &record.grace_periods,
+            &mut memberships,
         ) {
             Ok(tier) => tier,
             Err(reason) => {
@@ -14200,6 +14294,14 @@ mod tests {
         /// the tier resolution must survive when the tier resolves
         /// without it.
         group_list_error: Option<GeectlError>,
+        /// How many times `group_list` was read: the record that
+        /// proves the directory is read once per arm, not once
+        /// per record.
+        group_list_calls: std::cell::Cell<usize>,
+        /// How many times `group_members` was read: the record
+        /// that proves each group's members are read once per
+        /// arm, not once per record.
+        group_members_calls: std::cell::Cell<usize>,
         /// When true, `show` does not append the reviews
         /// recorded by `request_changes`: the post-read then
         /// does not see the review that was just posted, which
@@ -14244,6 +14346,8 @@ mod tests {
                 group_members_answers: Vec::new(),
                 group_list_answer: Vec::new(),
                 group_list_error: None,
+                group_list_calls: std::cell::Cell::new(0),
+                group_members_calls: std::cell::Cell::new(0),
                 suppress_posted_reviews: false,
                 posted_comments: std::cell::RefCell::new(Vec::new()),
                 next_comment_id: std::cell::Cell::new(0),
@@ -14327,6 +14431,14 @@ mod tests {
         ) -> Self {
             self.group_members_answers.push((group.to_string(), answer));
             self
+        }
+
+        fn group_list_calls(&self) -> usize {
+            self.group_list_calls.get()
+        }
+
+        fn group_members_calls(&self) -> usize {
+            self.group_members_calls.get()
         }
 
         fn with_group_list(mut self, groups: Vec<String>) -> Self {
@@ -14734,6 +14846,8 @@ mod tests {
         }
 
         fn group_members(&self, group: &str) -> Result<Vec<String>, GeectlError> {
+            self.group_members_calls
+                .set(self.group_members_calls.get() + 1);
             for (stored, answer) in &self.group_members_answers {
                 if *stored == group {
                     return match answer {
@@ -14749,6 +14863,7 @@ mod tests {
         }
 
         fn group_list(&self) -> Result<Vec<String>, GeectlError> {
+            self.group_list_calls.set(self.group_list_calls.get() + 1);
             if let Some(error) = &self.group_list_error {
                 return Err(GeectlError::new(error.kind(), error.to_string()));
             }
@@ -22120,6 +22235,7 @@ mod tests {
                 id: 123,
             }],
             "test-token",
+            &mut GroupDirectory::new(&source),
         );
         assert!(snapshot.read_errors.is_empty());
         assert_eq!(snapshot.build.status, "all_green");
@@ -22184,7 +22300,14 @@ mod tests {
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("someone")]));
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&maintainer, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &maintainer,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&maintainer),
+        );
         assert_eq!(snapshot.author.is_package_maintainer, Some(true));
         // The author matches no name, but the list is non-empty:
         // a group in the list could hold them, so it is unknown,
@@ -22212,7 +22335,14 @@ mod tests {
                 )])),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
-        let snapshot = read_signals(&not_maintainer, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &not_maintainer,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&not_maintainer),
+        );
         assert_eq!(snapshot.author.is_package_maintainer, None);
         // An empty maintainers list proves there is no maintainer.
         let nobody = FakeSource::new(vec![])
@@ -22238,7 +22368,14 @@ mod tests {
                 )])),
             )
             .with_maintainers("devel:foo", "foo", Ok(vec![]));
-        let snapshot = read_signals(&nobody, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &nobody,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&nobody),
+        );
         assert_eq!(snapshot.author.is_package_maintainer, Some(false));
         // A failed maintainers read is unknown, never a false claim.
         let failed = FakeSource::new(vec![])
@@ -22264,7 +22401,14 @@ mod tests {
                 )])),
             )
             .with_maintainers("devel:foo", "foo", Err(err(ErrorKind::ServerError, "boom")));
-        let snapshot = read_signals(&failed, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &failed,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&failed),
+        );
         assert_eq!(snapshot.author.is_package_maintainer, None);
         assert!(snapshot
             .read_errors
@@ -22279,7 +22423,14 @@ mod tests {
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("team")]))
             .with_group_list(vec!["team".to_string()])
             .with_group_members("team", Ok(vec!["someone".to_string()]));
-        let snapshot = read_signals(&group_member, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &group_member,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&group_member),
+        );
         assert_eq!(snapshot.author.is_package_maintainer, Some(true));
         // A failed group expansion is unknown, never a false claim.
         let expansion_failed = FakeSource::new(vec![])
@@ -22295,6 +22446,7 @@ mod tests {
             &test_config(),
             &[],
             "test-token",
+            &mut GroupDirectory::new(&expansion_failed),
         );
         assert_eq!(snapshot.author.is_package_maintainer, None);
         assert!(snapshot
@@ -22323,7 +22475,14 @@ mod tests {
             .with_diff("obs:124", Ok(CVE_DIFF.to_string()))
             .with_maintainers("devel:gcc", "gcc", Ok(vec![]));
         let record = signal_record("obs:124", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert_eq!(snapshot.package.is_excluded, Some(true));
         assert_eq!(snapshot.package.is_security, Some(true));
         assert_eq!(snapshot.author.is_package_maintainer, Some(false));
@@ -22373,7 +22532,14 @@ mod tests {
             .with_diff("obs:124", Ok(diff))
             .with_maintainers("devel:foo", "foo", Ok(vec![]));
         let record = signal_record("obs:124", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert_eq!(snapshot.package.cve_ids.len(), MAX_CVE_IDS);
         assert_eq!(snapshot.package.cve_ids.first().unwrap(), "CVE-2026-20000");
         assert_eq!(snapshot.package.cve_ids.last().unwrap(), "CVE-2026-30399");
@@ -22384,7 +22550,14 @@ mod tests {
         let source =
             FakeSource::new(vec![]).with_show("obs:125", Err(err(ErrorKind::ServerError, "boom")));
         let record = signal_record("obs:125", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert_eq!(snapshot.build.status, "unknown");
         assert_eq!(snapshot.review.state, "unknown");
         assert_eq!(snapshot.server.status, "unknown");
@@ -22417,7 +22590,14 @@ mod tests {
             )
             .with_diff("gitea:alice/foo#7", Ok(BUMP_DIFF.to_string()));
         let record = signal_record("gitea:alice/foo#7", "gitea");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert_eq!(snapshot.build.status, "unknown");
         assert!(snapshot.build.reason.is_some());
         assert!(snapshot.diff.version_bump_only);
@@ -22437,7 +22617,14 @@ mod tests {
             .with_obs_request(123, Ok(obs_request_multi_action(123)))
             .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert_eq!(snapshot.build.status, "unknown");
         assert_eq!(snapshot.review.state, "unknown");
         assert_eq!(snapshot.server.status, "unknown");
@@ -22505,7 +22692,14 @@ mod tests {
             )),
         );
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         let inputs = snapshot.stamp_inputs.as_ref().expect("inputs held");
         assert_eq!(inputs.id, "123");
         assert_eq!(inputs.creator, "someone");
@@ -22565,7 +22759,14 @@ mod tests {
             )),
         );
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert!(snapshot.stamp_inputs.is_none());
     }
 
@@ -22587,7 +22788,14 @@ mod tests {
             )),
         );
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert!(snapshot.stamp_inputs.is_none());
     }
 
@@ -22613,7 +22821,14 @@ mod tests {
             )),
         );
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert!(snapshot.stamp_inputs.is_none());
     }
 
@@ -22628,7 +22843,14 @@ mod tests {
             )),
         );
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert!(snapshot.stamp_inputs.is_none());
     }
 
@@ -22645,7 +22867,14 @@ mod tests {
             Err(GeectlError::new(ErrorKind::NotFound, "no such package")),
         );
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         let inputs = snapshot.stamp_inputs.as_ref().expect("inputs held");
         assert!(!inputs.target_exists);
         assert!(inputs.target_files.is_empty());
@@ -22660,7 +22889,14 @@ mod tests {
             .with_obs_request(123, Ok(obs_request_multi_action(123)))
             .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert!(snapshot.stamp_inputs.is_none());
     }
 
@@ -22686,7 +22922,14 @@ mod tests {
             )
             .with_diff("gitea:alice/foo#7", Ok(BUMP_DIFF.to_string()));
         let record = signal_record("gitea:alice/foo#7", "gitea");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert!(snapshot.stamp_inputs.is_none());
     }
 
@@ -29458,10 +29701,61 @@ mod tests {
             )
             .with_group_list(vec!["team".to_string()])
             .with_group_members("team", Ok(vec!["carol".to_string()]));
-        assert!(
-            resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
-                .is_err()
+        assert!(resolve_grace_tier(
+            ForgeKind::Obs,
+            &source,
+            &snapshot,
+            &GracePeriods::default(),
+            &mut GroupMemberships::new(&source)
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn grace_tier_reads_group_data_once_per_arm() {
+        // Two tier resolutions sharing one memberships read the
+        // group list and each group's members once: the reads
+        // happen on first need and are reused, not re-read per
+        // record.
+        let mut snapshot = SignalSnapshot::unknown(vec![]);
+        snapshot.target_repository = "devel:foo/foo".to_string();
+        let source = FakeSource::new(vec![])
+            .with_maintainers(
+                "devel:foo",
+                "foo",
+                Ok(vec![NamedRole {
+                    name: "team".to_string(),
+                    role: "maintainer".to_string(),
+                    email: None,
+                    realname: None,
+                }]),
+            )
+            .with_project_maintainers("devel:foo", Ok(vec![]))
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members("team", Ok(vec!["alice".to_string()]));
+        let mut memberships = GroupMemberships::new(&source);
+        assert_eq!(
+            resolve_grace_tier(
+                ForgeKind::Obs,
+                &source,
+                &snapshot,
+                &GracePeriods::default(),
+                &mut memberships,
+            ),
+            Ok(("package", 7))
         );
+        assert_eq!(
+            resolve_grace_tier(
+                ForgeKind::Obs,
+                &source,
+                &snapshot,
+                &GracePeriods::default(),
+                &mut memberships,
+            ),
+            Ok(("package", 7))
+        );
+        assert_eq!(source.group_list_calls(), 1);
+        assert_eq!(source.group_members_calls(), 1);
     }
 
     #[test]
@@ -29504,10 +29798,14 @@ mod tests {
             .with_group_list(vec!["team".to_string(), "devs".to_string()])
             .with_group_members("team", Ok(vec!["mallory".to_string()]))
             .with_group_members("devs", Ok(vec!["team".to_string(), "carol".to_string()]));
-        assert!(
-            resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
-                .is_err()
-        );
+        assert!(resolve_grace_tier(
+            ForgeKind::Obs,
+            &source,
+            &snapshot,
+            &GracePeriods::default(),
+            &mut GroupMemberships::new(&source)
+        )
+        .is_err());
     }
 
     #[test]
@@ -29542,8 +29840,14 @@ mod tests {
             .with_group_members("devs", Ok(vec!["alice".to_string()]))
             .with_group_members("team", Ok(vec!["carol".to_string()]));
         assert_eq!(
-            resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
-                .unwrap(),
+            resolve_grace_tier(
+                ForgeKind::Obs,
+                &source,
+                &snapshot,
+                &GracePeriods::default(),
+                &mut GroupMemberships::new(&source)
+            )
+            .unwrap(),
             ("package", 7)
         );
         let source = FakeSource::new(vec![])
@@ -29570,8 +29874,14 @@ mod tests {
             .with_group_members("devs", Ok(vec!["carol".to_string()]))
             .with_group_members("team", Ok(vec!["carol".to_string()]));
         assert_eq!(
-            resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
-                .unwrap(),
+            resolve_grace_tier(
+                ForgeKind::Obs,
+                &source,
+                &snapshot,
+                &GracePeriods::default(),
+                &mut GroupMemberships::new(&source)
+            )
+            .unwrap(),
             ("project", 3)
         );
     }
@@ -29616,8 +29926,14 @@ mod tests {
             .with_group_members("team", Ok(vec!["carol".to_string()]))
             .with_group_members("devs", Ok(vec!["mallory".to_string()]));
         assert_eq!(
-            resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
-                .unwrap(),
+            resolve_grace_tier(
+                ForgeKind::Obs,
+                &source,
+                &snapshot,
+                &GracePeriods::default(),
+                &mut GroupMemberships::new(&source)
+            )
+            .unwrap(),
             ("package", 7)
         );
     }
@@ -29647,8 +29963,14 @@ mod tests {
                 "team",
                 Err(GeectlError::new(ErrorKind::ServerError, "boom")),
             );
-        let err = resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
-            .unwrap_err();
+        let err = resolve_grace_tier(
+            ForgeKind::Obs,
+            &source,
+            &snapshot,
+            &GracePeriods::default(),
+            &mut GroupMemberships::new(&source),
+        )
+        .unwrap_err();
         assert!(
             err.contains("package maintainer group expansion failed for group team"),
             "unexpected error: {err}"
@@ -29687,8 +30009,14 @@ mod tests {
                 "team",
                 Err(GeectlError::new(ErrorKind::ServerError, "boom")),
             );
-        let err = resolve_grace_tier(ForgeKind::Obs, &source, &snapshot, &GracePeriods::default())
-            .unwrap_err();
+        let err = resolve_grace_tier(
+            ForgeKind::Obs,
+            &source,
+            &snapshot,
+            &GracePeriods::default(),
+            &mut GroupMemberships::new(&source),
+        )
+        .unwrap_err();
         assert!(
             err.contains("project maintainer group expansion failed for group team"),
             "unexpected error: {err}"
@@ -29728,7 +30056,14 @@ mod tests {
                 "team",
                 Err(GeectlError::new(ErrorKind::ServerError, "boom")),
             );
-        let err = resolve_grace_tier(&source, &snapshot, &GracePeriods::default()).unwrap_err();
+        let err = resolve_grace_tier(
+            ForgeKind::Obs,
+            &source,
+            &snapshot,
+            &GracePeriods::default(),
+            &mut GroupMemberships::new(&source),
+        )
+        .unwrap_err();
         assert!(
             err.contains("package maintainer group expansion failed for group team"),
             "unexpected error: {err}"
@@ -29970,7 +30305,14 @@ mod tests {
                 ])),
             );
         let record = signal_record("obs:123", "obs");
-        let snapshot = read_signals(&source, &record, &test_config(), &[], "test-token");
+        let snapshot = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut GroupDirectory::new(&source),
+        );
         assert_eq!(snapshot.build.target_status, "unknown");
         assert_eq!(snapshot.build.status, "all_green");
         assert_eq!(
