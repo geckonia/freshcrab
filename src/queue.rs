@@ -9861,6 +9861,30 @@ mod tests {
     }
 
     #[test]
+    fn ocr_verdict_without_grader_is_refused_at_record() {
+        // R-M1: a verdict that cannot name its grader cannot gate
+        // a filing — `record_ocr_verdict` refuses it, so the
+        // unvalidated `go` construction path cannot smuggle a
+        // graderless verdict into the gate.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let tree = "abc123def456";
+        let verdict = OcrVerdict::go(
+            tree.to_string(),
+            String::new(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+        );
+        let err = q
+            .record_ocr_verdict("foo", "", verdict, tree, &live())
+            .expect_err("graderless verdict refused");
+        assert!(err.0.contains("grader"), "{err:?}");
+        assert!(q.find("foo").unwrap().ocr_verdict.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn ocr_verdict_old_queue_file_loads_none() {
         let legacy = tmp_path();
         fs::write(
