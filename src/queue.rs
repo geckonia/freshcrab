@@ -5574,6 +5574,21 @@ mod tests {
     }
 
     #[test]
+    fn last_cycle_dispatch_loads_pre_cap_stopped_rows() {
+        // Queue files written before `cap_stopped` existed carry
+        // only `at`/`by_forge`: the field defaults to zero instead
+        // of failing the load (see the sibling case,
+        // `forge_dispatch_counts_loads_pre_cap_stopped_rows`).
+        let record: LastCycleDispatch = serde_json::from_str(
+            r#"{"at":"1700000000","by_forge":{"obs/default":{"dispatched":2,"skipped":1}}}"#,
+        )
+        .unwrap();
+        assert_eq!(record.at, "1700000000");
+        assert_eq!(record.by_forge["obs/default"].dispatched, 2);
+        assert_eq!(record.cap_stopped, 0);
+    }
+
+    #[test]
     fn hygiene_first_seen_roundtrips_through_the_store() {
         // A fresh store has no first-seen times; a recorded one
         // survives a save and a reopen, so a daemon restart does

@@ -3292,7 +3292,10 @@ impl<'a> ReviewQueue<'a> {
                         (
                             r.instance.clone(),
                             r.reference.clone(),
-                            lock.content_silence_reason(r.pending_action_intent.as_deref()),
+                            // No intent here: the loop appends it
+                            // below, so passing it to the helper
+                            // would repeat it in the reason.
+                            lock.content_silence_reason(None),
                             Self::reclaim_fingerprint(r),
                             r.pending_action_intent.clone(),
                         )
@@ -37182,6 +37185,16 @@ mod tests {
         assert!(reason.contains("frozen at step 'follow-up'"), "{reason}");
         assert!(
             reason.contains("unreconciled action intent: follow-up write on obs:123"),
+            "{reason}"
+        );
+        // The intent appears once: the helper appends it too, so
+        // passing the intent to the helper repeats it in the
+        // reason.
+        assert_eq!(
+            reason
+                .matches("unreconciled action intent: follow-up write on obs:123")
+                .count(),
+            1,
             "{reason}"
         );
         assert!(record.lock.is_none());
