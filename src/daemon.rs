@@ -113,7 +113,7 @@ pub fn budget_headroom(observer: &mut Observer) -> Result<BudgetDecision, Budget
         },
     )?;
     if let BudgetDecision::Proceed(reservation) = &decision {
-        observer.release(reservation.id);
+        crate::dispatcher::release_reservation(&mut Some(observer), Some(reservation.clone()));
     }
     Ok(decision)
 }
