@@ -1463,7 +1463,11 @@ impl QueueEntry {
         if self.testing_graduated {
             return false;
         }
-        self.testing_graduation_streak >= threshold.unwrap_or(1)
+        // A zero threshold would make every package eligible with
+        // no clean GO at all; clamp it to the Q4 default of one.
+        // (The config loader already rejects 0 as unset and values
+        // above u32::MAX — this holds the invariant for any caller.)
+        self.testing_graduation_streak >= threshold.unwrap_or(1).max(1)
     }
 
     /// Record a GREEN run's tree (gate.sh `stamp()`): the files the
@@ -3558,10 +3562,19 @@ impl Queue {
                 .is_some_and(|filing| {
                     self.entries[at].ocr_verdict_proof(filing) == VerdictProof::CleanGo
                 });
+            // A replayed approve — the same approve already recorded
+            // for this filing's fingerprint — counts nothing: one
+            // clean-GO run is one streak step, however many times
+            // the operator re-runs the same decide. Without this,
+            // replaying an approve N times would graduate a package
+            // after a single run.
+            let already_approved = self.entries[at].handoff_decision.as_ref().is_some_and(
+                |d| d.decision == "approve" && d.fingerprint == decision.fingerprint,
+            );
             let entry = &mut self.entries[at];
             if !is_approve {
                 entry.testing_graduation_streak = 0;
-            } else if clean_go {
+            } else if clean_go && !already_approved {
                 entry.testing_graduation_streak = entry.testing_graduation_streak.saturating_add(1);
             }
             entry.handoff_decision = Some(decision);
@@ -7882,10 +7895,26 @@ mod tests {
     #[test]
     fn testing_approve_with_clean_go_bumps_graduation_streak() {
         // An approve on a clean-GO run counts: the streak climbs
-        // one per consecutive approved run.
+        // one per consecutive approved run — each run a new filing
+        // with a new tree.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         assert_eq!(approve_held(&mut q, go_verdict), 1);
+        assert_eq!(approve_next_run(&mut q, &"b".repeat(64), go_verdict), 2);
+        let _ = fs::remove_file(&path);
+    }
+
+    /// Approve a next run for `foo`: replace the pending filing
+    /// with a new tree, record its verdict, approve it. A second
+    /// run is a new filing — approving the same filing twice is a
+    /// replay, not a second run.
+    fn approve_next_run(q: &mut Queue, tree: &str, verdict: fn(&str) -> OcrVerdict) -> u32 {
+        let mut filing = pending_filing();
+        filing.tree = tree.to_string();
+        q.record_pending_filing("foo", filing, &live())
+            .expect("next filing records");
+        q.record_ocr_verdict("foo", "", verdict(tree), tree, &live())
+            .expect("verdict records");
         let fingerprint = q
             .find("foo")
             .unwrap()
@@ -7896,8 +7925,32 @@ mod tests {
             HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
             &live(),
         )
-        .unwrap();
-        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 2);
+        .expect("approve records");
+        q.find("foo").unwrap().testing_graduation_streak
+    }
+
+    #[test]
+    fn testing_replayed_approve_does_not_inflate_streak() {
+        // One clean-GO run is one streak step, however many times
+        // the operator re-runs the same decide: a replayed approve
+        // for the same filing's fingerprint counts nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(approve_held(&mut q, go_verdict), 1);
+        let fingerprint = q
+            .find("foo")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("filing present");
+        for _ in 0..2 {
+            q.record_handoff_decision(
+                "foo",
+                HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
+                &live(),
+            )
+            .unwrap();
+            assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 1);
+        }
         let _ = fs::remove_file(&path);
     }
 
@@ -7933,18 +7986,12 @@ mod tests {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         assert_eq!(approve_held(&mut q, go_verdict), 1);
+        assert_eq!(approve_next_run(&mut q, &"b".repeat(64), go_verdict), 2);
         let fingerprint = q
             .find("foo")
             .unwrap()
             .testing_review_fingerprint()
             .expect("filing present");
-        q.record_handoff_decision(
-            "foo",
-            HandoffDecision::new(&fingerprint, "approve", "tom", None, None),
-            &live(),
-        )
-        .unwrap();
-        assert_eq!(q.find("foo").unwrap().testing_graduation_streak, 2);
         q.record_handoff_decision(
             "foo",
             HandoffDecision::new(&fingerprint, "rework the bump", "tom", None, None),
