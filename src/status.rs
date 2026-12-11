@@ -53,8 +53,8 @@ use crate::notify::strip_newlines;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, VerdictProof};
 use crate::review_queue::{
-    enumerate_instances, instance_clients, parked_follow_up_intent, today_action_usage,
-    CredentialRef, Instance, InstanceScan, ReviewActionKind, ReviewRecord,
+    action_cap_rows, enumerate_instances, instance_clients, parked_follow_up_intent,
+    today_action_usage, CredentialRef, Instance, InstanceScan, ReviewRecord,
 };
 use crate::sources::ForgeKind;
 use geectl::error::{ErrorKind, GeectlError};
@@ -889,42 +889,19 @@ fn review_action_caps_section(data: &StatusData) -> String {
     // in the view itself is the disclosure.
     let config = &data.config;
     let config_warning = data.config_warning();
-    let usage = today_action_usage(queue.reviews());
+    let caps = action_cap_rows(&today_action_usage(queue.reviews()), config);
     let mut kinds = String::new();
-    for (kind, name, day_cap) in [
-        (
-            ReviewActionKind::Comment,
-            "comment",
-            config.max_comment_actions_per_day as usize,
-        ),
-        (
-            ReviewActionKind::RequestChanges,
-            "request-changes",
-            config.max_request_changes_actions_per_day as usize,
-        ),
-        (
-            ReviewActionKind::FollowUp,
-            "follow-up",
-            config.max_follow_up_actions_per_day as usize,
-        ),
-        (
-            ReviewActionKind::Accept,
-            "accept",
-            config.max_accept_actions_per_day as usize,
-        ),
-    ] {
-        let used = usage.count(kind);
+    for row in &caps.rows {
         if !kinds.is_empty() {
             kinds.push_str(", ");
         }
-        kinds.push_str(&format!("{name} {used}/{day_cap}"));
-        if used >= day_cap {
+        kinds.push_str(&format!("{} {}/{}", row.kind, row.used, row.day_cap));
+        if row.cap_reached {
             kinds.push_str(" (cap reached)");
         }
     }
-    let total_cap = config.max_review_actions_per_day as usize;
-    let total = format!("total {}/{}", usage.total, total_cap);
-    let total = if usage.total >= total_cap {
+    let total = format!("total {}/{}", caps.total_used, caps.total_cap);
+    let total = if caps.total_reached {
         format!("{total} (cap reached)")
     } else {
         total

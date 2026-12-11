@@ -75,8 +75,8 @@ use crate::queue::{
     UpdateKind, DAY_SECS,
 };
 use crate::review_queue::{
-    enumerate_instances, today_action_usage, InstanceScan, ReviewActionKind, ReviewRecord,
-    TERMINAL_RETENTION_DAYS,
+    action_cap_rows, enumerate_instances, today_action_usage, ActionCapRow, InstanceScan,
+    ReviewRecord, TERMINAL_RETENTION_DAYS,
 };
 use crate::status::{
     credential_sources, escalated_entries, escalated_records, format_cycle_time, format_micros,
@@ -2389,19 +2389,6 @@ fn render_orphaned_section(snapshot: &QueueSnapshot, present: Option<&HashSet<St
     out
 }
 
-/// The last-cycle dispatch line: when the last counts-changing
-/// pass ran, with the per-forge dispatched/skipped counts.
-/// One review-action kind's usage against its day cap, as the
-/// budget panel shows it: the counts the cap enforces
-/// (`today_action_usage`), so the panel and the cap can never
-/// disagree about "today".
-struct ActionCapRow {
-    kind: &'static str,
-    used: usize,
-    day_cap: usize,
-    cap_reached: bool,
-}
-
 /// The budget panel's data (§2.5): the money control from the
 /// observer snapshot, the review-action caps and the daily SR
 /// cap from the queue snapshot and the config, and the last-cycle
@@ -2434,7 +2421,7 @@ impl BudgetPanel {
     /// Build the panel from one budget take, the queue snapshot,
     /// the config, and the recorded config-load error, if any: the
     /// snapshot's month / today / reservations / pacing, the caps
-    /// from `today_action_usage` against the config's per-kind and
+    /// from `action_cap_rows` against the config's per-kind and
     /// total day caps, the SR count from the snapshot, the
     /// last-cycle dispatch from the snapshot, and the shared
     /// config-fallback warning when the config did not load.
@@ -2444,41 +2431,13 @@ impl BudgetPanel {
         config: &Config,
         config_error: Option<&str>,
     ) -> Self {
-        let usage = today_action_usage(&snapshot.reviews);
-        let kinds = [
-            (
-                ReviewActionKind::Comment,
-                config.max_comment_actions_per_day as usize,
-            ),
-            (
-                ReviewActionKind::RequestChanges,
-                config.max_request_changes_actions_per_day as usize,
-            ),
-            (
-                ReviewActionKind::FollowUp,
-                config.max_follow_up_actions_per_day as usize,
-            ),
-            (
-                ReviewActionKind::Accept,
-                config.max_accept_actions_per_day as usize,
-            ),
-        ];
-        let caps = kinds.map(|(kind, day_cap)| {
-            let used = usage.count(kind);
-            ActionCapRow {
-                kind: kind.name(),
-                used,
-                day_cap,
-                cap_reached: used >= day_cap,
-            }
-        });
-        let total_cap = config.max_review_actions_per_day as usize;
+        let summary = action_cap_rows(&today_action_usage(&snapshot.reviews), config);
         Self {
             snapshot: take.snapshot.clone(),
-            caps,
-            total_used: usage.total,
-            total_cap,
-            total_reached: usage.total >= total_cap,
+            caps: summary.rows,
+            total_used: summary.total_used,
+            total_cap: summary.total_cap,
+            total_reached: summary.total_reached,
             srs_filed_today: snapshot.srs_filed_today,
             daily_sr_cap: config.daily_sr_cap,
             daily_sr_cap_reached: snapshot.srs_filed_today >= config.daily_sr_cap as usize,
