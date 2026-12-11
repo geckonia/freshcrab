@@ -1841,14 +1841,20 @@ impl<'a> Dispatcher<'a> {
                             // cap. The pre-check passed, and nothing
                             // else consumes a slot between it and
                             // this handoff, so the reservation
-                            // always succeeds here — assert it
-                            // rather than discarding it, so a
-                            // broken pre-check fails loudly instead
-                            // of filing over cap.
-                            assert!(
-                                queue.reserve_sr_slot(self.config.daily_sr_cap, &entry),
-                                "cap reservation cannot fail for a pre-check-passed entry"
-                            );
+                            // should always succeed here — but a
+                            // pre-check/entry drift must abort the
+                            // batch loudly with cleanup instead of
+                            // crashing it: the failure path releases
+                            // the observer reservation and unlocks
+                            // the entry (no cap slot was reserved),
+                            // and the error propagates instead of a
+                            // panic.
+                            if !queue.reserve_sr_slot(self.config.daily_sr_cap, &entry) {
+                                return Err(QueueError(format!(
+                                    "cap reservation failed for pre-check-passed entry {}",
+                                    entry.package
+                                )));
+                            }
                             sr_slot_reserved = true;
                         }
                         queue.record_pending_filing_for(
@@ -7535,6 +7541,24 @@ mod tests {
         }
     }
 
+    /// A worker that spends the cap slot while it runs: the
+    /// pre-check passed with a slot free, but the handoff reserve
+    /// then fails — the pre-check/entry drift the reserve-failure
+    /// path aborts on instead of panicking.
+    struct DriftWorker {
+        inner: ReadyWorker,
+        cap: u32,
+    }
+
+    impl WorkerRunner for DriftWorker {
+        fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
+            // Spend the slot the handoff would take: the drift
+            // between the pre-check and the handoff.
+            assert!(queue.reserve_sr_slot(self.cap, entry));
+            self.inner.run(entry, queue)
+        }
+    }
+
     #[test]
     fn dispatch_testing_ready_to_file_marks_and_keeps_cap() {
         let path = tmp_path();
@@ -7577,7 +7601,11 @@ mod tests {
         // the cap slot the handoff reserved: without the release
         // the daemon's shared Queue carries the reservation into
         // the next run and the daily cap shrinks by one per failed
-        // handoff until restart.
+        // handoff until restart. The save fails because the queue
+        // directory is gone by dispatch time: a permission flip
+        // would not fail it — root ignores read-only bits — but a
+        // missing directory fails the tmp-file create for every
+        // user, so the test pins the release as root too.
         use std::os::unix::fs::PermissionsExt;
         let dir = format!(
             "{}/freshcrab-dispatch-save-fail-{}",
@@ -7605,11 +7633,14 @@ mod tests {
         queue.save(&live).unwrap();
         drop(queue);
 
-        // Read-only queue directory: the outcome's save cannot
+        // The queue directory is gone: the outcome's save cannot
         // create its tmp file, so the dispatch errors after the
-        // reserve.
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+        // reserve. The lock file goes with the directory — the
+        // open Queue holds its flock on the unlinked file.
         let mut queue = Queue::open(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        fs::remove_dir(&dir).unwrap();
         let worker = ReadyWorker {
             verdict: go_verdict("tree"),
         };
@@ -7623,10 +7654,96 @@ mod tests {
         assert!(queue.find("foo").unwrap().pending_filing.is_some());
         assert_eq!(queue.sr_slots_remaining(1), 1);
         drop(queue);
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn dispatch_second_run_resets_leftover_cap_reservation() {
+        // A run's reservations never outlive the run: the first
+        // run leaves its handoff slot reserved (a deferred filing
+        // — no submitter ran), so without the reset at the top of
+        // `dispatch` the second run would cap-stop the same entry
+        // on a cap the first run already spent.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = ReadyWorker {
+            verdict: go_verdict("tree"),
+        };
+        // Daily cap 1: one live filing spends it.
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let first = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(first.outcomes[0].outcome, "pending-filing");
+        // The deferred filing's slot is still reserved: the
+        // reservation survived its run.
+        assert_eq!(queue.sr_slots_remaining(1), 0);
+        // The same entry dispatches again: the reset frees the
+        // leftover slot first, so the second run hands it over
+        // instead of cap-stopping it.
+        let second = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(second.cap_stopped, 0);
+        assert_eq!(second.outcomes[0].outcome, "pending-filing");
+        assert_eq!(second.outcomes[0].package, "foo");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
-        let _ = fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn dispatch_failed_cap_reservation_errors_instead_of_panicking() {
+        // The pre-check passed with a slot free, but the slot is
+        // gone by the handoff (a pre-check/entry drift): the run
+        // errors instead of panicking, the batch aborts, and the
+        // entry is unlocked for the next run — the filing was never
+        // recorded, so no handoff slot of its own is held.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = DriftWorker {
+            inner: ReadyWorker {
+                verdict: go_verdict("tree"),
+            },
+            cap: 1,
+        };
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let result = dispatcher.dispatch(&mut queue, None);
+        let err = result.expect_err("the failed reserve must error, not panic");
+        assert!(
+            err.to_string().contains("cap reservation failed"),
+            "unexpected error: {err}"
+        );
+        // The entry stays pending with no lock and no filing: the
+        // next run retries it once the drift is fixed.
+        let found = queue.find("foo").unwrap();
+        assert_eq!(found.status, "pending");
+        assert!(found.lock.is_none());
+        assert!(found.pending_filing.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     fn go_verdict(tree: &str) -> OcrVerdict {
