@@ -1109,14 +1109,25 @@ fn main() -> ExitCode {
             // read a partial pass as the last cycle. The save
             // persists the record; in dry-run the save is a no-op,
             // so nothing is recorded.
-            if packages.is_none() {
+            // The final save persists the queue, including the
+            // mutations the mid-run discovery/delta saves failed
+            // to persist: a successful save clears the save_failed
+            // diagnostic, so the run succeeds instead of failing
+            // on a stale exit. A scoped pass takes no final save,
+            // so its failure still fails the run.
+            let final_save_succeeded = if packages.is_none() {
                 queue.record_last_cycle_dispatch(now_unix().to_string(), report.dispatch_by_forge);
-                if let Err(e) = queue.save(&dry_run) {
-                    eprintln!("pipeline: cannot save the last-cycle dispatch record: {e}");
-                    return ExitCode::from(1);
+                match queue.save(&dry_run) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!("pipeline: cannot save the last-cycle dispatch record: {e}");
+                        return ExitCode::from(1);
+                    }
                 }
-            }
-            if report.save_failed {
+            } else {
+                false
+            };
+            if save_failure_fails_run(final_save_succeeded, report.save_failed) {
                 eprintln!(
                     "pipeline: a reviewer-discovery or delta-watch save failed; the in-memory queue holds a mutation the file lacks"
                 );
@@ -1142,6 +1153,15 @@ fn main() -> ExitCode {
 /// the report landed in, the step, and the dry-run mode. The
 /// instance is the entry the report landed on; the review path
 /// carries none, so the field is omitted there.
+/// Whether a mid-run save failure still fails a one-shot run:
+/// the final save persisted the queue, including the mutation
+/// the file lacked, so the diagnostic is stale and the run
+/// succeeds. A scoped pass (`--packages`) takes no final save,
+/// so its failure still fails the run.
+fn save_failure_fails_run(final_save_succeeded: bool, save_failed: bool) -> bool {
+    save_failed && !final_save_succeeded
+}
+
 fn print_heartbeat_report(
     target: &str,
     store: &str,
@@ -1852,5 +1872,16 @@ mod tests {
         let path = subdir.to_str().unwrap();
         assert!(write_file_atomic(std::path::Path::new(path), "kill_switch: true\n").is_err());
         assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn save_failure_fails_run_only_without_a_successful_final_save() {
+        // A successful final save persisted the queue, so the
+        // mid-run diagnostic is stale and the run succeeds.
+        assert!(!save_failure_fails_run(true, true));
+        assert!(!save_failure_fails_run(true, false));
+        assert!(!save_failure_fails_run(false, false));
+        // A scoped pass takes no final save: the failure stands.
+        assert!(save_failure_fails_run(false, true));
     }
 }
