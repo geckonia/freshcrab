@@ -482,8 +482,50 @@ impl Read for DeadlineReader<'_> {
             .deadline
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(CONNECTION_TIMEOUT_SECS));
+        if remaining.is_zero() {
+            // The deadline is already past: a zero socket timeout
+            // would make the read return WouldBlock at once, which
+            // the caller would have to reinterpret — report the
+            // timeout directly instead.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "deadline reached",
+            ));
+        }
         self.inner.set_read_timeout(Some(remaining))?;
         self.inner.read(buf)
+    }
+}
+
+/// One read with the stall mapping: a timed-out or would-block
+/// read is an `Incomplete` (the peer stalled), an interrupted
+/// read is retried while the deadline holds, anything else is
+/// `Malformed`. The loop-top deadline check in `read_request`
+/// stays the backstop for readers that ignore the timeout.
+fn read_chunk<R: Read>(
+    reader: &mut R,
+    chunk: &mut [u8],
+    deadline: Instant,
+    target: Option<String>,
+) -> Result<usize, ParseError> {
+    loop {
+        match reader.read(chunk) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                if Instant::now() >= deadline {
+                    return Err(ParseError::Incomplete);
+                }
+            }
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err(ParseError::Incomplete);
+            }
+            Err(_) => return Err(ParseError::Malformed(target)),
+        }
     }
 }
 
@@ -492,8 +534,11 @@ impl Read for DeadlineReader<'_> {
 /// `deadline` with an `Incomplete`: the loop checks it before
 /// every read, and a socket reader (`DeadlineReader`) also bounds
 /// each read by the time left until it, so the deadline bounds
-/// the whole request. Generic over `Read` so tests feed byte
-/// slices instead of binding a socket.
+/// the request read. It does not bound the rest of the
+/// connection: the snapshot clone, the config reload, the route,
+/// and the response write run after the read, the write under
+/// its own CONNECTION_TIMEOUT_SECS socket timeout. Generic over
+/// `Read` so tests feed byte slices instead of binding a socket.
 fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpRequest, ParseError> {
     let mut head: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 4096];
@@ -504,9 +549,7 @@ fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpReques
         if head.len() > MAX_REQUEST_BYTES {
             return Err(ParseError::Oversized(None));
         }
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|_| ParseError::Malformed(None))?;
+        let n = read_chunk(reader, &mut chunk, deadline, None)?;
         if n == 0 {
             return Err(ParseError::Incomplete);
         }
@@ -527,9 +570,7 @@ fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpReques
         if body.len() > MAX_BODY_BYTES {
             return Err(ParseError::Oversized(Some(target.clone())));
         }
-        let n = reader
-            .read(&mut chunk)
-            .map_err(|_| ParseError::Malformed(Some(target.clone())))?;
+        let n = read_chunk(reader, &mut chunk, deadline, Some(target.clone()))?;
         if n == 0 {
             return Err(ParseError::Incomplete);
         }
@@ -1343,7 +1384,17 @@ fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
         cooldown_expired: record.cooldown_expired(now),
         lock_holder: record.lock.as_ref().map(|lock| lock.locked_by.clone()),
         lock_step: record.lock.as_ref().and_then(|lock| lock.step.clone()),
-        cooldown_remaining_secs: remaining_secs(record.cooldown_until.as_deref(), now),
+        // The countdown renders only while the cooldown genuinely
+        // applies: self-filed and not hotfix, the same predicate
+        // `ReviewQueue::cooldown_active` uses. A hotfix or
+        // never-filed row still records a cooldown_until, but the
+        // cooldown never held it back, so the cell reads like no
+        // cooldown instead of counting down.
+        cooldown_remaining_secs: if crate::review_queue::ReviewQueue::cooldown_active(record, now) {
+            remaining_secs(record.cooldown_until.as_deref(), now)
+        } else {
+            None
+        },
         grace_remaining_secs: remaining_secs(record.grace_until.as_deref(), now),
     }
 }
@@ -3059,6 +3110,35 @@ mod tests {
     }
 
     #[test]
+    fn cooldown_countdown_requires_self_filed_and_excludes_hotfix() {
+        let config = canned_config();
+        let now = now_unix();
+        // Self-filed, running cooldown: the countdown shows.
+        let mut self_filed = test_record("obs:13", "default");
+        self_filed.self_filed = true;
+        self_filed.cooldown_until = Some((now + 3600).to_string());
+        assert_eq!(
+            record_row(&self_filed, &config, now).cooldown_remaining_secs,
+            Some(3600)
+        );
+        // Self-filed hotfix, future cooldown: the cooldown never
+        // applies, so no countdown — the cell reads like no cooldown.
+        let mut hotfix = test_record("obs:14", "default");
+        hotfix.self_filed = true;
+        hotfix.hotfix = true;
+        hotfix.cooldown_until = Some((now + 3600).to_string());
+        let hotfix_row = record_row(&hotfix, &config, now);
+        assert_eq!(hotfix_row.cooldown_remaining_secs, None);
+        assert_eq!(cooldown_text(&hotfix_row), "—");
+        // Never self-filed, future cooldown: likewise no countdown.
+        let mut never_filed = test_record("obs:15", "default");
+        never_filed.cooldown_until = Some((now + 3600).to_string());
+        let never_row = record_row(&never_filed, &config, now);
+        assert_eq!(never_row.cooldown_remaining_secs, None);
+        assert_eq!(cooldown_text(&never_row), "—");
+    }
+
+    #[test]
     fn pending_action_intent_alone_does_not_put_a_record_in_the_submitter_queue() {
         // The only production writer of the intent is the reviewer
         // follow-up path: an intent-bearing record is still the
@@ -3575,7 +3655,7 @@ mod tests {
     #[test]
     fn read_request_stops_at_the_deadline() {
         // A trickling client must not hold the accept loop past
-        // the total deadline: with the deadline already past, a
+        // the read deadline: with the deadline already past, a
         // well-formed request still in the reader is refused.
         let raw = b"GET / HTTP/1.1\r\n\r\n";
         let mut reader = raw.as_slice();
@@ -3616,11 +3696,88 @@ mod tests {
         client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
         // Stall: hold the connection open, send nothing more.
         let (result, elapsed) = server.join().unwrap();
-        assert_eq!(result, Err(ParseError::Malformed(None)));
+        assert_eq!(result, Err(ParseError::Incomplete));
         assert!(
             elapsed < Duration::from_secs(5),
             "stalled client held the read for {elapsed:?}"
         );
+    }
+
+    /// A reader that fails its first read with the given kind,
+    /// then serves the bytes after it: for pinning the read-error
+    /// mapping without a socket.
+    struct FailOnceReader {
+        kind: std::io::ErrorKind,
+        failed: bool,
+        inner: std::io::Cursor<Vec<u8>>,
+    }
+
+    impl FailOnceReader {
+        fn new(kind: std::io::ErrorKind, bytes: &[u8]) -> Self {
+            Self {
+                kind,
+                failed: false,
+                inner: std::io::Cursor::new(bytes.to_vec()),
+            }
+        }
+    }
+
+    impl Read for FailOnceReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.failed {
+                self.failed = true;
+                return Err(std::io::Error::new(self.kind, "injected"));
+            }
+            self.inner.read(buf)
+        }
+    }
+
+    #[test]
+    fn read_request_maps_a_timed_out_read_to_incomplete() {
+        let mut reader =
+            FailOnceReader::new(std::io::ErrorKind::TimedOut, b"GET / HTTP/1.1\r\n\r\n");
+        assert_eq!(
+            read_request(&mut reader, Instant::now() + Duration::from_secs(60)),
+            Err(ParseError::Incomplete)
+        );
+    }
+
+    #[test]
+    fn read_request_maps_a_would_block_read_to_incomplete() {
+        let mut reader =
+            FailOnceReader::new(std::io::ErrorKind::WouldBlock, b"GET / HTTP/1.1\r\n\r\n");
+        assert_eq!(
+            read_request(&mut reader, Instant::now() + Duration::from_secs(60)),
+            Err(ParseError::Incomplete)
+        );
+    }
+
+    #[test]
+    fn read_request_retries_an_interrupted_read() {
+        let mut reader =
+            FailOnceReader::new(std::io::ErrorKind::Interrupted, b"GET / HTTP/1.1\r\n\r\n");
+        let request = read_request(&mut reader, Instant::now() + Duration::from_secs(60))
+            .expect("an interrupted read is retried");
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/");
+    }
+
+    #[test]
+    fn deadline_reader_reports_timed_out_once_the_deadline_is_past() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = DeadlineReader {
+                inner: &mut stream,
+                deadline: Instant::now() - Duration::from_secs(1),
+            };
+            let mut buf = [0u8; 8];
+            reader.read(&mut buf)
+        });
+        let _client = TcpStream::connect(addr).unwrap();
+        let err = server.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]
