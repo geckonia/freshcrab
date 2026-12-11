@@ -1876,7 +1876,8 @@ fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigEr
 /// Validate the `jira_base_url` value at config load: the Jira
 /// Cloud instance base URL, or empty (unset). A non-empty value
 /// must be an `https` URL with a bare host — no path, query,
-/// fragment, userinfo, port, or backslash — so the stored value is
+/// fragment, userinfo, port, backslash, or %-encoding — so the
+/// stored value is
 /// always join-ready for the search path leaf 2 appends. The scheme
 /// check is case-insensitive (RFC 3986); `http://` is rejected
 /// explicitly with its own message, like the `forges` check — the
@@ -1902,10 +1903,10 @@ fn validate_jira_base_url(raw: String) -> Result<String, ConfigError> {
         || host.contains(char::is_whitespace)
         || host
             .chars()
-            .any(|c| matches!(c, '/' | '?' | '#' | '@' | ':' | '\\'))
+            .any(|c| matches!(c, '/' | '?' | '#' | '@' | ':' | '\\' | '%'))
     {
         return Err(ConfigError(format!(
-            "invalid jira_base_url {raw:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, or port)"
+            "invalid jira_base_url {raw:?}: expected an https:// URL with a bare host (no path, query, fragment, userinfo, port, backslash, or %-encoding)"
         )));
     }
     Ok(format!("https://{host}"))
@@ -2716,7 +2717,7 @@ mod tests {
         // host: leaf 2 joins the search path onto the stored value.
         assert!(load_config_text("jira_base_url: https://example.atlassian.net/jira\n").is_err());
         assert!(load_config_text("jira_base_url: 'https://example.atlassian.net?x=1'\n").is_err());
-        // Userinfo, a port, and a backslash are not a bare host.
+        // Userinfo, a port, a backslash, and %-encoding are not a bare host.
         assert!(
             load_config_text("jira_base_url: https://user:pass@example.atlassian.net\n").is_err()
         );
@@ -2724,6 +2725,8 @@ mod tests {
         assert!(
             load_config_text("jira_base_url: 'https://example.atlassian.net\\jira'\n").is_err()
         );
+        // A %-encoded host is not a bare host either.
+        assert!(load_config_text("jira_base_url: https://example%2Ecom\n").is_err());
         // A trailing slash is stripped, not rejected.
         let cfg = load_config_text("jira_base_url: https://example.atlassian.net/\n").unwrap();
         assert_eq!(cfg.jira_base_url, "https://example.atlassian.net");
