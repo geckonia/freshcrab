@@ -10360,25 +10360,6 @@ pub fn comment_on(
         );
     }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-    // The acting identity is resolved once per arm, not once per
-    // record, so a flaky `whoami` cannot change the adoption
-    // decision mid-arm.
-    let acting = acting_login(source, backend, instance);
-    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
-    // canary is outstanding, re-read this arm's canary actions
-    // before the loop acts — the kind pauses until they verify
-    // landed cleanly.
-    verify_canary(
-        source,
-        backend,
-        instance,
-        queue,
-        budget,
-        ReviewActionKind::Comment,
-        &acting,
-        ruleset,
-        freshness,
-    );
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
     // takes its targets in that order — effective priority,
@@ -10410,6 +10391,33 @@ pub fn comment_on(
             .position(|a| a.instance == r.instance && a.reference == r.reference)
             .unwrap_or(usize::MAX)
     });
+    // The canary gate is checked before the acting identity is
+    // resolved: when the arm has no targets and the kind's
+    // canary is not outstanding, the Gitea `whoami` is a wasted
+    // server call per arm — and `verify_canary` would return
+    // before reading anything anyway.
+    if targets.is_empty() && !budget.canary_outstanding(ReviewActionKind::Comment, queue) {
+        return report;
+    }
+    // The acting identity is resolved once per arm, not once per
+    // record, so a flaky `whoami` cannot change the adoption
+    // decision mid-arm.
+    let acting = acting_login(source, backend, instance);
+    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
+    // canary is outstanding, re-read this arm's canary actions
+    // before the loop acts — the kind pauses until they verify
+    // landed cleanly.
+    verify_canary(
+        source,
+        backend,
+        instance,
+        queue,
+        budget,
+        ReviewActionKind::Comment,
+        &acting,
+        ruleset,
+        freshness,
+    );
     for (i, record) in targets.iter().enumerate() {
         // A record still in its self-filed cooldown is never
         // acted on: the cooldown is a timer before the reviewer
@@ -11011,25 +11019,6 @@ pub fn request_changes_on(
         );
     }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-    // The acting identity is resolved once per arm, not once per
-    // record, so a flaky `whoami` cannot change the adoption or
-    // authority decision mid-arm.
-    let acting = acting_login(source, backend, instance);
-    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
-    // canary is outstanding, re-read this arm's canary actions
-    // before the loop acts — the kind pauses until they verify
-    // landed cleanly.
-    verify_canary(
-        source,
-        backend,
-        instance,
-        queue,
-        budget,
-        ReviewActionKind::RequestChanges,
-        &acting,
-        ruleset,
-        freshness,
-    );
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
     // takes its targets in that order — effective priority,
@@ -11061,6 +11050,33 @@ pub fn request_changes_on(
             .position(|a| a.instance == r.instance && a.reference == r.reference)
             .unwrap_or(usize::MAX)
     });
+    // The canary gate is checked before the acting identity is
+    // resolved: when the arm has no targets and the kind's
+    // canary is not outstanding, the Gitea `whoami` is a wasted
+    // server call per arm — and `verify_canary` would return
+    // before reading anything anyway.
+    if targets.is_empty() && !budget.canary_outstanding(ReviewActionKind::RequestChanges, queue) {
+        return report;
+    }
+    // The acting identity is resolved once per arm, not once per
+    // record, so a flaky `whoami` cannot change the adoption or
+    // authority decision mid-arm.
+    let acting = acting_login(source, backend, instance);
+    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
+    // canary is outstanding, re-read this arm's canary actions
+    // before the loop acts — the kind pauses until they verify
+    // landed cleanly.
+    verify_canary(
+        source,
+        backend,
+        instance,
+        queue,
+        budget,
+        ReviewActionKind::RequestChanges,
+        &acting,
+        ruleset,
+        freshness,
+    );
     for (i, record) in targets.iter().enumerate() {
         // A record still in its self-filed cooldown is never
         // acted on: the cooldown is a timer before the reviewer
@@ -11891,25 +11907,6 @@ pub fn accept_trivial_on(
         );
     }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-    // The acting identity is resolved once per arm, not once per
-    // record, so a flaky `whoami` cannot change the adoption
-    // decision mid-arm.
-    let acting = acting_login(source, backend, instance);
-    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
-    // canary is outstanding, re-read this arm's canary actions
-    // before the loop acts — the kind pauses until they verify
-    // landed cleanly.
-    verify_canary(
-        source,
-        backend,
-        instance,
-        queue,
-        budget,
-        ReviewActionKind::Comment,
-        &acting,
-        ruleset,
-        freshness,
-    );
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
     // takes its targets in that order — effective priority,
@@ -11941,6 +11938,33 @@ pub fn accept_trivial_on(
             .position(|a| a.instance == r.instance && a.reference == r.reference)
             .unwrap_or(usize::MAX)
     });
+    // The canary gate is checked before the acting identity is
+    // resolved: when the arm has no targets and the kind's
+    // canary is not outstanding, the Gitea `whoami` is a wasted
+    // server call per arm — and `verify_canary` would return
+    // before reading anything anyway.
+    if targets.is_empty() && !budget.canary_outstanding(ReviewActionKind::Comment, queue) {
+        return report;
+    }
+    // The acting identity is resolved once per arm, not once per
+    // record, so a flaky `whoami` cannot change the adoption
+    // decision mid-arm.
+    let acting = acting_login(source, backend, instance);
+    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
+    // canary is outstanding, re-read this arm's canary actions
+    // before the loop acts — the kind pauses until they verify
+    // landed cleanly.
+    verify_canary(
+        source,
+        backend,
+        instance,
+        queue,
+        budget,
+        ReviewActionKind::Comment,
+        &acting,
+        ruleset,
+        freshness,
+    );
     for (i, record) in targets.iter().enumerate() {
         // A record still in its self-filed cooldown is never
         // acted on: the cooldown is a timer before the reviewer
@@ -12555,25 +12579,6 @@ pub fn follow_up_trivial_on(
         );
     }
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-    // The acting identity is resolved once per arm, not once per
-    // record, so a flaky `whoami` cannot change the approval
-    // decision mid-arm.
-    let acting = acting_login(source, backend, instance);
-    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
-    // canary is outstanding, re-read this arm's canary actions
-    // before the loop acts — the kind pauses until they verify
-    // landed cleanly.
-    verify_canary(
-        source,
-        backend,
-        instance,
-        queue,
-        budget,
-        ReviewActionKind::FollowUp,
-        &acting,
-        ruleset,
-        freshness,
-    );
     // The daemon core dispatches from `actionable_prioritized`
     // (see `ReviewQueue::actionable_prioritized`): the stage
     // takes its targets in that order — effective priority,
@@ -12615,6 +12620,33 @@ pub fn follow_up_trivial_on(
             .position(|a| a.instance == r.instance && a.reference == r.reference)
             .unwrap_or(usize::MAX)
     });
+    // The canary gate is checked before the acting identity is
+    // resolved: when the arm has no targets and the kind's
+    // canary is not outstanding, the Gitea `whoami` is a wasted
+    // server call per arm — and `verify_canary` would return
+    // before reading anything anyway.
+    if targets.is_empty() && !budget.canary_outstanding(ReviewActionKind::FollowUp, queue) {
+        return report;
+    }
+    // The acting identity is resolved once per arm, not once per
+    // record, so a flaky `whoami` cannot change the approval
+    // decision mid-arm.
+    let acting = acting_login(source, backend, instance);
+    // Canary probe-and-verify (gap 9 leaf 3): while the kind's
+    // canary is outstanding, re-read this arm's canary actions
+    // before the loop acts — the kind pauses until they verify
+    // landed cleanly.
+    verify_canary(
+        source,
+        backend,
+        instance,
+        queue,
+        budget,
+        ReviewActionKind::FollowUp,
+        &acting,
+        ruleset,
+        freshness,
+    );
     for (i, record) in targets.iter().enumerate() {
         // A grace deadline that does not parse is a target (see
         // the filter above), never silently dropped: warn and
@@ -13900,6 +13932,9 @@ mod tests {
         /// the OBS stamp-key inputs.
         list_files_answers: Vec<ListFilesAnswer>,
         whoami_login: String,
+        /// `whoami` calls served, so a test pins when the
+        /// acting identity is resolved.
+        whoami_calls: std::cell::Cell<u32>,
         /// Canned team-membership answers, as ((team id, login),
         /// answer) pairs: a member read the queue performs when
         /// a Gitea review is asked of a team.
@@ -13953,6 +13988,7 @@ mod tests {
                 obs_request_answers: Vec::new(),
                 list_files_answers: Vec::new(),
                 whoami_login: "freshcrab".to_string(),
+                whoami_calls: std::cell::Cell::new(0),
                 team_member_answers: Vec::new(),
                 group_members_answers: Vec::new(),
                 group_list_answer: Vec::new(),
@@ -14114,6 +14150,10 @@ mod tests {
         /// in posting order.
         fn posted(&self) -> Vec<(String, ReviewComment)> {
             self.posted_comments.borrow().clone()
+        }
+
+        fn whoami_calls(&self) -> u32 {
+            self.whoami_calls.get()
         }
 
         /// The request-changes calls this fake served, as (ref,
@@ -14419,6 +14459,7 @@ mod tests {
         }
 
         fn whoami(&self) -> Result<GiteaUser, GeectlError> {
+            self.whoami_calls.set(self.whoami_calls.get() + 1);
             Ok(GiteaUser {
                 login: self.whoami_login.clone(),
                 full_name: String::new(),
@@ -24975,6 +25016,130 @@ mod tests {
             1
         );
         queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_skips_whoami_when_arm_has_no_targets_and_no_canary_outstanding() {
+        // The outstanding guard (issue #354): an arm with no
+        // targets and no outstanding canary resolves no acting
+        // identity — the Gitea `whoami` is a server call per arm,
+        // and `verify_canary` would return before reading it.
+        let path = tmp_path("comment-no-targets-no-whoami");
+        let live_run = live();
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]);
+        let config = test_config();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::from_config(&config),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(source.whoami_calls(), 0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_resolves_whoami_when_arm_has_targets() {
+        // The guard only skips the identity when the arm has
+        // nothing to do: one target record still resolves the
+        // acting identity once for the arm.
+        let path = tmp_path("comment-targets-resolve-whoami");
+        let live_run = live();
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]);
+        let config = test_config();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "owner/repo#1",
+            "default",
+            "gitea",
+            "bump foo",
+            "someone",
+            None,
+        );
+        record.action = Some("comment".to_string());
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::from_config(&config),
+            None,
+        );
+        assert_eq!(source.whoami_calls(), 1);
+        assert_eq!(report.skipped_other, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn comment_on_resolves_whoami_when_canary_outstanding_without_targets() {
+        // An outstanding canary still resolves the acting
+        // identity even with no targets: the verification
+        // re-read needs it to match the canary action's author.
+        let path = tmp_path("comment-outstanding-canary-resolves-whoami");
+        let live_run = live();
+        let ruleset = shipped_ruleset();
+        let source = FakeSource::new(vec![]);
+        let config = test_config();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let record = ReviewRecord::new(
+            "owner/repo#1",
+            "default",
+            "gitea",
+            "bump foo",
+            "someone",
+            None,
+        );
+        queue.upsert(record);
+        for i in 0..3 {
+            assert!(queue.record_action(
+                "default",
+                "owner/repo#1",
+                "comment",
+                &format!("c{i}"),
+                "fp"
+            ));
+        }
+        let mut record = queue.find("default", "owner/repo#1").unwrap().clone();
+        record.status = "terminal".to_string();
+        queue.upsert(record);
+        queue.save(&live_run).unwrap();
+        let report = comment_on(
+            &source,
+            PullRequestBackend::Gitea,
+            &test_instance(),
+            &mut queue,
+            &config,
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::from_config(&config),
+            None,
+        );
+        assert_eq!(source.whoami_calls(), 1);
+        assert_eq!(report.posted, 0);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
