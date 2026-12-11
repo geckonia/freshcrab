@@ -925,6 +925,11 @@ impl<'a> GroupDirectory<'a> {
 /// from the detail budget: past it the read is not attempted and
 /// errs "detail budget reached". A failed read errs with its
 /// reason. Either error reads UNKNOWN, never "not a maintainer".
+/// A maintainer entry for `user` itself that collides with a
+/// group id and carries neither whois email nor realname is
+/// unprovable — the flattened list cannot tell the person grant
+/// from the group grant — so the read errs instead of answering
+/// No (issue #349).
 /// The group directory comes from the run's shared read
 /// (`GroupDirectory`): the first check that needs it reads it,
 /// later checks reuse it.
@@ -969,10 +974,33 @@ fn user_maintains_package(
             {
                 return Ok(true);
             }
+            // A colliding entry for `user` itself is unprovable
+            // (issue #349): the name is a group id and the entry
+            // carries neither whois email nor realname, so the
+            // flattened list cannot tell whether the grant belongs
+            // to the person `user` or to the group. The expansion
+            // below answers Yes under the group reading only when
+            // `user` is a group member; a No there would drop a
+            // grant the read cannot disprove, so it fails closed:
+            // UNKNOWN, never "not a maintainer".
+            let unprovable = maintainers.iter().any(|role| {
+                role.name == user
+                    && groups.contains(&role.name)
+                    && role.email.is_none()
+                    && role.realname.is_none()
+            });
             let logins =
                 expand_maintainer_logins(maintainers, groups, |group| source.group_members(group))
                     .map_err(|error| format!("maintainer read failed: {error}"))?;
-            Ok(logins.iter().any(|name| name == user))
+            if logins.iter().any(|name| name == user) {
+                return Ok(true);
+            }
+            if unprovable {
+                return Err(format!(
+                    "unprovable maintainer grant for {user}: the entry collides with a group id and carries neither whois email nor realname"
+                ));
+            }
+            Ok(false)
         }
         Err(error) => Err(format!("maintainer read failed: {error}")),
     }
@@ -3427,6 +3455,94 @@ mod tests {
             10
         )
         .unwrap());
+    }
+
+    #[test]
+    fn user_maintains_package_colliding_person_grant_is_unknown() {
+        // A maintainer entry for `user` itself that collides with
+        // a group id and carries neither whois email nor realname
+        // is unprovable (issue #349): the flattened list cannot
+        // tell the person grant from the group grant, so the read
+        // errs — UNKNOWN — instead of answering No. A group member
+        // still reads Yes through the group grant, and an unrelated
+        // login still reads No.
+        let mut source = FakeSource::new();
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        source.group_list = vec!["team".to_string()];
+        source
+            .group_members
+            .insert("team".to_string(), vec!["carol".to_string()]);
+        let mut lookups = 0;
+        let mut directory = GroupDirectory::new(&source);
+        assert!(user_maintains_package(
+            &source,
+            "team",
+            "devel:foo",
+            "foo",
+            &mut directory,
+            &mut lookups,
+            10
+        )
+        .is_err());
+        assert!(user_maintains_package(
+            &source,
+            "carol",
+            "devel:foo",
+            "foo",
+            &mut directory,
+            &mut lookups,
+            10
+        )
+        .unwrap());
+        assert!(!user_maintains_package(
+            &source,
+            "mallory",
+            "devel:foo",
+            "foo",
+            &mut directory,
+            &mut lookups,
+            10
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn reviewer_colliding_person_grant_reads_unknown() {
+        // The package maintainer entry for the user collides with
+        // a group id and carries neither whois email nor realname
+        // (issue #349): the read is unprovable, so the item reads
+        // UNKNOWN instead of dropping out of bucket A silently.
+        let mut source = FakeSource::new();
+        let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
+        source.obs = vec![obs_a.clone()];
+        source.details.insert(
+            "obs:1".to_string(),
+            pull_request(PullRequestRef::Obs(1), "alice", vec![], None),
+        );
+        source.maintainers.insert(
+            "devel:foo/foo".to_string(),
+            vec![NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+        );
+        source.group_list = vec!["team".to_string()];
+        source
+            .group_members
+            .insert("team".to_string(), vec!["carol".to_string()]);
+        let discovery = reviewer_discovery(&source, &source, "team", 0, 10);
+        assert!(discovery.bucket_a.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
     }
 
     #[test]
