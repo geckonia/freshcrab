@@ -49,8 +49,8 @@ use crate::hygiene::is_branch_of;
 use crate::ident::split_repository;
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{
-    now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, PendingFiling, Queue,
-    QueueEntry, VerdictProof, OCR_REVIEW_STEP,
+    now_iso, now_unix, testing_hold_withholds, DecisionRecord, HandoffKind, HandoffRecord,
+    PendingFiling, Queue, QueueEntry, VerdictProof, OCR_REVIEW_STEP,
 };
 use crate::review_queue::{ReviewQueue, ReviewRecord};
 use crate::sources::ForgeKind;
@@ -1921,9 +1921,11 @@ fn run_forward_evaluations(
                 record.instance == candidate.instance && record.reference == candidate.reference
             })
             .is_some_and(|record| {
-                record.testing_held
-                    && !record.testing_review_approved()
-                    && !forward_released_by_graduation(queue, record)
+                testing_hold_withholds(
+                    record.testing_held,
+                    record.testing_review_approved(),
+                    forward_released_by_graduation(queue, record),
+                )
             });
         if held {
             report.forwards_held += 1;
