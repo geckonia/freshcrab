@@ -524,6 +524,56 @@ fn prioritize_usage_errors_carry_the_error_prefix() {
         stderr.contains("error: invalid priority \"bogus\""),
         "stderr was: {stderr}"
     );
+    // `--config` with no path: the missing value is a usage error,
+    // not a config read.
+    let out = freshcrab()
+        .args(["prioritize", "--config"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("error: --config needs a path"),
+        "stderr was: {stderr}"
+    );
+    // A non-UTF8 handle is invalid, never silently lossy.
+    use std::os::unix::ffi::OsStrExt;
+    let out = freshcrab()
+        .arg("prioritize")
+        .arg(std::ffi::OsStr::from_bytes(b"\xff"))
+        .arg("security")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("error: invalid handle")
+            && stderr.contains("\"\\xFF\"")
+            && stderr.contains("must be UTF-8 with no whitespace"),
+        "stderr was: {stderr}"
+    );
+    // A handle with whitespace is invalid: the override line
+    // format cannot hold it.
+    let out = freshcrab()
+        .args(["prioritize", "foo bar", "security"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("error: invalid handle \"foo bar\"")
+            && stderr.contains("must be non-empty with no whitespace"),
+        "stderr was: {stderr}"
+    );
 }
 
 #[test]
