@@ -404,11 +404,7 @@ fn run_direct_filings(
         // for a graduated package (a declined tree that files
         // anyway was never reviewed). The stamp re-check is not a
         // substitute: a clean-GO declined tree passes it.
-        if dry_run.live()
-            && (testing || entry.testing)
-            && !entry.testing_review_approved()
-            && (!entry.testing_graduated || entry.testing_review_declined())
-        {
+        if dry_run.live() && entry.testing_hold_applies(testing) {
             queue
                 .mark_testing_for(&package, &instance, dry_run)
                 .map_err(|err| {

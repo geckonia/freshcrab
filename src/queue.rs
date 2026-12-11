@@ -1484,6 +1484,21 @@ impl QueueEntry {
         })
     }
 
+    /// Whether this entry's filing will be held for human review
+    /// in a testing run (R2-L1): the run is testing, or the entry
+    /// was marked testing in an earlier run, and no exact approval
+    /// releases it, and graduation does not exempt it (a graduated
+    /// package files live, unless its current tree was declined).
+    /// The one spelling of "will this filing be held", read by
+    /// the submitter's hold, the dispatcher's cap pre-check, and
+    /// the dispatcher's handoff reserve, so the definition of
+    /// "held" changes once, in one place.
+    pub fn testing_hold_applies(&self, testing: bool) -> bool {
+        (testing || self.testing)
+            && !self.testing_review_approved()
+            && (!self.testing_graduated || self.testing_review_declined())
+    }
+
     /// Whether the entry carries an explicit refusal of its held
     /// filing: a recorded decision whose value is not `approve` and
     /// whose fingerprint is the testing-review fingerprint for the
@@ -8748,6 +8763,22 @@ mod tests {
         assert!(!entry.has_recorded_approve_for("fp"));
         entry.handoff_decision = None;
         assert!(!entry.has_recorded_approve_for("fp"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn testing_hold_applies_follows_graduation() {
+        // R2-L1: the one "will this filing be held" predicate —
+        // a testing run holds an unreviewed filing, and graduation
+        // exempts it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let mut entry = q.find("foo").unwrap().clone();
+        assert!(!entry.testing_hold_applies(false));
+        assert!(entry.testing_hold_applies(true));
+        entry.testing_graduated = true;
+        assert!(!entry.testing_hold_applies(true));
         let _ = fs::remove_file(&path);
     }
 

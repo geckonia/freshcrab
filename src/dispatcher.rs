@@ -1097,17 +1097,19 @@ impl<'a> Dispatcher<'a> {
             // entry spends no
             // batch slot and the cursor moves on, like a gated
             // entry.
-            // A testing run files nothing, so the cap never stops
-            // it: the worker must still run and hand the filing
-            // over, or the submitter has nothing to hold. A live
-            // run skips the same way for an entry marked testing
-            // in an earlier run: its filing is held, never filed,
-            // so it spends no cap — skipping it would count the
-            // package skipped while the submitter counts it held.
+            // A filing the testing hold will withhold spends none
+            // of the daily SR cap: it is held, never filed, so the
+            // cap never stops it — the worker must still run and
+            // hand the filing over, or the submitter has nothing
+            // to hold. A live run skips the same way for an entry
+            // marked testing in an earlier run. A graduated filing
+            // files live in a testing run, so the cap stops it like
+            // any other filing: `testing_hold_applies` is the one
+            // spelling of "will this filing be held", shared with
+            // the submitter's hold and the handoff reserve.
             if queue.sr_slots_remaining(self.config.daily_sr_cap) == 0
                 && Queue::sr_bound(entry)
-                && !self.testing
-                && !entry.testing
+                && !entry.testing_hold_applies(self.testing)
             {
                 report.count_cap_stopped(ForgeKind::Obs.as_str(), &entry.instance);
                 report.outcomes.push(DispatchEntryOutcome {
@@ -1823,17 +1825,19 @@ impl<'a> Dispatcher<'a> {
                         // handoff while the cap has room — SR-bound
                         // entries skip at the top of the loop once it
                         // is exhausted.
-                        // A testing filing spends none of the daily
-                        // SR cap: it is held, never filed. The entry
-                        // is marked testing as the filing is recorded,
-                        // so a crash after the handoff cannot lose the
-                        // hold — the submitter re-reads the mark, it
-                        // does not infer it from the run's mode. A
-                        // filing on an entry already marked testing
-                        // spends nothing either: the submitter holds
-                        // it in a live run too, so spending cap for
-                        // it would understate the remaining cap.
-                        if !self.testing && !entry.testing {
+                        // A filing the testing hold will withhold
+                        // spends none of the daily SR cap: it is held,
+                        // never filed. The entry is marked testing as
+                        // the filing is recorded, so a crash after the
+                        // handoff cannot lose the hold — the submitter
+                        // re-reads the mark, it does not infer it from
+                        // the run's mode. A filing on an entry already
+                        // marked testing spends nothing either: the
+                        // submitter holds it in a live run too, so
+                        // spending cap for it would understate the
+                        // remaining cap. A graduated filing files live,
+                        // so it reserves like any other filing.
+                        if !entry.testing_hold_applies(self.testing) {
                             // Reserve the filing's cap slot in the
                             // store gate: the submitter releases it
                             // as it decides the filing, so a stale
@@ -7898,6 +7902,51 @@ mod tests {
         let found = queue.find("foo").unwrap();
         assert!(found.pending_filing.is_some());
         assert!(found.testing);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_testing_graduated_stops_past_spent_cap() {
+        // R2-L1: graduation falsifies "a testing filing is held,
+        // never filed" — a graduated filing files live in a
+        // testing run, so the spent cap stops it like any other
+        // filing instead of letting the worker hand it over.
+        let _clock = crate::observer::PinnedToday::pin();
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("filed-pkg", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.mark_filed("filed-pkg", "1400001", &live).unwrap();
+        assert_eq!(queue.srs_filed_today(), 1);
+        let mut foo = entry("foo", UpdateKind::Routine);
+        foo.testing_graduated = true;
+        queue.add(foo, DedupChecks::none(), &live).unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = ReadyWorker {
+            verdict: go_verdict("tree"),
+        };
+        // Daily cap 1, already spent by the filed entry: a
+        // graduated filing files live, so the cap stops it even
+        // in a testing run.
+        let cfg = config(4, 1);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, true, &gate);
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.cap_remaining, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "cap-stopped");
+        let found = queue.find("foo").unwrap();
+        assert!(found.pending_filing.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
