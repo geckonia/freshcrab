@@ -268,6 +268,10 @@ pub enum PollOutcome {
     /// poll, and their items stand: one malformed answer never
     /// discards the cycle's progress.
     SkippedWrongResponse { reason: String },
+    /// Rejected: the forge refused the credentials. Never a skip:
+    /// the poll stops the cycle loudly instead of polling on with
+    /// the other forges. Its items wait until the token is fixed.
+    AuthRejected { reason: String },
 }
 
 /// The result of one poll cycle: the items found on every forge
@@ -378,8 +382,10 @@ impl<'a> SourceRegistry<'a> {
     /// skip and polling continues on the others; a malformed
     /// response never fails the cycle — its outcome names the
     /// forge, and the items the healthy forges already returned
-    /// stand. The core must pass the scope on every cycle: the
-    /// registry never polls unscoped on its own.
+    /// stand. An auth rejection is recorded as an auth rejection,
+    /// never a skip: the caller stops the cycle loudly on it. The
+    /// core must pass the scope on every cycle: the registry never
+    /// polls unscoped on its own.
     pub fn poll_all(&self, scope: &PollScope) -> PollReport {
         self.poll_all_scoped(|_| scope.clone())
     }
@@ -423,6 +429,11 @@ impl<'a> SourceRegistry<'a> {
                     forge: description.kind,
                     instance: description.instance,
                     outcome: PollOutcome::SkippedWrongResponse { reason: trace },
+                }),
+                Err(SourceError::AuthRejected(reason)) => outcomes.push(ForgePoll {
+                    forge: description.kind,
+                    instance: description.instance,
+                    outcome: PollOutcome::AuthRejected { reason },
                 }),
             }
         }

@@ -582,9 +582,9 @@ mod tests {
             .with_status(&mrs_url(GITLAB_MAX_PER_PAGE), 401, "unauthorized");
         let source = new_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
-        assert!(matches!(err, SourceError::Down(_)));
+        assert!(matches!(err, SourceError::AuthRejected(_)));
         let text = err.to_string();
-        assert_eq!(text, "source down: gitlab token rejected");
+        assert_eq!(text, "source auth rejected: gitlab token rejected");
         assert!(!text.contains(TOKEN));
         assert!(!text.contains("gitlab.example.com"));
         // The same rejection on the list reads the same way.
@@ -593,7 +593,10 @@ mod tests {
             .with_status(&mrs_url(GITLAB_MAX_PER_PAGE), 403, "forbidden");
         let source = new_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
-        assert_eq!(err.to_string(), "source down: gitlab token rejected");
+        assert_eq!(
+            err.to_string(),
+            "source auth rejected: gitlab token rejected"
+        );
         assert!(!err.to_string().contains(TOKEN));
     }
 
