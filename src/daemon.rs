@@ -743,27 +743,8 @@ pub fn poll_and_ingest(
             &hosts_for(config, "gitlab"),
             &env_token,
         ),
-        jira_credentials(),
+        crate::sources::jira::jira_credentials(),
     )
-}
-
-/// The Jira Basic-auth credential (`JIRA_USER` + `JIRA_TOKEN`),
-/// read from the environment; the pairing rule lives in
-/// `jira_credentials_from`.
-fn jira_credentials() -> Option<(String, String)> {
-    jira_credentials_from(env_token("JIRA_USER"), env_token("JIRA_TOKEN"))
-}
-
-/// The Jira Basic-auth credential from the (`JIRA_USER`,
-/// `JIRA_TOKEN`) values: `Some` only when both are configured; a
-/// half-configured pair reads as no credential, so the Jira
-/// source reports NotConfigured instead of polling with a
-/// missing half.
-fn jira_credentials_from(user: Option<String>, token: Option<String>) -> Option<(String, String)> {
-    match (user, token) {
-        (Some(user), Some(token)) => Some((user, token)),
-        _ => None,
-    }
 }
 
 /// The distinct normalized hosts for one forge in the config's
@@ -4648,21 +4629,24 @@ mod tests {
         // a source with one half missing reports NotConfigured
         // instead of polling with a missing half.
         assert_eq!(
-            jira_credentials_from(
+            crate::sources::jira::jira_credentials_from(
                 Some("jira@example.com".to_string()),
                 Some("api-token".to_string())
             ),
             Some(("jira@example.com".to_string(), "api-token".to_string()))
         );
         assert_eq!(
-            jira_credentials_from(Some("jira@example.com".to_string()), None),
+            crate::sources::jira::jira_credentials_from(Some("jira@example.com".to_string()), None),
             None
         );
         assert_eq!(
-            jira_credentials_from(None, Some("api-token".to_string())),
+            crate::sources::jira::jira_credentials_from(None, Some("api-token".to_string())),
             None
         );
-        assert_eq!(jira_credentials_from(None, None), None);
+        assert_eq!(
+            crate::sources::jira::jira_credentials_from(None, None),
+            None
+        );
     }
 
     #[test]

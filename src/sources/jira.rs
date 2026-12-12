@@ -39,10 +39,34 @@ use crate::config::build_jira_jql;
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    jira_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource, ItemKind,
-    PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
+    env_token, jira_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource,
+    ItemKind, PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES,
+    POLL_LIMIT,
 };
 use serde::Deserialize;
+
+/// The Jira Basic-auth credential (`JIRA_USER` + `JIRA_TOKEN`),
+/// read from the environment; the pairing rule lives in
+/// `jira_credentials_from`. Shared by the daemon's poll wiring
+/// and the status view's health read.
+pub(crate) fn jira_credentials() -> Option<(String, String)> {
+    jira_credentials_from(env_token("JIRA_USER"), env_token("JIRA_TOKEN"))
+}
+
+/// The Jira Basic-auth credential from the (`JIRA_USER`,
+/// `JIRA_TOKEN`) values: `Some` only when both are configured; a
+/// half-configured pair reads as no credential, so the Jira
+/// source reports NotConfigured instead of polling with a
+/// missing half.
+pub(crate) fn jira_credentials_from(
+    user: Option<String>,
+    token: Option<String>,
+) -> Option<(String, String)> {
+    match (user, token) {
+        (Some(user), Some(token)) => Some((user, token)),
+        _ => None,
+    }
+}
 
 /// The Jira Cloud search path: the only live search on Cloud.
 /// The legacy `/rest/api/3/search` returns 410 Gone.
@@ -259,18 +283,57 @@ impl<'a> JiraSource<'a> {
     /// base URL) with the credential last: the instance is config,
     /// the credential is environment.
     fn missing_reason(&self) -> Option<String> {
-        if self.search.trim().is_empty() {
+        Self::missing_reason_for(
+            &self.search,
+            &self.projects,
+            &self.assignees,
+            &self.base_url,
+            &self.credentials,
+        )
+    }
+
+    /// The first missing piece of a Jira selection, from the
+    /// pieces directly: the same order as `missing_reason`.
+    /// Shared by `missing_reason` and `health_for`, so the status
+    /// view's health read and the source's own health cannot
+    /// disagree about what counts as configured.
+    fn missing_reason_for(
+        search: &str,
+        projects: &[String],
+        assignees: &[String],
+        base_url: &str,
+        credentials: &Option<(String, String)>,
+    ) -> Option<String> {
+        if search.trim().is_empty() {
             Some("no jira_search configured".to_string())
-        } else if self.projects.is_empty() {
+        } else if projects.is_empty() {
             Some("no jira_projects configured".to_string())
-        } else if self.assignees.is_empty() {
+        } else if assignees.is_empty() {
             Some("no jira_assignees configured".to_string())
-        } else if self.base_url.trim().is_empty() {
+        } else if base_url.trim().is_empty() {
             Some("no jira_base_url configured".to_string())
-        } else if self.credentials.is_none() {
+        } else if credentials.is_none() {
             Some("no Jira credentials configured (JIRA_USER + JIRA_TOKEN)".to_string())
         } else {
             None
+        }
+    }
+
+    /// The health of a Jira source with this selection and
+    /// credential, without a client: `health()` needs a
+    /// `JiraSource`, which needs an HTTP client, but health is a
+    /// pure config check — the status view reads it without
+    /// polling, so it takes the pieces directly.
+    pub(crate) fn health_for(
+        search: &str,
+        projects: &[String],
+        assignees: &[String],
+        base_url: &str,
+        credentials: &Option<(String, String)>,
+    ) -> SourceHealth {
+        match Self::missing_reason_for(search, projects, assignees, base_url, credentials) {
+            Some(reason) => SourceHealth::NotConfigured { reason },
+            None => SourceHealth::Up,
         }
     }
 

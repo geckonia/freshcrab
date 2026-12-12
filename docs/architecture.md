@@ -448,7 +448,32 @@ flowchart TD
   review request, or assigned to the acting user — review request or
   assignee, never assignee alone. Unassigned and unasked items enter
   the queue as records and stay out of the buckets.
-  Jira is a queue source. Priorities are
+  Jira is a queue source: the daemon polls Jira Cloud for issues
+  into the queue, like a forge. Jira Cloud is not geectl-covered,
+  so the source reads it directly over the shared HTTP client: a
+  GET on the live search endpoint (`GET /rest/api/3/search/jql`),
+  Basic auth with the service-account email plus API token
+  (`JIRA_USER` + `JIRA_TOKEN`). The legacy search endpoint
+  returns 410 Gone on Cloud, so the poll never calls it.
+  Selection mirrors Bugzilla: an issue becomes a queue item when
+  it matches the operator's base JQL fragment (`jira_search`) and
+  the three invariant clauses the source appends — `project IN`
+  the configured projects, `statusCategory != Done`, `assignee IN`
+  the configured accountIds — and falls within the scope the
+  daemon core passes. Assignee-only: unassigned issues never
+  enter, and every matching issue enters for overview and triage.
+  No severity, priority, or keyword selection. The poll requests
+  exactly the fields a queue item carries
+  (`key,summary,status,assignee,reporter,project,issuetype`) and
+  pages by token (`nextPageToken`, `isLast`). A Jira issue becomes
+  a review record like any other bug: backend `jira`, reference
+  `jira:<instance>:<key>`, binding-less and triage-only — the
+  acting stages refuse binding-less records, so a Jira record is
+  visible for overview and triage and never acted on. The record
+  carries the Jira status, refreshed on re-poll, and an issue
+  absent from a complete poll is swept terminal. `freshcrab
+  status` shows the Jira source health and the configured
+  projects. Priorities are
   adjustable at runtime: a human can tell the daemon to prioritise
   CVEs, or cleanups, as they see fit, by config file or command,
   stored as an override in app config — the daemon picks it up
@@ -1019,7 +1044,9 @@ src/
   sources/             ForgeSource trait + registry (one boxed source per
                        configured forge, rebuilt each poll cycle):
                        github.rs + gitlab.rs (direct REST over the
-                       shared HTTP client), bugwarden.rs, jira.rs (inert)
+                       shared HTTP client), bugwarden.rs, jira.rs (live
+                       Jira Cloud source, direct REST over the shared
+                       HTTP client)
   dry_run.rs           global dry-run mode + the single guard every
                        mutation consults (CLI > env > config)
   collectors/          Repology, Anitya, PyPI, Distrowatch, upstream check
