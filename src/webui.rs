@@ -38,14 +38,29 @@
 //! to a recorded field; nothing is invented. See the mock in
 //! `web-ui-activity-view-mock-2026-12-11.md`.
 //!
+//! Leaf 7 is the human decisions interface (§2.11): `POST
+//! /api/decide` and `POST /api/review-decide` host the same
+//! decisions the CLI offers — `freshcrab decide` on held filings
+//! and escalated entries, `--review-decide` on review records —
+//! through the exact CLI sequence via shared code (the queue
+//! recorders), no new decision kinds, no second path. The §2.7
+//! auth rule (loopback-or-token, 403 + log otherwise) and one
+//! stderr audit line per decision apply, like the priority
+//! mutation; the item page shows the recorded decision
+//! afterwards. Carries `Fixes #39`.
+//!
 //! The server thread serves from the daemon's in-memory queue:
 //! each request takes a fresh snapshot under a `try_lock` (the
 //! daemon holds the lock for the whole of a cycle, which runs for
 //! minutes — a request must never block on it), falling back to
 //! the last snapshot taken while the daemon holds the lock, with
 //! the snapshot time shown on the page. A request that arrives
-//! before any snapshot exists gets 503. The thread never takes
-//! the daemon down with it: a handler panic drops that
+//! before any snapshot exists gets 503. The decide mutations
+//! follow the same rule in the other direction: they take the
+//! lock under a `try_lock` and answer 503, retry after the cycle,
+//! when the daemon holds it — a mutation must never block on a
+//! cycle either. The thread never takes the daemon down with it:
+//! a handler panic drops that
 //! connection, and a server-thread panic ends the dashboard, not
 //! the daemon.
 //!
@@ -67,16 +82,19 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::config::{load_config, set_priority_override, valid_override_handle, Config, Priority};
+use crate::daemon::effective_dry_run;
+use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{
-    day_key, day_start, now_unix, parse_day, sr_filed_in_range, ts_in_range, LastCycleDispatch,
-    Queue, QueueEntry, UpdateKind, DAY_SECS,
+    day_key, day_start, now_unix, parse_day, sr_filed_in_range, testing_graduation_fingerprint_for,
+    ts_in_range, HandoffDecision, LastCycleDispatch, Queue, QueueEntry, UpdateKind, DAY_SECS,
 };
 use crate::review_queue::{
     action_cap_rows, cap_reached, enumerate_instances, format_cap, format_cap_with,
-    today_action_usage, ActionCapRow, InstanceScan, ReviewRecord, TERMINAL_RETENTION_DAYS,
+    today_action_usage, ActionCapRow, InstanceScan, ReviewQueue, ReviewRecord, HUMAN_DECISIONS,
+    TERMINAL_RETENTION_DAYS,
 };
 use crate::status::{
     credential_sources, escalated_entries, escalated_records, format_cycle_time, format_micros,
@@ -200,6 +218,12 @@ pub(crate) struct UiState {
     /// shows live reservations.
     pub(crate) observer: Arc<Mutex<Observer>>,
     pub(crate) config_path: String,
+    /// The daemon's startup dry-run override (CLI flag > env
+    /// var), fixed for the run: the decide endpoints resolve the
+    /// effective dry-run per request as override-or-config (the
+    /// daemon loop's formula), so a decide in dry-run validates
+    /// and reports would-do like the CLI instead of writing.
+    pub(crate) dry_run_override: Option<bool>,
 }
 
 /// The shared reload discipline for the per-request caches: the
@@ -370,6 +394,21 @@ pub(crate) fn lock_queue(queue: &Mutex<Queue>) -> MutexGuard<'_, Queue> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// Try to lock the shared queue for a mutation, recovering from a
+/// poisoned mutex like `lock_queue` — but never blocking: the
+/// daemon holds the lock for the whole of a cycle, which runs for
+/// minutes, and a decide request must never block on it (see the
+/// module docs). `None` means the daemon holds the lock right
+/// now; the caller answers 503, retry after the cycle, matching
+/// the snapshot discipline (`take_cached`).
+fn try_lock_queue(queue: &Mutex<Queue>) -> Option<MutexGuard<'_, Queue>> {
+    match queue.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
 /// Lock the shared observer, recovering from a poisoned mutex:
 /// a cycle that panicked while holding the lock must not wedge
 /// the daemon (or the dashboard) forever — the observer it held
@@ -534,6 +573,8 @@ fn handle_connection(
                 config,
                 &mut *scan_cache,
                 &state.config_path,
+                &state.queue,
+                state.dry_run_override,
                 stream.peer_addr().ok(),
                 ui_token().as_deref(),
             )
@@ -1220,10 +1261,10 @@ fn is_json_content_type(value: Option<&str>) -> bool {
 /// The one mutation (§2.6): `POST /api/priority
 /// {handle, priority}` stores a priority override through the
 /// same `config::set_priority_override` the CLI uses — one path,
-/// not two. Auth (§2.7) runs before the body is read: loopback
+/// not two. Auth (§2.7) runs before the body is parsed: loopback
 /// or a valid token, else 403 + log. After auth, a POST whose
 /// `Content-Type` is not `application/json` is refused with 415,
-/// before the body is read: a cross-origin text/plain body can
+/// before the body is parsed: a cross-origin text/plain body can
 /// never land the mutation. The response is
 /// `{handle, priority, effective}` after read-back, plus the
 /// next-cycle bound; a handle matching no current item warns,
@@ -1334,19 +1375,422 @@ fn handle_priority(
     Response::json(&body)
 }
 
+/// One required body field: a present non-empty string.
+/// Whitespace-only is empty: a decision with no text in it
+/// records nothing.
+fn required_body_field(
+    object: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Option<String> {
+    object
+        .get(key)
+        .and_then(|value| value.as_str())
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_string)
+}
+
+/// The parsed decide body (see `parse_decide_body`).
+struct DecideBody {
+    package: String,
+    fingerprint: String,
+    decision: String,
+    decided_by: String,
+    review_event_id: Option<String>,
+    snapshot_hash: Option<String>,
+}
+
+/// Parse the decide body: `{"package", "fingerprint",
+/// "decision", "decided_by"}` plus the optional approval-evidence
+/// pair `{"review_event_id", "snapshot_hash"}`. All four required
+/// fields must be present non-empty strings; the optional pair
+/// travels together (one without the other is malformed, like the
+/// CLI's refusal), and a present-but-mistyped optional field is
+/// malformed too. Anything else — malformed JSON, a missing or
+/// mistyped required field — is a 400, never a guess.
+fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    let package = required_body_field(object, "package")?;
+    let fingerprint = required_body_field(object, "fingerprint")?;
+    let decision = required_body_field(object, "decision")?;
+    let decided_by = required_body_field(object, "decided_by")?;
+    let optional = |key: &str| -> Option<Option<String>> {
+        match object.get(key) {
+            None => Some(None),
+            Some(value) => value.as_str().map(|text| Some(text.to_string())),
+        }
+    };
+    let review_event_id = optional("review_event_id")?;
+    let snapshot_hash = optional("snapshot_hash")?;
+    if review_event_id.is_some() != snapshot_hash.is_some() {
+        return None;
+    }
+    Some(DecideBody {
+        package,
+        fingerprint,
+        decision,
+        decided_by,
+        review_event_id,
+        snapshot_hash,
+    })
+}
+
+/// The decisions interface (§2.11): `POST /api/decide
+/// {package, fingerprint, decision, decided_by,
+/// review_event_id?, snapshot_hash?}` records a human decision
+/// through the exact CLI `decide` sequence — the same
+/// `HandoffDecision`, the same graduation branch
+/// (`record_graduation_decision`) and handoff branch
+/// (`record_handoff_decision`) on the daemon's live queue, the
+/// same save after a successful act — no new decision kinds, no
+/// second path. Auth (§2.7) runs before the body is parsed:
+/// loopback or a valid token, else 403 + log. After auth, a POST
+/// whose `Content-Type` is not `application/json` is refused
+/// with 415, before the body is parsed. The response names the
+/// outcome the CLI reports — `unparked`,
+/// `testing-review-approved`, `forward-approved`, `recorded`,
+/// `graduated`, `graduation-recorded` (or `would-record` /
+/// `would-graduate` / `would-record-graduation` in dry-run,
+/// where the decision validates but nothing is written) — plus
+/// whether it was recorded and the next-cycle bound. When the
+/// daemon holds the queue lock for a cycle, the decide answers
+/// 503, retry after the cycle, instead of blocking on it. A
+/// package with nothing to decide on is 404; a decision the
+/// recorders refuse (Hotfix, fingerprint mismatch, already
+/// graduated, not
+/// eligible) is 400 with the reason on stderr, never in the
+/// response. Each decision is logged to stderr (package,
+/// decision, outcome, remote address, loopback-or-token). A
+/// store failure is a 500 with the detail on stderr, never in
+/// the response.
+fn handle_decide(
+    request: &HttpRequest,
+    queue: &Mutex<Queue>,
+    config: &Config,
+    dry_run_override: Option<bool>,
+    remote: Option<SocketAddr>,
+    ui_token: Option<&str>,
+) -> Response {
+    let remote_str = remote
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let (authorized, via) = mutation_authorized(remote, request.authorization.as_deref(), ui_token);
+    if !authorized {
+        eprintln!(
+            "freshcrab-ui: refused decide mutation from {remote_str} (not loopback, no valid token)"
+        );
+        return Response::forbidden(true);
+    }
+    if !is_json_content_type(request.content_type.as_deref()) {
+        eprintln!(
+            "freshcrab-ui: refused decide mutation from {remote_str} (content type is not application/json)"
+        );
+        return Response::unsupported_media_type(true);
+    }
+    let Some(body) = parse_decide_body(&request.body) else {
+        return Response::bad_request(true);
+    };
+    // The effective dry-run is the daemon loop's formula
+    // (override-or-config): the recorders gate on it, so a
+    // dry-run decision validates and reports would-do like the
+    // CLI instead of writing.
+    let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
+    let record = HandoffDecision::new(
+        &body.fingerprint,
+        &body.decision,
+        &body.decided_by,
+        body.review_event_id.clone(),
+        body.snapshot_hash.clone(),
+    );
+    // The decide must never block on a cycle: the daemon holds
+    // the lock for the whole of a cycle, which runs for minutes,
+    // and `serve` is a sequential accept loop — a blocking wait
+    // here would stall the entire dashboard and hang the client.
+    // A held lock is 503, retry after the cycle, matching the
+    // snapshot discipline.
+    let Some(mut locked) = try_lock_queue(queue) else {
+        eprintln!(
+            "freshcrab-ui: decide for {} refused: queue locked by a cycle, retry after the cycle",
+            sanitize_for_log(&body.package)
+        );
+        return Response::service_unavailable(
+            true,
+            "queue locked by a cycle, retry after the cycle",
+        );
+    };
+    // Nothing to decide on: no entry for the package and no held
+    // forward answering the fingerprint — 404, like the item
+    // lookup, instead of the recorder's no-entry 400.
+    let decidable = locked.find(&body.package).is_some()
+        || locked
+            .reviews()
+            .iter()
+            .any(|record| record.answers_forward_decision(&body.package, &body.fingerprint));
+    if !decidable {
+        return Response::not_found(true);
+    }
+    // The CLI decide sequence, verbatim: a graduation fingerprint
+    // takes the graduation branch, anything else the handoff
+    // branch — including the forward fallback inside the
+    // recorder and the approved-entry / approved-forward reads
+    // for the report.
+    let outcome = if body.fingerprint == testing_graduation_fingerprint_for(&body.package) {
+        match locked.record_graduation_decision(
+            &body.package,
+            record,
+            config.testing_graduate_after,
+            &dry_run,
+        ) {
+            Ok(graduated) => {
+                if dry_run.enabled() {
+                    if body.decision.trim().eq_ignore_ascii_case("approve") {
+                        "would-graduate"
+                    } else {
+                        "would-record-graduation"
+                    }
+                } else if graduated {
+                    "graduated"
+                } else {
+                    "graduation-recorded"
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "freshcrab-ui: decide failed for {}: {e}",
+                    sanitize_for_log(&body.package)
+                );
+                return Response::bad_request(true);
+            }
+        }
+    } else {
+        match locked.record_handoff_decision(&body.package, record, &dry_run) {
+            Ok(unparked) => {
+                if dry_run.enabled() {
+                    "would-record"
+                } else if unparked {
+                    "unparked"
+                } else if locked
+                    .find(&body.package)
+                    .is_some_and(|entry| entry.testing_review_approved())
+                {
+                    "testing-review-approved"
+                } else if locked.reviews().iter().any(|record| {
+                    record.status != "terminal"
+                        && record.testing_review_approved()
+                        && record.answers_forward_decision(&body.package, &body.fingerprint)
+                }) {
+                    "forward-approved"
+                } else {
+                    "recorded"
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "freshcrab-ui: decide failed for {}: {e}",
+                    sanitize_for_log(&body.package)
+                );
+                return Response::bad_request(true);
+            }
+        }
+    };
+    // The CLI saves after a successful decide unconditionally;
+    // in dry-run the save is a no-op, so the would-do writes
+    // nothing.
+    if let Err(e) = locked.save(&dry_run) {
+        eprintln!(
+            "freshcrab-ui: decide save failed for {}: {e}",
+            sanitize_for_log(&body.package)
+        );
+        return Response::internal_error(true);
+    }
+    let recorded = !dry_run.enabled();
+    eprintln!(
+        "freshcrab-ui: decide {}: {} ({outcome}) from {remote_str} via {via}{}",
+        sanitize_for_log(&body.package),
+        sanitize_for_log(&body.decision),
+        if recorded {
+            ""
+        } else {
+            " (dry-run: not recorded)"
+        }
+    );
+    Response::json(&serde_json::json!({
+        "package": body.package,
+        "fingerprint": body.fingerprint,
+        "decision": body.decision,
+        "decided_by": body.decided_by,
+        "outcome": outcome,
+        "recorded": recorded,
+        "dry_run": dry_run.enabled(),
+        "next_cycle_within_secs": config.planner.poll_interval_seconds,
+    }))
+}
+
+/// Parse the review-decide body: `{"instance", "reference",
+/// "decision"}` with all three present non-empty strings.
+/// Anything else — malformed JSON, missing or mistyped fields —
+/// is a 400, never a guess.
+fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String)> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    Some((
+        required_body_field(object, "instance")?,
+        required_body_field(object, "reference")?,
+        required_body_field(object, "decision")?,
+    ))
+}
+
+/// The decisions interface (§2.11) for review records: `POST
+/// /api/review-decide {instance, reference, decision}` records
+/// a human decision through the exact `--review-decide`
+/// sequence — the same `ReviewQueue::record_human_decision` the
+/// CLI uses, the same save after a successful record. The
+/// decision must be one of `approved` / `declined` /
+/// `dismissed` (the recorder's vocabulary); anything else is a
+/// 400, and a record that does not exist is a 404, like the
+/// CLI's "no review record" exit. When the daemon holds the
+/// queue lock for a cycle, the handler answers 503, retry after
+/// the cycle, instead of blocking on it. Auth (§2.7), content
+/// type, and the audit line follow the decide endpoint.
+/// `record_human_decision` has no dry-run gate — it mutates
+/// unconditionally, and the CLI is safe only because the process
+/// exits — so in dry-run this handler validates without calling
+/// it: the daemon's in-memory queue lives on, and a would-do
+/// must not move it.
+fn handle_review_decide(
+    request: &HttpRequest,
+    queue: &Mutex<Queue>,
+    config: &Config,
+    dry_run_override: Option<bool>,
+    remote: Option<SocketAddr>,
+    ui_token: Option<&str>,
+) -> Response {
+    let remote_str = remote
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    let (authorized, via) = mutation_authorized(remote, request.authorization.as_deref(), ui_token);
+    if !authorized {
+        eprintln!(
+            "freshcrab-ui: refused review-decide mutation from {remote_str} (not loopback, no valid token)"
+        );
+        return Response::forbidden(true);
+    }
+    if !is_json_content_type(request.content_type.as_deref()) {
+        eprintln!(
+            "freshcrab-ui: refused review-decide mutation from {remote_str} (content type is not application/json)"
+        );
+        return Response::unsupported_media_type(true);
+    }
+    let Some((instance, reference, decision)) = parse_review_decide_body(&request.body) else {
+        return Response::bad_request(true);
+    };
+    let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
+    // Never block on a cycle (see `handle_decide`): a held lock
+    // is 503, retry after the cycle.
+    let Some(mut locked) = try_lock_queue(queue) else {
+        eprintln!(
+            "freshcrab-ui: review-decide for {} on {} refused: queue locked by a cycle, retry after the cycle",
+            sanitize_for_log(&reference),
+            sanitize_for_log(&instance)
+        );
+        return Response::service_unavailable(
+            true,
+            "queue locked by a cycle, retry after the cycle",
+        );
+    };
+    if dry_run.enabled() {
+        // Validate without mutating (see the doc comment): the
+        // decision vocabulary is the recorder's, and the record
+        // must exist — a would-do for a missing record errors
+        // like the live path.
+        if !HUMAN_DECISIONS.contains(&decision.as_str()) {
+            eprintln!(
+                "freshcrab-ui: review-decide failed for {} on {}: invalid human decision {decision:?} (expected one of {})",
+                sanitize_for_log(&reference),
+                sanitize_for_log(&instance),
+                HUMAN_DECISIONS.join(", ")
+            );
+            return Response::bad_request(true);
+        }
+        let exists = ReviewQueue::new(&mut locked)
+            .find(&instance, &reference)
+            .is_some();
+        if !exists {
+            return Response::not_found(true);
+        }
+        eprintln!(
+            "freshcrab-ui: review-decide {} on {}: {} (would-record, dry-run: not recorded) from {remote_str} via {via}",
+            sanitize_for_log(&reference),
+            sanitize_for_log(&instance),
+            sanitize_for_log(&decision)
+        );
+        return Response::json(&serde_json::json!({
+            "instance": instance,
+            "reference": reference,
+            "decision": decision,
+            "outcome": "would-record",
+            "recorded": false,
+            "dry_run": true,
+            "next_cycle_within_secs": config.planner.poll_interval_seconds,
+        }));
+    }
+    let mut records = ReviewQueue::new(&mut locked);
+    match records.record_human_decision(&instance, &reference, &decision) {
+        Ok(true) => {
+            if let Err(e) = records.save(&dry_run) {
+                eprintln!(
+                    "freshcrab-ui: review-decide save failed for {} on {}: {e}",
+                    sanitize_for_log(&reference),
+                    sanitize_for_log(&instance)
+                );
+                return Response::internal_error(true);
+            }
+            eprintln!(
+                "freshcrab-ui: review-decide {} on {}: {} (recorded) from {remote_str} via {via}",
+                sanitize_for_log(&reference),
+                sanitize_for_log(&instance),
+                sanitize_for_log(&decision)
+            );
+            Response::json(&serde_json::json!({
+                "instance": instance,
+                "reference": reference,
+                "decision": decision,
+                "outcome": "recorded",
+                "recorded": true,
+                "dry_run": false,
+                "next_cycle_within_secs": config.planner.poll_interval_seconds,
+            }))
+        }
+        Ok(false) => Response::not_found(true),
+        Err(e) => {
+            eprintln!(
+                "freshcrab-ui: review-decide failed for {} on {}: {e}",
+                sanitize_for_log(&reference),
+                sanitize_for_log(&instance)
+            );
+            Response::bad_request(true)
+        }
+    }
+}
+
 /// Route one request (§2.2): `GET /` is the dashboard, `GET
 /// /api/queue` the same list as JSON, `GET /api/budget` the
 /// budget panel as JSON, `GET /item?...` and `GET /api/item?...`
 /// one item as HTML or JSON, `GET /activity` the activity page
-/// and `GET /api/activity` the same stats as JSON.
+/// and `GET /api/activity` the same stats as JSON, `POST
+/// /api/decide` and `POST /api/review-decide` the human
+/// decisions (§2.11) through the CLI sequence.
 /// The path is matched
 /// first: an unknown path is 404 whatever the method, a known
-/// path with anything but GET is 405. A route 404 and an item
+/// path with the wrong method is 405 (the mutations take POST
+/// only, everything else GET only). A route 404 and an item
 /// 404 are different errors ("no such route" vs "no such item").
 /// The error shape follows the path: `/api/*` errors are JSON,
 /// page errors are HTML or text. `config_path` is the config file
-/// the mutation writes; `remote` is the peer address for the
-/// mutation's auth rule and audit line (None when unknown —
+/// the mutation writes; `queue` is the live queue the decide
+/// mutations act on, `dry_run_override` the daemon's startup
+/// dry-run override for them; `remote` is the peer address for
+/// the mutation's auth rule and audit line (None when unknown —
 /// treated as non-loopback, so it needs a token); `ui_token` is
 /// the configured mutation token (None when unset — loopback-only
 /// mutation). The mutation's inputs ride as parameters so tests
@@ -1359,6 +1803,8 @@ fn route(
     config: &Config,
     scan_cache: &mut ScanCache,
     config_path: &str,
+    queue: &Mutex<Queue>,
+    dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
     ui_token: Option<&str>,
 ) -> Response {
@@ -1374,6 +1820,8 @@ fn route(
             | "/activity"
             | "/api/activity"
             | "/api/priority"
+            | "/api/decide"
+            | "/api/review-decide"
     ) {
         return Response::not_found_route(json);
     }
@@ -1382,6 +1830,18 @@ fn route(
             return Response::method_not_allowed_post(json);
         }
         return handle_priority(request, snapshot, config, config_path, remote, ui_token);
+    }
+    if request.path == "/api/decide" {
+        if request.method != "POST" {
+            return Response::method_not_allowed_post(json);
+        }
+        return handle_decide(request, queue, config, dry_run_override, remote, ui_token);
+    }
+    if request.path == "/api/review-decide" {
+        if request.method != "POST" {
+            return Response::method_not_allowed_post(json);
+        }
+        return handle_review_decide(request, queue, config, dry_run_override, remote, ui_token);
     }
     if request.method != "GET" {
         return Response::method_not_allowed(json);
@@ -3674,7 +4134,9 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
 mod tests {
     use super::*;
     use crate::dispatcher::ForgeDispatchCounts;
-    use crate::queue::{DedupChecks, ItemLock, PendingFiling};
+    use crate::queue::{
+        DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock, PendingFiling,
+    };
     use crate::review_queue::ReviewAction;
     use crate::target::Target;
     use std::collections::BTreeMap;
@@ -3845,16 +4307,24 @@ mod tests {
     ) -> Response {
         let panel =
             BudgetPanel::from_snapshots(&dashboard_for(snapshot, &canned_budget()), config, None);
-        route(
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
+        let response = route(
             request,
             snapshot,
             &panel,
             config,
             &mut ScanCache::default(),
             config_path,
+            &queue,
+            None,
             remote,
             ui_token,
-        )
+        );
+        drop(queue);
+        drop(dir);
+        response
     }
 
     fn loopback_addr() -> SocketAddr {
@@ -3901,16 +4371,24 @@ mod tests {
         config: &Config,
     ) -> Response {
         let panel = BudgetPanel::from_snapshots(&dashboard_for(snapshot, budget), config, None);
-        route(
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
+        let response = route(
             request,
             snapshot,
             &panel,
             config,
             &mut ScanCache::default(),
             "config.yaml",
+            &queue,
             None,
             None,
-        )
+            None,
+        );
+        drop(queue);
+        drop(dir);
+        response
     }
 
     /// A canned budget take for the handler tests: a fixed
@@ -4898,6 +5376,704 @@ mod tests {
         assert_eq!(response.body, "ambiguous item\n");
     }
 
+    /// Build a decide-mutation request in tests: a POST to the
+    /// given path with a JSON body, the `Content-Type:
+    /// application/json` header set, and the given bearer
+    /// authorization (None = absent).
+    fn post_decide(path: &str, body: &str, authorization: Option<&str>) -> HttpRequest {
+        HttpRequest {
+            method: "POST".to_string(),
+            path: path.to_string(),
+            query: Vec::new(),
+            body: body.as_bytes().to_vec(),
+            authorization: authorization.map(|value| value.to_string()),
+            content_type: Some("application/json".to_string()),
+        }
+    }
+
+    /// Build a decide-mutation request with an explicit
+    /// `Content-Type` (None = the header is absent).
+    fn post_decide_content_type(path: &str, body: &str, content_type: Option<&str>) -> HttpRequest {
+        HttpRequest {
+            method: "POST".to_string(),
+            path: path.to_string(),
+            query: Vec::new(),
+            body: body.as_bytes().to_vec(),
+            authorization: None,
+            content_type: content_type.map(str::to_string),
+        }
+    }
+
+    /// Route a decide mutation in tests: the production route
+    /// over the test queue, with the dry-run override, peer
+    /// address, and configured token made explicit — the snapshot
+    /// is canned (the decide handlers read post-act state from
+    /// the live queue, not the snapshot).
+    fn route_decide_test(
+        request: &HttpRequest,
+        queue: &Mutex<Queue>,
+        config: &Config,
+        dry_run_override: Option<bool>,
+        remote: Option<SocketAddr>,
+        ui_token: Option<&str>,
+    ) -> Response {
+        let snapshot = canned_snapshot();
+        let panel =
+            BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &canned_budget()), config, None);
+        route(
+            request,
+            &snapshot,
+            &panel,
+            config,
+            &mut ScanCache::default(),
+            "config.yaml",
+            queue,
+            dry_run_override,
+            remote,
+            ui_token,
+        )
+    }
+
+    /// A live queue for the decide tests, with one of each
+    /// decidable shape: an escalated entry (`esc-pkg`, handoff
+    /// fingerprint `build:why?`), a pending testing-held entry
+    /// (`test-pkg`, filing tree `abc123`), a graduation-eligible
+    /// entry (`grad-pkg`, streak 1), and a review record (`obs:9`
+    /// on `default`) — plus the temp dir that owns the queue
+    /// file, so the tests can re-read it and prove the decision
+    /// persisted.
+    fn decide_test_queue() -> (Mutex<Queue>, tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let dry_run = DryRun::new(false);
+        let mut esc = test_entry("esc-pkg", UpdateKind::Routine);
+        esc.status = "escalated".to_string();
+        esc.escalation_reason = Some("content silence".to_string());
+        esc.handoff = Some(HandoffRecord::new(
+            HandoffKind::Human,
+            "build",
+            HandoffProgress::default(),
+            vec![],
+            "why?",
+            "",
+            1,
+            "worker-1",
+            None,
+        ));
+        queue.add(esc, DedupChecks::none(), &dry_run).unwrap();
+        let mut held = test_entry("test-pkg", UpdateKind::Routine);
+        held.testing = true;
+        held.pending_filing = Some(test_filing());
+        queue.add(held, DedupChecks::none(), &dry_run).unwrap();
+        let mut grad = test_entry("grad-pkg", UpdateKind::Routine);
+        grad.testing = true;
+        grad.testing_graduation_streak = 1;
+        queue.add(grad, DedupChecks::none(), &dry_run).unwrap();
+        queue.reviews_mut().push(test_record("obs:9", "default"));
+        queue.save(&dry_run).unwrap();
+        (Mutex::new(queue), dir, path)
+    }
+
+    /// A config with dry-run off, for the live decide tests:
+    /// `Config::default()` is dry-run (mutations need `--live`),
+    /// so the canned config would turn every live test into a
+    /// would-do. The dry-run tests pass the override instead.
+    fn live_config() -> Config {
+        let mut config = canned_config();
+        config.dry_run = false;
+        config
+    }
+
+    /// An `Authorization: Bearer <token>` header value,
+    /// assembled from the token so the header and the configured
+    /// token cannot drift apart.
+    fn bearer(token: &str) -> String {
+        format!("Bearer {token}")
+    }
+
+    #[test]
+    fn decide_unparks_escalated_entry_and_persists() {
+        let (queue, _dir, path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["package"], "esc-pkg");
+        assert_eq!(body["outcome"], "unparked");
+        assert_eq!(body["recorded"], true);
+        assert_eq!(body["dry_run"], false);
+        // In memory the entry is pending again with the decision
+        // recorded; on disk the same, re-read from the file.
+        let locked = lock_queue(&queue);
+        let entry = locked.find("esc-pkg").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.handoff_decision.is_some());
+        drop(locked);
+        let reread = Queue::open_read(path.to_str().unwrap()).unwrap();
+        let entry = reread.find("esc-pkg").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.handoff_decision.is_some());
+    }
+
+    #[test]
+    fn decide_recorded_decision_shows_on_the_item_page() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        // The item page is store-read: re-snapshot from the live
+        // queue and render the entry — the recorded decision is
+        // in the full-record dump.
+        let locked = lock_queue(&queue);
+        let snapshot = QueueSnapshot::from_queue(&locked);
+        let entry = locked.find("esc-pkg").unwrap();
+        let page = render_item(&snapshot, &live_config(), Item::Updater(entry));
+        assert!(page.contains("retry"), "page was: {page}");
+        assert!(page.contains("build:why?"), "page was: {page}");
+    }
+
+    #[test]
+    fn decide_approves_testing_review() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let fingerprint = {
+            let locked = lock_queue(&queue);
+            locked
+                .find("test-pkg")
+                .unwrap()
+                .testing_review_fingerprint()
+                .unwrap()
+        };
+        let body_text = serde_json::json!({
+            "package": "test-pkg",
+            "fingerprint": fingerprint,
+            "decision": "approve",
+            "decided_by": "tom",
+        })
+        .to_string();
+        let response = route_decide_test(
+            &post_decide("/api/decide", &body_text, None),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "testing-review-approved");
+        let locked = lock_queue(&queue);
+        assert!(locked.find("test-pkg").unwrap().testing_review_approved());
+    }
+
+    /// A review record whose forward the submitter held in a
+    /// testing run: the snapshot gives it a forward fingerprint
+    /// to decide on, and the binding gives it the forward package
+    /// (`foo`) the decision lookup scopes by.
+    fn held_forward_record() -> ReviewRecord {
+        let mut record = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(crate::review_queue::ReviewBinding {
+                source_repository: "home:alice:branches:devel:foo/foo".to_string(),
+                source_commit: Some("abc".to_string()),
+                target_repository: "devel:foo/foo".to_string(),
+                target_commit: Some("def".to_string()),
+            }),
+        );
+        record.signal_snapshot = Some(
+            serde_json::to_value(crate::review_queue::SignalSnapshot::unknown(vec![]))
+                .expect("snapshot serializes"),
+        );
+        record.ruleset_version = Some("1".to_string());
+        record.testing_held = true;
+        record
+    }
+
+    #[test]
+    fn decide_approves_held_forward() {
+        // The `forward-approved` outcome: a decision for a held
+        // forward on a review record — no queue entry for the
+        // package — records on the record and reports
+        // `forward-approved`.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue.reviews_mut().push(held_forward_record());
+        let dry_run = DryRun::new(false);
+        queue.save(&dry_run).unwrap();
+        let queue = Mutex::new(queue);
+        let fingerprint = {
+            let locked = lock_queue(&queue);
+            locked.reviews()[0]
+                .testing_review_fingerprint()
+                .expect("held with a snapshot")
+        };
+        let body_text = serde_json::json!({
+            "package": "foo",
+            "fingerprint": fingerprint,
+            "decision": "approve",
+            "decided_by": "tom",
+        })
+        .to_string();
+        let response = route_decide_test(
+            &post_decide("/api/decide", &body_text, None),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "forward-approved");
+        let locked = lock_queue(&queue);
+        assert!(locked.reviews()[0].testing_review_approved());
+    }
+
+    #[test]
+    fn decide_returns_503_when_queue_locked() {
+        // The never-block discipline: a decide POST while the
+        // daemon holds the queue lock for a cycle answers 503,
+        // retry after the cycle, instead of blocking on the lock.
+        let (queue, _dir, _path) = decide_test_queue();
+        let _held = queue.lock().unwrap();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 503);
+    }
+
+    #[test]
+    fn review_decide_returns_503_when_queue_locked() {
+        // Same discipline on the review-decide handler: a held
+        // lock is 503, never a blocking wait.
+        let (queue, _dir, _path) = decide_test_queue();
+        let _held = queue.lock().unwrap();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 503);
+    }
+
+    #[test]
+    fn decide_graduates_eligible_package() {
+        let (queue, _dir, path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"grad-pkg","fingerprint":"testing-graduation:grad-pkg","decision":"approve","decided_by":"tom"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "graduated");
+        let reread = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert!(reread.find("grad-pkg").unwrap().testing_graduated);
+    }
+
+    #[test]
+    fn decide_fingerprint_mismatch_is_400() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:something-else","decision":"retry","decided_by":"tom"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 400);
+        // Nothing moved: the entry is still escalated.
+        let locked = lock_queue(&queue);
+        assert_eq!(locked.find("esc-pkg").unwrap().status, "escalated");
+    }
+
+    #[test]
+    fn decide_unknown_package_is_404() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"nope","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn decide_split_approval_evidence_is_400() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom","review_event_id":"42"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 400);
+        let locked = lock_queue(&queue);
+        assert_eq!(locked.find("esc-pkg").unwrap().status, "escalated");
+    }
+
+    #[test]
+    fn decide_dry_run_reports_would_do_and_writes_nothing() {
+        let (queue, _dir, path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            Some(true),
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "would-record");
+        assert_eq!(body["recorded"], false);
+        assert_eq!(body["dry_run"], true);
+        // Unchanged in memory and on disk.
+        let locked = lock_queue(&queue);
+        let entry = locked.find("esc-pkg").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.handoff_decision.is_none());
+        drop(locked);
+        let reread = Queue::open_read(path.to_str().unwrap()).unwrap();
+        let entry = reread.find("esc-pkg").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.handoff_decision.is_none());
+    }
+
+    #[test]
+    fn decide_config_dry_run_reports_would_do() {
+        // The canned config is dry-run and no override is given,
+        // so the effective dry-run comes from the config: the
+        // decision validates but writes nothing.
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                None,
+            ),
+            &queue,
+            &canned_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "would-record");
+        assert_eq!(body["recorded"], false);
+        let locked = lock_queue(&queue);
+        assert_eq!(locked.find("esc-pkg").unwrap().status, "escalated");
+    }
+
+    #[test]
+    fn decide_dry_run_graduation_reports_would_graduate() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"grad-pkg","fingerprint":"testing-graduation:grad-pkg","decision":"approve","decided_by":"tom"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            Some(true),
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "would-graduate");
+        assert_eq!(body["recorded"], false);
+        let locked = lock_queue(&queue);
+        assert!(!locked.find("grad-pkg").unwrap().testing_graduated);
+    }
+
+    #[test]
+    fn review_decide_approves_record_and_persists() {
+        let (queue, _dir, path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "recorded");
+        assert_eq!(body["recorded"], true);
+        let reread = Queue::open_read(path.to_str().unwrap()).unwrap();
+        let record = reread.find_review("default", "obs:9").unwrap();
+        assert_eq!(record.status, "terminal");
+        assert_eq!(record.human_decision.as_deref(), Some("approved"));
+    }
+
+    #[test]
+    fn review_decide_invalid_decision_is_400() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"maybe"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 400);
+        let locked = lock_queue(&queue);
+        let record = locked.find_review("default", "obs:9").unwrap();
+        assert_ne!(record.status, "terminal");
+        assert!(record.human_decision.is_none());
+    }
+
+    #[test]
+    fn review_decide_unknown_record_is_404() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:404","decision":"approved"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn review_decide_dry_run_writes_nothing() {
+        let (queue, _dir, path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            Some(true),
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "would-record");
+        assert_eq!(body["recorded"], false);
+        // The recorder has no dry-run gate, so the handler must
+        // not call it: the record is untouched in memory and on
+        // disk.
+        let locked = lock_queue(&queue);
+        let record = locked.find_review("default", "obs:9").unwrap();
+        assert_ne!(record.status, "terminal");
+        assert!(record.human_decision.is_none());
+        drop(locked);
+        let reread = Queue::open_read(path.to_str().unwrap()).unwrap();
+        let record = reread.find_review("default", "obs:9").unwrap();
+        assert_ne!(record.status, "terminal");
+        assert!(record.human_decision.is_none());
+    }
+
+    #[test]
+    fn decide_auth_token_allows_a_remote_client() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let presented = bearer("s3cret");
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                Some(&presented),
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(remote_addr()),
+            Some("s3cret"),
+        );
+        assert_eq!(response.status, 200);
+    }
+
+    #[test]
+    fn decide_auth_refuses_a_remote_client_without_a_valid_token() {
+        let (queue, _dir, _path) = decide_test_queue();
+        // No header, no token configured.
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(remote_addr()),
+            None,
+        );
+        assert_eq!(response.status, 403);
+        // Wrong token.
+        let wrong = bearer("wrong");
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                Some(&wrong),
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(remote_addr()),
+            Some("s3cret"),
+        );
+        assert_eq!(response.status, 403);
+    }
+
+    #[test]
+    fn decide_wrong_method_is_405() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &get("/api/decide"),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 405);
+        let response = route_decide_test(
+            &get("/api/review-decide"),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 405);
+    }
+
+    #[test]
+    fn decide_wrong_content_type_is_415() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide_content_type(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                Some("text/plain"),
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 415);
+    }
+
+    #[test]
+    fn decide_malformed_json_is_400() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/decide", "{not json", None),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 400);
+        let response = route_decide_test(
+            &post_decide("/api/review-decide", "{not json", None),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 400);
+    }
+
     #[test]
     fn priority_auth_loopback_needs_no_token() {
         assert_eq!(
@@ -5736,6 +6912,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            dry_run_override: None,
         });
         let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -5789,6 +6966,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            dry_run_override: None,
         });
         let port = {
             let listener = TcpListener::bind("0.0.0.0:0").unwrap();
@@ -5843,6 +7021,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            dry_run_override: None,
         });
         let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "::1");
         let mut stream = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).unwrap();
@@ -5884,6 +7063,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            dry_run_override: None,
         });
         let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
         let request = |raw: &[u8]| -> String {

@@ -1564,7 +1564,7 @@ fn maybe_reload_queue(queue: &mut Queue, queue_clean: bool, dry_run: &DryRun) {
 /// given at startup wins when one was given; otherwise the reloaded
 /// config's `dry_run` — an operator flipping `dry_run` in the
 /// config flips the daemon from this cycle, with no restart.
-fn effective_dry_run(dry_run_override: Option<bool>, config_dry_run: bool) -> bool {
+pub(crate) fn effective_dry_run(dry_run_override: Option<bool>, config_dry_run: bool) -> bool {
     dry_run_override.unwrap_or(config_dry_run)
 }
 
@@ -1909,6 +1909,7 @@ pub fn run_daemon(
             queue: Arc::clone(&shared_queue),
             observer: Arc::clone(&shared_observer),
             config_path: config_path.to_string(),
+            dry_run_override,
         }),
         &current.ui_bind,
         current.ui_port,

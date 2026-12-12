@@ -19,9 +19,12 @@ podman run --rm -p 127.0.0.1:8080:8080 -v "$PWD/config.yaml:/app/config.yaml:ro"
 ```
 
 The dashboard is a read-first view of the queue
-(docs/architecture.md); the only write it offers is the priority
-override, which needs loopback or the `FRESHCRAB_UI_TOKEN` bearer
-token.
+(docs/architecture.md); the writes it offers are the priority
+override and the human decisions (`POST /api/decide` and `POST
+/api/review-decide`, the same decisions as the `freshcrab decide`
+CLI), both needing loopback or the `FRESHCRAB_UI_TOKEN` bearer
+token. In dry-run the decisions validate and report would-do
+instead of writing.
 
 The default config watches all of Factory except the exclusions, so a
 full run takes a while (one Repology/Anitya/Distrowatch query per
