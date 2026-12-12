@@ -2,7 +2,7 @@
 #
 # Three stages:
 #   1. builder: build the static Rust binary (cargo build --release).
-#   2. skill: fetch the opensuse-packaging-skill docs at a tagged release.
+#   2. skill: fetch the opensuse-packaging-skill docs from the default branch.
 #   3. runtime: a minimal openSUSE image with the binary plus the distro
 #      worker tools (rpmcrab, spec-cleaner, osc, bugwarden, opencode,
 #      open-code-review) installed with zypper from the openSUSE repos.
@@ -16,13 +16,14 @@
 #      OBS build. Adding the packages would ship dead tooling.
 #
 # The opensuse-packaging-skill docs come from outside the distro packages
-# and outside this repo; they are fetched at build time from the tagged
-# release of openSUSE/openSUSE-packaging-skill (see the skill stage) and
+# and outside this repo; they are fetched at build time from the default
+# branch of openSUSE/openSUSE-packaging-skill (see the skill stage) and
 # copied into the image at /usr/share/doc/freshcrab/opensuse-packaging-skill/
-# (see docs/runbook.md). The tag is bumped by the weekly skill-tag-bump
-# workflow: Dependabot's docker ecosystem tracks FROM image tags only.
-# The commit SHA is pinned alongside the tag and the build verifies the
-# clone matches it, so a mutable tag that moves fails the build.
+# (see docs/runbook.md). Nothing about the skill fetch is pinned: no tag,
+# no commit SHA - the build takes whatever the default branch carries.
+# The weekly skill-tag-bump workflow (.github/workflows/skill-tag-bump.yml)
+# used to bump the tag the image consumed; it has nothing to bump now and
+# is left in place for a follow-up to delete or disable.
 #
 # Secrets stay outside the image. OBS credentials (oscrc) and the
 # GitHub token are injected at run time via environment variables or a
@@ -45,32 +46,24 @@ COPY worker/muse-spawn-template.md ./worker/muse-spawn-template.md
 RUN cargo build --release --locked
 
 # --- Stage 2: fetch the packaging skill ------------------------------------
-# Shallow-clone the tagged release; only the nested skill dir
+# Shallow-clone the default branch, unpinned - no tag, no commit SHA;
+# the build takes whatever the branch carries. Only the nested skill dir
 # (skills/opensuse-packaging/ inside the collection repo) is kept. The
 # clone and its .git are discarded in this stage, so the runtime image
 # carries just the skill docs.
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS skill
 
-ARG PACKAGING_SKILL_TAG=v4.2.1
-# The commit the tag points to, pinned alongside it and verified below.
-ARG PACKAGING_SKILL_SHA=f8e7be846e341eecb2dbbf4d44f3f00ab3c6ce5d
-
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --no-recommends git \
     && zypper clean --all && \
-    git clone --depth 1 --branch "${PACKAGING_SKILL_TAG}" \
+    git clone --depth 1 \
         https://github.com/openSUSE/openSUSE-packaging-skill /tmp/packaging-skill && \
-    actual_sha=$(git -C /tmp/packaging-skill rev-parse HEAD); \
-    if [ "${actual_sha}" != "${PACKAGING_SKILL_SHA}" ]; then \
-        echo "skill tag ${PACKAGING_SKILL_TAG} resolved to ${actual_sha}, expected ${PACKAGING_SKILL_SHA} (tag moved? bump it via the skill-tag-bump workflow)" >&2; \
-        exit 1; \
-    fi; \
     cp -r /tmp/packaging-skill/skills/opensuse-packaging /skill && \
     rm -rf /tmp/packaging-skill
 
 # --- Stage 3: runtime ------------------------------------------------------
 # This stage is the worker image for the live executor: the runtime
-# image plus the pinned agent runtime and review grader below.
+# image plus the agent runtime and review grader below.
 FROM registry.opensuse.org/opensuse/tumbleweed:latest
 
 LABEL org.opencontainers.image.title="freshcrab"
