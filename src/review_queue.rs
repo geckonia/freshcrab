@@ -9444,6 +9444,23 @@ impl ReviewActionKind {
             ReviewActionKind::Accept => config.max_accept_actions_per_day.map(|cap| cap as usize),
         }
     }
+
+    /// The config's run cap for this kind, or None when
+    /// unlimited. The one kind-to-run-cap mapping: the action
+    /// budget reads it, so a new kind or a renamed config field
+    /// lands once — the mirror of `day_cap`.
+    pub fn run_cap(&self, config: &Config) -> Option<usize> {
+        match self {
+            ReviewActionKind::Comment => config.max_comment_actions_per_run.map(|cap| cap as usize),
+            ReviewActionKind::RequestChanges => config
+                .max_request_changes_actions_per_run
+                .map(|cap| cap as usize),
+            ReviewActionKind::FollowUp => {
+                config.max_follow_up_actions_per_run.map(|cap| cap as usize)
+            }
+            ReviewActionKind::Accept => config.max_accept_actions_per_run.map(|cap| cap as usize),
+        }
+    }
 }
 
 /// Today's landed review actions, per kind, read from the
@@ -9980,12 +9997,10 @@ impl ActionBudget {
             per_run_limit: config.max_review_actions_per_run.map(|cap| cap as usize),
             per_day_limit: config.max_review_actions_per_day.map(|cap| cap as usize),
             per_kind_run_limits: [
-                config.max_comment_actions_per_run.map(|cap| cap as usize),
-                config
-                    .max_request_changes_actions_per_run
-                    .map(|cap| cap as usize),
-                config.max_follow_up_actions_per_run.map(|cap| cap as usize),
-                config.max_accept_actions_per_run.map(|cap| cap as usize),
+                ReviewActionKind::Comment.run_cap(config),
+                ReviewActionKind::RequestChanges.run_cap(config),
+                ReviewActionKind::FollowUp.run_cap(config),
+                ReviewActionKind::Accept.run_cap(config),
             ],
             per_kind_day_limits: [
                 ReviewActionKind::Comment.day_cap(config),
@@ -36807,6 +36822,23 @@ mod tests {
         assert_eq!(ReviewActionKind::RequestChanges.day_cap(&config), None);
         assert_eq!(ReviewActionKind::FollowUp.day_cap(&config), Some(3));
         assert_eq!(ReviewActionKind::Accept.day_cap(&config), Some(7));
+    }
+
+    #[test]
+    fn review_action_kind_run_cap_reads_the_config_field() {
+        // R4b-L1: the run half mirrors the day half — each kind
+        // reads its own config field, and None stays unlimited.
+        let config = Config {
+            max_comment_actions_per_run: Some(2),
+            max_request_changes_actions_per_run: None,
+            max_follow_up_actions_per_run: Some(3),
+            max_accept_actions_per_run: Some(7),
+            ..Config::default()
+        };
+        assert_eq!(ReviewActionKind::Comment.run_cap(&config), Some(2));
+        assert_eq!(ReviewActionKind::RequestChanges.run_cap(&config), None);
+        assert_eq!(ReviewActionKind::FollowUp.run_cap(&config), Some(3));
+        assert_eq!(ReviewActionKind::Accept.run_cap(&config), Some(7));
     }
 
     #[test]
