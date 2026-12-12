@@ -680,7 +680,8 @@ impl NotifyEvent {
     }
 
     /// The mutable item, for the `Notifier` attaching the UI link at
-    /// notify time (see `Notifier::notify`).
+    /// notify time (see `Notifier::notify`) and refreshing it at
+    /// flush time (see `Notifier::flush`).
     fn item_mut(&mut self) -> &mut NotifyItem {
         match self {
             NotifyEvent::ReviewQueueItem { item, .. }
@@ -944,6 +945,17 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// The UI link line for an item page path under `base`: `None`
+/// when there is no base or no page. One computation for both
+/// attach sites — `notify` bakes it in at record time, `flush`
+/// refreshes it at send time so a retry follows a base change.
+fn ui_url_for(base: Option<&str>, path: Option<&str>) -> Option<String> {
+    match (base, path) {
+        (Some(base), Some(path)) => Some(format!("{base}{path}")),
+        _ => None,
+    }
+}
+
 impl Notifier {
     /// The sink from the environment: the webhook URLs, one per
     /// channel per deployment. An empty value is unset, like
@@ -1041,13 +1053,13 @@ impl Notifier {
         // comes from the reloaded config, and the dedup key above
         // already excluded it — an event notified with a base
         // configured and the same event without one are the same
-        // notification (see `dedup_key`).
+        // notification (see `dedup_key`). `flush` refreshes it
+        // from the current base before sending, so a base change
+        // between record and send still reaches the sent line.
         let ui_path = event.item().ui_path.clone();
         let ui_base_url = lock_or_recover(&self.ui_base_url).clone();
         let mut event = event.clone();
-        if let (Some(base), Some(path)) = (ui_base_url.as_deref(), ui_path.as_deref()) {
-            event.item_mut().ui_url = Some(format!("{base}{path}"));
-        }
+        event.item_mut().ui_url = ui_url_for(ui_base_url.as_deref(), ui_path.as_deref());
         pending.push(event);
         true
     }
@@ -1146,8 +1158,19 @@ impl Notifier {
         // never sends one twice.
         let mut seen = HashSet::new();
         events.retain(|e| seen.insert(e.dedup_key()));
+        // Refresh the UI link line from the current base before
+        // sending: the base comes from the reloaded config, and an
+        // event recorded before a reload — or a retry carried
+        // across one — still carries the ui_url baked in at record
+        // time. Recomputing here makes the sent line follow the
+        // current base instead of the stale one.
+        let ui_base_url = lock_or_recover(&self.ui_base_url).clone();
+        for event in &mut events {
+            let ui_path = event.item().ui_path.clone();
+            event.item_mut().ui_url = ui_url_for(ui_base_url.as_deref(), ui_path.as_deref());
+        }
         let mut failed = Vec::new();
-        for event in &events {
+        for event in &mut events {
             let key = event.dedup_key();
             let message = format_message(event);
             if dry_run.enabled() {
@@ -1697,6 +1720,51 @@ mod tests {
         assert!(posted[0]
             .1
             .contains("https://build.opensuse.org/request/show/123"));
+    }
+
+    #[test]
+    fn flush_refreshes_ui_link_from_current_base() {
+        // A base change between record and flush (a config reload)
+        // reaches the sent line: the ui_url baked in at record
+        // time is refreshed at flush time, not sent stale.
+        let (notifier, client) = test_notifier();
+        notifier.set_ui_base_url(Some("https://old.example".to_string()));
+        assert!(notifier.notify(&review_queue_item(test_item())));
+        notifier.set_ui_base_url(Some("https://freshcrab.lab.example".to_string()));
+        notifier.flush(&live());
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        assert!(posted[0].1.contains(
+            "https://freshcrab.lab.example/item?kind=review&ref=obs%3A123&instance=default"
+        ));
+        assert!(!posted[0].1.contains("old.example"));
+    }
+
+    #[test]
+    fn retry_follows_base_change() {
+        // A failed send re-queues the event; when the base changes
+        // before the retry flush, the retry carries the new base's
+        // line, not the one baked in at record time.
+        let client = Arc::new(FlakyHttpClient::new(2));
+        let notifier = Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        );
+        notifier.set_ui_base_url(Some("https://old.example".to_string()));
+        notifier.notify(&review_queue_item(test_item()));
+        notifier.flush(&live());
+        // Both sends failed: nothing posted, the event is queued
+        // for retry.
+        assert!(client.posted().is_empty());
+        notifier.set_ui_base_url(Some("https://freshcrab.lab.example".to_string()));
+        notifier.flush(&live());
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        assert!(posted[0].1.contains(
+            "https://freshcrab.lab.example/item?kind=review&ref=obs%3A123&instance=default"
+        ));
+        assert!(!posted[0].1.contains("old.example"));
     }
 
     #[test]
