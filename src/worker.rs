@@ -2534,7 +2534,13 @@ impl<'a> Worker<'a> {
                 entry.package
             )));
         }
-        let changes_entry = changes_entry_for(&entry.upstream_version, &cves, &entry.target);
+        let changes_entry = changes_entry_for(
+            &entry.package,
+            &entry.factory_version,
+            &entry.upstream_version,
+            &cves,
+            &entry.target,
+        );
         // The generated entry must name every CVE it claims to fix
         // (defense in depth: the generator above names them, this
         // re-checks the text that would actually be filed).
@@ -2875,14 +2881,26 @@ fn gate_verdict_reason(verdict: &GateVerdict) -> String {
 
 /// Build the one `.changes` entry for a submission. The entry is dated
 /// now (UTC) and authored with the packager identity. A security entry
-/// names each CVE it fixes; a routine entry is a plain version bump.
+/// names each CVE it fixes; a routine Factory entry is a version bump
+/// that also states the version move (the replaced version): geectl's
+/// `EntryNeedsDetail` fails a bare `Update to <version>` line with no
+/// substantive line, and the move is the detail the plan can state
+/// faithfully - no upstream summary exists in plan data to state.
 /// A Leap entry is a backport, not a version bump: it says so
 /// (Release bump, no version change) and never claims a version bump.
-fn changes_entry_for(upstream_version: &str, cves: &[CveId], target: &Target) -> String {
+fn changes_entry_for(
+    package: &str,
+    factory_version: &str,
+    upstream_version: &str,
+    cves: &[CveId],
+    target: &Target,
+) -> String {
     let date = format_changes_date(now_unix());
     let body = if cves.is_empty() {
         match target {
-            Target::Factory => format!("- Update to version {upstream_version}."),
+            Target::Factory => format!(
+                "- Update to version {upstream_version}.\n- Update {package} from {factory_version} to {upstream_version}."
+            ),
             Target::Leap { .. } => {
                 "- Backport the upstream fix (Release bump, no version change).".to_string()
             }
@@ -2894,7 +2912,9 @@ fn changes_entry_for(upstream_version: &str, cves: &[CveId], target: &Target) ->
             .collect::<Vec<_>>()
             .join(", ");
         match target {
-            Target::Factory => format!("- Update to version {upstream_version} (fixes {list})."),
+            Target::Factory => format!(
+                "- Update to version {upstream_version} (fixes {list}).\n- Update {package} from {factory_version} to {upstream_version}."
+            ),
             Target::Leap { .. } => {
                 format!("- Backport the fix for {list} (Release bump, no version change).")
             }
@@ -3149,6 +3169,10 @@ mod tests {
         );
         assert_eq!(plan.branch_project.as_deref(), Some("home:scarabeus_iv"));
         assert!(plan.changes_entry.contains("Update to version 2.0."));
+        // The Factory entry carries the version move as its detail
+        // line: a bare update line trips EntryNeedsDetail, and the
+        // move is the detail the plan states faithfully.
+        assert!(plan.changes_entry.contains("Update foo from 1.9 to 2.0."));
         assert!(plan.changes_entry.contains(CHANGELOG_AUTHOR));
         assert!(plan.description.contains("Update foo to 2.0"));
         assert!(plan.cve_regression_test.is_none());
@@ -3172,6 +3196,7 @@ mod tests {
             )
             .unwrap();
         assert!(plan.changes_entry.contains("CVE-2026-12345"));
+        assert!(plan.changes_entry.contains("Update foo from 1.9 to 2.0."));
         assert!(plan.description.contains("CVE-2026-12345"));
         assert!(plan.cve_regression_test.is_some());
     }
@@ -3663,6 +3688,19 @@ mod tests {
     fn changelog_branch_changes_backport() -> String {
         format!(
             "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - {CHANGELOG_AUTHOR}\n\n- Backport the upstream fix (Release bump, no version change).\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n"
+        )
+    }
+
+    /// A `.changes` file with one new entry for 2.0 on top of the
+    /// target's entry: the branch snapshot a Factory changelog check
+    /// reads. The entry body is the plan's generated entry verbatim,
+    /// so the branch-entry check matches; the plan entry carries the
+    /// version move as its detail line, so EntryNeedsDetail does not
+    /// fire on it the way it would on a bare `Update to <version>`
+    /// line. The entry is authored by the submitter identity.
+    fn changelog_branch_changes_from_plan() -> String {
+        format!(
+            "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - {CHANGELOG_AUTHOR}\n\n- Update to version 2.0.\n- Update foo from 1.9 to 2.0.\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n"
         )
     }
 
@@ -5744,11 +5782,9 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
         // A Leap 15.6 entry: the maintenance arm's plan entry is a
         // backport line, not an update line, so the changelog
-        // validator passes it — the Factory arm's bare "- Update
-        // to version ..." entry cannot stamp the gate today (it
-        // trips EntryNeedsDetail while the gate also demands the
-        // branch entry match the plan entry exactly), a
-        // pre-existing gap leaf 7 does not fix.
+        // validator passes it. The Factory arm is covered by
+        // `collect_round_trips_a_completed_factory_run`: its plan
+        // entry carries the version move as its detail line.
         let entry = QueueEntry::new(
             "foo",
             "1.9",
@@ -5772,6 +5808,80 @@ mod tests {
         };
         // The completion attests exactly that filing, on the
         // gate tree it carries, with a GO on that tree.
+        let verdict = OcrVerdict::go(
+            filing.tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .unwrap();
+        let completion = collect_completion(
+            filing.clone(),
+            verdict,
+            filing.tree.clone(),
+            filing.source_project.clone(),
+        );
+        match worker.collect(&entry, &mut queue, &completion) {
+            WorkerOutcome::ReadyToFile {
+                filing: collected, ..
+            } => assert_eq!(collected, filing),
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_round_trips_a_completed_factory_run() {
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.source_files = Ok(gate_tree_files());
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes_from_plan(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        // A Factory entry: the plan entry carries the version move
+        // as its detail line, so the branch entry (the plan entry
+        // verbatim) passes EntryNeedsDetail AND matches the plan
+        // entry exactly - the gate stamps, and collect routes the
+        // attested run to ReadyToFile.
+        let entry = entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let run_outcome = worker.run(&entry, &mut queue);
+        let WorkerOutcome::ReadyToFile { filing, .. } = run_outcome else {
+            panic!("expected run() to reach ReadyToFile, got {run_outcome:?}");
+        };
         let verdict = OcrVerdict::go(
             filing.tree.clone(),
             "ocr-run-1".to_string(),
