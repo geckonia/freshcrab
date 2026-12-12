@@ -1520,8 +1520,15 @@ fn handle_decide(
     };
     // Nothing to decide on: no entry for the package and no held
     // forward answering the fingerprint — 404, like the item
-    // lookup, instead of the recorder's no-entry 400.
-    let decidable = locked.find(&body.package).is_some()
+    // lookup, instead of the recorder's no-entry 400. The check
+    // is package-wide, not `find`: `find` matches only the
+    // empty instance, while the recorders match by package across
+    // instances (`decidable_entry`), so a Hotfix-only package must
+    // reach the recorder's 400, not this 404.
+    let decidable = locked
+        .entries()
+        .iter()
+        .any(|entry| entry.package == body.package)
         || locked
             .reviews()
             .iter()
@@ -1556,8 +1563,9 @@ fn handle_decide(
             }
             Err(e) => {
                 eprintln!(
-                    "freshcrab-ui: decide failed for {}: {e}",
-                    sanitize_for_log(&body.package)
+                    "freshcrab-ui: decide failed for {}: {}",
+                    sanitize_for_log(&body.package),
+                    sanitize_for_log(&e.to_string())
                 );
                 return Response::bad_request(true);
             }
@@ -1586,8 +1594,9 @@ fn handle_decide(
             }
             Err(e) => {
                 eprintln!(
-                    "freshcrab-ui: decide failed for {}: {e}",
-                    sanitize_for_log(&body.package)
+                    "freshcrab-ui: decide failed for {}: {}",
+                    sanitize_for_log(&body.package),
+                    sanitize_for_log(&e.to_string())
                 );
                 return Response::bad_request(true);
             }
@@ -1705,9 +1714,10 @@ fn handle_review_decide(
         // like the live path.
         if !HUMAN_DECISIONS.contains(&decision.as_str()) {
             eprintln!(
-                "freshcrab-ui: review-decide failed for {} on {}: invalid human decision {decision:?} (expected one of {})",
+                "freshcrab-ui: review-decide failed for {} on {}: invalid human decision {} (expected one of {})",
                 sanitize_for_log(&reference),
                 sanitize_for_log(&instance),
+                sanitize_for_log(&decision),
                 HUMAN_DECISIONS.join(", ")
             );
             return Response::bad_request(true);
@@ -1764,9 +1774,10 @@ fn handle_review_decide(
         Ok(false) => Response::not_found(true),
         Err(e) => {
             eprintln!(
-                "freshcrab-ui: review-decide failed for {} on {}: {e}",
+                "freshcrab-ui: review-decide failed for {} on {}: {}",
                 sanitize_for_log(&reference),
-                sanitize_for_log(&instance)
+                sanitize_for_log(&instance),
+                sanitize_for_log(&e.to_string())
             );
             Response::bad_request(true)
         }
@@ -5759,6 +5770,35 @@ mod tests {
     }
 
     #[test]
+    fn decide_hotfix_only_package_is_400_not_404() {
+        // The decidable pre-check is package-wide, not `find`
+        // (empty-instance only): a package with only a Hotfix
+        // entry — non-empty instance — must reach the recorder's
+        // 400, not the pre-check's 404.
+        let (queue, _dir, _path) = decide_test_queue();
+        {
+            let mut locked = lock_queue(&queue);
+            let dry_run = DryRun::new(false);
+            let mut hotfix = test_entry("hotfix-pkg", UpdateKind::Hotfix);
+            hotfix.instance = "obs:9".to_string();
+            locked.add(hotfix, DedupChecks::none(), &dry_run).unwrap();
+        }
+        let response = route_decide_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"hotfix-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+                None,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 400);
+    }
+
+    #[test]
     fn decide_split_approval_evidence_is_400() {
         let (queue, _dir, _path) = decide_test_queue();
         let response = route_decide_test(
@@ -5896,6 +5936,33 @@ mod tests {
             &queue,
             &live_config(),
             None,
+            Some(loopback_addr()),
+            None,
+        );
+        assert_eq!(response.status, 400);
+        let locked = lock_queue(&queue);
+        let record = locked.find_review("default", "obs:9").unwrap();
+        assert_ne!(record.status, "terminal");
+        assert!(record.human_decision.is_none());
+    }
+
+    #[test]
+    fn review_decide_dry_run_overlong_invalid_decision_is_400() {
+        // An overlong decision with an embedded newline must not
+        // forge a log line or bypass the 500-char cap: the dry-run
+        // invalid-decision log sanitizes the decision like every
+        // other request-fed log site.
+        let (queue, _dir, _path) = decide_test_queue();
+        let decision = format!("x{}", "y\n".repeat(30000));
+        let body = format!(
+            r#"{{"instance":"default","reference":"obs:9","decision":{}}}"#,
+            serde_json::to_string(&decision).unwrap()
+        );
+        let response = route_decide_test(
+            &post_decide("/api/review-decide", &body, None),
+            &queue,
+            &live_config(),
+            Some(true),
             Some(loopback_addr()),
             None,
         );
