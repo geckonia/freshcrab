@@ -1851,7 +1851,15 @@ pub fn run_daemon(
     // and the dispatcher notify it when an item needs human
     // attention. The webhooks come from the environment; without
     // them the sink is a no-op and the run behaves exactly as before.
-    queue.set_notifier(Notifier::from_env());
+    // The UI base travels with the notifier from the start
+    // (#476 follow-up): the startup reclaim below flushes
+    // escalations, and without the base those notifications go out
+    // without the UI link line even when ui_base_url is configured
+    // -- the loop only sets it on the first cycle, after the
+    // reclaim. Same shape as the one-shot runs in main.rs.
+    let notifier = Notifier::from_env();
+    notifier.set_ui_base_url(config.ui_base_url.clone());
+    queue.set_notifier(notifier);
     let observer = match Observer::initialize(&config.observer, queue_path, dry_run) {
         Ok(observer) => observer,
         Err(e) => {
@@ -4123,6 +4131,10 @@ mod tests {
         let path_str = path.to_str().unwrap();
         let mut queue = Queue::open(path_str).unwrap();
         let (notifier, client) = test_notifier();
+        // Pin for the #476 follow-up: with the UI base set on the
+        // notifier before the reclaim -- as run_daemon now does -- a
+        // startup escalation carries the UI link line.
+        notifier.set_ui_base_url(Some("https://freshcrab.lab.example".to_string()));
         queue.set_notifier(notifier);
         {
             let mut review = ReviewQueue::new(&mut queue);
@@ -4142,6 +4154,9 @@ mod tests {
         assert_eq!(client.posted().len(), 2);
         assert!(client.posted()[0].1.contains("obs:1400001"));
         assert!(client.posted()[0].1.contains("file SR 1401757"));
+        assert!(client.posted()[0].1.contains(
+            "https://freshcrab.lab.example/item?kind=review&ref=obs%3A1400001&instance=default"
+        ));
     }
 
     #[test]
