@@ -2003,7 +2003,7 @@ mod tests {
         let (queue_path, _) = budget_paths();
         let config_path = missing_config_path();
         {
-            let queue = Queue::open(&queue_path).unwrap();
+            let mut queue = Queue::open(&queue_path).unwrap();
             queue.save(&live()).unwrap();
         }
         std::fs::write(&config_path, "").unwrap();
@@ -4366,7 +4366,7 @@ mod tests {
         // warning that says so.
         let queue_path = missing_queue_path();
         {
-            let queue = Queue::open(&queue_path).unwrap();
+            let mut queue = Queue::open(&queue_path).unwrap();
             queue.save(&live()).unwrap();
         }
         let view = run_status_on(

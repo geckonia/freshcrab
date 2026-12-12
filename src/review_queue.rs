@@ -37885,6 +37885,58 @@ mod tests {
     }
 
     #[test]
+    fn daemon_save_keeps_a_mid_cycle_review_heartbeat() {
+        // Blocker 1 (plusky CR on #493), review-record half: the
+        // heartbeat reports on a review record lock-free, and the
+        // daemon's next save must adopt the report instead of
+        // overwriting it with its stale copy.
+        let path = tmp_path("daemon-save-keeps-review-heartbeat");
+        let mut store = Queue::open(&path).unwrap();
+        let mut daemon = ReviewQueue::new(&mut store);
+        daemon.upsert(review_record("obs:123"));
+        daemon
+            .lock_record("default", "obs:123", "worker-1", 1000, &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        // The heartbeat lands after the daemon's save.
+        let mut hb_store = Queue::open_read(&path).unwrap();
+        let mut hb = ReviewQueue::new(&mut hb_store);
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:obs:123".to_string()),
+            gate_stamp_tree: Some("def456".to_string()),
+            pending_filing: true,
+        };
+        assert!(hb.heartbeat_record(
+            "default",
+            "obs:123",
+            Some("build".to_string()),
+            progress.clone(),
+            2000,
+            &live()
+        ));
+        assert!(matches!(
+            hb.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(hb);
+        drop(hb_store);
+        // The daemon saves again from its stale in-memory store:
+        // the report must survive.
+        store.save(&live()).unwrap();
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let q = ReviewQueue::new(&mut store);
+        let lock = q.find("default", "obs:123").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2000");
+        assert_eq!(lock.last_progress_at, "2000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn content_silence_escalates_record_with_frozen_content() {
         let path = tmp_path("record-content-silence");
         let mut store = Queue::open(&path).unwrap();
