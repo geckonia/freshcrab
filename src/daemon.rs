@@ -168,62 +168,55 @@ pub struct IngestReport {
 /// the handle keys on the numeric project id: a merge request with
 /// no derivable path maps to no key, since path-less requests
 /// would collide on one reference.
+/// Split one handle into its (alias, label, reference): strip the
+/// `"{prefix}:"` prefix, split label/reference on the last `:`,
+/// resolve the alias. The one spine every `ingest_key` arm reads,
+/// so a parse change lands once; each arm keeps only its prefix
+/// and how the reference is rebuilt — only GitLab rebuilds it,
+/// keying on the target path instead of the numeric project id.
+fn ingest_handle_parts(
+    item: &SourceItem,
+    prefix: &str,
+    label_to_alias: &HashMap<(ForgeKind, String), String>,
+) -> Option<(String, String, String)> {
+    let rest = item.handle.strip_prefix(prefix)?;
+    let (label, reference) = rest.rsplit_once(':')?;
+    let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
+    Some((alias.clone(), label.to_string(), reference.to_string()))
+}
+
 fn ingest_key(
     item: &SourceItem,
     label_to_alias: &HashMap<(ForgeKind, String), String>,
 ) -> Option<(String, String, String)> {
     match item.forge {
         ForgeKind::Obs => {
-            let rest = item.handle.strip_prefix("obs:")?;
-            let (label, id) = rest.rsplit_once(':')?;
-            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
-            Some((alias.clone(), format!("obs:{id}"), label.to_string()))
+            let (alias, label, id) = ingest_handle_parts(item, "obs:", label_to_alias)?;
+            Some((alias, format!("obs:{id}"), label))
         }
         ForgeKind::Gitea => {
-            let rest = item.handle.strip_prefix("gitea:")?;
-            let (label, repo_ref) = rest.rsplit_once(':')?;
-            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
-            Some((
-                alias.clone(),
-                format!("gitea:{repo_ref}"),
-                label.to_string(),
-            ))
+            let (alias, label, repo_ref) = ingest_handle_parts(item, "gitea:", label_to_alias)?;
+            Some((alias, format!("gitea:{repo_ref}"), label))
         }
         ForgeKind::GitHub => {
-            let rest = item.handle.strip_prefix("github:")?;
-            let (label, repo_ref) = rest.rsplit_once(':')?;
-            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
-            Some((
-                alias.clone(),
-                format!("github:{repo_ref}"),
-                label.to_string(),
-            ))
+            let (alias, label, repo_ref) = ingest_handle_parts(item, "github:", label_to_alias)?;
+            Some((alias, format!("github:{repo_ref}"), label))
         }
         ForgeKind::GitLab => {
-            let rest = item.handle.strip_prefix("gitlab:")?;
-            let (label, project_ref) = rest.rsplit_once(':')?;
-            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
+            let (alias, label, project_ref) = ingest_handle_parts(item, "gitlab:", label_to_alias)?;
             let (_, iid) = project_ref.split_once('!')?;
             if item.target.is_empty() {
                 return None;
             }
-            Some((
-                alias.clone(),
-                format!("gitlab:{}!{iid}", item.target),
-                label.to_string(),
-            ))
+            Some((alias, format!("gitlab:{}!{iid}", item.target), label))
         }
         ForgeKind::Bugwarden => {
-            let rest = item.handle.strip_prefix("bugzilla:")?;
-            let (label, id) = rest.rsplit_once(':')?;
-            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
-            Some((alias.clone(), format!("bugzilla:{id}"), label.to_string()))
+            let (alias, label, id) = ingest_handle_parts(item, "bugzilla:", label_to_alias)?;
+            Some((alias, format!("bugzilla:{id}"), label))
         }
         ForgeKind::Jira => {
-            let rest = item.handle.strip_prefix("jira:")?;
-            let (label, key) = rest.rsplit_once(':')?;
-            let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
-            Some((alias.clone(), format!("jira:{key}"), label.to_string()))
+            let (alias, label, key) = ingest_handle_parts(item, "jira:", label_to_alias)?;
+            Some((alias, format!("jira:{key}"), label))
         }
     }
 }
