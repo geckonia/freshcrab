@@ -26,7 +26,7 @@
 //! human clears it.
 
 use crate::cli::HEARTBEAT_STEPS;
-use crate::config::Priority;
+use crate::config::{AgentBackend, Priority};
 use crate::discovery::LegOutcome;
 use crate::dry_run::DryRun;
 use crate::gates::{record_gate_run, GateRecord, GateRun};
@@ -965,25 +965,58 @@ pub struct SpawnRecord {
     /// The run id: the agent session id, shared by the brief file,
     /// the completion file, and the container name.
     pub run_id: String,
+    /// The backend the item runs on (Muse backend, M1): which
+    /// agent the spawn belongs to. Records written before the
+    /// field existed (leaf 1) load as `opencode` (serde default).
+    #[serde(default)]
+    pub backend: AgentBackend,
     /// The podman container id of the spawned worker container.
-    pub container_id: String,
+    /// `None` for the Muse backend, which runs no container.
+    /// Old records carry the id as a string (serde default).
+    #[serde(default)]
+    pub container_id: Option<String>,
     /// The podman container name of the spawned worker container.
-    pub container_name: String,
+    /// `None` for the Muse backend, which runs no container.
+    #[serde(default)]
+    pub container_name: Option<String>,
     /// When the spawn happened (epoch seconds, like `updated_at`).
     pub started_at: String,
     /// The per-run workdir mounted into the container (the brief,
     /// the context file, and the completion file live here).
     pub workdir: String,
+    /// The handover file the Muse backend wrote for this run
+    /// (`<data-dir>/handover/<run_id>.json`); `None` for the
+    /// opencode backend, which hands the agent a brief file
+    /// instead. Records written before the field existed load
+    /// with `None` (serde default).
+    #[serde(default)]
+    pub handover_path: Option<String>,
 }
 
 impl SpawnRecord {
     pub fn new(run_id: &str, container_id: &str, container_name: &str, workdir: &str) -> Self {
         SpawnRecord {
             run_id: run_id.to_string(),
-            container_id: container_id.to_string(),
-            container_name: container_name.to_string(),
+            backend: AgentBackend::Opencode,
+            container_id: Some(container_id.to_string()),
+            container_name: Some(container_name.to_string()),
             started_at: now_iso(),
             workdir: workdir.to_string(),
+            handover_path: None,
+        }
+    }
+
+    /// A Muse-backend spawn: no container, the handover file is
+    /// the spawn's record (Muse backend, M1).
+    pub fn new_muse(run_id: &str, handover_path: &str, workdir: &str) -> Self {
+        SpawnRecord {
+            run_id: run_id.to_string(),
+            backend: AgentBackend::Muse,
+            container_id: None,
+            container_name: None,
+            started_at: now_iso(),
+            workdir: workdir.to_string(),
+            handover_path: Some(handover_path.to_string()),
         }
     }
 }
@@ -3333,6 +3366,41 @@ impl Queue {
         }
         entry.pending_filing = Some(filing);
         entry.lock = None;
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Record the live-executor spawn for the (package, instance)
+    /// pair (Muse backend, M1): the spawn record the executor
+    /// wrote the handover file (or spawned the container) for.
+    /// In dry-run, logs the would-do and changes nothing, like
+    /// every other queue mutator. A spawn record already on the
+    /// entry fails closed: a live spawn exists, and only the
+    /// reclaim integration (opencode leaf 8 / Muse M6) may clear
+    /// it — overwriting it here would lose the running agent's
+    /// refs.
+    pub fn record_spawn_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        spawn: SpawnRecord,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("record spawn for {package}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        if let Some(existing) = &entry.spawn_record {
+            return Err(QueueError(format!(
+                "cannot record spawn for {package}: a live spawn already exists (run {})",
+                existing.run_id
+            )));
+        }
+        entry.spawn_record = Some(spawn);
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -11581,8 +11649,93 @@ mod tests {
         assert_eq!(back.spawn_record.as_ref().unwrap().run_id, "run-1");
         assert_eq!(
             back.spawn_record.as_ref().unwrap().container_id,
-            "abc123container"
+            Some("abc123container".to_string())
         );
+        assert_eq!(
+            back.spawn_record.as_ref().unwrap().backend,
+            AgentBackend::Opencode
+        );
+        assert_eq!(back.spawn_record.as_ref().unwrap().handover_path, None);
+    }
+
+    #[test]
+    fn spawn_record_leaf1_shape_loads_as_opencode() {
+        // A record written by leaf 1 (plain container strings, no
+        // backend, no handover path) loads with the Muse fields at
+        // their defaults — old queue files keep loading.
+        let old: SpawnRecord = serde_json::from_str(
+            r#"{"run_id":"run-1","container_id":"abc123","container_name":"freshcrab-run-1","started_at":"0","workdir":"/srv/runs/run-1"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.backend, AgentBackend::Opencode);
+        assert_eq!(old.container_id, Some("abc123".to_string()));
+        assert_eq!(old.handover_path, None);
+    }
+
+    #[test]
+    fn spawn_record_muse_round_trips() {
+        let record = SpawnRecord::new_muse(
+            "run-2",
+            "/srv/freshcrab/handover/run-2.json",
+            "/srv/freshcrab/handover/work/run-2",
+        );
+        assert_eq!(record.backend, AgentBackend::Muse);
+        assert_eq!(record.container_id, None);
+        assert_eq!(record.container_name, None);
+        assert_eq!(
+            record.handover_path,
+            Some("/srv/freshcrab/handover/run-2.json".to_string())
+        );
+        let text = serde_json::to_string(&record).unwrap();
+        let back: SpawnRecord = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, record);
+    }
+
+    #[test]
+    fn record_spawn_for_refuses_a_second_live_spawn() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1"),
+                &live(),
+            )
+            .unwrap();
+        assert_eq!(
+            queue
+                .find_for("foo", "")
+                .unwrap()
+                .spawn_record
+                .as_ref()
+                .unwrap()
+                .run_id,
+            "run-1"
+        );
+        assert!(queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new_muse("run-2", "/srv/handover/run-2.json", "/srv/work/run-2"),
+                &live(),
+            )
+            .is_err());
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

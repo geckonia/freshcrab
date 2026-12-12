@@ -263,6 +263,11 @@ pub struct DispatchReport {
     /// Entries parked with a handoff record for re-spawn with
     /// context (the LLM-side takeover).
     pub stuck: usize,
+    /// Entries handed to a live-executor backend and parked
+    /// with their lock held (Muse M1 / opencode leaf 6): the
+    /// agent runs the steps asynchronously and the collect step
+    /// finishes them.
+    pub parked: usize,
     /// Entries whose filing the submitter held in testing mode.
     pub held: usize,
     /// Daily SR cap remaining after this run; `None` means the
@@ -845,6 +850,7 @@ impl<'a> Dispatcher<'a> {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: queue.cap_remaining(self.config.daily_sr_cap),
             dispatch_by_forge: std::collections::BTreeMap::new(),
@@ -1594,6 +1600,11 @@ impl<'a> Dispatcher<'a> {
             // by the shared cleanup below so a failed outcome
             // recording releases exactly the slot this entry holds.
             let mut sr_slot_reserved = false;
+            // Whether this entry's outcome keeps the assignment
+            // lock: set by the Started arm only (Muse M1 /
+            // opencode leaf 6) — a parked live-executor run keeps
+            // its lock until the collect step finishes it.
+            let mut keep_lock = false;
             let outcome_result: Result<(), QueueError> = (|| {
                 match self.worker.run(&entry, queue) {
                     WorkerOutcome::Skipped { reason } => {
@@ -1676,6 +1687,42 @@ impl<'a> Dispatcher<'a> {
                             instance: entry.instance.clone(),
                             outcome: "planned".to_string(),
                             reason: "dry-run: plan logged, nothing filed".to_string(),
+                            sr_id: None,
+                            forward: false,
+                        });
+                        self.record_outcome(
+                            queue,
+                            report.outcomes.last().expect("outcome just pushed"),
+                        )?;
+                    }
+                    WorkerOutcome::Started { spawn } => {
+                        // Live: the update was handed to an agent
+                        // backend (Muse handover file or opencode
+                        // container). Record the spawn on the entry
+                        // and keep the lock: the entry stays parked
+                        // with its assignment until the collect step
+                        // finishes it (opencode leaf 6 / Muse M5).
+                        // The shared cleanup below releases the lock
+                        // on every other outcome — `keep_lock` is the
+                        // one exception, set here.
+                        queue.record_spawn_for(
+                            &entry.package,
+                            &entry.instance,
+                            spawn.clone(),
+                            self.dry_run,
+                        )?;
+                        keep_lock = true;
+                        report.parked += 1;
+                        report.outcomes.push(DispatchEntryOutcome {
+                            package: entry.package.clone(),
+                            forge: ForgeKind::Obs.as_str().to_string(),
+                            instance: entry.instance.clone(),
+                            outcome: "started".to_string(),
+                            reason: format!(
+                                "handed to the {} backend (run {})",
+                                spawn.backend.as_str(),
+                                spawn.run_id
+                            ),
                             sr_id: None,
                             forward: false,
                         });
@@ -1969,7 +2016,13 @@ impl<'a> Dispatcher<'a> {
             // Release the lock once the outcome is recorded: the
             // lock is the assignment marker while the worker runs,
             // not a status — a recorded outcome needs no lock.
-            queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
+            // The one exception is a started live-executor run
+            // (Muse M1 / opencode leaf 6): the entry stays parked
+            // with its lock held until the collect step finishes
+            // it, so the lock is kept here.
+            if !keep_lock {
+                queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
+            }
             // LLM-backend outage stop-gap (see `outage_check`): the
             // probe clears the outage only by completing cleanly.
             if self.outage_check(queue, &mut outage_active, keeps_outage, &outage_packages)? {
@@ -2722,6 +2775,7 @@ mod tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(20),
             dispatch_by_forge: std::collections::BTreeMap::new(),
@@ -7273,6 +7327,7 @@ mod tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(20),
             dispatch_by_forge: std::collections::BTreeMap::new(),
@@ -7410,6 +7465,7 @@ mod tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(20),
             dispatch_by_forge: std::collections::BTreeMap::new(),
@@ -7509,6 +7565,7 @@ mod tests {
             WorkerOutcome::ReadyToFile {
                 plan: UpdatePlan {
                     package: entry.package.clone(),
+                    instance: entry.instance.clone(),
                     factory_version: entry.factory_version.clone(),
                     upstream_version: entry.upstream_version.clone(),
                     source: "repology".to_string(),

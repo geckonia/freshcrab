@@ -36,7 +36,7 @@ use crate::validate::{
     is_email_like, is_owner_repo, is_project_key, no_whitespace, trimmed_nonempty,
 };
 use noyalib::compat::serde_yaml;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::fs;
@@ -205,6 +205,36 @@ pub const DEFAULT_AGENT_COMMAND: &str = "opencode";
 /// default below reads this.
 pub const DEFAULT_AGENT_MAX_RUN_SECS: u64 = 6 * 60 * 60;
 
+/// The live-executor backend an `agent:` section selects (Muse
+/// backend, M1): which agent runs a dispatched item. `opencode`
+/// (the default) spawns the worker container (opencode leaf 5);
+/// `muse` hands the item to the Muse backend through a handover
+/// file (M1) and no container is involved; `auto` prefers the
+/// configured primary with fallback on backend-down (M7 selects
+/// it — until then it behaves like `opencode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentBackend {
+    /// The opencode worker container (default).
+    #[default]
+    Opencode,
+    /// The Muse backend: handover file + watcher (M1).
+    Muse,
+    /// Configured primary with fallback on backend-down (M7).
+    Auto,
+}
+
+impl AgentBackend {
+    /// The config spelling (`opencode` | `muse` | `auto`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AgentBackend::Opencode => "opencode",
+            AgentBackend::Muse => "muse",
+            AgentBackend::Auto => "auto",
+        }
+    }
+}
+
 /// The live-executor agent settings (the `agent:` section of
 /// config.yaml, live executor leaf 1): how the daemon spawns one
 /// agent per dispatched item. The section is optional — absent
@@ -230,6 +260,9 @@ pub struct AgentSettings {
     /// The absolute backstop for one agent run, in seconds.
     /// Default 6 hours; must be >= 1.
     pub max_run_secs: u64,
+    /// The backend the dispatcher hands a dispatched item to
+    /// (Muse backend, M1). Default `opencode`.
+    pub backend: AgentBackend,
 }
 
 /// The central observer's budget settings (the `observer:`
@@ -2079,20 +2112,27 @@ const AGENT_KEYS: &[&str] = &[
     "container_image",
     "workdir_root",
     "max_run_secs",
+    "backend",
 ];
 
 /// Validate the `agent:` section into `AgentSettings` (live
 /// executor, leaf 1). Absent (or an empty section) means the live
 /// executor is not configured: `None`, and live mode keeps
 /// refusing. A present section requires a model, a container
-/// image, and a workdir root; the model must have a price entry
-/// in `observer:` prices, or the spend cannot be accounted —
-/// the same fail-fast rule as the observer's action-unit model.
-/// A model name cannot contain whitespace, `:`, or `=` — the
-/// price entry spells it as `model=input:output`, so those
-/// characters cannot be priced. `command` defaults to `opencode`
-/// (an empty value means the default, like `ui_bind`);
-/// `max_run_secs` defaults to 6 hours and must be >= 1.
+/// image, and a workdir root — unless `backend` is `muse`
+/// (Muse backend, M1), which runs no container and prices
+/// nothing, so those three are optional and ignored there;
+/// `auto` requires them like `opencode` does (it needs the
+/// opencode path available as a fallback). The model must have
+/// a price entry in `observer:` prices, or the spend cannot be
+/// accounted — the same fail-fast rule as the observer's
+/// action-unit model. A model name cannot contain whitespace,
+/// `:`, or `=` — the price entry spells it as
+/// `model=input:output`, so those characters cannot be priced.
+/// `command` defaults to `opencode` (an empty value means the
+/// default, like `ui_bind`); `max_run_secs` defaults to 6 hours
+/// and must be >= 1; `backend` defaults to `opencode`
+/// (`opencode | muse | auto`).
 fn require_agent(
     map: &serde_yaml::Mapping,
     model_prices: &BTreeMap<String, ModelPrice>,
@@ -2130,31 +2170,53 @@ fn require_agent(
     } else {
         command
     };
+    let backend = match section.get("backend") {
+        None => AgentBackend::Opencode,
+        Some(serde_yaml::Value::String(s)) if s.is_empty() => AgentBackend::Opencode,
+        Some(serde_yaml::Value::String(s)) => match s.as_str() {
+            "opencode" => AgentBackend::Opencode,
+            "muse" => AgentBackend::Muse,
+            "auto" => AgentBackend::Auto,
+            other => {
+                return Err(ConfigError(format!(
+                    "agent backend: unknown backend {other:?} (opencode | muse | auto)"
+                )));
+            }
+        },
+        Some(_) => {
+            return Err(ConfigError("agent backend: expected a string".to_string()));
+        }
+    };
+    // The opencode path needs a priced model, a container image,
+    // and a workdir root; the Muse backend needs none of the
+    // three (no container, no priced model) and ignores them.
     let model = section_string("model")?;
-    if model.is_empty() {
-        return Err(ConfigError(
-            "agent model: required when the agent: section is present".to_string(),
-        ));
-    }
-    if model.contains(char::is_whitespace) || model.contains(':') || model.contains('=') {
-        return Err(ConfigError(format!("agent model: invalid model {model:?}")));
-    }
-    if !model_prices.contains_key(&model) {
-        return Err(ConfigError(format!(
-            "agent model: no price configured for model {model:?}"
-        )));
-    }
     let container_image = section_string("container_image")?;
-    if container_image.is_empty() {
-        return Err(ConfigError(
-            "agent container_image: required when the agent: section is present".to_string(),
-        ));
-    }
     let workdir_root = section_string("workdir_root")?;
-    if workdir_root.is_empty() {
-        return Err(ConfigError(
-            "agent workdir_root: required when the agent: section is present".to_string(),
-        ));
+    if backend != AgentBackend::Muse {
+        if model.is_empty() {
+            return Err(ConfigError(
+                "agent model: required when the agent: section is present".to_string(),
+            ));
+        }
+        if model.contains(char::is_whitespace) || model.contains(':') || model.contains('=') {
+            return Err(ConfigError(format!("agent model: invalid model {model:?}")));
+        }
+        if !model_prices.contains_key(&model) {
+            return Err(ConfigError(format!(
+                "agent model: no price configured for model {model:?}"
+            )));
+        }
+        if container_image.is_empty() {
+            return Err(ConfigError(
+                "agent container_image: required when the agent: section is present".to_string(),
+            ));
+        }
+        if workdir_root.is_empty() {
+            return Err(ConfigError(
+                "agent workdir_root: required when the agent: section is present".to_string(),
+            ));
+        }
     }
     let max_run_secs = match section.get("max_run_secs") {
         None => DEFAULT_AGENT_MAX_RUN_SECS,
@@ -2183,6 +2245,7 @@ fn require_agent(
         container_image,
         workdir_root,
         max_run_secs,
+        backend,
     }))
 }
 
@@ -3980,6 +4043,45 @@ mod tests {
         // An empty section means not configured.
         let cfg = load_config_text("agent:\n").unwrap();
         assert_eq!(cfg.agent, None);
+    }
+
+    #[test]
+    fn agent_backend_defaults_to_opencode() {
+        let cfg = load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.as_ref().unwrap().backend, AgentBackend::Opencode);
+    }
+
+    #[test]
+    fn agent_backend_muse_needs_no_model_or_image() {
+        // The Muse backend runs no container and prices nothing:
+        // a bare `backend: muse` section is a complete config.
+        let cfg = load_config_text("agent:\n  backend: muse\n").unwrap();
+        let agent = cfg.agent.clone().unwrap();
+        assert_eq!(agent.backend, AgentBackend::Muse);
+        assert_eq!(agent.model, "");
+        assert_eq!(agent.container_image, "");
+        assert_eq!(agent.workdir_root, "");
+        assert_eq!(agent.max_run_secs, 6 * 60 * 60);
+        assert!(cfg.require_agent_for_live(true).is_ok());
+        // An explicit opencode is the same as the default.
+        let cfg = load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: opencode\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.as_ref().unwrap().backend, AgentBackend::Opencode);
+        // auto needs the opencode path available, like opencode.
+        assert!(load_config_text("agent:\n  backend: auto\n").is_err());
+        let cfg = load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: auto\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.as_ref().unwrap().backend, AgentBackend::Auto);
+        // Unknown backend, wrong type.
+        assert!(load_config_text("agent:\n  backend: carrier-pigeon\n").is_err());
+        assert!(load_config_text("agent:\n  backend: 7\n").is_err());
     }
 
     #[test]
