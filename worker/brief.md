@@ -2,8 +2,8 @@
 
 You are the update worker for freshcrab. You update ONE package: branch
 it from its devel project, bump it to the new upstream version, clean the
-spec, build it in OBS, validate it, and file the submit request to the
-devel project. A human reviews only on exception (see "Escalate").
+spec, build it in OBS, validate it, and hand the filing to the
+submitter agent run — you never file in this run. A human reviews only on exception (see "Escalate").
 
 ## Tools in the container
 
@@ -14,8 +14,9 @@ openSUSE repos. Invoke them by name; do not build them from source.
   Target: 0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final
   step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
-- `osc` — the OBS client. Branch, build, commit, and file submit
-  requests with it (see below).
+- `osc` — the OBS client. Branch, build, and commit with it (see
+  below). You never file a submit request in this run — a separate
+  submitter agent run files (step 7).
 - `bugwarden` — the Bugzilla helper. Use it to read bugs and post
   comments when a bug is involved.
 - opensuse-packaging-skill docs — the packaging skill, at
@@ -51,10 +52,85 @@ and the devel project. Nothing else is assumed.
    entry against the change itself; verify every touched name live.
    Evaluate effects for EVERY product the spec builds for
    (openSUSE/Leap/SLE/SL Micro).
-7. **File the SR.** File to the devel project via the OBS API
-   (`osc api -X POST -T <xml> "/request?cmd=create"`). Never use
-   `osc submitrequest` (it hangs). The SR carries exactly one new
-   `.changes` entry.
+7. **Grade the final diff and hand the filing over — you never
+   file in this run.** A separate submitter agent run files the
+   SR, after the gate-stamp re-check. You prepare the filing and prove the final tree is
+   graded:
+   - Freeze the tree: make no further edits after this point. If
+     you must edit after grading, grade again — the verdict must
+     judge the exact final tree.
+   - Compute the tree key the way gate.sh `key()` does: one line
+     `<md5>  <name>` per file in the branch package except `_link`
+     and `_service:*`, names sorted, sha256 over the whole text.
+     This is the gate-stamp tree.
+   - Run the grader over the final diff: `ocr review --format json
+     --audience agent` in the branch checkout. The review input is
+     the branch's diff against the devel source; if the checkout is
+     not a git repository, make a throwaway local one (`git init`,
+     commit the pristine base, then lay the changed files over the
+     working tree uncommitted) solely to feed the diff to `ocr` —
+     never push it anywhere.
+   - Write the completion file (see "Completion file") in the
+     per-run workdir — the directory holding this brief — and
+     report `--step file --pending-filing` through the heartbeat
+     CLI. The filing is pending with the submitter run once both
+     are done.
+   - Never file in this run, by any path: no `osc api ...
+     /request?cmd=create`, no `osc submitrequest`, no SR creation
+     of any kind. The SR carries exactly one new `.changes` entry
+     — the submitter run enforces that, not you.
+
+## Completion file
+
+When step 7 finishes, write `completion.json` in the per-run
+workdir — the directory holding this brief and the context file.
+The daemon collects it when your container exits; anything missing
+or contradictory fails the collection fail-closed, and the filing
+never happens. Every field is required unless marked optional.
+Write JSON exactly in this shape — the field names are the
+contract; the daemon validates them, it does not guess:
+
+- `run_id` — the run id from the context file (the same id as this
+  brief and the container name).
+- `package` — the package name.
+- `steps` — the six steps you attest you ran, one boolean each:
+  `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`,
+  `adversarial_audit`. Attest only what you ran: a step you did
+  not run stays `false`, and the daemon reads its checks Unknown —
+  the run stays NOT-PROVEN and escalates instead of filing.
+- `gate_stamp_tree` — the tree key from step 7 (gate.sh `key()`).
+- `branch_project` — the branch project the package lives in.
+- `pending_filing` — the filing for the submitter agent run:
+  the handoff it consumes when it files. `kind`
+  (`submit` for a Factory SR; `maintenance-obs` or
+  `maintenance-gitea` for Leap), `source_project` (the branch
+  project), `source_packages` (the package), `target_project`
+  (the devel project, the maintenance project, or the pool repo's
+  project), `description` (the SR / incident / pull-request
+  text), `changes_entry` (the one `.changes` entry, `submit`
+  only), `cves` (the CVEs claimed fixed, `submit` only), `tree`
+  (the gate-stamp tree). `maintenance-obs` also carries
+  `target_releaseproject`; `maintenance-gitea` also carries
+  `gitea_owner`, `gitea_repo`, `gitea_head`, `gitea_base`,
+  `gitea_title`.
+- `verdict` — the grader's verdict on the exact final tree:
+  `verdict` (`Go` or `NoGo`), `findings` (each `file`, `line`,
+  `evidence`, `grade` — `Low` or `Nit`), `tree` (the gate-stamp
+  tree — it must equal `gate_stamp_tree`), `grader` (`ocr`),
+  `model` (the model that graded, or `null` if the grader does
+  not report one), `at` (the grading time, RFC 3339). The grade
+  and the findings are the grader's: transcribe them from the
+  `ocr` output into these field names and nothing else. Never
+  write your own verdict, never upgrade a NO-GO, never drop a
+  finding. A GO carries zero lows (nits allowed); a NO-GO carries
+  at least one low. A verdict on any other tree, or a missing
+  verdict, is not a filing — it escalates.
+- `tokens_in`, `tokens_out` — your metered token counts for this
+  run, or `null` when your backend does not report them.
+- `model` — your own model (the agent model, not the grading
+  model).
+- `log_tail` — the last 100 lines of your log, as an array of
+  strings.
 
 ## Report progress
 
@@ -75,7 +151,7 @@ another worker redoes it.
   carries what changed, never a full snapshot. `--branch-project`
   once the branch resolves; `--gate-stamp-tree` once the gate
   stamp is known; `--pending-filing` once the filing is pending
-  with the submitter. A bare `freshcrab heartbeat <package>` with
+  with the submitter run. A bare `freshcrab heartbeat <package>` with
   no step and no refs is a keep-alive: it proves liveness, never
   new content.
 - Report at least every 10 minutes inside a long step, even when
@@ -105,7 +181,7 @@ In dry-run, the worker prints the full plan and takes no action:
 - spec-cleaner: the command it WOULD run;
 - OBS build: the project and repository it WOULD build in;
 - rpmcrab gate: the RPMs it WOULD lint and the 0E/0W target;
-- SR target: the devel project it WOULD file to.
+- SR target: the devel project the submitter WOULD file to.
 
 Dry-run produces a plan only. Every mutating step goes through the
 single dry-run guard before it acts; each step consults the guard
@@ -113,7 +189,9 @@ before mutating state. When a step is skipped in dry-run, the plan line
 says what WOULD have happened and why.
 
 To run live, pass `--live` (or set `FRESHCRAB_DRY_RUN=false`). Live
-mode is the only mode that branches, commits, builds, or files.
+mode is the only mode that branches, commits, or builds. No mode
+files — a separate submitter agent run files, after the
+  gate-stamp re-check.
 
 ## Escalate to a human (do not file)
 
