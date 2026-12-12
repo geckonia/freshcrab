@@ -116,6 +116,13 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
 /// written and fsynced, immediately before the rename, so the
 /// check-then-write window is one read plus one rename, not the whole tmp
 /// write: a concurrent save landing during the tmp write is still caught.
+///
+/// The check and the rename are still two separate operations: POSIX has no
+/// compare-and-swap rename, so a concurrent save landing after the guard
+/// check but before the rename is not caught and still overwrites. The
+/// guard only narrows the window to one read plus one rename; it does not
+/// close it. If a true guard is ever required, serialize the check plus
+/// the rename under the queue lock file.
 /// The mtime must still equal `expected_mtime`, and the target's bytes must
 /// still hash to `expected_hash`. The hash is the gate that makes the check
 /// reliable: the mtime alone is not, two back-to-back writes can share one
@@ -127,33 +134,44 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
 /// when `expected_mtime` is `Some` (the file existed at load and is gone
 /// now); when both are `None` the target must still be missing for the write
 /// to proceed.
-pub fn atomic_write_if_unchanged(
+pub(crate) fn atomic_write_if_unchanged(
     path: &Path,
     text: &str,
     expected_mtime: Option<std::time::SystemTime>,
     expected_hash: Option<u64>,
 ) -> Result<bool, String> {
     let tmp = write_tmp_file(path, text)?;
-    // Only a missing target counts as changed: any other read or
-    // metadata failure is a real error, not a change. Mapping it
+    // One open for both gates: the bytes and the mtime come from the
+    // same descriptor, so a concurrent rename cannot pair old bytes
+    // with new metadata. Two separate path lookups could: the read
+    // and the stat each resolve the path on their own, and a rename
+    // landing between them pairs the old content with the new mtime.
+    // Only a missing target counts as changed: any other open, read
+    // or metadata failure is a real error, not a change. Mapping it
     // to `None` made a permission or transient failure read as
     // Changed, so the caller retried up to ten times and then
     // reported a misleading retries-exhausted instead of the error.
     // The tmp file is removed on the error path.
-    let current_bytes = match std::fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+    let (current_bytes, current_mtime) = match std::fs::File::open(path) {
+        Ok(mut file) => {
+            let mtime = match file.metadata().and_then(|m| m.modified()) {
+                Ok(mtime) => Some(mtime),
+                Err(e) => {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(format!("cannot read metadata for {path:?}: {e}"));
+                }
+            };
+            let mut bytes = Vec::new();
+            if let Err(e) = std::io::Read::read_to_end(&mut file, &mut bytes) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(format!("cannot read file {path:?}: {e}"));
+            }
+            (Some(bytes), mtime)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("cannot read file {path:?}: {e}"));
-        }
-    };
-    let current_mtime = match std::fs::metadata(path).and_then(|m| m.modified()) {
-        Ok(mtime) => Some(mtime),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("cannot read metadata for {path:?}: {e}"));
         }
     };
     let current_hash = current_bytes.as_ref().map(|b| hash_bytes(b));
