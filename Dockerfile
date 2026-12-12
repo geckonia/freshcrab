@@ -38,9 +38,10 @@ RUN zypper --non-interactive refresh && \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-# The brief is baked into the binary by include_str! in
-# src/handover.rs, so the builder stage needs the file too.
+# The brief and the Muse spawn template are baked into the binary by include_str! in
+# src/handover.rs, so the builder stage needs the files too.
 COPY worker/brief.md ./worker/brief.md
+COPY worker/muse-spawn-template.md ./worker/muse-spawn-template.md
 RUN cargo build --release --locked
 
 # --- Stage 2: fetch the packaging skill ------------------------------------
