@@ -261,9 +261,9 @@ use crate::forward::ForwardDecision;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
 use crate::queue::{
-    is_today, now_iso, now_unix, unreadable_wait, DedupChecks, HandoffDecision, HandoffKind,
-    HandoffProgress, HandoffRecord, ItemLock, Queue, QueueEntry, ReclaimReport, UpdateKind,
-    TESTING_REVIEW_STEP,
+    is_today, now_iso, now_unix, unreadable_wait, DedupChecks, GuardedSave, HandoffDecision,
+    HandoffKind, HandoffProgress, HandoffRecord, ItemLock, Queue, QueueEntry, ReclaimReport,
+    UpdateKind, TESTING_REVIEW_STEP,
 };
 use crate::sources::ForgeKind;
 use crate::target::Target;
@@ -2410,6 +2410,21 @@ impl<'a> ReviewQueue<'a> {
     pub fn save(&mut self, dry_run: &DryRun) -> Result<(), ReviewQueueError> {
         *self.store.reviews_mut() = self.records.clone();
         self.store.save(dry_run).map_err(ReviewQueueError::from)
+    }
+
+    /// Copy the view's records back into the store and save it guarded by
+    /// the load-time mtime (see `Queue::save_if_unmodified`): the
+    /// heartbeat's guarded save for review records, which land through
+    /// this view. Returns `Changed` when the file moved under the caller
+    /// (nothing was written).
+    pub fn save_if_unmodified(
+        &mut self,
+        dry_run: &DryRun,
+    ) -> Result<GuardedSave, ReviewQueueError> {
+        *self.store.reviews_mut() = self.records.clone();
+        self.store
+            .save_if_unmodified(dry_run)
+            .map_err(ReviewQueueError::from)
     }
 
     /// Persist the view, then notify for what landed: the same

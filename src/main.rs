@@ -27,7 +27,8 @@ use freshcrab::factory::FactoryClient;
 use freshcrab::http::UreqClient;
 use freshcrab::notify::Notifier;
 use freshcrab::queue::{
-    now_unix, testing_graduation_fingerprint_for, HandoffDecision, HandoffProgress, Queue,
+    now_unix, testing_graduation_fingerprint_for, GuardedSave, HandoffDecision, HandoffProgress,
+    Queue, HEARTBEAT_SAVE_ATTEMPTS,
 };
 use freshcrab::review_queue::{PendingGrade, ReviewQueue, VerdictFinding};
 use freshcrab::sources::registry::DownSet;
@@ -947,7 +948,7 @@ fn main() -> ExitCode {
             pending_filing,
         };
         let now = now_unix();
-        match Queue::open(&queue_path) {
+        match Queue::open_read(&queue_path) {
             Ok(mut store) => {
                 // An updater entry by package first: the live
                 // executor reports the update it is running. The
@@ -1007,19 +1008,46 @@ fn main() -> ExitCode {
                         eprintln!("cannot heartbeat {target}: entry is not locked");
                         return ExitCode::from(1);
                     }
-                    if let Err(e) = store.heartbeat_entry_for(
-                        &target,
-                        &updater_instance,
-                        step.clone(),
-                        progress,
-                        now,
-                        &dry_run,
-                    ) {
-                        eprintln!("{e}");
-                        return ExitCode::from(1);
+                    // The guarded save with reload-and-retry: the file can
+                    // move under this load (the daemon saves at cycle end),
+                    // so a refused save reloads and re-applies the report
+                    // instead of writing over the daemon's mutations.
+                    // Bounded: an exhausted retry errors for this report,
+                    // and the agent re-heartbeats on its next report.
+                    let mut saved = false;
+                    for _ in 0..HEARTBEAT_SAVE_ATTEMPTS {
+                        if let Err(e) = store.heartbeat_entry_for(
+                            &target,
+                            &updater_instance,
+                            step.clone(),
+                            progress.clone(),
+                            now,
+                            &dry_run,
+                        ) {
+                            eprintln!("{e}");
+                            return ExitCode::from(1);
+                        }
+                        match store.save_if_unmodified(&dry_run) {
+                            Ok(GuardedSave::Written) => {
+                                saved = true;
+                                break;
+                            }
+                            Ok(GuardedSave::Changed) => {
+                                if let Err(e) = store.load() {
+                                    eprintln!("{e}");
+                                    return ExitCode::from(1);
+                                }
+                            }
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return ExitCode::from(1);
+                            }
+                        }
                     }
-                    if let Err(e) = store.save(&dry_run) {
-                        eprintln!("{e}");
+                    if !saved {
+                        eprintln!(
+                            "heartbeat {target}: queue changed concurrently, retries exhausted"
+                        );
                         return ExitCode::from(1);
                     }
                     print_heartbeat_report(
@@ -1037,51 +1065,75 @@ fn main() -> ExitCode {
                 // missing record and an unlocked one report
                 // differently; without it `heartbeat_by_reference`
                 // refuses an ambiguous reference, never guesses.
-                let mut queue = ReviewQueue::new(&mut store);
-                let reported = match &instance {
-                    Some(instance) => match queue.record(instance, &target) {
-                        None => {
-                            eprintln!("no review record for {target} on {instance}");
-                            return ExitCode::from(1);
+                // The guarded save with reload-and-retry, as above: the
+                // view is rebuilt from the store on every attempt, so a
+                // refused save reloads the store and re-applies the
+                // report instead of writing over the daemon's mutations.
+                let mut saved = false;
+                for _ in 0..HEARTBEAT_SAVE_ATTEMPTS {
+                    let mut queue = ReviewQueue::new(&mut store);
+                    let reported = match &instance {
+                        Some(instance) => match queue.record(instance, &target) {
+                            None => {
+                                eprintln!("no review record for {target} on {instance}");
+                                return ExitCode::from(1);
+                            }
+                            Some(record) if record.lock.is_none() => {
+                                eprintln!(
+                                    "cannot heartbeat {target} on {instance}: record is not locked"
+                                );
+                                return ExitCode::from(1);
+                            }
+                            Some(_) => {
+                                queue.heartbeat_record(
+                                    instance,
+                                    &target,
+                                    step.clone(),
+                                    progress.clone(),
+                                    now,
+                                    &dry_run,
+                                );
+                                true
+                            }
+                        },
+                        None => match queue.heartbeat_by_reference(
+                            &target,
+                            step.clone(),
+                            progress.clone(),
+                            now,
+                            &dry_run,
+                        ) {
+                            Ok(reported) => reported,
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return ExitCode::from(1);
+                            }
+                        },
+                    };
+                    if !reported {
+                        eprintln!("no queue entry or review record for {target}");
+                        return ExitCode::from(1);
+                    }
+                    match queue.save_if_unmodified(&dry_run) {
+                        Ok(GuardedSave::Written) => {
+                            saved = true;
+                            break;
                         }
-                        Some(record) if record.lock.is_none() => {
-                            eprintln!(
-                                "cannot heartbeat {target} on {instance}: record is not locked"
-                            );
-                            return ExitCode::from(1);
+                        Ok(GuardedSave::Changed) => {
+                            drop(queue);
+                            if let Err(e) = store.load() {
+                                eprintln!("{e}");
+                                return ExitCode::from(1);
+                            }
                         }
-                        Some(_) => {
-                            queue.heartbeat_record(
-                                instance,
-                                &target,
-                                step.clone(),
-                                progress,
-                                now,
-                                &dry_run,
-                            );
-                            true
-                        }
-                    },
-                    None => match queue.heartbeat_by_reference(
-                        &target,
-                        step.clone(),
-                        progress,
-                        now,
-                        &dry_run,
-                    ) {
-                        Ok(reported) => reported,
                         Err(e) => {
                             eprintln!("{e}");
                             return ExitCode::from(1);
                         }
-                    },
-                };
-                if !reported {
-                    eprintln!("no queue entry or review record for {target}");
-                    return ExitCode::from(1);
+                    }
                 }
-                if let Err(e) = queue.save(&dry_run) {
-                    eprintln!("{e}");
+                if !saved {
+                    eprintln!("heartbeat {target}: queue changed concurrently, retries exhausted");
                     return ExitCode::from(1);
                 }
                 print_heartbeat_report(&target, "review", &step, &dry_run, None);

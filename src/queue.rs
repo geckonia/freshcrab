@@ -1914,6 +1914,15 @@ impl std::fmt::Display for QueueError {
 
 impl std::error::Error for QueueError {}
 
+/// The outcome of a guarded save (`save_if_unmodified`): the write landed,
+/// or the file changed under the caller and nothing was written.
+pub enum GuardedSave {
+    /// The write landed.
+    Written,
+    /// The target changed since load; nothing was written.
+    Changed,
+}
+
 /// One entry per work item: keep the most recently updated entry
 /// for each (package, instance) identity (latest `updated_at`,
 /// later position wins ties). Two Hotfix entries for the same
@@ -2184,6 +2193,13 @@ pub struct LastCycleDispatch {
 /// (cron + manual) racing a read-modify-write would silently lose
 /// entries (last rename wins).
 ///
+/// The heartbeat CLI is the exception: it cannot take the lock while the
+/// daemon holds it for its whole run, so it loads read-only and saves
+/// optimistically (`save_if_unmodified`): the load-time mtime check plus
+/// reload-and-retry keeps a heartbeat from overwriting a concurrent daemon
+/// save, and a heartbeat that finds the file changed reloads and re-applies
+/// instead of writing over it.
+///
 /// The lock is not queued: a second writer waits only for a short
 /// bounded retry (see `LOCK_RETRY_ATTEMPTS`) and then gets an error
 /// instead of hanging behind the first. The retry absorbs a reopen
@@ -2202,6 +2218,17 @@ pub struct LastCycleDispatch {
 /// over the records in this store, not a second file.
 pub struct Queue {
     path: String,
+    /// The target file's mtime as loaded: the optimistic-concurrency stamp for
+    /// the heartbeat's guarded save (`save_if_unmodified`). `None` when the
+    /// file did not exist at load. Kept in step by `load` and by a successful
+    /// guarded save, so it always names the file content this store matches.
+    loaded_mtime: Option<std::time::SystemTime>,
+    /// The hash of the target file's bytes as loaded: the second
+    /// optimistic-concurrency stamp for the guarded save. The mtime alone
+    /// cannot tell a concurrent save apart (two back-to-back writes can share
+    /// one tick), so the hash is what catches a same-tick change. `None` when
+    /// the file did not exist at load. Kept in step with `loaded_mtime`.
+    loaded_hash: Option<u64>,
     entries: Vec<QueueEntry>,
     reviews: Vec<ReviewRecord>,
     pool_stamps: Vec<PoolStamp>,
@@ -2292,6 +2319,13 @@ pub struct ClearWaitsOutcome {
 const LOCK_RETRY_ATTEMPTS: u32 = 50;
 const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
 
+/// Reload-and-retry attempts for the heartbeat's guarded save
+/// (`save_if_unmodified`): a heartbeat that finds the file changed reloads
+/// and re-applies, up to this many times, before giving up for this report.
+/// The agent re-heartbeats on its next report, so an exhausted retry is an
+/// error for this report, not a lost agent.
+pub const HEARTBEAT_SAVE_ATTEMPTS: u32 = 10;
+
 /// The reason recorded when the daily SR cap stops a filing, shared
 /// by the dispatcher's skip and the submitter's refusal so both
 /// stages record the same reason for one entry.
@@ -2371,11 +2405,14 @@ impl Queue {
     /// Open the queue at `path` read-only: no lock is taken and no
     /// lock file is created, so a read never blocks or fails behind
     /// a running daemon holding the writer lock. A missing file is
-    /// an empty queue, like `open`. The returned queue must never
-    /// be saved: it holds no lock, so a save would race a writer's
-    /// read-modify-write. The held-filings listing on `status` is
-    /// the reader: the live view stays readable while the daemon
-    /// runs.
+    /// an empty queue, like `open`. The returned queue must never be
+    /// saved with `save`: it holds no lock, so a plain save would race
+    /// a writer's read-modify-write. The guarded save
+    /// (`save_if_unmodified`) is the exception: it checks the load-time
+    /// mtime and refuses when the file moved, so a read-only load can
+    /// still land a heartbeat without taking the lock. The held-filings
+    /// listing on `status` is the reader: the live view stays readable
+    /// while the daemon runs.
     pub fn open_read(path: &str) -> Result<Self, QueueError> {
         let mut queue = Self::empty(path, None);
         if Path::new(path).exists() {
@@ -2390,6 +2427,8 @@ impl Queue {
     fn empty(path: &str, lock_file: Option<std::fs::File>) -> Self {
         Queue {
             path: path.to_string(),
+            loaded_mtime: None,
+            loaded_hash: None,
             entries: Vec::new(),
             reviews: Vec::new(),
             pool_stamps: Vec::new(),
@@ -2424,6 +2463,15 @@ impl Queue {
     pub fn load(&mut self) -> Result<(), QueueError> {
         let text = fs::read_to_string(&self.path)
             .map_err(|e| QueueError(format!("cannot read queue file {}: {e}", self.path)))?;
+        // Record the file's mtime and content hash as loaded: the guarded
+        // save compares the live file against these stamps, so they must name
+        // the bytes just parsed, not a later save. A metadata failure leaves
+        // the mtime unset, and the guarded save then treats the file as
+        // changed.
+        self.loaded_mtime = std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok();
+        self.loaded_hash = Some(crate::atomic::hash_bytes(text.as_bytes()));
         // A legacy file is a bare array of updater entries; anything
         // else is the store object. The shape is picked from the
         // first non-space byte so a corrupt file reports the parse
@@ -2495,7 +2543,8 @@ impl Queue {
     pub fn save(&self, dry_run: &DryRun) -> Result<(), QueueError> {
         // A read-only queue (`open_read`) holds no lock: refusing
         // the save keeps a read from racing a writer's
-        // read-modify-write.
+        // read-modify-write. The guarded save (`save_if_unmodified`)
+        // is the exception: it checks the load-time mtime instead.
         if self.lock_file.is_none() {
             return Err(QueueError(
                 "cannot save a read-only queue: open_read takes no lock".to_string(),
@@ -2504,6 +2553,27 @@ impl Queue {
         if !dry_run.allow(&format!("write queue state file {}", self.path)) {
             return Ok(());
         }
+        let text = self.serialize_for_save()?;
+
+        // One atomic write (see `crate::atomic::atomic_write`): the
+        // tmp file, fsync, rename, and parent-dir fsync live there
+        // now, so the queue, budget-ledger, and config saves share
+        // the sequence instead of each spelling it.
+        crate::atomic::atomic_write(Path::new(&self.path), &text).map_err(QueueError)?;
+
+        Ok(())
+    }
+
+    /// Serialize the store for a save: the entries plus the review records
+    /// with terminal pruning, records older than `TERMINAL_RETENTION_DAYS`
+    /// dropped from the written copy, not from memory, except records whose
+    /// FIXABLE verdict still holds the Factory forward
+    /// (`ReviewRecord::hold`): a hold outlives terminal pruning, like the
+    /// skill's prune keeps a FIXABLE stamp while it may hold the forward.
+    /// The text carries its trailing newline; callers write it exactly as
+    /// given. Shared by `save` and `save_if_unmodified`, so the two writes
+    /// never drift apart.
+    fn serialize_for_save(&self) -> Result<String, QueueError> {
         let now = now_unix();
         let cutoff = now.saturating_sub(TERMINAL_RETENTION_DAYS * 86_400);
         let reviews: Vec<ReviewRecord> = self
@@ -2532,15 +2602,44 @@ impl Queue {
         };
         let text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
+        Ok(format!("{text}\n"))
+    }
 
-        // One atomic write (see `crate::atomic::atomic_write`): the
-        // tmp file, fsync, rename, and parent-dir fsync live there
-        // now, so the queue, budget-ledger, and config saves share
-        // the sequence instead of each spelling it.
-        crate::atomic::atomic_write(Path::new(&self.path), &format!("{text}\n"))
-            .map_err(QueueError)?;
-
-        Ok(())
+    /// Write the queue state file atomically, but only when the target file is
+    /// unchanged since this store was loaded (its mtime still equals the
+    /// load-time stamp and its bytes still hash to the load-time hash): the
+    /// heartbeat's guarded save, for a writer that cannot hold the file lock,
+    /// the daemon holds it for its whole run, so the heartbeat CLI loads
+    /// read-only and saves optimistically instead. The hash is the gate that
+    /// makes the check reliable: the mtime alone cannot tell a concurrent save
+    /// apart, two back-to-back writes can share one tick. In dry-run, logs the
+    /// would-do like `save` and writes nothing (nothing to race). Returns
+    /// `Changed` when the file moved under the caller (nothing was written):
+    /// the caller reloads, re-applies its mutation, and retries, bounded by
+    /// `HEARTBEAT_SAVE_ATTEMPTS`. A successful write refreshes the load-time
+    /// stamps, so a second guarded save without a reload compares against the
+    /// just-written file.
+    pub fn save_if_unmodified(&mut self, dry_run: &DryRun) -> Result<GuardedSave, QueueError> {
+        if !dry_run.allow(&format!("write queue state file {}", self.path)) {
+            return Ok(GuardedSave::Written);
+        }
+        let text = self.serialize_for_save()?;
+        let written = crate::atomic::atomic_write_if_unchanged(
+            Path::new(&self.path),
+            &text,
+            self.loaded_mtime,
+            self.loaded_hash,
+        )
+        .map_err(QueueError)?;
+        if written {
+            self.loaded_mtime = std::fs::metadata(&self.path)
+                .and_then(|m| m.modified())
+                .ok();
+            self.loaded_hash = Some(crate::atomic::hash_bytes(text.as_bytes()));
+            Ok(GuardedSave::Written)
+        } else {
+            Ok(GuardedSave::Changed)
+        }
     }
 
     /// Persist the store, then notify for what landed (the stage
@@ -12057,6 +12156,148 @@ mod tests {
         assert_eq!(lock.progress, progress);
         assert_eq!(lock.progress_at, "2000");
         assert_eq!(lock.last_progress_at, "2000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn heartbeat_guarded_save_keeps_a_dispatchers_mutation() {
+        // Leaf 4: a heartbeat during dispatch does not lose the dispatcher's
+        // mutation. The daemon holds the queue open for its whole run (and
+        // its flock with it), so the heartbeat loads read-only and saves
+        // guarded: the file ends up with both the dispatcher's lock and the
+        // heartbeat's report, never the heartbeat's snapshot alone.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon
+            .lock_entry("foo", "dispatcher", 1000, &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        // The heartbeat loads after the dispatcher's save, so its
+        // load-time stamp matches the file: one guarded save lands.
+        let mut heartbeat = Queue::open_read(&path).unwrap();
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: true,
+        };
+        heartbeat
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                progress.clone(),
+                2000,
+                &live(),
+            )
+            .unwrap();
+        assert!(matches!(
+            heartbeat.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(heartbeat);
+        // The daemon drops without saving: its in-memory queue predates the
+        // heartbeat, and a save here would overwrite the report.
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        let lock = q.find("foo").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.locked_by, "dispatcher");
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn heartbeat_guarded_save_retries_when_the_file_changes_mid_attempt() {
+        // The file changes between the heartbeat's load and its save: the
+        // guarded save refuses, the heartbeat reloads and re-applies, and
+        // the retry lands with both the dispatcher's mutations and the
+        // report. This is the reload-and-retry the heartbeat CLI runs.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon
+            .lock_entry("foo", "dispatcher", 1000, &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        let mut heartbeat = Queue::open_read(&path).unwrap();
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        heartbeat
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                progress.clone(),
+                2000,
+                &live(),
+            )
+            .unwrap();
+        // The dispatcher mutates again after the heartbeat loaded: an
+        // action intent, the durable guard against re-committing a
+        // possibly-landed write.
+        daemon
+            .record_action_intent("foo", "file SR 1 for foo", &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        // The first guarded save refuses: the file moved under the load.
+        assert!(matches!(
+            heartbeat.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Changed
+        ));
+        // Reload, re-apply the same report, save again: it lands now.
+        heartbeat.load().unwrap();
+        heartbeat
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                progress.clone(),
+                2000,
+                &live(),
+            )
+            .unwrap();
+        assert!(matches!(
+            heartbeat.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(heartbeat);
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        let entry = q.find("foo").unwrap();
+        let lock = entry.lock.clone().unwrap();
+        assert_eq!(lock.locked_by, "dispatcher");
+        assert_eq!(entry.action_intent.as_deref(), Some("file SR 1 for foo"));
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn heartbeat_guarded_save_in_dry_run_writes_nothing() {
+        // Dry-run logs the would-do and writes nothing: there is no race
+        // to guard, so the guarded save reports written without touching
+        // the file.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.save(&live()).unwrap();
+        drop(q);
+        let before = std::fs::read(&path).unwrap();
+        let mut heartbeat = Queue::open_read(&path).unwrap();
+        heartbeat
+            .heartbeat_entry("foo", None, HandoffProgress::default(), 2000, &dry())
+            .unwrap();
+        assert!(matches!(
+            heartbeat.save_if_unmodified(&dry()).unwrap(),
+            GuardedSave::Written
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
