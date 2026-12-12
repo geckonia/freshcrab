@@ -33,7 +33,8 @@ use crate::gates::{record_gate_run, GateRecord, GateRun};
 use crate::ident::{forge_of_backend, package_of_target};
 use crate::notify::{Notifier, NotifyEvent};
 use crate::review_queue::{
-    compact_review_records, repair_review_records, ReviewRecord, TERMINAL_RETENTION_DAYS,
+    cap_reached, compact_review_records, repair_review_records, ReviewRecord,
+    TERMINAL_RETENTION_DAYS,
 };
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::{compare_evr, is_newer};
@@ -4834,9 +4835,10 @@ impl Queue {
     /// `sr_slots_remaining` subtracts, so the two agree by
     /// construction; the remaining count stays the count reader.
     pub fn no_sr_slot_left(&self, cap: Option<u32>) -> bool {
-        cap.is_some_and(|cap| {
-            self.srs_filed_today() + self.reserved_sr_slots as usize >= cap as usize
-        })
+        cap_reached(
+            cap.map(|cap| cap as usize),
+            self.srs_filed_today() + self.reserved_sr_slots as usize,
+        )
     }
 
     /// Reserved daily-SR-cap slots, for the snapshot: the display

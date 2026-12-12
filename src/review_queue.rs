@@ -9508,6 +9508,14 @@ pub(crate) fn format_cap(cap: Option<usize>) -> String {
     cap.map_or("unlimited".to_string(), |cap| cap.to_string())
 }
 
+/// True when a cap binds: the used count reached the cap, or the
+/// cap is unset and never binds. The one cap-reached rule: the
+/// cap table, the cap-hit reason, and the SR-slot predicate all
+/// read it, so a boundary change lands once.
+pub(crate) fn cap_reached(cap: Option<usize>, used: usize) -> bool {
+    cap.is_some_and(|cap| used >= cap)
+}
+
 /// Build the review-action cap table for today: the 4-kind list,
 /// the config cap lookup, the kind name, and the `used >=
 /// day_cap` cap-reached rule — once, for the status view and the
@@ -9540,7 +9548,7 @@ pub fn action_cap_rows(usage: &TodayActionUsage, config: &Config) -> ActionCapSu
             kind: kind.name(),
             used,
             day_cap,
-            cap_reached: day_cap.is_some_and(|cap| used >= cap),
+            cap_reached: cap_reached(day_cap, used),
         }
     });
     let total_cap = config.max_review_actions_per_day.map(|cap| cap as usize);
@@ -9548,7 +9556,7 @@ pub fn action_cap_rows(usage: &TodayActionUsage, config: &Config) -> ActionCapSu
         rows,
         total_used: usage.total,
         total_cap,
-        total_reached: total_cap.is_some_and(|cap| usage.total >= cap),
+        total_reached: cap_reached(total_cap, usage.total),
     }
 }
 
@@ -10029,9 +10037,10 @@ impl ActionBudget {
         kind: ReviewActionKind,
         queue: &ReviewQueue,
     ) -> Option<&'static str> {
-        if self.per_kind_run_limits[kind.index()]
-            .is_some_and(|limit| self.used_this_run_by_kind[kind.index()].get() >= limit)
-        {
+        if cap_reached(
+            self.per_kind_run_limits[kind.index()],
+            self.used_this_run_by_kind[kind.index()].get(),
+        ) {
             return Some(match kind {
                 ReviewActionKind::Comment => "comment cap reached (per run)",
                 ReviewActionKind::RequestChanges => "request-changes cap reached (per run)",
@@ -10039,16 +10048,14 @@ impl ActionBudget {
                 ReviewActionKind::Accept => "accept cap reached (per run)",
             });
         }
-        if self
-            .per_run_limit
-            .is_some_and(|limit| self.used_this_run.get() >= limit)
-        {
+        if cap_reached(self.per_run_limit, self.used_this_run.get()) {
             return Some("review action budget exhausted (per run)");
         }
         let (today, by_kind) = self.today_counts(queue);
-        if self.per_kind_day_limits[kind.index()]
-            .is_some_and(|limit| by_kind[kind.index()] >= limit)
-        {
+        if cap_reached(
+            self.per_kind_day_limits[kind.index()],
+            by_kind[kind.index()],
+        ) {
             return Some(match kind {
                 ReviewActionKind::Comment => "comment cap reached (per day)",
                 ReviewActionKind::RequestChanges => "request-changes cap reached (per day)",
@@ -10056,7 +10063,7 @@ impl ActionBudget {
                 ReviewActionKind::Accept => "accept cap reached (per day)",
             });
         }
-        if self.per_day_limit.is_some_and(|limit| today >= limit) {
+        if cap_reached(self.per_day_limit, today) {
             return Some("review action budget exhausted (per day)");
         }
         None
@@ -36759,6 +36766,16 @@ mod tests {
         assert!(bare.forward_withheld());
         assert_eq!(bare.testing_review_fingerprint(), None);
         assert!(!bare.testing_review_approved());
+    }
+
+    #[test]
+    fn cap_reached_needs_a_set_cap_and_a_full_count() {
+        // R4-L4: unlimited never binds; below the cap is open;
+        // at the cap and over it bind.
+        assert!(!cap_reached(None, 99));
+        assert!(!cap_reached(Some(10), 9));
+        assert!(cap_reached(Some(10), 10));
+        assert!(cap_reached(Some(10), 11));
     }
 
     #[test]
