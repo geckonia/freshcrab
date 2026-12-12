@@ -28,7 +28,7 @@ use freshcrab::http::UreqClient;
 use freshcrab::notify::Notifier;
 use freshcrab::queue::{
     now_unix, testing_graduation_fingerprint_for, GuardedSave, HandoffDecision, HandoffProgress,
-    Queue, HEARTBEAT_SAVE_ATTEMPTS,
+    Queue, HEARTBEAT_SAVE_ATTEMPTS, HEARTBEAT_SAVE_RETRY_DELAY,
 };
 use freshcrab::review_queue::{PendingGrade, ReviewQueue, VerdictFinding};
 use freshcrab::sources::registry::DownSet;
@@ -947,7 +947,6 @@ fn main() -> ExitCode {
             gate_stamp_tree,
             pending_filing,
         };
-        let now = now_unix();
         match Queue::open_read(&queue_path) {
             Ok(mut store) => {
                 // An updater entry by package first: the live
@@ -1016,6 +1015,11 @@ fn main() -> ExitCode {
                     // and the agent re-heartbeats on its next report.
                     let mut saved = false;
                     for _ in 0..HEARTBEAT_SAVE_ATTEMPTS {
+                        // Fresh clock per attempt: a refused save
+                        // reloads and re-applies the report, and the
+                        // re-applied report must carry the retry
+                        // time, not the first attempt's second.
+                        let now = now_unix();
                         if let Err(e) = store.heartbeat_entry_for(
                             &target,
                             &updater_instance,
@@ -1037,6 +1041,11 @@ fn main() -> ExitCode {
                                     eprintln!("{e}");
                                     return ExitCode::from(1);
                                 }
+                                // Back off before retrying: the daemon
+                                // save that moved the file is still in
+                                // flight, and a tight spin burns the
+                                // attempts before it lands.
+                                std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
                             }
                             Err(e) => {
                                 eprintln!("{e}");
@@ -1071,6 +1080,9 @@ fn main() -> ExitCode {
                 // report instead of writing over the daemon's mutations.
                 let mut saved = false;
                 for _ in 0..HEARTBEAT_SAVE_ATTEMPTS {
+                    // Fresh clock per attempt, as in the updater arm
+                    // above: a re-applied report carries the retry time.
+                    let now = now_unix();
                     let mut queue = ReviewQueue::new(&mut store);
                     let reported = match &instance {
                         Some(instance) => match queue.record(instance, &target) {
@@ -1125,6 +1137,9 @@ fn main() -> ExitCode {
                                 eprintln!("{e}");
                                 return ExitCode::from(1);
                             }
+                            // Back off before retrying, as in the
+                            // updater arm above.
+                            std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
                         }
                         Err(e) => {
                             eprintln!("{e}");
