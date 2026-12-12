@@ -10302,12 +10302,17 @@ fn verify_canary(
 /// binding moved stays paused as inconclusive: the proof binds
 /// to the recorded binding. A request withdrawn or
 /// superseded verifies too: the write landed and the presence
-/// checks below still read. A declined request does not verify:
-/// the item was rejected, which is new review state since the
-/// action landed. A close without merging is the same outcome
-/// on a forge with no declined state — Gitea closes, never
-/// declines, and OBS declines, never closes — so it fails the
-/// same way. A deleted request does not verify either: its id
+/// checks below still read. A request closed without merging
+/// verifies on the presence checks the same way: the write
+/// landed, and the close is the forge's terminal state. A
+/// declined request does not verify: the item was rejected,
+/// which is new review state since the action landed. The
+/// follow-up leg is the exception to the closed rule: a close
+/// without merging proves the fix never reached the target —
+/// Gitea closes, never declines, and OBS declines, never
+/// closes — so a follow-up stays paused on a closed request
+/// exactly as on a decline. A deleted request does not verify
+/// either: its id
 /// no longer exists, so the re-read fails. A record that
 /// reached terminal verifies only through the same re-read:
 /// terminal covers a submission gone from the server, whose id
@@ -10345,6 +10350,7 @@ fn verify_canary_action(
             | PullRequestStatus::Merged
             | PullRequestStatus::Withdrawn
             | PullRequestStatus::Superseded
+            | PullRequestStatus::Closed
     ) {
         return Some(format!("status {}", fresh.status.as_str()));
     }
@@ -28367,6 +28373,102 @@ mod tests {
         verify_canary(
             &source,
             PullRequestBackend::Obs,
+            &test_instance(),
+            &queue,
+            &budget,
+            ReviewActionKind::Comment,
+            &|| acting.clone(),
+            &ruleset,
+            None,
+        );
+        assert!(!budget.canary_pending(ReviewActionKind::Comment, &queue));
+        assert!(budget.can_spend(ReviewActionKind::Comment, &queue));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn verify_canary_comment_verifies_closed_with_a_moved_binding() {
+        // A request closed without merging verifies on the
+        // presence checks (the #284 remainder): the comment
+        // landed and the lifecycle is over, so a close never
+        // pauses the kind — even when a post-landing push moved
+        // the source commit past the recorded binding. Gitea
+        // closes, never declines, so a closed Gitea request is
+        // the terminal state, not a rejection.
+        let path = tmp_path("canary-verify-comment-closed-moved");
+        let live_run = live();
+        let config = Config {
+            review_canary_size: 1,
+            ..Config::default()
+        };
+        let budget = ActionBudget::from_config(&config);
+        let reference = PullRequestRef::Gitea {
+            owner: "someone".to_string(),
+            repo: "foo".to_string(),
+            number: 7,
+        };
+        // A real Gitea head is a 40-hex SHA, like the
+        // request-changes pin test uses.
+        let head = "a".repeat(40);
+        let mut binding = fake_pr_binding();
+        binding.source_commit = Some(head.clone());
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                &reference.to_string(),
+                "default",
+                "gitea",
+                "bump foo",
+                "someone",
+                Some(binding),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                &reference.to_string(),
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
+            assert!(queue.set_classification(
+                "default",
+                &reference.to_string(),
+                "auto",
+                "request-changes",
+                Some("test-reject"),
+                "9"
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        assert!(queue.record_action("default", &reference.to_string(), "comment", "200", "fp0"));
+        queue.save(&live_run).unwrap();
+        let server_comment = ReviewComment {
+            id: 200,
+            author: "freshcrab".to_string(),
+            created: "0".to_string(),
+            body: String::new(),
+            parent_id: None,
+            diff_target: None,
+            diff_file: None,
+            diff_line: None,
+        };
+        let mut pr = fake_pr(
+            reference.clone(),
+            PullRequestStatus::Closed,
+            "someone/foo",
+            None,
+        );
+        pr.source.commit = Some("post-landing".to_string());
+        let source = FakeSource::new(vec![])
+            .with_show(&reference.to_string(), Ok(pr))
+            .with_comments(&reference.to_string(), vec![server_comment]);
+        let acting = Some("freshcrab".to_string());
+        assert!(budget.canary_pending(ReviewActionKind::Comment, &queue));
+        verify_canary(
+            &source,
+            PullRequestBackend::Gitea,
             &test_instance(),
             &queue,
             &budget,
