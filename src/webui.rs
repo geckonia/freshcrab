@@ -495,7 +495,10 @@ fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
                 // cause at most once a second, back off briefly,
                 // and retry.
                 if accept_log_due(last_accept_log) {
-                    eprintln!("freshcrab-ui: accept failed ({e}), backing off");
+                    eprintln!(
+                        "freshcrab-ui: accept failed ({}), backing off",
+                        sanitize_for_log(&e.to_string())
+                    );
                     last_accept_log = Some(Instant::now());
                 }
                 std::thread::sleep(Duration::from_millis(10));
@@ -1344,8 +1347,9 @@ fn handle_priority(
         Ok(stored) => stored,
         Err(e) => {
             eprintln!(
-                "freshcrab-ui: priority update failed for {}: {e}",
-                sanitize_for_log(&handle)
+                "freshcrab-ui: priority update failed for {}: {}",
+                sanitize_for_log(&handle),
+                sanitize_for_log(&e.to_string())
             );
             return Response::internal_error(true);
         }
