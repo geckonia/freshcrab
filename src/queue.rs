@@ -2623,7 +2623,11 @@ impl Queue {
     /// entry locks and review-record locks alike (the heartbeat
     /// reports to both); only heartbeat-owned fields move, per lock,
     /// and only when the disk lock is the same lock with newer
-    /// fields (see `ItemLock::merge_heartbeat`). A missing file
+    /// fields (see `ItemLock::merge_heartbeat`). The entry's
+    /// `updated_at` keeps the newer of the in-memory and disk
+    /// stamps — adopting the disk stamp unconditionally would rewind
+    /// an entry the daemon moved on after the disk copy was written.
+    /// A missing file
     /// merges nothing; a file that cannot be read fails the merge,
     /// so the save never overwrites bytes it could not see; a file
     /// whose bytes do not parse carries no heartbeat (a heartbeat
@@ -2651,6 +2655,10 @@ impl Queue {
             return Ok(false);
         }
         let mut merged = false;
+        // `updated_at` holds epoch seconds as a string (see
+        // `now_iso`): compare numerically, never lexicographically
+        // — "9" sorts after "10" as text but is the older instant.
+        let secs = |s: &str| s.parse::<u64>().unwrap_or(0);
         for entry in self.entries.iter_mut() {
             let Some(other) = disk
                 .entries
@@ -2661,7 +2669,9 @@ impl Queue {
             };
             if let (Some(lock), Some(other_lock)) = (&mut entry.lock, &other.lock) {
                 if lock.merge_heartbeat(other_lock) {
-                    entry.updated_at = other.updated_at.clone();
+                    if secs(&other.updated_at) > secs(&entry.updated_at) {
+                        entry.updated_at = other.updated_at.clone();
+                    }
                     merged = true;
                 }
             }
@@ -2676,7 +2686,9 @@ impl Queue {
             };
             if let (Some(lock), Some(other_lock)) = (&mut record.lock, &other.lock) {
                 if lock.merge_heartbeat(other_lock) {
-                    record.updated_at = other.updated_at.clone();
+                    if secs(&other.updated_at) > secs(&record.updated_at) {
+                        record.updated_at = other.updated_at.clone();
+                    }
                     merged = true;
                 }
             }
@@ -12661,6 +12673,104 @@ mod tests {
         assert_eq!(lock.progress, progress);
         assert_eq!(lock.progress_at, "1500");
         assert_eq!(lock.last_progress_at, "2000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn daemon_merge_keeps_a_newer_in_memory_updated_at() {
+        // OCR nit on #493: the merge adopted the disk `updated_at`
+        // unconditionally, rewinding an entry the daemon had moved
+        // on after the disk copy was written. The merge keeps the
+        // newer of the two stamps — the heartbeat fields still move,
+        // only the stamp is a max, not an overwrite.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon
+            .lock_entry("foo", "dispatcher", 1000, &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        // The heartbeat lands after the daemon's load: a content
+        // report at 2000.
+        let mut heartbeat = Queue::open_read(&path).unwrap();
+        heartbeat
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                HandoffProgress::default(),
+                2000,
+                &live(),
+            )
+            .unwrap();
+        assert!(matches!(
+            heartbeat.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(heartbeat);
+        // The daemon moves its entry on after the heartbeat landed,
+        // so its stamp is newer than the disk copy's.
+        daemon
+            .entries
+            .iter_mut()
+            .find(|e| e.package == "foo")
+            .unwrap()
+            .updated_at = "9999999999".to_string();
+        assert!(daemon.merge_heartbeat_fields().unwrap());
+        let entry = daemon.find("foo").unwrap();
+        let lock = entry.lock.clone().unwrap();
+        assert_eq!(lock.progress_at, "2000");
+        assert_eq!(lock.last_progress_at, "2000");
+        assert_eq!(entry.updated_at, "9999999999");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn daemon_merge_takes_the_disk_stamp_when_it_is_newer() {
+        // The other direction, pinning the numeric comparison:
+        // the in-memory stamp "999" sorts after any real epoch
+        // string lexicographically ("9..." > "1...") while being
+        // numerically older, so a text comparison would keep it and
+        // a numeric one takes the disk stamp.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon
+            .lock_entry("foo", "dispatcher", 1000, &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        let mut heartbeat = Queue::open_read(&path).unwrap();
+        heartbeat
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                HandoffProgress::default(),
+                2000,
+                &live(),
+            )
+            .unwrap();
+        assert!(matches!(
+            heartbeat.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(heartbeat);
+        let disk_updated_at = Queue::open_read(&path)
+            .unwrap()
+            .find("foo")
+            .unwrap()
+            .updated_at
+            .clone();
+        daemon
+            .entries
+            .iter_mut()
+            .find(|e| e.package == "foo")
+            .unwrap()
+            .updated_at = "999".to_string();
+        assert!(daemon.merge_heartbeat_fields().unwrap());
+        let entry = daemon.find("foo").unwrap();
+        assert_eq!(entry.lock.clone().unwrap().progress_at, "2000");
+        assert_eq!(entry.updated_at, disk_updated_at);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
