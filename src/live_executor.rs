@@ -59,6 +59,19 @@ pub const VERDICT_FILE: &str = "verdict.json";
 /// The agent log file name inside the per-run workdir.
 pub const LOG_FILE: &str = "agent-log.txt";
 
+/// The largest completion file the daemon reads (live executor,
+/// leaf 7): a completion is small JSON — a filing, a verdict, and
+/// at most 100 log lines — so 1 MiB is generous headroom over a
+/// real file and bounds what an agent-written file can make the
+/// daemon allocate. A larger file fails the read instead of
+/// loading (see `CompletionFile::read_from`).
+pub const MAX_COMPLETION_FILE_BYTES: u64 = 1_048_576;
+/// The largest log tail a completion may carry, in bytes across
+/// all lines: 100 lines of long output still fit, and a single
+/// giant line cannot smuggle megabytes past the file cap on its
+/// own (see `CompletionFile::validate_for`).
+pub const MAX_LOG_TAIL_BYTES: usize = 524_288;
+
 /// The context file the spawner writes beside the brief: the
 /// plan the agent executes, the run's paths, and the backstop.
 /// The handoff fields carry the re-spawn context when the item
@@ -158,8 +171,27 @@ impl CompletionFile {
     /// caller escalates the entry instead of filing on it.
     pub fn read_from(workdir: &Path) -> Result<Self, String> {
         let path = workdir.join(COMPLETION_FILE);
+        // The file is agent-written: bound the read before it
+        // allocates (metadata first, then the bytes actually read —
+        // the file can grow between the two, so both checks stand).
+        if let Ok(metadata) = std::fs::metadata(&path) {
+            if metadata.len() > MAX_COMPLETION_FILE_BYTES {
+                return Err(format!(
+                    "completion file {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
+                    path.display(),
+                    metadata.len()
+                ));
+            }
+        }
         let text = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read completion file {}: {e}", path.display()))?;
+        if text.len() as u64 > MAX_COMPLETION_FILE_BYTES {
+            return Err(format!(
+                "completion file {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
+                path.display(),
+                text.len()
+            ));
+        }
         serde_json::from_str(&text)
             .map_err(|e| format!("cannot parse completion file {}: {e}", path.display()))
     }
@@ -207,6 +239,12 @@ impl CompletionFile {
                 self.log_tail.len()
             ));
         }
+        let tail_bytes: usize = self.log_tail.iter().map(String::len).sum();
+        if tail_bytes > MAX_LOG_TAIL_BYTES {
+            return Err(format!(
+                "completion log_tail carries {tail_bytes} bytes, over the {MAX_LOG_TAIL_BYTES}-byte cap"
+            ));
+        }
         let any_tokens = self.tokens_input.is_some()
             || self.tokens_cache_read.is_some()
             || self.tokens_cache_write.is_some()
@@ -238,8 +276,10 @@ pub enum ContainerState {
 }
 
 /// Parse the two-field `podman inspect --format` output:
-/// `<running> <exit-code>` — `true 0`, `false 1`. A pure
-/// function so the shape is pinned by a unit test.
+/// `<running> <exit-code>` — `true 0`, `false 1`, exactly two
+/// fields: trailing output fails the parse instead of being
+/// silently ignored. A pure function so the shape is pinned by a
+/// unit test.
 pub fn parse_inspect_format(output: &str) -> Result<ContainerState, String> {
     let mut parts = output.split_whitespace();
     let running = parts
@@ -251,6 +291,11 @@ pub fn parse_inspect_format(output: &str) -> Result<ContainerState, String> {
     let exit_code: i32 = code
         .parse()
         .map_err(|_| format!("podman inspect printed an unparsable exit code: {output:?}"))?;
+    if parts.next().is_some() {
+        return Err(format!(
+            "podman inspect printed trailing output after the exit code: {output:?}"
+        ));
+    }
     match running {
         "true" => Ok(ContainerState::Running),
         "false" => Ok(ContainerState::Exited { exit_code }),
@@ -1622,6 +1667,92 @@ mod tests {
     }
 
     #[test]
+    fn completion_read_from_rejects_oversized_file() {
+        // Medium 2: the completion file is agent-written, so the
+        // read is bounded — a file over the cap fails instead of
+        // loading.
+        let dir = std::env::temp_dir().join(format!(
+            "freshcrab-oversized-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let big = "x".repeat((MAX_COMPLETION_FILE_BYTES + 1) as usize);
+        std::fs::write(dir.join("completion.json"), big).unwrap();
+        let err = CompletionFile::read_from(&dir).unwrap_err();
+        assert!(err.contains("over the"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn completion_validate_for_rejects_oversized_tail() {
+        // Medium 2, the tail half: 100 lines fit the line cap,
+        // but their bytes exceed the tail cap.
+        let mut completion = valid_completion();
+        completion.log_tail = (0..100).map(|_| "x".repeat(6000)).collect();
+        let spawn = SpawnRecord::new("run-1", "cid", "freshcrab-worker-run-1", "/tmp/run-1");
+        let entry = test_entry("foo");
+        let err = completion.validate_for(&spawn, &entry).unwrap_err();
+        assert!(err.contains("bytes, over the"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn completion_file_rejects_unknown_nested_fields() {
+        // Low 2: deny_unknown_fields is top-level only unless the
+        // nested structs carry it too — a typo in steps, the
+        // filing, or the verdict must fail the read.
+        let steps_typo = r#"{
+            "run_id": "run-1", "package": "foo",
+            "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true, "branchh": true},
+            "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
+            "pending_filing": null, "verdict": null,
+            "tokens_input": null, "tokens_cache_read": null, "tokens_cache_write": null, "tokens_out": null,
+            "started_at": 1000, "finished_at": 2000, "model": null,
+            "log_tail": []
+        }"#;
+        let parsed: Result<CompletionFile, _> = serde_json::from_str(steps_typo);
+        assert!(
+            parsed.is_err(),
+            "typo in steps must fail the read: {parsed:?}"
+        );
+        let filing_typo = r#"{
+            "run_id": "run-1", "package": "foo",
+            "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+            "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
+            "pending_filing": {"kind": "submit", "source_project": "home:user:branches:foo", "source_packages": ["foo"], "target_project": "devel:foo", "description": "x", "tree": "tree-abc", "bogus": 1},
+            "verdict": null,
+            "tokens_input": null, "tokens_cache_read": null, "tokens_cache_write": null, "tokens_out": null,
+            "started_at": 1000, "finished_at": 2000, "model": null,
+            "log_tail": []
+        }"#;
+        let parsed: Result<CompletionFile, _> = serde_json::from_str(filing_typo);
+        assert!(
+            parsed.is_err(),
+            "typo in pending_filing must fail the read: {parsed:?}"
+        );
+        // A NO-GO with one low is valid on its own, so the only
+        // failure here is the unknown field in the finding.
+        let verdict_typo = r#"{
+            "run_id": "run-1", "package": "foo",
+            "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+            "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
+            "pending_filing": null,
+            "verdict": {"verdict": "NoGo", "findings": [{"file": "foo.spec", "line": 1, "evidence": "x", "grade": "Low", "fil": "typo"}], "tree": "tree-abc", "grader": "ocr", "model": null, "at": "2026-12-12T00:00:00Z"},
+            "tokens_input": null, "tokens_cache_read": null, "tokens_cache_write": null, "tokens_out": null,
+            "started_at": 1000, "finished_at": 2000, "model": null,
+            "log_tail": []
+        }"#;
+        let parsed: Result<CompletionFile, _> = serde_json::from_str(verdict_typo);
+        assert!(
+            parsed.is_err(),
+            "typo in verdict findings must fail the read: {parsed:?}"
+        );
+    }
+
+    #[test]
     fn parse_inspect_format_reads_states() {
         assert_eq!(
             parse_inspect_format("true 0").unwrap(),
@@ -1642,6 +1773,14 @@ mod tests {
         assert!(parse_inspect_format("maybe 0").is_err());
         assert!(parse_inspect_format("true nope").is_err());
         assert!(parse_inspect_format("").is_err());
+        // Trailing tokens fail the parse instead of being ignored.
+        assert!(parse_inspect_format("true 0 extra").is_err());
+        assert!(parse_inspect_format("false 1 trailing").is_err());
+        // Trailing whitespace is not a token.
+        assert_eq!(
+            parse_inspect_format("true 0  ").unwrap(),
+            ContainerState::Running
+        );
     }
 
     #[test]

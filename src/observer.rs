@@ -1185,6 +1185,13 @@ impl Observer {
         }
     }
 
+    /// The model the action-unit estimate was committed at: the
+    /// model the overshoot is priced at, never the agent-reported
+    /// model from a completion file (see `record_metered_actual`).
+    pub fn action_unit_model(&self) -> &str {
+        &self.settings.action_unit_model
+    }
+
     /// Check whether one action unit may start, and reserve the
     /// budget to finish or roll it back when it may: the per-unit
     /// entry point over `check`, with the configured model and
@@ -1430,7 +1437,11 @@ impl Observer {
     /// ledger's job is the budget, and under-counting spend would
     /// let a run slip past its cap. A zero overshoot records
     /// nothing; an unpriced model errors, and the caller logs it
-    /// and lets the estimate stand.
+    /// and lets the estimate stand. The model is the one the
+    /// estimate was committed at (`action_unit_model`): the caller
+    /// passes it, never the agent-reported model from the
+    /// completion — the agent must not choose the price of its own
+    /// overshoot.
     pub fn record_metered_actual(
         &mut self,
         model: &str,
