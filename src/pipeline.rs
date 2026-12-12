@@ -641,7 +641,7 @@ pub(crate) fn collect_finished_runs(
             ContainerState::Running => {
                 let stale = entry.lock.as_ref().is_some_and(|lock| lock.is_stale(now));
                 let started = spawn.started_at.parse::<u64>().unwrap_or(0);
-                // An unparseable started_at cannot prove the run
+                // An unparsable started_at cannot prove the run
                 // fresh: fail closed and treat it as over the
                 // backstop. A record our own spawner wrote always
                 // parses — a malformed one is corruption, not a
