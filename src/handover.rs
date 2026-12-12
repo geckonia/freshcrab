@@ -765,6 +765,11 @@ mod tests {
         let err =
             render_spawn_brief_template("run {{ run_id }}", &item, handover, data_dir).unwrap_err();
         assert!(err.contains("allowlist"), "{err}");
+        // An empty marker is not a known placeholder either.
+        let err =
+            render_spawn_brief_template("run {{}} here", &item, handover, data_dir).unwrap_err();
+        assert!(err.contains("{{}}"), "{err}");
+        assert!(err.contains("allowlist"), "{err}");
         // An unterminated marker fails closed too.
         let err =
             render_spawn_brief_template("run {{run_id", &item, handover, data_dir).unwrap_err();
@@ -794,8 +799,8 @@ mod tests {
         // a known marker. The sweep stays as defense-in-depth
         // for a future renderer change; this test pins that it
         // never trips on the all-placeholders template, and the
-        // sibling tests cover the other shapes (unknown and
-        // unterminated markers, marker-like values).
+        // sibling tests cover the other shapes (unknown, empty,
+        // spaced, and unterminated markers, marker-like values).
         let mut item = spawn_fixture();
         item.brief_text = "Do the thing.".to_string();
         let template = SPAWN_PLACEHOLDERS
