@@ -75,8 +75,8 @@ use crate::queue::{
     QueueEntry, UpdateKind, DAY_SECS,
 };
 use crate::review_queue::{
-    action_cap_rows, enumerate_instances, format_cap, today_action_usage, ActionCapRow,
-    InstanceScan, ReviewRecord, TERMINAL_RETENTION_DAYS,
+    action_cap_rows, cap_reached, enumerate_instances, format_cap, today_action_usage,
+    ActionCapRow, InstanceScan, ReviewRecord, TERMINAL_RETENTION_DAYS,
 };
 use crate::status::{
     credential_sources, escalated_entries, escalated_records, format_cycle_time, format_micros,
@@ -169,7 +169,10 @@ impl QueueSnapshot {
     /// carried counts — the budget display reads it, so the panel
     /// and the gates answer from the one rule.
     pub(crate) fn no_sr_slot_left(&self, cap: Option<u32>) -> bool {
-        cap.is_some_and(|cap| self.srs_filed_today + self.reserved_sr_slots >= cap as usize)
+        cap_reached(
+            cap.map(|cap| cap as usize),
+            self.srs_filed_today + self.reserved_sr_slots,
+        )
     }
 
     /// Copy the live queue into a snapshot, stamped with now.
