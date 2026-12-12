@@ -83,6 +83,7 @@ pub struct Cli {
 pub const HEARTBEAT_STEPS: &[&str] = &[
     "handover",
     "branch",
+    "spawn", // opencode live-executor spawn step (issue #509)
     "bump",
     "build",
     "validate",
@@ -357,6 +358,7 @@ mod tests {
             &[
                 "handover",
                 "branch",
+                "spawn",
                 "bump",
                 "build",
                 "validate",

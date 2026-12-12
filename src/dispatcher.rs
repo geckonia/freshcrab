@@ -1736,10 +1736,35 @@ impl<'a> Dispatcher<'a> {
                             sr_id: None,
                             forward: false,
                         });
-                        self.record_outcome(
+                        if let Err(e) = self.record_outcome(
                             queue,
                             report.outcomes.last().expect("outcome just pushed"),
-                        )?;
+                        ) {
+                            // The spawn landed but the outcome save
+                            // failed: the spawn record lives only in
+                            // memory, so the next queue load has no
+                            // parked entry behind the handover file
+                            // the executor already wrote — remove it,
+                            // or the watcher spawns a worker for a
+                            // file with no parked entry (issue #509).
+                            // Best-effort: a missing file is already
+                            // gone, any other failure is logged and
+                            // the original error still propagates.
+                            // (Opencode spawns carry no handover
+                            // file, so there is nothing to remove
+                            // for them; the running container is
+                            // reclaimed by the stale-lock sweep.)
+                            if let Some(path) = &spawn.handover_path {
+                                if let Err(remove_err) = std::fs::remove_file(path) {
+                                    if remove_err.kind() != std::io::ErrorKind::NotFound {
+                                        eprintln!(
+                                            "failed to remove orphan handover file {path} after outcome save failure ({e}): {remove_err}"
+                                        );
+                                    }
+                                }
+                            }
+                            return Err(e);
+                        }
                     }
                     WorkerOutcome::Stuck { handoff } => {
                         // The worker stopped mid-item: the reason is
@@ -7044,6 +7069,65 @@ mod tests {
         // degrading the observer.
         assert_eq!(observer.reserved(), (30, 40));
         assert_eq!(observer.spent_today(), (0, 0));
+    }
+
+    /// A worker that hands the entry to a live-executor backend:
+    /// returns Started with a Muse spawn record naming a handover
+    /// file the test creates. The file itself is the test's: the
+    /// double only names it, like the executor would.
+    struct StartedWorker {
+        handover_path: String,
+    }
+
+    impl WorkerRunner for StartedWorker {
+        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            let _ = entry;
+            WorkerOutcome::Started {
+                spawn: crate::queue::SpawnRecord::new_muse(
+                    "run-1",
+                    &self.handover_path,
+                    "/srv/work/run-1",
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn dispatch_outcome_save_failure_removes_the_orphan_handover_file() {
+        // A failed outcome save after a landed spawn removes the
+        // handover file (issue #509): the spawn record lives only
+        // in memory, so the next queue load has no parked entry
+        // behind the file and the watcher would spawn a worker
+        // for nothing. The spawn-refused case is #508's; this is
+        // the save-failed-after-spawn case.
+        let dir = observer_dir();
+        queue_with_two(dir.path());
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
+        let live = DryRun::new(false);
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        // Break the queue file after the queue is open: the
+        // outcome save cannot land. The file becomes a
+        // directory, so the atomic write fails.
+        let queue_path = path.clone();
+        fs::remove_file(&queue_path).unwrap();
+        fs::create_dir(&queue_path).unwrap();
+        // The handover file the Started arm's executor wrote.
+        let handover = dir.path().join("run-1.json");
+        fs::write(&handover, "{\"run_id\": \"run-1\"}").unwrap();
+        let worker = StartedWorker {
+            handover_path: handover.to_str().unwrap().to_string(),
+        };
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let err = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap_err();
+        assert!(
+            !handover.exists(),
+            "orphan handover file was not removed: {err}"
+        );
     }
 
     #[test]
