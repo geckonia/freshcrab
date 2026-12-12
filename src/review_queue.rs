@@ -1343,6 +1343,20 @@ impl ReviewRecord {
         decision.fingerprint == fingerprint
     }
 
+    /// The cooldown expiry timestamp, when this record has one:
+    /// only a self-filed, non-hotfix record has a cooldown to
+    /// expire, and an unreadable cooldown time is no expiry.
+    /// `cooldown_expired` and the activity stats both read it, so
+    /// the gate lives once.
+    pub fn cooldown_expiry_ts(&self) -> Option<u64> {
+        if !self.self_filed || self.hotfix {
+            return None;
+        }
+        self.cooldown_until
+            .as_ref()
+            .and_then(|until| until.parse::<u64>().ok())
+    }
+
     /// True when this record's cooldown has run out: it was
     /// self-filed, a cooldown was recorded, and `now` is at or past
     /// it. This is the state the cooldown-expired notification
@@ -1351,15 +1365,7 @@ impl ReviewRecord {
     /// record that was never self-filed has no cooldown to expire.
     /// An unreadable cooldown time counts as not expired.
     pub fn cooldown_expired(&self, now: u64) -> bool {
-        if !self.self_filed {
-            return false;
-        }
-        if self.hotfix {
-            return false;
-        }
-        self.cooldown_until
-            .as_ref()
-            .is_some_and(|until| until.parse::<u64>().is_ok_and(|t| now >= t))
+        self.cooldown_expiry_ts().is_some_and(|t| now >= t)
     }
 }
 

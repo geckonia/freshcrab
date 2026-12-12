@@ -71,8 +71,8 @@ use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{
-    day_key, day_start, is_obs_sr_id, now_unix, parse_day, LastCycleDispatch, Queue, QueueEntry,
-    UpdateKind, DAY_SECS,
+    day_key, day_start, now_unix, parse_day, sr_filed_in_range, LastCycleDispatch, Queue,
+    QueueEntry, UpdateKind, DAY_SECS,
 };
 use crate::review_queue::{
     action_cap_rows, enumerate_instances, format_cap, today_action_usage, ActionCapRow,
@@ -2952,6 +2952,68 @@ fn ts_secs(value: Option<&str>) -> Option<u64> {
     value?.parse::<u64>().ok()
 }
 
+/// One decided-outcome event on a record (leaf 6): a posted
+/// action, a human decision, or a forward decision. The single
+/// source the list filter (`record_has_activity_in`) and the stats
+/// aggregator (`activity_stats`) both read, so a leg's membership
+/// rule changes once. An event with no parseable timestamp is not
+/// an event at all: a bare `human_decision_at` with no decision,
+/// or a forward on a record that never self-filed, yields nothing.
+enum ActivityEvent<'a> {
+    /// A posted action: one event per action.
+    PostedAction { ts: u64, action: &'a str },
+    /// A human decision: only when a decision is present — a bare
+    /// timestamp with no decision is not one.
+    HumanDecision { ts: u64, decision: &'a str },
+    /// A forward decision on a self-filed record: only when the
+    /// record self-filed and carries a verdict.
+    ForwardDecision { ts: u64, verdict: &'a str },
+}
+
+impl ActivityEvent<'_> {
+    fn ts(&self) -> u64 {
+        match self {
+            ActivityEvent::PostedAction { ts, .. }
+            | ActivityEvent::HumanDecision { ts, .. }
+            | ActivityEvent::ForwardDecision { ts, .. } => *ts,
+        }
+    }
+}
+
+/// The decided-outcome events on one record, in the order the
+/// stats fold them: posted actions, then the human decision, then
+/// the forward decision.
+fn record_activity_events(record: &ReviewRecord) -> Vec<ActivityEvent<'_>> {
+    let mut events = Vec::new();
+    for action in &record.action_history {
+        if let Ok(ts) = action.at.parse::<u64>() {
+            events.push(ActivityEvent::PostedAction {
+                ts,
+                action: action.action.as_str(),
+            });
+        }
+    }
+    if let Some(decision) = &record.human_decision {
+        if let Some(ts) = ts_secs(record.human_decision_at.as_deref()) {
+            events.push(ActivityEvent::HumanDecision {
+                ts,
+                decision: decision.as_str(),
+            });
+        }
+    }
+    if record.self_filed {
+        if let Some(verdict) = &record.forward_verdict {
+            if let Some(ts) = ts_secs(record.forward_decided_at.as_deref()) {
+                events.push(ActivityEvent::ForwardDecision {
+                    ts,
+                    verdict: verdict.as_str(),
+                });
+            }
+        }
+    }
+    events
+}
+
 /// Whether a record carries the named activity at any time
 /// (leaf 6): the list `activity` filter without a day.
 fn record_has_activity(record: &ReviewRecord, activity: &str) -> bool {
@@ -2974,41 +3036,30 @@ fn record_has_activity_on_day(record: &ReviewRecord, activity: &str, day: u64) -
 /// a bare timestamp with no decision is not one, like the
 /// stats); `forwards` a decided forward on a self-filed record;
 /// `declined-to-us` a declined forward on a self-filed record.
+/// It reads the shared `record_activity_events` source, like
+/// `activity_stats`, so a leg's definition changes once.
 fn record_has_activity_in(record: &ReviewRecord, activity: &str, from: u64, to: u64) -> bool {
     let in_range = |ts: u64| ts >= from && ts < to;
-    match activity {
-        "reviewed" => {
-            record
-                .action_history
-                .iter()
-                .any(|a| a.at.parse::<u64>().is_ok_and(in_range))
-                || (record.human_decision.is_some()
-                    && ts_secs(record.human_decision_at.as_deref()).is_some_and(in_range))
+    record_activity_events(record).iter().any(|event| {
+        if !in_range(event.ts()) {
+            return false;
         }
-        "req-changes" => record
-            .action_history
-            .iter()
-            .any(|a| a.action == "request-changes" && a.at.parse::<u64>().is_ok_and(in_range)),
-        "human" => {
-            record.human_decision.is_some()
-                && ts_secs(record.human_decision_at.as_deref()).is_some_and(in_range)
+        match (activity, event) {
+            (
+                "reviewed",
+                ActivityEvent::PostedAction { .. } | ActivityEvent::HumanDecision { .. },
+            ) => true,
+            ("req-changes", ActivityEvent::PostedAction { action, .. }) => {
+                *action == "request-changes"
+            }
+            ("human", ActivityEvent::HumanDecision { .. }) => true,
+            ("forwards", ActivityEvent::ForwardDecision { .. }) => true,
+            ("declined-to-us", ActivityEvent::ForwardDecision { verdict, .. }) => {
+                ForwardVerdict::parse(verdict).is_some_and(|v| v.is_declined_to_us())
+            }
+            _ => false,
         }
-        "forwards" => {
-            record.self_filed
-                && record.forward_verdict.is_some()
-                && ts_secs(record.forward_decided_at.as_deref()).is_some_and(in_range)
-        }
-        "declined-to-us" => {
-            record.self_filed
-                && record
-                    .forward_verdict
-                    .as_deref()
-                    .and_then(ForwardVerdict::parse)
-                    .is_some_and(|v| v.is_declined_to_us())
-                && ts_secs(record.forward_decided_at.as_deref()).is_some_and(in_range)
-        }
-        _ => false,
-    }
+    })
 }
 
 /// One day of the per-day table (leaf 6): the counts for that
@@ -3165,37 +3216,19 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
             record.backend.as_str()
         };
         let mut had_outcome = false;
-        // Posted actions: one decided-outcome event each.
-        for action in &record.action_history {
-            let Ok(ts) = action.at.parse::<u64>() else {
-                continue;
-            };
-            if !in_range(ts) {
-                continue;
-            }
-            reviewed += 1;
-            had_outcome = true;
-            *reviewed_by_tier.entry(tier.to_string()).or_insert(0) += 1;
-            *reviewed_by_backend.entry(backend.to_string()).or_insert(0) += 1;
-            if record.self_filed {
-                reviewed_self_filed += 1;
-            }
-            *actions_by_kind.entry(action.action.clone()).or_insert(0) += 1;
-            bump_day(&mut per_day, from, ts, |day| day.reviewed += 1);
-            if action.action == "request-changes" {
-                rejected_by_us += 1;
-                let reason = match &record.matched_rule {
-                    Some(rule) => format!("rule \"{rule}\""),
-                    None => "no matched rule".to_string(),
-                };
-                *rejected_by_us_by_reason.entry(reason).or_insert(0) += 1;
-                bump_day(&mut per_day, from, ts, |day| day.req_changes += 1);
-            }
-        }
-        // A human decision: one decided-outcome event.
-        if let Some(decision) = &record.human_decision {
-            if let Some(ts) = ts_secs(record.human_decision_at.as_deref()) {
-                if in_range(ts) {
+        // Decided-outcome events: one fold over the shared event
+        // source — the same events the list filter reads, so the
+        // totals and the list can never disagree about a leg. A
+        // forward decision is not a `reviewed` event: it counts
+        // toward `forwards_decided` only, like the filter's
+        // `reviewed` leg counts posted actions and human decisions
+        // only.
+        for event in record_activity_events(record) {
+            match event {
+                ActivityEvent::PostedAction { ts, action } => {
+                    if !in_range(ts) {
+                        continue;
+                    }
                     reviewed += 1;
                     had_outcome = true;
                     *reviewed_by_tier.entry(tier.to_string()).or_insert(0) += 1;
@@ -3203,7 +3236,30 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
                     if record.self_filed {
                         reviewed_self_filed += 1;
                     }
-                    *human_decisions.entry(decision.clone()).or_insert(0) += 1;
+                    *actions_by_kind.entry(action.to_string()).or_insert(0) += 1;
+                    bump_day(&mut per_day, from, ts, |day| day.reviewed += 1);
+                    if action == "request-changes" {
+                        rejected_by_us += 1;
+                        let reason = match &record.matched_rule {
+                            Some(rule) => format!("rule \"{rule}\""),
+                            None => "no matched rule".to_string(),
+                        };
+                        *rejected_by_us_by_reason.entry(reason).or_insert(0) += 1;
+                        bump_day(&mut per_day, from, ts, |day| day.req_changes += 1);
+                    }
+                }
+                ActivityEvent::HumanDecision { ts, decision } => {
+                    if !in_range(ts) {
+                        continue;
+                    }
+                    reviewed += 1;
+                    had_outcome = true;
+                    *reviewed_by_tier.entry(tier.to_string()).or_insert(0) += 1;
+                    *reviewed_by_backend.entry(backend.to_string()).or_insert(0) += 1;
+                    if record.self_filed {
+                        reviewed_self_filed += 1;
+                    }
+                    *human_decisions.entry(decision.to_string()).or_insert(0) += 1;
                     bump_day(&mut per_day, from, ts, |day| {
                         day.reviewed += 1;
                         day.human += 1;
@@ -3214,6 +3270,18 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
                             .entry("human declined".to_string())
                             .or_insert(0) += 1;
                         bump_day(&mut per_day, from, ts, |day| day.human_declined += 1);
+                    }
+                }
+                ActivityEvent::ForwardDecision { ts, verdict } => {
+                    if !in_range(ts) {
+                        continue;
+                    }
+                    forwards_decided += 1;
+                    *forward_verdicts.entry(verdict.to_string()).or_insert(0) += 1;
+                    bump_day(&mut per_day, from, ts, |day| day.forwards += 1);
+                    if ForwardVerdict::parse(verdict).is_some_and(|v| v.is_declined_to_us()) {
+                        rejected_to_us += 1;
+                        bump_day(&mut per_day, from, ts, |day| day.declined_to_us += 1);
                     }
                 }
             }
@@ -3229,30 +3297,11 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
                 *escalations_by_reason.entry(reason).or_insert(0) += 1;
             }
         }
-        // A forward decision on a self-filed record.
-        if record.self_filed {
-            if let Some(verdict) = &record.forward_verdict {
-                if let Some(ts) = ts_secs(record.forward_decided_at.as_deref()) {
-                    if in_range(ts) {
-                        forwards_decided += 1;
-                        *forward_verdicts.entry(verdict.clone()).or_insert(0) += 1;
-                        bump_day(&mut per_day, from, ts, |day| day.forwards += 1);
-                        if ForwardVerdict::parse(verdict).is_some_and(|v| v.is_declined_to_us()) {
-                            rejected_to_us += 1;
-                            bump_day(&mut per_day, from, ts, |day| day.declined_to_us += 1);
-                        }
-                    }
-                }
-            }
-        }
         // A cooldown expiry in range, once its time has passed —
-        // gated like `ReviewRecord::cooldown_expired`: only a
-        // self-filed, non-hotfix record has a cooldown to expire.
-        if record.self_filed && !record.hotfix {
-            if let Some(until) = ts_secs(record.cooldown_until.as_deref()) {
-                if in_range(until) && until <= now {
-                    cooldowns_expired += 1;
-                }
+        // the same expiry `ReviewRecord::cooldown_expired` reads.
+        if let Some(until) = record.cooldown_expiry_ts() {
+            if in_range(until) && until <= now {
+                cooldowns_expired += 1;
             }
         }
         if had_outcome {
@@ -3273,12 +3322,8 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
     let mut filed_ids: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for entry in &snapshot.entries {
         if let Some(id) = &entry.sr_id {
-            if is_obs_sr_id(id) {
-                if let Some(ts) = ts_secs(entry.filed_at.as_deref()) {
-                    if in_range(ts) {
-                        filed_ids.insert(id.clone());
-                    }
-                }
+            if sr_filed_in_range(id, entry.filed_at.as_deref(), from, to) {
+                filed_ids.insert(id.clone());
             }
         }
         if let Some(ts) = ts_secs(entry.escalated_at.as_deref()) {
@@ -3294,12 +3339,8 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
     }
     for record in &snapshot.reviews {
         if let (Some(id), Some(at)) = (&record.self_filed_id, &record.self_filed_at) {
-            if is_obs_sr_id(id) {
-                if let Some(ts) = ts_secs(Some(at.as_str())) {
-                    if in_range(ts) {
-                        filed_ids.insert(id.clone());
-                    }
-                }
+            if sr_filed_in_range(id, Some(at.as_str()), from, to) {
+                filed_ids.insert(id.clone());
             }
         }
     }
@@ -6410,6 +6451,54 @@ mod tests {
                 .count(),
             stats.reviewed_records as usize
         );
+    }
+
+    #[test]
+    fn activity_list_matches_stats_on_every_leg() {
+        // The list-vs-totals agreement, generalised from `reviewed`
+        // to every leg: the filter and the stats read the one event
+        // source, so a list filtered to a day shows exactly the
+        // records the per-day table counts. Each fixture record
+        // carries at most one event of a leg per day, so the record
+        // count and the event count coincide there; `reviewed` is
+        // compared range-wide against the distinct-record count,
+        // like the reviewed-leg test (one record can post twice in
+        // a day, so its per-day event count is not a record count).
+        let now = 1_800_000_000;
+        let snapshot = canned_activity_snapshot(now);
+        let day0 = day_start(now);
+        let from = day0 - 2 * DAY_SECS;
+        let stats = activity_stats(&snapshot, from, day0 + DAY_SECS, now);
+        assert_eq!(
+            snapshot
+                .reviews
+                .iter()
+                .filter(|r| record_has_activity_in(r, "reviewed", from, day0 + DAY_SECS))
+                .count(),
+            stats.reviewed_records as usize
+        );
+        for (i, day) in [day0 - 2 * DAY_SECS, day0 - DAY_SECS, day0]
+            .iter()
+            .enumerate()
+        {
+            let per_day = &stats.per_day[i];
+            for (activity, counted) in [
+                ("req-changes", per_day.req_changes),
+                ("human", per_day.human),
+                ("forwards", per_day.forwards),
+                ("declined-to-us", per_day.declined_to_us),
+            ] {
+                assert_eq!(
+                    snapshot
+                        .reviews
+                        .iter()
+                        .filter(|r| record_has_activity_on_day(r, activity, *day))
+                        .count(),
+                    counted as usize,
+                    "{activity} on day {i}"
+                );
+            }
+        }
     }
 
     #[test]
