@@ -30,7 +30,7 @@ use crate::ident::split_repository;
 use crate::sources::{
     github_handle, parse_failure_description, parse_list_rows, reject_schemed_host,
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError,
-    SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
+    SourceHealth, SourceItem, MAX_POLL_PAGES,
 };
 use crate::validate::no_whitespace;
 use serde::Deserialize;
@@ -442,10 +442,7 @@ impl ForgeSource for GitHubSource<'_> {
         // shared budget: a 404 is a request made, and a malformed
         // entry is a loop step spent, so neither runs past the
         // cap for free.
-        let limit = scope
-            .limit
-            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
-            .unwrap_or(POLL_LIMIT);
+        let limit = scope.effective_limit();
         let page_size = limit.saturating_add(1).min(GITHUB_MAX_PER_PAGE);
         // The shares are computed over the in-scope repos only: an
         // out-of-scope repo is never read, so it must not reserve a
@@ -614,6 +611,7 @@ impl ForgeSource for GitHubSource<'_> {
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
+    use crate::sources::POLL_LIMIT;
 
     const TOKEN: &str = "tok-secret";
 

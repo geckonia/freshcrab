@@ -375,10 +375,7 @@ impl ForgeSource for JiraSource<'_> {
         // still open plus one, so a page past the limit stops the
         // sweep instead of fetching a full page the poll cannot
         // use. Mirrors the Bugzilla poll's `limit + 1` page size.
-        let limit = scope
-            .limit
-            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
-            .unwrap_or(POLL_LIMIT);
+        let limit = scope.effective_limit();
         let mut items: Vec<SourceItem> = Vec::new();
         let mut truncated = false;
         let mut next_page_token: Option<String> = None;
