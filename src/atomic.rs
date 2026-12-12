@@ -25,16 +25,19 @@ use std::path::{Path, PathBuf};
 /// Reporting failure after the write landed made the config writer
 /// exit 1 on a written config and the queue save discard
 /// notifications for a landed save.
-pub fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
+/// Allocate a unique tmp file next to `path`, write `text` into it and fsync it,
+/// and return the tmp path: the caller renames it (or removes it when the write
+/// is refused). The tmp name is built from the target as a `PathBuf`, never
+/// through `display()`: a non-UTF8 target keeps its exact bytes in the tmp
+/// name instead of a lossy replacement. Any failure removes the tmp file
+/// instead of leaving an orphan behind.
+fn write_tmp_file(path: &Path, text: &str) -> Result<PathBuf, String> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    // The tmp path is built from the target as a PathBuf, never
-    // through `display()`: a non-UTF8 target keeps its exact bytes
-    // in the tmp name instead of a lossy replacement. The base is
-    // cloned per attempt — pushing onto one buffer would grow the
+    // The base is cloned per attempt: pushing onto one buffer would grow the
     // suffix on every retry.
     let mut tmp = PathBuf::new();
     let mut file = None;
@@ -66,12 +69,20 @@ pub fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
         return Err(format!("cannot fsync file {tmp:?}: {e}"));
     }
     drop(file);
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(&tmp);
+    Ok(tmp)
+}
+
+/// Rename a tmp file over `path` and fsync the parent directory. A
+/// parent-directory fsync failure is logged, not an error: the rename already
+/// landed and the file itself is fsynced, so the write succeeded, only the
+/// rename's durability is unconfirmed. Reporting failure after the write
+/// landed made the config writer exit 1 on a written config and the queue
+/// save discard notifications for a landed save.
+fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
+    if let Err(e) = std::fs::rename(tmp, path) {
+        let _ = std::fs::remove_file(tmp);
         return Err(format!("cannot replace file {path:?}: {e}"));
     }
-    // The rename already landed: a directory-fsync failure leaves
-    // the file written but the rename's durability unconfirmed.
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -82,6 +93,56 @@ pub fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
         );
     }
     Ok(())
+}
+
+pub fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
+    let tmp = write_tmp_file(path, text)?;
+    rename_tmp_file(&tmp, path)
+}
+
+/// Hash the bytes of a loaded file, for the guarded write below: a
+/// change detector that does not depend on the filesystem clock.
+pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Write `text` to `path` atomically, but only when the target is unchanged
+/// since the caller loaded it: the optimistic-concurrency write for a writer
+/// that cannot hold the file lock. Two gates, both read after the tmp file is
+/// written and fsynced, immediately before the rename, so the
+/// check-then-write window is one read plus one rename, not the whole tmp
+/// write: a concurrent save landing during the tmp write is still caught.
+/// The mtime must still equal `expected_mtime`, and the target's bytes must
+/// still hash to `expected_hash`. The hash is the gate that makes the check
+/// reliable: the mtime alone is not, two back-to-back writes can share one
+/// tick, so a concurrent save landing in the same tick as the load is
+/// invisible to the mtime and only the hash catches it. Returns `Ok(true)`
+/// when the write landed, `Ok(false)` when the target changed under the
+/// caller, the tmp file is removed and nothing is written, so the caller
+/// reloads and retries. A target missing at check time counts as changed
+/// when `expected_mtime` is `Some` (the file existed at load and is gone
+/// now); when both are `None` the target must still be missing for the write
+/// to proceed.
+pub fn atomic_write_if_unchanged(
+    path: &Path,
+    text: &str,
+    expected_mtime: Option<std::time::SystemTime>,
+    expected_hash: Option<u64>,
+) -> Result<bool, String> {
+    let tmp = write_tmp_file(path, text)?;
+    let current_bytes = std::fs::read(path).ok();
+    let current_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    let current_hash = current_bytes.as_ref().map(|b| hash_bytes(b));
+    if current_mtime != expected_mtime || current_hash != expected_hash {
+        let _ = std::fs::remove_file(&tmp);
+        return Ok(false);
+    }
+    rename_tmp_file(&tmp, path)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -161,6 +222,47 @@ mod tests {
         std::fs::create_dir(&subdir).unwrap();
         let path = subdir.to_str().unwrap();
         assert!(atomic_write(std::path::Path::new(path), "kill_switch: true\n").is_err());
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn atomic_write_if_unchanged_writes_when_unchanged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        atomic_write(&path, "one\n").unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let hash = hash_bytes(b"one\n");
+        assert!(atomic_write_if_unchanged(&path, "two\n", Some(mtime), Some(hash)).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn atomic_write_if_unchanged_refuses_when_changed_and_writes_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        atomic_write(&path, "one\n").unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let hash = hash_bytes(b"one\n");
+        // A concurrent save lands after the load: the guarded write
+        // refuses and the concurrent content stands. The hash is what
+        // catches it: back-to-back writes can share one mtime tick, so
+        // the mtime alone would miss this change.
+        atomic_write(&path, "two\n").unwrap();
+        assert!(!atomic_write_if_unchanged(&path, "three\n", Some(mtime), Some(hash)).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn atomic_write_if_unchanged_writes_when_the_target_was_absent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        assert!(atomic_write_if_unchanged(&path, "one\n", None, None).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+        // ...but not when the file appeared after the load.
+        assert!(!atomic_write_if_unchanged(&path, "two\n", None, None).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
         assert!(tmp_files(dir.path()).is_empty());
     }
 }
