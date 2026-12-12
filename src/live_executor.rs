@@ -995,6 +995,38 @@ mod tests {
         }
     }
 
+    /// A spawner whose kill fails with a canned error, recording
+    /// the attempted kill - so a test can pin the stop path's
+    /// silence vs log branches without podman.
+    struct KillFailingSpawner {
+        killed: Rc<RefCell<Vec<String>>>,
+        error: String,
+    }
+
+    impl KillFailingSpawner {
+        fn new(error: &str) -> (Self, Rc<RefCell<Vec<String>>>) {
+            let killed = Rc::new(RefCell::new(Vec::new()));
+            (
+                Self {
+                    killed: killed.clone(),
+                    error: error.to_string(),
+                },
+                killed,
+            )
+        }
+    }
+
+    impl ContainerSpawner for KillFailingSpawner {
+        fn spawn_detached(&self, _spec: &ContainerSpec) -> Result<String, String> {
+            Ok("fake-id".to_string())
+        }
+
+        fn kill_container(&self, container_id: &str) -> Result<(), String> {
+            self.killed.borrow_mut().push(container_id.to_string());
+            Err(self.error.clone())
+        }
+    }
+
     fn assert_uuid_shape(id: &str) {
         let parts: Vec<&str> = id.split('-').collect();
         assert_eq!(
@@ -1827,5 +1859,102 @@ mod tests {
             &Target::Factory,
             UpdateKind::Routine,
         )
+    }
+
+    #[test]
+    fn stop_spawn_missing_container_is_silent() {
+        // The silence half of the #535 pin: a kill failure naming
+        // a missing container is already gone, so stop_spawn logs
+        // nothing. The kill must still be attempted - the
+        // visibility half runs this test in a child process and
+        // asserts its stderr carries no stop-failure line.
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = opencode_agent(dir.path());
+        let (spawner, killed) =
+            KillFailingSpawner::new("podman kill failed (exit status: 125): no such container");
+        let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        executor.stop_spawn(&SpawnRecord::new(
+            "run-1",
+            "cid-1",
+            "freshcrab-worker-run-1",
+            "/srv/runs/run-1",
+        ));
+        assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
+    }
+
+    #[test]
+    fn stop_spawn_missing_container_logs_nothing() {
+        // The visibility half, pinned on the bytes: there is no
+        // in-process stderr capture in std, so run the silence test
+        // above in a child process - the test binary itself - and
+        // assert its stderr carries no stop-failure line. The child
+        // runs exactly one test (substring filter, unique name) with
+        // output uncaptured, so a log line would reach its stderr.
+        // The stdout assertion guards against a vacuous run (a
+        // filter matching nothing still exits 0).
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("stop_spawn_missing_container_is_silent")
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "silence test failed in child");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains("1 passed"),
+            "child ran no test, stdout was: {stdout}"
+        );
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !stderr.contains("failed to stop orphan worker container"),
+            "stderr was: {stderr}"
+        );
+    }
+
+    #[test]
+    fn stop_spawn_other_kill_failure_is_logged() {
+        // The log half of the #535 pin: a kill failure that does
+        // not name a missing container is surfaced, not swallowed.
+        // The visibility half runs this test in a child process and
+        // asserts its stderr carries the stop-failure line.
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = opencode_agent(dir.path());
+        let (spawner, killed) =
+            KillFailingSpawner::new("podman kill failed (exit status: 125): permission denied");
+        let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        executor.stop_spawn(&SpawnRecord::new(
+            "run-1",
+            "cid-1",
+            "freshcrab-worker-run-1",
+            "/srv/runs/run-1",
+        ));
+        assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
+    }
+
+    #[test]
+    fn stop_spawn_other_kill_failure_reaches_stderr() {
+        // The visibility half, pinned on the bytes: there is no
+        // in-process stderr capture in std, so run the log test
+        // above in a child process - the test binary itself - and
+        // assert its stderr carries the stop-failure line. The child
+        // runs exactly one test (substring filter, unique name) with
+        // output uncaptured, so the line reaches its stderr.
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("stop_spawn_other_kill_failure_is_logged")
+            .arg("--nocapture")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "log test failed in child");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("failed to stop orphan worker container cid-1 for run run-1"),
+            "stderr was: {stderr}"
+        );
+        assert!(stderr.contains("permission denied"), "stderr was: {stderr}");
     }
 }
