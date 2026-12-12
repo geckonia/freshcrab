@@ -282,3 +282,49 @@ change, not in the gates:
   only way in.
 - Never read credentials from the repo. OBS credentials come from the
   environment / a mounted secret.
+## Muse variant (Muse backend only)
+
+The daemon renders the Muse worker's brief from this file: the same 7
+steps, with the three sections below spliced in place of the container
+sections. The opencode worker never sees this appendix — the renderer
+drops it from the rendered brief. Do not edit the spliced sections in
+place in the steps above; edit them here, and the renderer carries
+them into the Muse brief.
+
+### Tools via SSH
+
+You work in a fresh clone on noisynator; run cargo, `gh`, `geectl`, `rpmcrab`, `spec-cleaner`, and `osc` natively there. No container is involved. Clone fresh once into `<worktree>` and work there.
+
+- `rpmcrab` — the linter. Run it over the built RPMs: `rpmcrab <rpm>`. Target: 0 errors / 0 warnings.
+- `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
+- `osc` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
+- `bugwarden` — the Bugzilla helper. It is not on the host: for bug-involved items, run it inside the worker-image container (`podman run --rm localhost/freshcrab-worker:latest bugwarden ...`); until that image exists, escalate the bug-reading part instead of improvising it.
+- opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
+- Heartbeat via the worktree (no `freshcrab` binary on the host): `cargo run --quiet --manifest-path <worktree>/Cargo.toml --bin freshcrab -- --queue <data-dir>/queue.json --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — compile happens once, cached after.
+- Push only via `push-guarded.sh` as Tomáš Chvátal <tomas.chvatal@gmail.com>; never file (step 7 rewritten: report `--step file --pending-filing` and carry the filing refs in the completion file; the submitter files).
+- On completion, write `completion.json` into the workdir (via SSH) and report the final handoff to the watcher turn; never write `verdict.json` (the OCR delegate owns it).
+
+### Step 7 (Muse)
+
+7. **Hand the filing over — you never file in this run.** A separate submitter agent run files the SR, after the gate-stamp re-check. You prepare the filing and prove the final tree is graded:
+   - Freeze the tree: make no further edits after this point. If you must edit after grading, grade again — the verdict must judge the exact final tree.
+   - Compute the tree key the way gate.sh `key()` does: one line `<md5>  <name>` per file in the branch package except `_link` and `_service:*`, names sorted, sha256 over the whole text. This is the gate-stamp tree.
+   - Write the completion file (see "Completion file") in the per-run workdir — the directory holding this brief — and report `--step file --pending-filing` through the heartbeat CLI. The filing is pending with the submitter run once both are done.
+   - Never file in this run, by any path: no `osc api ... /request?cmd=create`, no `osc submitrequest`, no SR creation of any kind. The SR carries exactly one new `.changes` entry — the submitter run enforces that, not you.
+   - Never write `verdict.json`: the OCR delegate grades the final diff and writes the verdict sidecar. Your completion file carries `verdict: null`.
+
+### Completion file (Muse)
+
+Write `completion.json` in the per-run workdir — the directory holding this brief. The daemon collects it when the run ends; anything missing or contradictory fails the collection fail-closed, and the filing never happens. Every field is required unless marked optional. Write JSON exactly in this shape — the field names are the contract; the daemon validates them, it does not guess:
+
+- `run_id` — the run id from the context file (the same id as this brief).
+- `package` — the package name.
+- `steps` — the six steps you attest you ran, one boolean each: `branch`, `bump`, `spec_cleaner`, `obs_build`, `rpmcrab`, `adversarial_audit`. Attest only what you ran: a step you did not run stays `false`, and the daemon reads its checks Unknown — the run stays NOT-PROVEN and escalates instead of filing.
+- `gate_stamp_tree` — the tree key from step 7 (gate.sh `key()`).
+- `branch_project` — the branch project the package lives in.
+- `pending_filing` — the filing for the submitter agent run, as in the container brief; or `null` when no filing is pending (the run escalated before step 7).
+- `verdict` — always `null`. Never write a verdict: the OCR delegate grades the final diff and writes the verdict sidecar (`verdict.json`). A completion carrying a verdict is contradictory and fails the collection fail-closed.
+- `tokens_in`, `tokens_cache_read`, `tokens_cache_write`, `tokens_out` — always `null`. A Muse worker cannot meter its own Hatch usage; the daemon commits the observer's estimate instead. Never invent numbers.
+- `started_at`, `finished_at` — when this run started and finished, as epoch seconds, for duration accounting.
+- `model` — always `null`. The Muse worker's model is not metered or priced.
+- `log_tail` — the last 100 lines of your log, as an array of strings.
