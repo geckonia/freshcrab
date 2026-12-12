@@ -1,0 +1,551 @@
+//! The Muse backend handover (live executor, Muse backend M1).
+//!
+//! The daemon writes one JSON handover file per dispatched item
+//! and parks the entry; a Muse-side watcher claims the file and
+//! spawns the worker subagent. The handover file is the contract
+//! across that boundary: its field names are the schema (design
+//! `design-muse-handover-2026-12-12.md` §3), and the watcher
+//! reads it read-only except for the claim rename and state
+//! transitions. A handover file is written atomically, so the
+//! watcher never reads a half-written one.
+
+use crate::atomic::atomic_write;
+use crate::config::{AgentBackend, AgentSettings};
+use crate::dry_run::DryRun;
+use crate::obs_gateway::ObsGateway;
+use crate::queue::{
+    now_unix, HandoffDecision, HandoffProgress, HandoffRecord, SpawnRecord, UpdateKind,
+};
+use crate::target::Target;
+use crate::worker::{Execution, UpdateExecutor, UpdatePlan};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// The handover state the daemon writes: awaiting pickup by the
+/// watcher. The watcher writes the rest (`claimed`, `working`,
+/// `completed`, `collected`, `failed`); the daemon writes
+/// `revoked` on reclaim (Muse design §2).
+pub const HANDOVER_STATE_REQUESTED: &str = "requested";
+
+/// The brief the daemon renders into the handover file.
+/// `include_str!` bakes the repo's brief in: the daemon needs
+/// no repo checkout at runtime to hand an item over.
+const WORKER_BRIEF_MD: &str = include_str!("../worker/brief.md");
+
+/// The heartbeat identity the worker reports with (Muse design
+/// §3): the package and instance the handover belongs to, so
+/// the heartbeat lands on the right entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverHeartbeat {
+    pub package: String,
+    pub instance: String,
+}
+
+/// One handover item: the exact JSON the daemon writes to
+/// `<data-dir>/handover/<run_id>.json` and the watcher reads.
+/// Field names are the schema (Muse design §3); a missing or
+/// mistyped field fails the reader fail-closed, so the shape is
+/// pinned by the schema test below, not by convention.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoverFile {
+    pub run_id: String,
+    pub backend: AgentBackend,
+    pub package: String,
+    pub instance: String,
+    pub factory_version: String,
+    pub upstream_version: String,
+    pub target: Target,
+    pub kind: UpdateKind,
+    pub brief_text: String,
+    pub plan: UpdatePlan,
+    #[serde(default)]
+    pub handoff: Option<HandoffRecord>,
+    #[serde(default)]
+    pub handoff_decision: Option<HandoffDecision>,
+    pub workdir: String,
+    #[serde(default)]
+    pub worktree: Option<String>,
+    pub completion_path: String,
+    pub verdict_path: String,
+    pub log_path: String,
+    pub heartbeat: HandoverHeartbeat,
+    pub max_run_secs: u64,
+    #[serde(default)]
+    pub observer_reservation: Option<String>,
+    pub state: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub revoked: Option<String>,
+}
+
+/// Format epoch seconds as RFC 3339 UTC (`2026-12-12T09:58:29Z`).
+/// Hand-rolled (no chrono in the tree): Howard Hinnant's
+/// civil-from-days algorithm, pinned by known vectors below.
+pub fn rfc3339_from_unix(secs: u64) -> String {
+    let days = secs / 86_400;
+    let secs_of_day = secs % 86_400;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        secs_of_day / 3_600,
+        (secs_of_day % 3_600) / 60,
+        secs_of_day % 60
+    )
+}
+
+fn civil_from_days(days: u64) -> (u64, u32, u32) {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y as u64, m as u32, d as u32)
+}
+
+/// A fresh run id: a v4 UUID from `/dev/urandom`. The time+pid
+/// fallback keeps the spawn working where urandom is
+/// unreadable — never block a spawn on id generation.
+pub fn new_run_id() -> String {
+    use std::io::Read;
+    let mut bytes = [0u8; 16];
+    let urandom = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
+    if urandom.is_err() {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        return format!("muse-{nanos}-{}-{n}", std::process::id());
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    format!(
+        "{}-{}-{}-{}-{}",
+        hex(&bytes[0..4]),
+        hex(&bytes[4..6]),
+        hex(&bytes[6..8]),
+        hex(&bytes[8..10]),
+        hex(&bytes[10..16])
+    )
+}
+
+/// The Muse brief variant's tools section: the worker runs host
+/// tools on noisynator via SSH, never a container (Muse design
+/// §3). `<data-dir>`, `<run_id>`, and `<worktree>` are filled in
+/// by the renderer.
+const SSH_TOOLS_SECTION: &str = "## Tools via SSH
+
+You work in a fresh clone on noisynator; run cargo, `gh`, `geectl`, `rpmcrab`, `spec-cleaner`, and `osc` natively there. No container is involved. Clone fresh once into `<worktree>` and work there.
+
+- `rpmcrab` — the linter. Run it over the built RPMs: `rpmcrab <rpm>`. Target: 0 errors / 0 warnings.
+- `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
+- `osc` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
+- `bugwarden` — the Bugzilla helper. It is not on the host: for bug-involved items, run it inside the worker-image container (`podman run --rm localhost/freshcrab-worker:latest bugwarden ...`); until that image exists, escalate the bug-reading part instead of improvising it.
+- opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
+- Heartbeat via the worktree (no `freshcrab` binary on the host): `cargo run --quiet --manifest-path <worktree>/Cargo.toml --bin freshcrab -- --queue <data-dir>/queue.json --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — compile happens once, cached after.
+- Push only via `push-guarded.sh` as Tomáš Chvátal <tomas.chvatal@gmail.com>; never file (step 7 rewritten: report `--step file --pending-filing` and carry the filing refs in the completion file; the submitter files).
+- On completion, write `completion.json` into the workdir (via SSH) and report the final handoff to the watcher turn; never write `verdict.json` (the OCR delegate owns it).
+";
+
+/// Step 7 for the Muse worker: never files, hands the filing to
+/// the submitter run, and never writes the verdict sidecar (the
+/// OCR delegate owns it — Muse design §5).
+const MUSE_STEP_7: &str = "7. **Hand the filing over — you never file in this run.** A separate submitter agent run files the SR, after the gate-stamp re-check. You prepare the filing and prove the final tree is graded:
+   - Freeze the tree: make no further edits after this point. If you must edit after grading, grade again — the verdict must judge the exact final tree.
+   - Compute the tree key the way gate.sh `key()` does: one line `<md5>  <name>` per file in the branch package except `_link` and `_service:*`, names sorted, sha256 over the whole text. This is the gate-stamp tree.
+   - Write the completion file (see \"Completion file\") in the per-run workdir — the directory holding this brief — and report `--step file --pending-filing` through the heartbeat CLI. The filing is pending with the submitter run once both are done.
+   - Never file in this run, by any path: no `osc api ... /request?cmd=create`, no `osc submitrequest`, no SR creation of any kind. The SR carries exactly one new `.changes` entry — the submitter run enforces that, not you.
+   - Never write `verdict.json`: the OCR delegate grades the final diff and writes the verdict sidecar. Your completion file carries `verdict: null`.
+";
+
+/// Render the Muse brief from the repo brief: the same 7 steps,
+/// with the tools section replaced by the SSH section and step 7
+/// replaced by the Muse step 7, plus an assignment block naming
+/// the concrete item. Handles both the pre-#489 step 7 ("File
+/// the SR") and the post-#489 one ("Grade the final diff and
+/// hand the filing over"), and leaves an already-Muse brief
+/// alone — so a #489 merge first never breaks the render. An
+/// unknown shape fails closed instead of handing the worker a
+/// brief that tells it to file or to run a grader it cannot run.
+/// M3 owns the brief-variant refinement; this is the render the
+/// handover file carries until then.
+pub fn render_muse_brief(
+    brief_md: &str,
+    plan: &UpdatePlan,
+    run_id: &str,
+    data_dir: &Path,
+) -> Result<String, String> {
+    let mut brief = brief_md.to_string();
+    // 1. Tools section: "## Tools in the container" -> SSH.
+    if !brief.contains("## Tools via SSH") {
+        let start = brief
+            .find("## Tools in the container")
+            .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
+        let end = brief[start..]
+            .find("\n## ")
+            .map(|i| start + i)
+            .unwrap_or(brief.len());
+        let worktree = format!("/home/fluff/scratch/freshcrab-muse-{run_id}");
+        let tools = SSH_TOOLS_SECTION
+            .replace("<data-dir>", &data_dir.to_string_lossy())
+            .replace("<run_id>", run_id)
+            .replace("<worktree>", &worktree);
+        brief.replace_range(start..end, &tools);
+    }
+    // 2. Step 7: old shape, new (#489) shape, or already Muse.
+    if !brief.contains("Hand the filing over — you never file in this run") {
+        let old = "7. **File the SR.**";
+        let new = "7. **Grade the final diff and hand the filing over";
+        let start = brief
+            .find(old)
+            .or_else(|| brief.find(new))
+            .ok_or_else(|| "brief step 7 has an unknown shape".to_string())?;
+        let end = brief[start..]
+            .find("\n## ")
+            .map(|i| start + i)
+            .unwrap_or(brief.len());
+        brief.replace_range(start..end, MUSE_STEP_7);
+    }
+    // 3. Assignment block: the concrete item, up front.
+    let assignment = format!(
+        "## Assignment\n\n- Package: {} (instance {})\n- Factory version: {} → upstream {}\n- Devel project: {}\n- Branch project: {}\n- Target: {}\n- Run id: {}\n\n",
+        plan.package,
+        plan.instance,
+        plan.factory_version,
+        plan.upstream_version,
+        plan.devel_project.as_deref().unwrap_or("<unresolved>"),
+        plan.branch_project.as_deref().unwrap_or("<unresolved>"),
+        plan.target,
+        run_id,
+    );
+    Ok(format!("{assignment}{brief}"))
+}
+
+/// The Muse-backend executor (Muse backend, M1): renders the
+/// brief + context into `<data-dir>/handover/<run_id>.json`,
+/// writes the spawn record (via the `Started` return), and
+/// returns `Started`; dry-run logs `Planned`; live without a
+/// configured backend refuses. No worker exists yet — M2's
+/// watcher claims the file and spawns one.
+pub struct MuseExecutor {
+    /// The daemon's data dir: the handover dir lives under it.
+    data_dir: PathBuf,
+    /// The `agent:` section, when configured. `None` means the
+    /// live executor is not configured and live mode refuses.
+    agent: Option<AgentSettings>,
+}
+
+impl MuseExecutor {
+    pub fn new(data_dir: PathBuf, agent: Option<AgentSettings>) -> Self {
+        Self { data_dir, agent }
+    }
+
+    /// The handover dir: `<data-dir>/handover`.
+    pub fn handover_dir(&self) -> PathBuf {
+        self.data_dir.join("handover")
+    }
+}
+
+impl UpdateExecutor for MuseExecutor {
+    fn execute(
+        &self,
+        plan: &UpdatePlan,
+        gateway: &dyn ObsGateway,
+        dry_run: &DryRun,
+        report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+    ) -> Result<Execution, String> {
+        // The Muse handover needs no OBS reads: the plan already
+        // carries the versions, the target, and the branch project.
+        let _ = gateway;
+        if !dry_run.live() {
+            dry_run.note(&format!(
+                "would hand {} {} -> {} to the Muse backend (handover file under {})",
+                plan.package,
+                plan.factory_version,
+                plan.upstream_version,
+                self.handover_dir().display()
+            ));
+            report(
+                "handover",
+                HandoffProgress {
+                    branch_project: plan.branch_project.clone(),
+                    ..HandoffProgress::default()
+                },
+            )?;
+            return Ok(Execution::Planned);
+        }
+        let Some(agent) = &self.agent else {
+            return Err(
+                "live Muse executor is not configured yet (no agent: section); \
+                 refusing to hand over an unexecuted plan"
+                    .to_string(),
+            );
+        };
+        let run_id = new_run_id();
+        let brief_text = render_muse_brief(WORKER_BRIEF_MD, plan, &run_id, &self.data_dir)?;
+        // Report before writing: a failed report fails the
+        // execution, and no handover file must outlive an entry
+        // the daemon no longer believes is held — a file written
+        // first would sit `requested` with no entry behind it
+        // and the watcher would spawn a worker for nothing.
+        report(
+            "handover",
+            HandoffProgress {
+                branch_project: plan.branch_project.clone(),
+                ..HandoffProgress::default()
+            },
+        )?;
+        let handover_dir = self.handover_dir();
+        let workdir = handover_dir.join("work").join(&run_id);
+        std::fs::create_dir_all(&workdir)
+            .map_err(|e| format!("cannot create handover workdir {}: {e}", workdir.display()))?;
+        let handover_path = handover_dir.join(format!("{run_id}.json"));
+        let file = HandoverFile {
+            run_id: run_id.clone(),
+            backend: AgentBackend::Muse,
+            package: plan.package.clone(),
+            instance: plan.instance.clone(),
+            factory_version: plan.factory_version.clone(),
+            upstream_version: plan.upstream_version.clone(),
+            target: plan.target.clone(),
+            kind: plan.kind,
+            brief_text,
+            plan: plan.clone(),
+            handoff: None,
+            handoff_decision: None,
+            workdir: workdir.to_string_lossy().into_owned(),
+            worktree: None,
+            completion_path: workdir
+                .join("completion.json")
+                .to_string_lossy()
+                .into_owned(),
+            verdict_path: workdir.join("verdict.json").to_string_lossy().into_owned(),
+            log_path: workdir.join("agent-log.txt").to_string_lossy().into_owned(),
+            heartbeat: HandoverHeartbeat {
+                package: plan.package.clone(),
+                instance: plan.instance.clone(),
+            },
+            max_run_secs: agent.max_run_secs,
+            // The observer reservation is not visible to the
+            // executor (the dispatcher reserves it before the
+            // worker runs); the dispatcher swap (opencode leaf 10
+            // / Muse M7) wires it through when it constructs the
+            // executor. Until then the field is null and the
+            // watcher treats a null reservation as unreserved.
+            observer_reservation: None,
+            state: HANDOVER_STATE_REQUESTED.to_string(),
+            created_at: rfc3339_from_unix(now_unix()),
+            revoked: None,
+        };
+        let text = serde_json::to_string_pretty(&file)
+            .map_err(|e| format!("cannot serialize handover file for {run_id}: {e}"))?;
+        atomic_write(&handover_path, &text)?;
+        Ok(Execution::Started {
+            spawn: SpawnRecord::new_muse(
+                &run_id,
+                &handover_path.to_string_lossy(),
+                &workdir.to_string_lossy(),
+            ),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::queue::UpdateKind;
+    use crate::target::Target;
+    use crate::test_support::FakeObsGateway;
+
+    fn muse_agent() -> AgentSettings {
+        AgentSettings {
+            command: "opencode".to_string(),
+            model: String::new(),
+            container_image: String::new(),
+            workdir_root: String::new(),
+            max_run_secs: 6 * 60 * 60,
+            backend: AgentBackend::Muse,
+        }
+    }
+
+    fn factory_plan() -> UpdatePlan {
+        UpdatePlan {
+            package: "foo".to_string(),
+            instance: "default".to_string(),
+            factory_version: "1.9".to_string(),
+            upstream_version: "2.0".to_string(),
+            source: "repology".to_string(),
+            devel_project: Some("devel:languages:python".to_string()),
+            devel_package: Some("foo".to_string()),
+            branch_project: Some("home:scarabeus_iv".to_string()),
+            kind: UpdateKind::Routine,
+            target: Target::Factory,
+            changes_entry: "- Update to version 2.0.".to_string(),
+            description: "Update foo to 2.0.".to_string(),
+            cves: Vec::new(),
+            cve_regression_test: None,
+        }
+    }
+
+    #[test]
+    fn rfc3339_vectors() {
+        assert_eq!(rfc3339_from_unix(0), "1970-01-01T00:00:00Z");
+        assert_eq!(rfc3339_from_unix(1_700_000_000), "2023-11-14T22:13:20Z");
+        assert_eq!(rfc3339_from_unix(1_797_069_509), "2026-12-12T09:58:29Z");
+    }
+
+    #[test]
+    fn new_run_id_is_a_v4_uuid() {
+        let id = new_run_id();
+        // 8-4-4-4-12 hex, version 4.
+        let parts: Vec<&str> = id.split('-').collect();
+        assert_eq!(
+            parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+            vec![8, 4, 4, 4, 12]
+        );
+        assert!(parts
+            .iter()
+            .all(|p| p.chars().all(|c| c.is_ascii_hexdigit())));
+        assert_eq!(&parts[2][..1], "4");
+        assert_ne!(new_run_id(), id);
+    }
+
+    #[test]
+    fn render_replaces_tools_and_old_step_7() {
+        let brief = render_muse_brief(
+            WORKER_BRIEF_MD,
+            &factory_plan(),
+            "run-1",
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        assert!(!brief.contains("## Tools in the container"));
+        assert!(brief.contains("## Tools via SSH"));
+        assert!(!brief.contains("7. **File the SR.**"));
+        assert!(brief.contains("Hand the filing over — you never file in this run"));
+        assert!(brief.contains("never write `verdict.json`"));
+        assert!(brief.contains("- Package: foo (instance default)"));
+        assert!(brief.contains("/srv/freshcrab"));
+        assert!(brief.contains("/home/fluff/scratch/freshcrab-muse-run-1"));
+        // Steps 1-6 survive verbatim.
+        assert!(brief.contains("1. **Branch from the devel project.**"));
+        assert!(brief.contains("6. **Adversarial audit.**"));
+    }
+
+    #[test]
+    fn render_handles_post_489_step_7() {
+        let post_489 = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **Grade the final diff and hand the filing over — you never\n   file in this run.** A separate submitter agent run files the SR.\n\n## Completion file\n\nWrite `completion.json`.\n";
+        let brief =
+            render_muse_brief(post_489, &factory_plan(), "run-1", Path::new("/srv")).unwrap();
+        assert!(brief.contains("Hand the filing over — you never file in this run"));
+        assert!(!brief.contains("Grade the final diff and hand the filing over"));
+        assert!(brief.contains("## Tools via SSH"));
+    }
+
+    #[test]
+    fn render_refuses_an_unknown_brief_shape() {
+        let weird = "# Brief\n\nNo tools section, no step 7.\n";
+        assert!(render_muse_brief(weird, &factory_plan(), "run-1", Path::new("/srv")).is_err());
+    }
+
+    #[test]
+    fn execute_writes_a_valid_handover_and_parks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        assert_eq!(spawn.backend, AgentBackend::Muse);
+        assert_eq!(spawn.container_id, None);
+        let handover_path = spawn.handover_path.clone().unwrap();
+        let text = std::fs::read_to_string(&handover_path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["run_id"], spawn.run_id);
+        assert_eq!(value["backend"], "muse");
+        assert_eq!(value["package"], "foo");
+        assert_eq!(value["instance"], "default");
+        assert_eq!(value["state"], "requested");
+        assert_eq!(value["worktree"], serde_json::Value::Null);
+        assert_eq!(value["revoked"], serde_json::Value::Null);
+        assert_eq!(value["handoff"], serde_json::Value::Null);
+        assert_eq!(value["max_run_secs"], 21600);
+        assert_eq!(value["target"], serde_json::json!("factory"));
+        assert_eq!(value["kind"], "routine");
+        assert_eq!(value["plan"]["package"], "foo");
+        assert!(value["brief_text"]
+            .as_str()
+            .unwrap()
+            .contains("## Tools via SSH"));
+        assert!(value["created_at"].as_str().unwrap().ends_with('Z'));
+        // The file deserializes through the schema, not just JSON.
+        let back: HandoverFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.run_id, spawn.run_id);
+        assert_eq!(
+            back.completion_path,
+            format!("{}/completion.json", back.workdir)
+        );
+        // The workdir exists for the worker's completion + verdict.
+        assert!(Path::new(&back.workdir).is_dir());
+    }
+
+    #[test]
+    fn execute_dry_run_plans_and_writes_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(true);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(execution, Execution::Planned);
+        assert!(!dir.path().join("handover").exists());
+    }
+
+    #[test]
+    fn execute_live_without_backend_refuses() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let executor = MuseExecutor::new(dir.path().to_path_buf(), None);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.contains("not configured"), "{err}");
+        assert!(!dir.path().join("handover").exists());
+    }
+
+    #[test]
+    fn execute_live_reports_a_failed_heartbeat() {
+        // A report failure fails the execution: the lock may have
+        // been reclaimed mid-run, and no handover file must
+        // outlive an entry the daemon no longer believes is held.
+        let dir = tempfile::TempDir::new().unwrap();
+        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| {
+                Err("lock gone".to_string())
+            })
+            .unwrap_err();
+        assert!(err.contains("lock gone"), "{err}");
+        assert!(!dir.path().join("handover").exists());
+    }
+}

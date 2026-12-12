@@ -13,11 +13,12 @@
 //! the changelog check is the verification that a security fix actually
 //! landed: the changelog names the fix, while the version number stays put.
 
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// A CVE identifier, e.g. `CVE-2026-12345`. Stored in canonical
 /// uppercase form.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CveId(String);
 
 impl CveId {

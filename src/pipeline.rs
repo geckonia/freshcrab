@@ -80,6 +80,9 @@ pub struct PipelineReport {
     /// Entries parked with a handoff record for re-spawn with
     /// context (the LLM-side takeover).
     pub stuck: usize,
+    /// Entries handed to a live-executor backend and parked
+    /// with their lock held (Muse M1 / opencode leaf 6).
+    pub parked: usize,
     /// Entries whose filing the submitter held in testing mode.
     pub held: usize,
     /// Per-forge dispatched/skipped counts, keyed
@@ -1457,6 +1460,7 @@ pub fn run_pipeline_once(
             cap_stopped: 0,
             escalated: 0,
             stuck: 0,
+            parked: 0,
             held: 0,
             dispatch_by_forge: std::collections::BTreeMap::new(),
             save_failed,
@@ -1593,6 +1597,7 @@ pub fn run_pipeline_once(
         cap_stopped: report.cap_stopped,
         escalated: report.escalated,
         stuck: report.stuck,
+        parked: report.parked,
         held: report.held,
         dispatch_by_forge: report.dispatch_by_forge,
         save_failed,
@@ -7024,6 +7029,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 1,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
@@ -7179,6 +7185,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([
@@ -7297,6 +7304,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([
@@ -7408,6 +7416,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
@@ -7488,6 +7497,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
@@ -7623,6 +7633,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([
@@ -7714,6 +7725,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
@@ -7793,6 +7805,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
@@ -7867,6 +7880,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
@@ -7941,6 +7955,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
@@ -8025,6 +8040,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(0),
             dispatch_by_forge: std::collections::BTreeMap::from([(
@@ -8101,6 +8117,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: true,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(0),
             dispatch_by_forge: std::collections::BTreeMap::new(),
@@ -8124,6 +8141,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::from([(
@@ -8201,6 +8219,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(0),
             dispatch_by_forge: std::collections::BTreeMap::from([(
@@ -8310,6 +8329,7 @@ mod gate_tests {
             escalated: 0,
             save_failed: false,
             stuck: 0,
+            parked: 0,
             held: 0,
             cap_remaining: Some(10),
             dispatch_by_forge: std::collections::BTreeMap::new(),

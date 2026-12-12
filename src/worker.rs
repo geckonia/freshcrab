@@ -87,9 +87,16 @@ pub const MAINTENANCE_PROJECT: &str = "openSUSE:Maintenance";
 /// `worker/brief.md`, as data. Built purely from the queue entry, the
 /// devel project, and the branch project; executing it is the
 /// executor's job.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdatePlan {
     pub package: String,
+    /// The review instance this entry's work belongs to (see
+    /// `QueueEntry::instance`): the executor renders it into the
+    /// handover file, so the watcher can heartbeat and collect
+    /// against the right entry. Empty for plans built from
+    /// entries written before the field existed (serde default).
+    #[serde(default)]
+    pub instance: String,
     pub factory_version: String,
     pub upstream_version: String,
     /// The collector that confirmed the upstream version.
@@ -154,6 +161,13 @@ pub enum Execution {
     /// other executor-bound check Unknown — a bare Completed with no
     /// attested steps proves nothing, so the run stays NOT-PROVEN.
     Completed(CompletedSteps, OcrVerdict),
+    /// Live: the update was handed to an agent backend, which
+    /// runs the steps asynchronously. The spawn record carries
+    /// the run id and the handover path (Muse) or the container
+    /// (opencode); the entry stays parked with its lock held
+    /// until the collect step finishes it (see
+    /// [`WorkerOutcome::Started`]).
+    Started { spawn: crate::queue::SpawnRecord },
 }
 
 /// The update steps an executor attests it performed, for the gate
@@ -732,6 +746,13 @@ pub enum WorkerOutcome {
         filing: PendingFiling,
         ocr_verdict: Box<OcrVerdict>,
     },
+    /// Live: the update was handed to an agent backend (Muse
+    /// handover file or opencode container). The entry stays
+    /// parked with its lock held and the spawn record on it
+    /// until the collect step finishes it — the dispatcher
+    /// records the spawn and keeps the lock (see the `Started`
+    /// arm); it never marks the entry done or escalated here.
+    Started { spawn: crate::queue::SpawnRecord },
 }
 
 /// Error from worker operations (kept as a plain String in
@@ -1077,6 +1098,7 @@ impl<'a> Worker<'a> {
                     ocr_verdict: Box::new(verdict),
                 }
             }
+            Execution::Started { spawn } => WorkerOutcome::Started { spawn },
         }
     }
 
@@ -1536,6 +1558,7 @@ impl<'a> Worker<'a> {
                     ocr_verdict: Box::new(verdict),
                 }
             }
+            Execution::Started { spawn } => WorkerOutcome::Started { spawn },
         }
     }
 
@@ -2135,6 +2158,7 @@ impl<'a> Worker<'a> {
         };
         Ok(UpdatePlan {
             package: entry.package.clone(),
+            instance: entry.instance.clone(),
             factory_version: entry.factory_version.clone(),
             upstream_version: entry.upstream_version.clone(),
             source: entry.source.clone(),
@@ -5178,6 +5202,7 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let plan = UpdatePlan {
             package: "foo".to_string(),
+            instance: String::new(),
             factory_version: "1.9".to_string(),
             upstream_version: "2.0".to_string(),
             source: "repology".to_string(),
@@ -5208,6 +5233,7 @@ mod tests {
     fn factory_plan() -> UpdatePlan {
         UpdatePlan {
             package: "foo".to_string(),
+            instance: String::new(),
             factory_version: "1.9".to_string(),
             upstream_version: "2.0".to_string(),
             source: "repology".to_string(),
