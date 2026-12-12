@@ -38,6 +38,9 @@ RUN zypper --non-interactive refresh && \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
+# The brief is baked into the binary by include_str! in
+# src/handover.rs, so the builder stage needs the file too.
+COPY worker/brief.md ./worker/brief.md
 RUN cargo build --release --locked
 
 # --- Stage 2: fetch the packaging skill ------------------------------------

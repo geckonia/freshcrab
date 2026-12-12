@@ -17,6 +17,7 @@ on:
       - Cargo.lock
       - 'src/**'
       - 'config.yaml'
+      - 'worker/brief.md'
   pull_request:
     paths:
       - Dockerfile
@@ -24,6 +25,7 @@ on:
       - Cargo.lock
       - 'src/**'
       - 'config.yaml'
+      - 'worker/brief.md'
 
 permissions:
   contents: read
