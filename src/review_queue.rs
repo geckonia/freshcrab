@@ -1295,10 +1295,13 @@ impl ReviewRecord {
         if !self.forward_withheld() {
             return None;
         }
-        if !self.has_forward_fingerprint() {
+        // Parse the snapshot once: `has_forward_fingerprint` is
+        // `!forward_fingerprint().is_empty()`, so gating on the
+        // fetched value is the same check without a second parse.
+        let fingerprint = self.forward_fingerprint();
+        if fingerprint.is_empty() {
             return None;
         }
-        let fingerprint = self.forward_fingerprint();
         Some(HandoffRecord::fingerprint_for(
             TESTING_REVIEW_STEP,
             &fingerprint,
