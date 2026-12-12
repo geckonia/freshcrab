@@ -660,7 +660,7 @@ them by name:
 | `osc` | the OBS client | branch, build, commit, file SRs via the OBS API |
 | `bugwarden` | the Bugzilla helper | read bugs, post comments |
 | `opencode` | the agent runtime | the live executor spawns it as the agent command (`opencode run`, see the `agent:` config) |
-| `ocr` | the review grader (open-code-review) | the agent runs it over the final diff; its verdict goes verbatim into the completion file (see `worker/brief.md`) |
+| `ocr` | the review grader (open-code-review) | the agent runs it over the final diff |
 | opensuse-packaging-skill docs | the packaging skill (fetched at build time, tag v4.2.1) | read at `/usr/share/doc/freshcrab/opensuse-packaging-skill/` — `SKILL.md` first, then the `references/` section for the block in progress |
 
 The skill docs are NOT in this repo. They are fetched at image build
