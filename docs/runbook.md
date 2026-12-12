@@ -689,19 +689,14 @@ podman build -t localhost/freshcrab-worker:latest -f Dockerfile .
 
 That is the tag the `agent: container_image` config points at. The
 image carries every tool in the table above, and the build verifies
-the inventory: each of the seven tools must be present, and the
-pinned tool (open-code-review) must be exactly the pinned version
-(checked with `rpm -q`, not by parsing `--version` output), or the
-build fails. opencode is unpinned: the image installs whatever
-version Tumbleweed currently carries, and the build only checks it
-is present with a working `--version`.
+the inventory: each of the seven tools must be present with a working
+`--version` (smoke tests only), or the build fails. No tool is pinned
+to a version: the image installs whatever Tumbleweed currently carries,
+because a pinned version that leaves Tumbleweed fails the build.
 
-The pin lives in the Dockerfile as `ARG OPEN_CODE_REVIEW_VERSION`
-(1.14.9). It is pinned so the image ships a known grader version;
-when it leaves Tumbleweed the build fails closed — bump the ARG
-default to the new version and rebuild. `opencode` and `ocr` are
-distro packages, like the rest of the worker tooling; only the
-packaging-skill docs are fetched from outside the distro.
+`opencode` and `ocr` are distro packages, like the rest of the worker
+tooling; only the packaging-skill docs are fetched from outside the
+distro.
 
 The opencode provider credential is NOT in the image: it is
 injected at run time via environment, like the OBS credentials
