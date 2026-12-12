@@ -270,6 +270,12 @@ pub trait ContainerSpawner {
     /// the container cannot be started (with the reason) — the
     /// caller escalates the item, never the run.
     fn spawn_detached(&self, spec: &ContainerSpec) -> Result<String, String>;
+    /// Kill the container by id (issue #516; the design's reclaim
+    /// step, leaf 8, kills the recorded container the same way
+    /// before reclaiming). Err when podman cannot kill it — the
+    /// caller treats a missing container as already gone and
+    /// logs any other failure, never failing the run on it.
+    fn kill_container(&self, container_id: &str) -> Result<(), String>;
 }
 
 /// The `podman run` argv for a spec, as a pure function so the
@@ -311,6 +317,14 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
     argv
 }
 
+/// The `podman kill` argv for a container id, as a pure function
+/// so the shape is pinned by a unit test (issue #516): kill by id,
+/// the design's reclaim verb (leaf 8). The container was started
+/// with `--rm`, so killing it removes it once it exits.
+pub fn podman_kill_argv(container_id: &str) -> Vec<String> {
+    vec!["kill".to_string(), container_id.to_string()]
+}
+
 /// The production spawner: `podman run` from [`podman_run_argv`].
 /// A detached run prints the container id on stdout; a failure
 /// surfaces podman's stderr, never the env values (the argv
@@ -335,6 +349,26 @@ impl ContainerSpawner for PodmanSpawner {
             return Err("podman run printed no container id".to_string());
         }
         Ok(id)
+    }
+
+    /// Kill the container by id: `podman kill` (the design's
+    /// reclaim verb, leaf 8). The container was started with
+    /// `--rm`, so killing it removes it once it exits. A missing
+    /// container fails here with podman's "no such container" —
+    /// the caller treats that as already gone.
+    fn kill_container(&self, container_id: &str) -> Result<(), String> {
+        let output = std::process::Command::new("podman")
+            .args(podman_kill_argv(container_id))
+            .output()
+            .map_err(|e| format!("cannot run podman (failed to start: {e})"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "podman kill failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -565,6 +599,25 @@ impl UpdateExecutor for LiveExecutor {
             ),
         })
     }
+
+    /// Stop the worker container for a spawn that never landed
+    /// (issue #516): with no parked entry tracking it, the
+    /// detached container would run to completion uncollected.
+    /// Best-effort — a missing container is already gone, any
+    /// other failure is logged and never propagated: the caller
+    /// is already on an error path. A Muse spawn carries no
+    /// container id, so there is nothing to stop for it.
+    fn stop_spawn(&self, spawn: &SpawnRecord) {
+        let Some(container_id) = &spawn.container_id else {
+            return;
+        };
+        if let Err(e) = self.spawner.kill_container(container_id) {
+            eprintln!(
+                "failed to stop orphan worker container {container_id} for run {}: {e}",
+                spawn.run_id
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -608,9 +661,12 @@ mod tests {
         }
     }
 
-    /// A fake spawner: records the spec and returns a canned id.
+    /// A fake spawner: records the spec and returns a canned id;
+    /// records killed container ids too, so a test can pin the
+    /// stop path without podman.
     struct FakeSpawner {
         spawned: Rc<RefCell<Vec<ContainerSpec>>>,
+        killed: Rc<RefCell<Vec<String>>>,
         id: String,
     }
 
@@ -620,10 +676,18 @@ mod tests {
             (
                 Self {
                     spawned: spawned.clone(),
+                    killed: Rc::new(RefCell::new(Vec::new())),
                     id: id.to_string(),
                 },
                 spawned,
             )
+        }
+
+        /// The killed container ids, for a test pinning the stop
+        /// path: read the handle before the spawner moves into
+        /// the executor.
+        fn killed(&self) -> Rc<RefCell<Vec<String>>> {
+            self.killed.clone()
         }
     }
 
@@ -632,6 +696,11 @@ mod tests {
             self.spawned.borrow_mut().push(spec.clone());
             Ok(self.id.clone())
         }
+
+        fn kill_container(&self, container_id: &str) -> Result<(), String> {
+            self.killed.borrow_mut().push(container_id.to_string());
+            Ok(())
+        }
     }
 
     struct FailingSpawner;
@@ -639,6 +708,10 @@ mod tests {
     impl ContainerSpawner for FailingSpawner {
         fn spawn_detached(&self, _spec: &ContainerSpec) -> Result<String, String> {
             Err("podman run failed (exit status: 125): no such image".to_string())
+        }
+
+        fn kill_container(&self, _container_id: &str) -> Result<(), String> {
+            Err("podman kill failed (exit status: 125): no such container".to_string())
         }
     }
 
@@ -1147,5 +1220,44 @@ mod tests {
             Some("freshcrab-worker-run-1".to_string())
         );
         assert_eq!(spawn.handover_path, None);
+    }
+
+    #[test]
+    fn podman_kill_argv_is_kill_by_id() {
+        assert_eq!(
+            podman_kill_argv("cid-1"),
+            vec!["kill".to_string(), "cid-1".to_string()]
+        );
+    }
+
+    #[test]
+    fn stop_spawn_kills_the_opencode_container() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = opencode_agent(dir.path());
+        let (spawner, _spawned) = FakeSpawner::new("fake-id");
+        let killed = spawner.killed();
+        let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        executor.stop_spawn(&SpawnRecord::new(
+            "run-1",
+            "cid-1",
+            "freshcrab-worker-run-1",
+            "/srv/runs/run-1",
+        ));
+        assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
+    }
+
+    #[test]
+    fn stop_spawn_is_a_noop_for_a_muse_spawn() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = opencode_agent(dir.path());
+        let (spawner, _spawned) = FakeSpawner::new("fake-id");
+        let killed = spawner.killed();
+        let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        executor.stop_spawn(&SpawnRecord::new_muse(
+            "run-1",
+            "/srv/handover/run-1.json",
+            "/srv/work/run-1",
+        ));
+        assert!(killed.borrow().is_empty());
     }
 }

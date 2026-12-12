@@ -59,7 +59,7 @@ use crate::gates::{
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{
     now_unix, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue, QueueEntry,
-    UpdateKind,
+    SpawnRecord, UpdateKind,
 };
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
@@ -546,6 +546,13 @@ pub trait UpdateExecutor {
         dry_run: &DryRun,
         report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
     ) -> Result<Execution, String>;
+
+    /// Stop the worker container for a spawn that never landed
+    /// (issue #516; the live executor implements it, the default
+    /// is a no-op for executors that spawn nothing). Best-effort:
+    /// a missing container is already gone, failures are logged
+    /// by the implementor and never propagated.
+    fn stop_spawn(&self, _spawn: &SpawnRecord) {}
 }
 
 /// The shipped executor: in dry-run it logs the would-do
@@ -855,6 +862,13 @@ impl<'a> Worker<'a> {
             home_project: home_project.to_string(),
             dry_run,
         }
+    }
+
+    /// Stop the worker container for a spawn that never landed
+    /// (issue #516): delegates to the executor, which owns the
+    /// container seam. Best-effort, never propagates.
+    pub(crate) fn stop_spawn(&self, spawn: &SpawnRecord) {
+        self.executor.stop_spawn(spawn);
     }
 
     /// Escalate with the handoff record for the step that stopped:
