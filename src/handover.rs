@@ -396,8 +396,13 @@ fn render_spawn_brief_template(
     // brief is inserted: a substituted value containing
     // marker-like text is verbatim data, not an unfilled marker,
     // and brief prose can never trip it because it is not in
-    // yet. The single pass substitutes every known marker, so
-    // this is defense-in-depth against a future renderer change.
+    // yet. It can never fire through this path: the single pass
+    // above consumes every `{{` in the template — known names
+    // are substituted, `brief_text` is slotted, anything else
+    // fails closed — so `literal` can never hold a known marker.
+    // The sweep stays as defense-in-depth against a future
+    // renderer change. Pinned by
+    // `render_spawn_brief_sweep_never_fires_via_template`.
     check_no_unfilled_markers(&literal, &item.run_id)?;
     let mut out = rendered;
     for slot in brief_slots.iter().rev() {
@@ -768,6 +773,55 @@ mod tests {
         // The brief slot is exempt: it is filled after the check.
         assert!(check_no_unfilled_markers("brief {{brief_text}} here", "run-1").is_ok());
         assert!(check_no_unfilled_markers("nothing to fill", "run-1").is_ok());
+    }
+
+    #[test]
+    fn render_spawn_brief_sweep_never_fires_via_template() {
+        // Pin for the #515 OCR nit: the unfilled-marker sweep in
+        // `render_spawn_brief_template` can never fire through
+        // the template path. The single pass consumes every `{{`
+        // in the template — known names are substituted,
+        // `brief_text` is slotted for later, and anything else
+        // (unknown, empty, spaced) or an unterminated marker
+        // fails closed before the sweep runs — so the sweep's
+        // input, the template's own literal text, can never hold
+        // a known marker. The sweep stays as defense-in-depth
+        // for a future renderer change; this test pins that it
+        // never trips on the all-placeholders template, and the
+        // sibling tests cover the other shapes (unknown and
+        // unterminated markers, marker-like values).
+        let mut item = spawn_fixture();
+        item.brief_text = "Do the thing.".to_string();
+        let template = SPAWN_PLACEHOLDERS
+            .iter()
+            .map(|name| format!("{{{{{name}}}}}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rendered = render_spawn_brief_template(
+            &template,
+            &item,
+            Path::new("/srv/freshcrab/handover/run-1.json"),
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        for name in SPAWN_PLACEHOLDERS {
+            assert!(
+                !rendered.contains(&format!("{{{{{name}}}}}")),
+                "placeholder {name} left unfilled"
+            );
+        }
+        // A substituted value carrying marker-like text still
+        // renders: the sweep sees the template's literal text
+        // only, never a value.
+        item.package = "pkg-{{run_id}}".to_string();
+        let rendered = render_spawn_brief_template(
+            &template,
+            &item,
+            Path::new("/srv/freshcrab/handover/run-1.json"),
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        assert!(rendered.contains("pkg-{{run_id}}"));
     }
 
     #[test]
