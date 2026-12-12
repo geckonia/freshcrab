@@ -4012,12 +4012,11 @@ impl Queue {
         decision: &HandoffDecision,
         dry_run: &DryRun,
     ) -> Result<Option<bool>, QueueError> {
-        let Some(i) = self.reviews.iter().position(|record| {
-            record.forward_package().is_some_and(|p| p == package)
-                && record
-                    .testing_review_fingerprint()
-                    .is_some_and(|fingerprint| fingerprint == decision.fingerprint)
-        }) else {
+        let Some(i) = self
+            .reviews
+            .iter()
+            .position(|record| record.answers_forward_decision(package, &decision.fingerprint))
+        else {
             return Ok(None);
         };
         let reference = self.reviews[i].reference.clone();

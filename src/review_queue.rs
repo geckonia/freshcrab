@@ -1305,6 +1305,18 @@ impl ReviewRecord {
         ))
     }
 
+    /// True when this forward answers a handoff decision for
+    /// (package, fingerprint): the forward's package and its
+    /// testing-review fingerprint both match. The one answering
+    /// rule: the handoff-decision recorder and the decide arm
+    /// both read it, so what a decision answers changes once.
+    pub fn answers_forward_decision(&self, package: &str, fingerprint: &str) -> bool {
+        self.forward_package().is_some_and(|p| p == package)
+            && self
+                .testing_review_fingerprint()
+                .is_some_and(|f| f == fingerprint)
+    }
+
     /// Whether the record carries an approved testing review for
     /// its withheld forward: a recorded decision whose value folds to
     /// `approve` (case-insensitive, like

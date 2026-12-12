@@ -892,23 +892,16 @@ fn main() -> ExitCode {
                     .is_some_and(|entry| entry.testing_review_approved());
                 let forward_approved = queue.reviews().iter().any(|record| {
                     // Only the forward this decide just
-                    // recorded: the recorded decision's
-                    // fingerprint, an approved forward for
-                    // this package, and never a terminal
-                    // record (the submitter files no
-                    // terminal forward). The package read is
-                    // the unified forward-package
-                    // derivation, not a suffix match — so
-                    // no per-record format! either.
+                    // recorded: an approved forward answering
+                    // this (package, fingerprint), and never a
+                    // terminal record (the submitter files no
+                    // terminal forward). The answering rule is
+                    // the one the recorder reads, so the arm
+                    // and the recorder can never disagree
+                    // about what a decision answers.
                     record.status != "terminal"
                         && record.testing_review_approved()
-                        && record
-                            .testing_review_decision
-                            .as_ref()
-                            .is_some_and(|d| d.fingerprint == fingerprint)
-                        && record
-                            .forward_package()
-                            .is_some_and(|forward_package| forward_package == package)
+                        && record.answers_forward_decision(&package, &fingerprint)
                 });
                 Ok(((unparked, entry_approved, forward_approved), true))
             }) {
