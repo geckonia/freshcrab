@@ -270,41 +270,118 @@ const SPAWN_PLACEHOLDERS: [&str; 15] = [
 
 /// Render the watcher spawn brief for one handover item: fill
 /// every `{{placeholder}}` from the item plus the handover path
-/// and data dir the watcher knows. `brief_text` is substituted
-/// last so prose in the brief can never be mistaken for a
-/// placeholder. An unfilled placeholder fails closed instead
-/// of spawning a worker with a half-filled brief.
+/// and data dir the watcher knows. Single pass over the template,
+/// so a field value containing marker-like text is never
+/// reinterpreted; `brief_text` is substituted last, after the
+/// unfilled-marker check, so prose in the brief can never be
+/// mistaken for a placeholder. An unknown or unterminated
+/// placeholder fails closed instead of spawning a worker with a
+/// half-filled brief.
 pub fn render_spawn_brief(
     item: &HandoverFile,
     handover_path: &Path,
     data_dir: &Path,
 ) -> Result<String, String> {
-    let mut rendered = SPAWN_TEMPLATE_MD
-        .replace("{{run_id}}", &item.run_id)
-        .replace("{{package}}", &item.package)
-        .replace("{{instance}}", &item.instance)
-        .replace("{{factory_version}}", &item.factory_version)
-        .replace("{{upstream_version}}", &item.upstream_version)
-        .replace("{{target}}", &item.target.to_string())
-        .replace("{{kind}}", &format!("{:?}", item.kind))
-        .replace("{{workdir}}", &item.workdir)
-        .replace("{{completion_path}}", &item.completion_path)
-        .replace("{{verdict_path}}", &item.verdict_path)
-        .replace("{{log_path}}", &item.log_path)
-        .replace("{{max_run_secs}}", &item.max_run_secs.to_string())
-        .replace("{{handover_path}}", &handover_path.to_string_lossy())
-        .replace("{{data_dir}}", &data_dir.to_string_lossy());
-    rendered = rendered.replace("{{brief_text}}", &item.brief_text);
-    for name in SPAWN_PLACEHOLDERS {
-        let marker = format!("{{{{{name}}}}}");
-        if rendered.contains(&marker) {
+    render_spawn_brief_template(SPAWN_TEMPLATE_MD, item, handover_path, data_dir)
+}
+
+/// The template-parameterised render, so tests can drive the
+/// fail-closed paths without touching the shipped template.
+fn render_spawn_brief_template(
+    template: &str,
+    item: &HandoverFile,
+    handover_path: &Path,
+    data_dir: &Path,
+) -> Result<String, String> {
+    let values: [(&str, String); 14] = [
+        ("run_id", item.run_id.clone()),
+        ("package", item.package.clone()),
+        ("instance", item.instance.clone()),
+        ("factory_version", item.factory_version.clone()),
+        ("upstream_version", item.upstream_version.clone()),
+        ("target", item.target.to_string()),
+        ("kind", item.kind.as_str().to_string()),
+        ("workdir", item.workdir.clone()),
+        ("completion_path", item.completion_path.clone()),
+        ("verdict_path", item.verdict_path.clone()),
+        ("log_path", item.log_path.clone()),
+        ("max_run_secs", item.max_run_secs.to_string()),
+        (
+            "handover_path",
+            handover_path.to_string_lossy().into_owned(),
+        ),
+        ("data_dir", data_dir.to_string_lossy().into_owned()),
+    ];
+    // One scan: literal text and substituted values are pushed
+    // verbatim, never rescanned, so a value containing
+    // marker-like text passes through untouched. `brief_text`
+    // slots are recorded by position and filled only after the
+    // check, so the brief is spliced at template positions
+    // alone — never into a value that happens to contain the
+    // marker. `literal` tracks the template's own text, so the
+    // sweep below sees no substituted value at all.
+    let mut rendered = String::with_capacity(template.len());
+    let mut literal = String::with_capacity(template.len());
+    let mut brief_slots: Vec<usize> = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
             return Err(format!(
-                "spawn template placeholder {marker} has no value for {}",
+                "spawn template has an unterminated placeholder for {}",
+                item.run_id
+            ));
+        };
+        let name = &after_open[..end];
+        rendered.push_str(&rest[..start]);
+        literal.push_str(&rest[..start]);
+        if name == "brief_text" {
+            brief_slots.push(rendered.len());
+            rendered.push_str("{{brief_text}}");
+        } else if let Some((_, value)) = values.iter().find(|(n, _)| *n == name) {
+            rendered.push_str(value);
+        } else {
+            return Err(format!(
+                "spawn template placeholder {{{{{name}}}}} is not in the allowlist for {}",
                 item.run_id
             ));
         }
+        rest = &after_open[end + 2..];
     }
-    Ok(rendered)
+    rendered.push_str(rest);
+    literal.push_str(rest);
+    // The sweep runs on the template's own text only, before the
+    // brief is inserted: a substituted value containing
+    // marker-like text is verbatim data, not an unfilled marker,
+    // and brief prose can never trip it because it is not in
+    // yet. The single pass substitutes every known marker, so
+    // this is defense-in-depth against a future renderer change.
+    check_no_unfilled_markers(&literal, &item.run_id)?;
+    let mut out = rendered;
+    for slot in brief_slots.iter().rev() {
+        out.replace_range(*slot..*slot + "{{brief_text}}".len(), &item.brief_text);
+    }
+    Ok(out)
+}
+
+/// The unfilled-marker sweep: any known placeholder still
+/// present — other than `brief_text`, which the caller inserts
+/// next — is a renderer bug, not a field the template forgot.
+/// Fail closed with the placeholder and the run, never spawn a
+/// worker with a half-filled brief.
+fn check_no_unfilled_markers(rendered: &str, run_id: &str) -> Result<(), String> {
+    for name in SPAWN_PLACEHOLDERS {
+        if name == "brief_text" {
+            continue;
+        }
+        let marker = format!("{{{{{name}}}}}");
+        if rendered.contains(&marker) {
+            return Err(format!(
+                "spawn template placeholder {marker} has no value for {run_id}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The Muse-backend executor (Muse backend, M1): renders the
@@ -531,7 +608,9 @@ mod tests {
             backend: AgentBackend::Muse,
             package: "foo".to_string(),
             instance: "default".to_string(),
-            factory_version: "1.0".to_string(),
+            // Mirrors factory_plan(): the item's versions are the
+            // plan's versions, not independent values.
+            factory_version: "1.9".to_string(),
             upstream_version: "2.0".to_string(),
             target: Target::Factory,
             kind: UpdateKind::Routine,
@@ -572,12 +651,96 @@ mod tests {
         assert!(brief.contains("never write `verdict.json`"));
         assert!(brief.contains("Hand the filing over"));
         assert!(brief.contains("Maximum run time: 21600 seconds"));
+        assert!(brief.contains("kind routine"));
+        assert!(brief.contains("Factory 1.9 → upstream 2.0"));
+        // Wrapper-specific phrasing: the outer template, covered
+        // independently of the embedded brief.
+        assert!(brief.contains("Muse live-operation worker — run run-1"));
+        assert!(brief.contains("## Handover"));
+        assert!(brief.contains("## Venue"));
+        assert!(brief.contains("## Completion"));
+        assert!(brief.contains("A separate submitter agent run files the submit request"));
+        assert!(brief.contains("say so in the final report instead of going silent"));
         for name in SPAWN_PLACEHOLDERS {
             assert!(
                 !brief.contains(&format!("{{{{{name}}}}}")),
                 "placeholder {name} left unfilled"
             );
         }
+    }
+
+    #[test]
+    fn render_spawn_brief_is_single_pass() {
+        // A field value containing marker-like text passes through
+        // verbatim: the single pass never rescans substituted
+        // values, and the unfilled sweep never sees them. Brief
+        // prose with marker-like text is verbatim too.
+        let mut item = spawn_fixture();
+        item.package = "pkg-{{target}}".to_string();
+        item.brief_text = "Do the thing. Note {{run_id}} here is prose, not a marker.".to_string();
+        let brief = render_spawn_brief(
+            &item,
+            Path::new("/srv/freshcrab/handover/run-1.json"),
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        assert!(brief.contains("pkg-{{target}}"));
+        assert!(brief.contains("Note {{run_id}} here is prose, not a marker."));
+        // The wrapper's own placeholders still filled.
+        assert!(brief.contains("target factory"));
+        assert!(!brief.contains("{{package}}"));
+    }
+
+    #[test]
+    fn render_spawn_brief_rejects_unknown_placeholders() {
+        let item = spawn_fixture();
+        let handover = Path::new("/srv/freshcrab/handover/run-1.json");
+        let data_dir = Path::new("/srv/freshcrab");
+        let err =
+            render_spawn_brief_template("run {{run_id}} typo {{typo}}", &item, handover, data_dir)
+                .unwrap_err();
+        assert!(err.contains("{{typo}}"), "{err}");
+        assert!(err.contains("allowlist"), "{err}");
+        // A spaced marker is not a known placeholder either.
+        let err =
+            render_spawn_brief_template("run {{ run_id }}", &item, handover, data_dir).unwrap_err();
+        assert!(err.contains("allowlist"), "{err}");
+        // An unterminated marker fails closed too.
+        let err =
+            render_spawn_brief_template("run {{run_id", &item, handover, data_dir).unwrap_err();
+        assert!(err.contains("unterminated"), "{err}");
+    }
+
+    #[test]
+    fn render_spawn_brief_unfilled_marker_fails_closed() {
+        let err = check_no_unfilled_markers("run {{run_id}} left", "run-1").unwrap_err();
+        assert!(err.contains("{{run_id}}"), "{err}");
+        assert!(err.contains("run-1"), "{err}");
+        // The brief slot is exempt: it is filled after the check.
+        assert!(check_no_unfilled_markers("brief {{brief_text}} here", "run-1").is_ok());
+        assert!(check_no_unfilled_markers("nothing to fill", "run-1").is_ok());
+    }
+
+    #[test]
+    fn render_spawn_brief_kind_is_lowercase() {
+        let mut item = spawn_fixture();
+        item.kind = UpdateKind::Security;
+        let brief = render_spawn_brief(
+            &item,
+            Path::new("/srv/freshcrab/handover/run-1.json"),
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        assert!(brief.contains("kind security"));
+        assert!(!brief.contains("kind Security"));
+        item.kind = UpdateKind::Hotfix;
+        let brief = render_spawn_brief(
+            &item,
+            Path::new("/srv/freshcrab/handover/run-1.json"),
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        assert!(brief.contains("kind hotfix"));
     }
 
     #[test]

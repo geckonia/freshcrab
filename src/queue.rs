@@ -88,6 +88,19 @@ impl UpdateKind {
             UpdateKind::Routine => Priority::Routine,
         }
     }
+
+    /// The stable lowercase name the spawn-brief renderer writes
+    /// for `{{kind}}` — `routine` / `security` / `hotfix`, never
+    /// a Debug spelling, so a new variant cannot silently change
+    /// the brief's wording. Matches the serde spelling
+    /// (`rename_all = "lowercase"`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UpdateKind::Routine => "routine",
+            UpdateKind::Security => "security",
+            UpdateKind::Hotfix => "hotfix",
+        }
+    }
 }
 
 /// The per-worker duration limit for an assignment lock (30
