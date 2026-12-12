@@ -524,7 +524,7 @@ pub struct Config {
     /// The base URL the notification link line points at (issue #39,
     /// leaf 4). Unset means no UI line in notifications. Reloaded per
     /// cycle like other config — it only affects notification
-    /// rendering. A trailing slash is stripped at load.
+    /// rendering. Trailing slashes are stripped at load.
     pub ui_base_url: Option<String>,
 }
 
@@ -1485,22 +1485,17 @@ fn validate_ui_bind(value: String) -> Result<String, ConfigError> {
 
 /// Validate the `ui_base_url` value at config load (issue #39, leaf 4):
 /// empty means no UI link line in notifications; otherwise an
-/// `http(s)://` base URL with no query or fragment. A trailing slash
-/// is stripped, so the base joins the `/item?...` path cleanly.
+/// `http(s)://` base URL with no query or fragment. Trailing slashes
+/// are stripped, so the base joins the `/item?...` path cleanly.
 fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let base = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    let base = trimmed.trim_end_matches('/');
     if !(base.starts_with("http://") || base.starts_with("https://")) {
         return Err(ConfigError(format!(
             "ui_base_url: expected an http:// or https:// URL, got {raw:?}"
-        )));
-    }
-    if base == "http://" || base == "https://" {
-        return Err(ConfigError(format!(
-            "ui_base_url: expected a host after the scheme, got {raw:?}"
         )));
     }
     if base.chars().any(|c| c.is_whitespace() || c == '\\') || base.contains(['?', '#']) {
@@ -2994,6 +2989,14 @@ mod tests {
             Some("https://freshcrab.lab.example")
         );
         let cfg = load_config_text("ui_base_url: https://freshcrab.lab.example/\n").unwrap();
+        assert_eq!(
+            cfg.ui_base_url.as_deref(),
+            Some("https://freshcrab.lab.example")
+        );
+        // A repeated trailing slash strips too (#476 follow-up):
+        // one strip_suffix left "https://host/", which rendered
+        // the link with a double slash.
+        let cfg = load_config_text("ui_base_url: https://freshcrab.lab.example//\n").unwrap();
         assert_eq!(
             cfg.ui_base_url.as_deref(),
             Some("https://freshcrab.lab.example")
