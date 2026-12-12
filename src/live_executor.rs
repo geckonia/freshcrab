@@ -153,7 +153,7 @@ pub struct CompletionFile {
 
 impl CompletionFile {
     /// Read and parse the completion file from the per-run
-    /// workdir: a missing file, an unparseable file, or a file
+    /// workdir: a missing file, an unparsable file, or a file
     /// whose shape contradicts the contract fails here — the
     /// caller escalates the entry instead of filing on it.
     pub fn read_from(workdir: &Path) -> Result<Self, String> {
