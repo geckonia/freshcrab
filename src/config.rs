@@ -201,8 +201,8 @@ pub const DEFAULT_AGENT_COMMAND: &str = "opencode";
 
 /// The absolute backstop for one agent run, in seconds (live
 /// executor, leaf 1): 6 hours. The collect step kills a run past
-/// it. One home for the number: `AgentSettings::default` and the
-/// `require_agent` absent-key default below both read this.
+/// it. One home for the number: the `require_agent` absent-key
+/// default below reads this.
 pub const DEFAULT_AGENT_MAX_RUN_SECS: u64 = 6 * 60 * 60;
 
 /// The live-executor agent settings (the `agent:` section of
@@ -230,18 +230,6 @@ pub struct AgentSettings {
     /// The absolute backstop for one agent run, in seconds.
     /// Default 6 hours; must be >= 1.
     pub max_run_secs: u64,
-}
-
-impl Default for AgentSettings {
-    fn default() -> Self {
-        AgentSettings {
-            command: DEFAULT_AGENT_COMMAND.to_string(),
-            model: String::new(),
-            container_image: String::new(),
-            workdir_root: String::new(),
-            max_run_secs: DEFAULT_AGENT_MAX_RUN_SECS,
-        }
-    }
 }
 
 /// The central observer's budget settings (the `observer:`
