@@ -255,8 +255,14 @@ pub fn render_muse_brief(
         let step_end = section_end(&brief, step_start);
         brief.replace_range(step_start..step_end, step_7.trim_matches('\n'));
         // Completion file: replace the whole section.
+        // Anchored to a top-level heading: the appendix's own
+        // "### Completion file (Muse)" contains "## Completion
+        // file" as a substring, so a bare find() would splice
+        // into the appendix when the base section is absent.
+        // (Same class as the "\n## Tools via SSH\n" guard above.)
         let completion_start = brief
-            .find("## Completion file")
+            .find("\n## Completion file\n")
+            .map(|i| i + 1)
             .ok_or_else(|| "brief has no Completion file section to replace".to_string())?;
         let completion_end = section_end(&brief, completion_start);
         let completion = format!("## Completion file\n\n{completion}");
@@ -802,6 +808,23 @@ mod tests {
         assert!(brief.contains("## Tools via SSH"));
         assert!(brief.contains("Muse completion."));
         assert!(!brief.contains("## Muse variant"));
+    }
+
+    #[test]
+    fn render_refuses_a_brief_without_a_base_completion_section() {
+        // The appendix's own "### Completion file (Muse)" contains
+        // "## Completion file" as a substring: without the anchor,
+        // the lookup would splice into the appendix instead of
+        // failing closed when the base section is absent.
+        let no_base_completion = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
+        let err = render_muse_brief(
+            no_base_completion,
+            &factory_plan(),
+            "run-1",
+            Path::new("/srv"),
+        )
+        .unwrap_err();
+        assert!(err.contains("no Completion file section"), "{err}");
     }
 
     #[test]
