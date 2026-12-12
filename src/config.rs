@@ -1518,17 +1518,32 @@ fn validate_ui_bind(value: String) -> Result<String, ConfigError> {
 
 /// Validate the `ui_base_url` value at config load (issue #39, leaf 4):
 /// empty means no UI link line in notifications; otherwise an
-/// `http(s)://` base URL with no query or fragment. Trailing slashes
-/// are stripped, so the base joins the `/item?...` path cleanly.
+/// `http(s)://` base URL — the scheme check is case-insensitive
+/// (RFC 3986), like `is_http_base` — with a non-empty authority and
+/// no query or fragment. Trailing slashes are stripped, so the base
+/// joins the `/item?...` path cleanly.
 fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
     let base = trimmed.trim_end_matches('/');
-    if !(base.starts_with("http://") || base.starts_with("https://")) {
+    let lower = base.to_ascii_lowercase();
+    let Some(rest) = lower
+        .strip_prefix("https://")
+        .or_else(|| lower.strip_prefix("http://"))
+    else {
         return Err(ConfigError(format!(
             "ui_base_url: expected an http:// or https:// URL, got {raw:?}"
+        )));
+    };
+    // The authority segment must be non-empty: `https:///evil` has
+    // no host, and the link line would point at a path the scheme
+    // only pretends to name.
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() {
+        return Err(ConfigError(format!(
+            "ui_base_url: expected a host after the scheme, got {raw:?}"
         )));
     }
     if base.chars().any(|c| c.is_whitespace() || c == '\\') || base.contains(['?', '#']) {
@@ -3066,6 +3081,13 @@ mod tests {
         );
         let cfg = load_config_text("ui_base_url: http://host:8080\n").unwrap();
         assert_eq!(cfg.ui_base_url.as_deref(), Some("http://host:8080"));
+        // The scheme check is case-insensitive (issue #479): an
+        // uppercase scheme is a usable base, stored as written.
+        let cfg = load_config_text("ui_base_url: HTTPS://freshcrab.lab.example\n").unwrap();
+        assert_eq!(
+            cfg.ui_base_url.as_deref(),
+            Some("HTTPS://freshcrab.lab.example")
+        );
         // Empty is unset, like an absent key.
         let cfg = load_config_text("ui_base_url: ''\n").unwrap();
         assert_eq!(cfg.ui_base_url, None);
@@ -3076,6 +3098,11 @@ mod tests {
         assert!(load_config_text("ui_base_url: ftp://host.example\n").is_err());
         assert!(load_config_text("ui_base_url: host.example\n").is_err());
         assert!(load_config_text("ui_base_url: https://\n").is_err());
+        // An empty authority is no host at all (issue #479):
+        // `https:///evil` would link a path, not a host.
+        assert!(load_config_text("ui_base_url: https:///evil\n").is_err());
+        assert!(load_config_text("ui_base_url: http:///evil\n").is_err());
+        assert!(load_config_text("ui_base_url: HTTPS://\n").is_err());
         assert!(load_config_text("ui_base_url: 'https://host.example/a b'\n").is_err());
         assert!(load_config_text("ui_base_url: 'https://host.example/?x=1'\n").is_err());
         assert!(load_config_text("ui_base_url: 'https://host.example/#frag'\n").is_err());
