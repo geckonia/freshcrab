@@ -75,6 +75,23 @@ impl ForgeKind {
         }
     }
 
+    /// The queue-handle prefix for this forge, including the
+    /// trailing colon (`"obs:"`, `"gitea:"`, ...). NOT derived
+    /// from `as_str()`: Bugwarden handles carry `bugzilla:`,
+    /// not `bugwarden:`. The one prefix table: the handle
+    /// builders and `ingest_key` both read it, so a prefix
+    /// rename lands once.
+    pub fn handle_prefix(&self) -> &'static str {
+        match self {
+            ForgeKind::Obs => "obs:",
+            ForgeKind::Gitea => "gitea:",
+            ForgeKind::GitHub => "github:",
+            ForgeKind::GitLab => "gitlab:",
+            ForgeKind::Bugwarden => "bugzilla:",
+            ForgeKind::Jira => "jira:",
+        }
+    }
+
     /// True for the forges geectl covers: their reads go through
     /// geectl's library, never through freshcrab's own forge logic.
     pub fn is_geectl_covered(&self) -> bool {
@@ -683,34 +700,43 @@ impl ForgeSource for InertSource {
 
 /// The queue handle for an OBS submit request on `instance`.
 pub fn obs_handle(instance: &str, id: u64) -> String {
-    format!("obs:{instance}:{id}")
+    format!("{}{instance}:{id}", ForgeKind::Obs.handle_prefix())
 }
 
 /// The queue handle for a Gitea pull request on `instance`.
 pub fn gitea_handle(instance: &str, owner: &str, repo: &str, number: u64) -> String {
-    format!("gitea:{instance}:{owner}/{repo}#{number}")
+    format!(
+        "{}{instance}:{owner}/{repo}#{number}",
+        ForgeKind::Gitea.handle_prefix()
+    )
 }
 
 /// The queue handle for a GitHub pull request on `instance`.
 pub fn github_handle(instance: &str, owner: &str, repo: &str, number: u64) -> String {
-    format!("github:{instance}:{owner}/{repo}#{number}")
+    format!(
+        "{}{instance}:{owner}/{repo}#{number}",
+        ForgeKind::GitHub.handle_prefix()
+    )
 }
 
 /// The queue handle for a GitLab merge request on `instance`.
 /// Identity keys on the numeric project id, stable across a
 /// rename.
 pub fn gitlab_handle(instance: &str, project_id: u64, iid: u64) -> String {
-    format!("gitlab:{instance}:{project_id}!{iid}")
+    format!(
+        "{}{instance}:{project_id}!{iid}",
+        ForgeKind::GitLab.handle_prefix()
+    )
 }
 
 /// The queue handle for a Bugzilla bug on `instance`.
 pub fn bugzilla_handle(instance: &str, id: u64) -> String {
-    format!("bugzilla:{instance}:{id}")
+    format!("{}{instance}:{id}", ForgeKind::Bugwarden.handle_prefix())
 }
 
 /// The queue handle for a Jira issue on `instance`.
 pub fn jira_handle(instance: &str, key: &str) -> String {
-    format!("jira:{instance}:{key}")
+    format!("{}{instance}:{key}", ForgeKind::Jira.handle_prefix())
 }
 
 #[cfg(test)]
@@ -751,6 +777,19 @@ mod tests {
             assert_eq!(name.parse::<ForgeKind>().unwrap(), kind);
         }
         assert!("bitbucket".parse::<ForgeKind>().is_err());
+    }
+
+    #[test]
+    fn forge_kind_handle_prefix_is_not_as_str() {
+        // R4b-L2: the handle prefix is its own table, not derived
+        // from the config spelling — Bugwarden handles carry
+        // `bugzilla:`, not `bugwarden:`.
+        assert_eq!(ForgeKind::Obs.handle_prefix(), "obs:");
+        assert_eq!(ForgeKind::Gitea.handle_prefix(), "gitea:");
+        assert_eq!(ForgeKind::Bugwarden.handle_prefix(), "bugzilla:");
+        assert_eq!(ForgeKind::GitHub.handle_prefix(), "github:");
+        assert_eq!(ForgeKind::GitLab.handle_prefix(), "gitlab:");
+        assert_eq!(ForgeKind::Jira.handle_prefix(), "jira:");
     }
 
     #[test]

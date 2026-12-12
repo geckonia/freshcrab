@@ -168,21 +168,26 @@ pub struct IngestReport {
 /// the handle keys on the numeric project id: a merge request with
 /// no derivable path maps to no key, since path-less requests
 /// would collide on one reference.
-/// Split one handle into its (alias, label, reference): strip the
-/// `"{prefix}:"` prefix, split label/reference on the last `:`,
-/// resolve the alias. The one spine every `ingest_key` arm reads,
-/// so a parse change lands once; each arm keeps only its prefix
-/// and how the reference is rebuilt — only GitLab rebuilds it,
-/// keying on the target path instead of the numeric project id.
+/// Split one handle into its (alias, label, key): strip the
+/// forge's `handle_prefix`, split label/reference on the last
+/// `:`, resolve the alias, and rebuild the key as
+/// `{prefix}{reference}`. The one spine every `ingest_key` arm
+/// reads, so a parse change lands once; each arm keeps only how
+/// the key is rebuilt — only GitLab rebuilds it, keying on the
+/// target path instead of the numeric project id.
 fn ingest_handle_parts(
     item: &SourceItem,
-    prefix: &str,
     label_to_alias: &HashMap<(ForgeKind, String), String>,
 ) -> Option<(String, String, String)> {
+    let prefix = item.forge.handle_prefix();
     let rest = item.handle.strip_prefix(prefix)?;
     let (label, reference) = rest.rsplit_once(':')?;
     let alias = label_to_alias.get(&(item.forge, label.to_string()))?;
-    Some((alias.clone(), label.to_string(), reference.to_string()))
+    Some((
+        alias.clone(),
+        label.to_string(),
+        format!("{prefix}{reference}"),
+    ))
 }
 
 fn ingest_key(
@@ -191,32 +196,36 @@ fn ingest_key(
 ) -> Option<(String, String, String)> {
     match item.forge {
         ForgeKind::Obs => {
-            let (alias, label, id) = ingest_handle_parts(item, "obs:", label_to_alias)?;
-            Some((alias, format!("obs:{id}"), label))
+            let (alias, label, key) = ingest_handle_parts(item, label_to_alias)?;
+            Some((alias, key, label))
         }
         ForgeKind::Gitea => {
-            let (alias, label, repo_ref) = ingest_handle_parts(item, "gitea:", label_to_alias)?;
-            Some((alias, format!("gitea:{repo_ref}"), label))
+            let (alias, label, key) = ingest_handle_parts(item, label_to_alias)?;
+            Some((alias, key, label))
         }
         ForgeKind::GitHub => {
-            let (alias, label, repo_ref) = ingest_handle_parts(item, "github:", label_to_alias)?;
-            Some((alias, format!("github:{repo_ref}"), label))
+            let (alias, label, key) = ingest_handle_parts(item, label_to_alias)?;
+            Some((alias, key, label))
         }
         ForgeKind::GitLab => {
-            let (alias, label, project_ref) = ingest_handle_parts(item, "gitlab:", label_to_alias)?;
-            let (_, iid) = project_ref.split_once('!')?;
+            let (alias, label, key) = ingest_handle_parts(item, label_to_alias)?;
+            let (_, iid) = key.split_once('!')?;
             if item.target.is_empty() {
                 return None;
             }
-            Some((alias, format!("gitlab:{}!{iid}", item.target), label))
+            Some((
+                alias,
+                format!("{}{}!{iid}", ForgeKind::GitLab.handle_prefix(), item.target),
+                label,
+            ))
         }
         ForgeKind::Bugwarden => {
-            let (alias, label, id) = ingest_handle_parts(item, "bugzilla:", label_to_alias)?;
-            Some((alias, format!("bugzilla:{id}"), label))
+            let (alias, label, key) = ingest_handle_parts(item, label_to_alias)?;
+            Some((alias, key, label))
         }
         ForgeKind::Jira => {
-            let (alias, label, key) = ingest_handle_parts(item, "jira:", label_to_alias)?;
-            Some((alias, format!("jira:{key}"), label))
+            let (alias, label, key) = ingest_handle_parts(item, label_to_alias)?;
+            Some((alias, key, label))
         }
     }
 }
@@ -3969,6 +3978,78 @@ mod tests {
         // An unknown label maps to no key.
         let unknown = jira_bug(jira_handle("unknown.example", "FACTORY-1"));
         assert_eq!(ingest_key(&unknown, &labels), None);
+    }
+
+    #[test]
+    fn ingest_key_round_trips_every_builder_handle() {
+        // R4b-L2: each builder's handle parses back to its own
+        // key — the forward and inverse sides share the one
+        // `ForgeKind::handle_prefix` table, so they cannot drift.
+        let labels = labels();
+        let obs = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
+        assert_eq!(
+            ingest_key(&obs, &labels),
+            Some((
+                "default".to_string(),
+                "obs:1400001".to_string(),
+                "api.opensuse.org".to_string()
+            ))
+        );
+        let gitea = submission(
+            gitea_handle("src.opensuse.org", "openSUSE", "foo", 7),
+            ForgeKind::Gitea,
+        );
+        assert_eq!(
+            ingest_key(&gitea, &labels),
+            Some((
+                "default".to_string(),
+                "gitea:openSUSE/foo#7".to_string(),
+                "src.opensuse.org".to_string()
+            ))
+        );
+        let github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        assert_eq!(
+            ingest_key(&github, &labels),
+            Some((
+                "default".to_string(),
+                "github:geckonia/freshcrab#12".to_string(),
+                "github.com".to_string()
+            ))
+        );
+        let mut gitlab = submission(
+            gitlab_handle("gitlab.example.com", 42, 7),
+            ForgeKind::GitLab,
+        );
+        gitlab.target = "group/project".to_string();
+        assert_eq!(
+            ingest_key(&gitlab, &labels),
+            Some((
+                "default".to_string(),
+                "gitlab:group/project!7".to_string(),
+                "gitlab.example.com".to_string()
+            ))
+        );
+        let bugwarden = bug(bugzilla_handle("bugzilla.opensuse.org", 1234567));
+        assert_eq!(
+            ingest_key(&bugwarden, &labels),
+            Some((
+                "bugzilla.opensuse.org".to_string(),
+                "bugzilla:1234567".to_string(),
+                "bugzilla.opensuse.org".to_string()
+            ))
+        );
+        let jira = jira_bug(jira_handle("jira", "FACTORY-1"));
+        assert_eq!(
+            ingest_key(&jira, &labels),
+            Some((
+                "jira".to_string(),
+                "jira:FACTORY-1".to_string(),
+                "jira".to_string()
+            ))
+        );
     }
 
     #[test]
