@@ -27,7 +27,7 @@ use crate::http::{HttpClient, HttpError};
 use crate::sources::{
     gitlab_handle, parse_failure_description, parse_list_rows, reject_schemed_host,
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError,
-    SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
+    SourceHealth, SourceItem, MAX_POLL_PAGES,
 };
 use serde::Deserialize;
 use std::cell::RefCell;
@@ -292,10 +292,7 @@ impl ForgeSource for GitLabSource<'_> {
         // it. The sweep is capped at MAX_POLL_PAGES pages: a busy
         // instance must not turn one poll into an unbounded sweep,
         // and hitting the cap reports truncated (more may exist).
-        let limit = scope
-            .limit
-            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
-            .unwrap_or(POLL_LIMIT);
+        let limit = scope.effective_limit();
         let page_size = limit.saturating_add(1).min(GITLAB_MAX_PER_PAGE);
         let mut items: Vec<SourceItem> = Vec::new();
         let mut foreign: usize = 0;
@@ -398,6 +395,7 @@ impl ForgeSource for GitLabSource<'_> {
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
+    use crate::sources::POLL_LIMIT;
 
     const TOKEN: &str = "tok-secret";
     const HOST: &str = "gitlab.example.com";

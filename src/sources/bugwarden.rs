@@ -33,7 +33,7 @@ use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
     bugzilla_handle, parse_failure_description, ForgeDescription, ForgeKind, ForgeSource, ItemKind,
-    PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES, POLL_LIMIT,
+    PollPage, PollScope, SourceError, SourceHealth, SourceItem, MAX_POLL_PAGES,
 };
 use serde::Deserialize;
 
@@ -334,10 +334,7 @@ impl ForgeSource for BugwardenSource<'_> {
         // pages: a narrow scope over a huge result set must not turn
         // one poll into an unbounded sweep, and hitting the cap
         // reports truncated (more may exist).
-        let limit = scope
-            .limit
-            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
-            .unwrap_or(POLL_LIMIT);
+        let limit = scope.effective_limit();
         let page_size = limit.saturating_add(1);
         let mut items: Vec<SourceItem> = Vec::new();
         let mut offset: u32 = 0;
@@ -431,6 +428,7 @@ impl ForgeSource for BugwardenSource<'_> {
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
+    use crate::sources::POLL_LIMIT;
 
     fn bugs_json() -> &'static str {
         r#"{"bugs": [

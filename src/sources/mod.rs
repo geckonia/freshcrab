@@ -558,6 +558,17 @@ impl PollScope {
         }
         self.repositories.is_empty() || self.repositories.iter().any(|r| r == target)
     }
+
+    /// The concrete per-page cap for a poll: the configured limit,
+    /// saturated to `u32::MAX`, or `POLL_LIMIT` when the scope
+    /// names none. The one place the resolution lives; all four
+    /// REST polls read it, so a saturation or default change
+    /// lands once.
+    pub fn effective_limit(&self) -> u32 {
+        self.limit
+            .map(|limit| u32::try_from(limit).unwrap_or(u32::MAX))
+            .unwrap_or(POLL_LIMIT)
+    }
 }
 
 /// What one poll returns: the items found, and whether the poll
@@ -705,6 +716,26 @@ pub fn jira_handle(instance: &str, key: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poll_scope_effective_limit() {
+        // R4-L1: no limit names the default; a configured limit
+        // passes through; a limit past u32 saturates.
+        let scope = PollScope::listed(&[]);
+        assert_eq!(scope.effective_limit(), POLL_LIMIT);
+        let scope = PollScope {
+            repositories: vec![],
+            limit: Some(5),
+            admit_none: false,
+        };
+        assert_eq!(scope.effective_limit(), 5);
+        let scope = PollScope {
+            repositories: vec![],
+            limit: Some(usize::MAX),
+            admit_none: false,
+        };
+        assert_eq!(scope.effective_limit(), u32::MAX);
+    }
 
     #[test]
     fn forge_kind_round_trips() {
