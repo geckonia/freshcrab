@@ -267,36 +267,36 @@ pub struct Config {
     pub targets: Vec<Target>,
     pub concurrency: u32,
     /// Maximum submit requests filed per day. Default: 10;
-    /// 0 means unlimited.
+    /// 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub daily_sr_cap: Option<u32>,
     /// The most review actions one run may post, across both
     /// stages (gap 9): the total bound the per-kind caps sit
-    /// inside. Default: 25; 0 means unlimited.
+    /// inside. Default: 25; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_review_actions_per_run: Option<u32>,
     /// The most review actions one day may post, across all runs.
-    /// Default: 100; 0 means unlimited.
+    /// Default: 100; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_review_actions_per_day: Option<u32>,
-    /// The most comments one run may post. Default: 15; 0 means unlimited.
+    /// The most comments one run may post. Default: 15; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_comment_actions_per_run: Option<u32>,
     /// The most comments one day may post, across all runs.
-    /// Default: 60; 0 means unlimited.
+    /// Default: 60; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_comment_actions_per_day: Option<u32>,
     /// The most request-changes reviews one run may post.
-    /// Default: 10; 0 means unlimited.
+    /// Default: 10; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_request_changes_actions_per_run: Option<u32>,
     /// The most request-changes reviews one day may post, across
-    /// all runs. Default: 40; 0 means unlimited.
+    /// all runs. Default: 40; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_request_changes_actions_per_day: Option<u32>,
     /// The most trivial-fix follow-ups one run may post.
-    /// Default: 5; 0 means unlimited.
+    /// Default: 5; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_follow_up_actions_per_run: Option<u32>,
     /// The most trivial-fix follow-ups one day may post, across
-    /// all runs. Default: 20; 0 means unlimited.
+    /// all runs. Default: 20; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_follow_up_actions_per_day: Option<u32>,
-    /// The most accept-trivial accepts one run may post. Default: 15; 0 means unlimited.
+    /// The most accept-trivial accepts one run may post. Default: 15; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_accept_actions_per_run: Option<u32>,
     /// The most accept-trivial accepts one day may post, across
-    /// all runs. Default: 60; 0 means unlimited.
+    /// all runs. Default: 60; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_accept_actions_per_day: Option<u32>,
     /// The canary size (gap 9): the first that many actions of a
     /// kind per UTC day are the canary, verified before the kind
@@ -1227,8 +1227,9 @@ fn require_opt_u32(map: &serde_yaml::Mapping, name: &str) -> Result<Option<u32>,
 /// A capped count with a default: absent means the default, an
 /// explicit 0 means unlimited (`None`), a positive integer is the
 /// cap — the observer caps' shape (0 counts as unset), with a
-/// default for an absent key. A negative or over-wide value
-/// errors, like `require_int`.
+/// default for an absent key. The present-key path delegates to
+/// `require_opt_u32`; a negative or over-wide value errors, like
+/// `require_int`.
 fn require_capped_u32(
     map: &serde_yaml::Mapping,
     name: &str,
@@ -1236,22 +1237,7 @@ fn require_capped_u32(
 ) -> Result<Option<u32>, ConfigError> {
     match map.get(name) {
         None => Ok(Some(default)),
-        Some(serde_yaml::Value::Number(n)) => {
-            let Some(n) = n.as_i64() else {
-                return Err(ConfigError(format!("{name}: expected an integer")));
-            };
-            if n < 0 {
-                return Err(ConfigError(format!("{name}: must be >= 0, got {n}")));
-            }
-            if n > u32::MAX as i64 {
-                return Err(ConfigError(format!(
-                    "{name}: must be <= {}, got {n}",
-                    u32::MAX
-                )));
-            }
-            Ok(if n == 0 { None } else { Some(n as u32) })
-        }
-        Some(_) => Err(ConfigError(format!("{name}: expected an integer"))),
+        Some(_) => require_opt_u32(map, name),
     }
 }
 
