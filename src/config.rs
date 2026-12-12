@@ -267,6 +267,11 @@ pub struct AgentSettings {
     /// The backend the dispatcher hands a dispatched item to
     /// (Muse backend, M1). Default `opencode`.
     pub backend: AgentBackend,
+    /// The opencode agent the worker runs as (`agent.agent`,
+    /// design §3): passed as `--agent` on the agent command.
+    /// Absent means the flag is omitted and the default agent
+    /// runs. Optional; blank reads as absent.
+    pub agent: Option<String>,
 }
 
 /// The central observer's budget settings (the `observer:`
@@ -2143,6 +2148,7 @@ const AGENT_KEYS: &[&str] = &[
     "workdir_root",
     "max_run_secs",
     "backend",
+    "agent",
 ];
 
 /// Validate the `agent:` section into `AgentSettings` (live
@@ -2223,6 +2229,19 @@ fn require_agent(
             return Err(ConfigError("agent backend: expected a string".to_string()));
         }
     };
+    // The opencode agent name (design §3): blank reads as
+    // absent, like a blank command reads as the default — the
+    // flag is omitted and the default agent runs.
+    let agent = section_string("agent")?;
+    let agent = agent.trim().to_string();
+    let agent = if agent.is_empty() {
+        None
+    } else {
+        if agent.contains(char::is_whitespace) {
+            return Err(ConfigError(format!("agent agent: invalid agent {agent:?}")));
+        }
+        Some(agent)
+    };
     // The opencode path needs a priced model, a container image,
     // and a workdir root; the Muse backend needs none of the
     // three (no container, no priced model) and ignores them.
@@ -2285,6 +2304,7 @@ fn require_agent(
         workdir_root,
         max_run_secs,
         backend,
+        agent,
     }))
 }
 

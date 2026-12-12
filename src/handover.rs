@@ -528,6 +528,7 @@ mod tests {
             workdir_root: String::new(),
             max_run_secs: 6 * 60 * 60,
             backend: AgentBackend::Muse,
+            agent: None,
         }
     }
 

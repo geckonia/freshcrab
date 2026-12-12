@@ -124,6 +124,38 @@ const CREDENTIAL_ENV: &[&str] = &[
     "GITLAB_TOKEN",
 ];
 
+/// The per-host forge tokens present in the daemon's environment:
+/// every `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` name in
+/// `env_names`, where `<HOST>` is the host suffix the daemon's
+/// poll path reads (`host_suffix`: uppercased, dots and dashes to
+/// underscores). The spawner cannot know the configured hosts —
+/// it holds no config — so it passes what the daemon has, and the
+/// worker's collectors pick per host; a token for an unconfigured
+/// host is inert. Sorted, deduplicated: the passthrough order is
+/// deterministic. The plain token is already in
+/// [`CREDENTIAL_ENV`], so it never appears here.
+fn per_host_token_names(env_names: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = env_names
+        .iter()
+        .filter(|name| {
+            let Some(suffix) = name
+                .strip_prefix("GITHUB_TOKEN_")
+                .or_else(|| name.strip_prefix("GITLAB_TOKEN_"))
+            else {
+                return false;
+            };
+            !suffix.is_empty()
+                && suffix
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+        .cloned()
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// The provider credential's env name for a model, on opencode's
 /// `<PROVIDER>_API_KEY` convention: the provider is the part
 /// before the `/` in the `provider/model` form. `None` when the
@@ -176,11 +208,27 @@ fn env_present_and_nonblank(name: &str) -> bool {
 }
 
 /// Every credential env name the spawner passes through for a
-/// model: the fixed list plus the provider key. Names, never
+/// model: the fixed list, the per-host forge tokens present in
+/// the daemon's environment, plus the provider key. Names, never
 /// values — the spawner hands podman `-e NAME` and podman reads
 /// the value from the daemon's environment at spawn time.
 pub fn credential_env_names(model: &str) -> Vec<String> {
+    let env_names: Vec<String> = std::env::vars_os()
+        .filter_map(|(k, _)| k.into_string().ok())
+        .collect();
+    credential_env_names_in(model, &env_names)
+}
+
+/// The pure form of [`credential_env_names`], over an explicit
+/// environment-name list: tests pass a canned list, so the
+/// covered path never depends on ambient environment.
+fn credential_env_names_in(model: &str, env_names: &[String]) -> Vec<String> {
     let mut names: Vec<String> = CREDENTIAL_ENV.iter().map(|n| n.to_string()).collect();
+    for per_host in per_host_token_names(env_names) {
+        if !names.contains(&per_host) {
+            names.push(per_host);
+        }
+    }
     if let Some(provider_key) = provider_api_key_env(model) {
         if !names.contains(&provider_key) {
             names.push(provider_key);
@@ -318,15 +366,21 @@ impl LiveExecutor {
     /// non-interactive, the brief mounted at [`WORK_MOUNT`], the
     /// run as the session, `--auto` (permission auto-approve —
     /// the container is confined by the `podman run` argv, see
-    /// [`podman_run_argv`]). No `--agent` flag: no `agent:` key names the
-    /// opencode agent, so the default agent runs (design §3
-    /// names one, but the config has no field for it).
+    /// [`podman_run_argv`]). The `--agent` flag runs the
+    /// configured opencode agent (`agent.agent`, design §3);
+    /// absent, the flag is omitted and the default agent runs.
     fn agent_command(agent: &AgentSettings, run_id: &str) -> Vec<String> {
-        vec![
+        let mut command = vec![
             agent.command.clone(),
             "run".to_string(),
             "--model".to_string(),
             agent.model.clone(),
+        ];
+        if let Some(name) = &agent.agent {
+            command.push("--agent".to_string());
+            command.push(name.clone());
+        }
+        command.extend([
             "--format".to_string(),
             "json".to_string(),
             "--archived".to_string(),
@@ -336,7 +390,8 @@ impl LiveExecutor {
             format!("{WORK_MOUNT}/{BRIEF_FILE}"),
             "Execute the update described in the attached brief, then write the completion file as specified.".to_string(),
             "--auto".to_string(),
-        ]
+        ]);
+        command
     }
 
     /// The container spec for a run: the configured image, a
@@ -530,6 +585,7 @@ mod tests {
             workdir_root: workdir_root.to_string_lossy().into_owned(),
             max_run_secs: 6 * 60 * 60,
             backend: AgentBackend::Opencode,
+            agent: None,
         }
     }
 
@@ -623,7 +679,7 @@ mod tests {
 
     #[test]
     fn credential_env_names_lists_fixed_plus_provider() {
-        let names = credential_env_names("anthropic/claude-opus-4-1");
+        let names = credential_env_names_in("anthropic/claude-opus-4-1", &[]);
         assert_eq!(
             names,
             vec![
@@ -639,6 +695,89 @@ mod tests {
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn per_host_token_names_scans_suffixed_names() {
+        let env = [
+            "GITHUB_TOKEN",
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM",
+            "GITLAB_TOKEN_GITLAB_EXAMPLE_ORG",
+            "GITHUB_TOKEN_",
+            "GITHUB_TOKEN_lower",
+            "GITHUB_TOKEN_FOO_BAR",
+            "GITLAB_TOKEN",
+            "GITHUB_TOKEN_GHE_EXAMPLE_COM",
+            "OSC_USERNAME",
+        ]
+        .into_iter()
+        .map(|n| n.to_string())
+        .collect::<Vec<_>>();
+        assert_eq!(
+            per_host_token_names(&env),
+            vec![
+                "GITHUB_TOKEN_FOO_BAR",
+                "GITHUB_TOKEN_GHE_EXAMPLE_COM",
+                "GITLAB_TOKEN_GITLAB_EXAMPLE_ORG",
+            ]
+            .into_iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn credential_env_names_includes_per_host_tokens() {
+        let env = ["GITHUB_TOKEN_GHE_EXAMPLE_COM".to_string()];
+        assert_eq!(
+            credential_env_names_in("anthropic/claude-opus-4-1", &env),
+            vec![
+                "OSC_USERNAME",
+                "OSC_PASSWORD",
+                "GEECTL_OBS_USERNAME",
+                "GEECTL_OBS_PASSWORD",
+                "GITHUB_TOKEN",
+                "GITLAB_TOKEN",
+                "GITHUB_TOKEN_GHE_EXAMPLE_COM",
+                "ANTHROPIC_API_KEY",
+            ]
+            .into_iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn agent_command_passes_configured_agent() {
+        let mut agent = opencode_agent(std::path::Path::new("/tmp"));
+        agent.agent = Some("build".to_string());
+        let command = LiveExecutor::agent_command(&agent, "run-1");
+        assert_eq!(
+            command,
+            vec![
+                "opencode",
+                "run",
+                "--model",
+                "anthropic/claude-opus-4-1",
+                "--agent",
+                "build",
+                "--format",
+                "json",
+                "--archived",
+                "--session",
+                "run-1",
+                "--file",
+                "/work/brief.md",
+                "Execute the update described in the attached brief, then write the completion file as specified.",
+                "--auto",
+            ]
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+        );
+        // Absent agent: the flag is omitted and the default agent runs.
+        let plain = opencode_agent(std::path::Path::new("/tmp"));
+        assert!(!LiveExecutor::agent_command(&plain, "run-1").contains(&"--agent".to_string()));
     }
 
     #[test]

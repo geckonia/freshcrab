@@ -745,6 +745,15 @@ GitHub source does the same. A rejected token fails the poll for
 that forge with a fixed "token rejected" string and the other
 forges still poll.
 
+The live executor passes the same set into the worker container:
+the fixed `OSC_*` / `GEECTL_OBS_*` / `GITHUB_TOKEN` /
+`GITLAB_TOKEN` names, every per-host `GITHUB_TOKEN_<HOST>` /
+`GITLAB_TOKEN_<HOST>` present in the daemon's environment, and
+the provider key derived from the configured model
+(`<PROVIDER>_API_KEY`). Only names present with a non-blank
+value are passed; values never leave the daemon's environment
+except through podman's `-e NAME` passthrough.
+
 Notification webhooks are credentials too: pass the Discord and
 Slack webhook URLs with `-e` (`FRESHCRAB_DISCORD_WEBHOOK_URL`,
 `FRESHCRAB_SLACK_WEBHOOK_URL`). One URL per channel per
