@@ -612,10 +612,14 @@ impl UpdateExecutor for LiveExecutor {
             return;
         };
         if let Err(e) = self.spawner.kill_container(container_id) {
-            eprintln!(
-                "failed to stop orphan worker container {container_id} for run {}: {e}",
-                spawn.run_id
-            );
+            // A missing container is already gone (see the
+            // kill_container doc): log only other failures.
+            if !e.contains("no such container") {
+                eprintln!(
+                    "failed to stop orphan worker container {container_id} for run {}: {e}",
+                    spawn.run_id
+                );
+            }
         }
     }
 }

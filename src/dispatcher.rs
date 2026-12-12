@@ -7169,11 +7169,11 @@ mod tests {
     /// container id and no handover file. Records every
     /// `stop_spawn` call, so the test can pin the container kill
     /// on the outcome-save-failure path (issue #516).
-    struct StartedOpencodeWorker {
+    struct RecordingOpencodeStartedWorker {
         killed: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     }
 
-    impl WorkerRunner for StartedOpencodeWorker {
+    impl WorkerRunner for RecordingOpencodeStartedWorker {
         fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
             let _ = entry;
             WorkerOutcome::Started {
@@ -8194,7 +8194,7 @@ mod tests {
         let _ = fs::remove_file(format!("{path}.lock"));
         fs::remove_dir(&dir).unwrap();
         let killed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-        let worker = StartedOpencodeWorker {
+        let worker = RecordingOpencodeStartedWorker {
             killed: killed.clone(),
         };
         let cfg = config(4, None);
