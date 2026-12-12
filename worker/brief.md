@@ -125,8 +125,19 @@ contract; the daemon validates them, it does not guess:
   finding. A GO carries zero lows (nits allowed); a NO-GO carries
   at least one low. A verdict on any other tree, or a missing
   verdict, is not a filing — it escalates.
-- `tokens_in`, `tokens_out` — your metered token counts for this
+- `tokens_input` — your metered uncached input tokens for this
+  run, or `null` when your backend does not report them. Uncached
+  means NOT including cached tokens: providers disagree on whether
+  input includes cached tokens, so the uncached meaning is pinned
+  here — never fold cache reads or writes into this number.
+- `tokens_cache_read` — the input tokens served from cache for this
   run, or `null` when your backend does not report them.
+- `tokens_cache_write` — the input tokens written to cache for this
+  run, or `null` when your backend does not report them.
+- `tokens_out` — your metered output tokens for this run, or `null`
+  when your backend does not report them.
+- `started_at`, `finished_at` — when this run started and finished,
+  as epoch seconds, for duration accounting.
 - `model` — your own model (the agent model, not the grading
   model).
 - `log_tail` — the last 100 lines of your log, as an array of
