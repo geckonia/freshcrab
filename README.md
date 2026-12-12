@@ -95,7 +95,7 @@ openSUSE repos — nothing is built from source:
 - `bugwarden` — the Bugzilla helper.
 - opensuse-packaging-skill docs — at
   `/usr/share/doc/freshcrab/opensuse-packaging-skill/` (fetched at
-  build time from the default branch of openSUSE/openSUSE-packaging-skill,
+  build time from tag v4.2.1 of openSUSE/openSUSE-packaging-skill,
   not in the repo; see `docs/runbook.md`).
 
 The agent invokes them by name; see `worker/brief.md` and
