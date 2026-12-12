@@ -1197,7 +1197,9 @@ fn main() -> ExitCode {
     // dispatcher notify it when an item needs human attention. The
     // webhooks come from the environment; without them the sink is a
     // no-op and the run behaves exactly as before.
-    queue.set_notifier(Notifier::from_env());
+    let notifier = Notifier::from_env();
+    notifier.set_ui_base_url(config.ui_base_url.clone());
+    queue.set_notifier(notifier);
     match freshcrab::pipeline::run_pipeline_once(
         &geectl_http,
         &http,
@@ -1639,7 +1641,9 @@ fn run_hygiene_enforce_cli(
             return ExitCode::from(1);
         }
     };
-    queue.set_notifier(Notifier::from_env());
+    let notifier = Notifier::from_env();
+    notifier.set_ui_base_url(config.ui_base_url.clone());
+    queue.set_notifier(notifier);
     let run = freshcrab::daemon::run_cleanup_manual(
         &obs, &mut queue, now_unix, &dry_run, live, &projects,
     );

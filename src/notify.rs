@@ -112,6 +112,15 @@ pub struct NotifyItem {
     /// The link to the submission on the forge, when one can be
     /// built from the handle and the instance.
     pub url: Option<String>,
+    /// The link to this item's page in the web UI (issue #39, leaf 4).
+    /// Set by the `Notifier` at notify time from the configured base
+    /// plus `ui_path`; `None` means no UI line in the notification.
+    /// Never part of the dedup key.
+    pub ui_url: Option<String>,
+    /// The item-page path (`/item?kind=...`), set at construction
+    /// from the record or entry; `None` for items with no item page
+    /// (hygiene candidates, the LLM-outage items).
+    ui_path: Option<String>,
 }
 
 impl NotifyItem {
@@ -126,6 +135,8 @@ impl NotifyItem {
             title: record.title.clone(),
             author: record.author.clone(),
             url: submission_url(&record.reference, &record.instance, &record.instance_url),
+            ui_url: None,
+            ui_path: Some(item_page_path_review(&record.reference, &record.instance)),
         }
     }
 
@@ -159,7 +170,47 @@ impl NotifyItem {
             title: String::new(),
             author: String::new(),
             url,
+            ui_url: None,
+            ui_path: Some(item_page_path_updater(&entry.package, &entry.instance)),
         }
+    }
+}
+
+/// The item-page path for a review record (`/item?kind=review&ref=...`),
+/// the §2.2 URL the UI link line points at (issue #39, leaf 4). The
+/// instance is omitted when empty, so a legacy record with no
+/// instance still resolves by reference alone. Values are encoded
+/// with the dashboard's encoder (`crate::webui::encode_query_value`).
+fn item_page_path_review(reference: &str, instance: &str) -> String {
+    if instance.is_empty() {
+        format!(
+            "/item?kind=review&ref={}",
+            crate::webui::encode_query_value(reference)
+        )
+    } else {
+        format!(
+            "/item?kind=review&ref={}&instance={}",
+            crate::webui::encode_query_value(reference),
+            crate::webui::encode_query_value(instance)
+        )
+    }
+}
+
+/// The item-page path for an updater entry (`/item?kind=updater&package=...`).
+/// Same empty-instance rule as the review path: an unstamped entry
+/// (empty instance) resolves by package alone.
+fn item_page_path_updater(package: &str, instance: &str) -> String {
+    if instance.is_empty() {
+        format!(
+            "/item?kind=updater&package={}",
+            crate::webui::encode_query_value(package)
+        )
+    } else {
+        format!(
+            "/item?kind=updater&package={}&instance={}",
+            crate::webui::encode_query_value(package),
+            crate::webui::encode_query_value(instance)
+        )
     }
 }
 
@@ -521,6 +572,8 @@ impl NotifyEvent {
                 title: "LLM backend outage: LLM dispatch paused".to_string(),
                 author: String::new(),
                 url: None,
+                ui_url: None,
+                ui_path: None,
             },
             reason: format!(
                 "LLM backend outage: {packages} distinct packages accumulated across runs; LLM dispatch paused, parked items keep their handoff records"
@@ -543,6 +596,8 @@ impl NotifyEvent {
                 title: "LLM backend back: LLM dispatch resumed".to_string(),
                 author: String::new(),
                 url: None,
+                ui_url: None,
+                ui_path: None,
             },
             reason: "LLM backend back: probe completed cleanly; resuming LLM dispatch".to_string(),
             fingerprint: Some(cleared_at.to_string()),
@@ -571,6 +626,8 @@ impl NotifyEvent {
             title: reason.to_string(),
             author: String::new(),
             url,
+            ui_url: None,
+            ui_path: None,
         }
     }
 
@@ -616,6 +673,18 @@ impl NotifyEvent {
 
     /// The notified item.
     fn item(&self) -> &NotifyItem {
+        match self {
+            NotifyEvent::ReviewQueueItem { item, .. }
+            | NotifyEvent::CooldownExpired { item, .. }
+            | NotifyEvent::HotfixArrived { item, .. }
+            | NotifyEvent::HygieneCandidate { item, .. } => item,
+            NotifyEvent::BlockedEscalated { item, .. } => item,
+        }
+    }
+
+    /// The mutable item, for the `Notifier` attaching the UI link at
+    /// notify time (see `Notifier::notify`).
+    fn item_mut(&mut self) -> &mut NotifyItem {
         match self {
             NotifyEvent::ReviewQueueItem { item, .. }
             | NotifyEvent::CooldownExpired { item, .. }
@@ -786,11 +855,18 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
     }
     // Truncate the head first, so the link line always survives:
     // a long title must not push the URL past the cut.
+    // Both link lines count against the head cap, so a long title
+    // truncates before either link line (issue #39, leaf 4).
     let url_len = item
         .url
         .as_ref()
         .map(|u| u.chars().count() + 1)
-        .unwrap_or(0);
+        .unwrap_or(0)
+        + item
+            .ui_url
+            .as_ref()
+            .map(|u| u.chars().count() + 1)
+            .unwrap_or(0);
     let head_cap = MAX_MESSAGE_CHARS.saturating_sub(url_len);
     if head.chars().count() > head_cap {
         let truncated: String = head.chars().take(head_cap.saturating_sub(3)).collect();
@@ -798,6 +874,9 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
     }
     if let Some(url) = &item.url {
         head.push_str(&format!("\n{url}"));
+    }
+    if let Some(ui_url) = &item.ui_url {
+        head.push_str(&format!("\n{ui_url}"));
     }
     head
 }
@@ -843,6 +922,12 @@ pub struct Notifier {
     /// already landed, so the drop must not take them with it.
     /// Shared across clones, like `pending`.
     retries: Arc<Mutex<Vec<NotifyEvent>>>,
+    /// The web UI base URL for the notification link line (issue #39,
+    /// leaf 4). Shared across clones like `sent`, so a per-cycle
+    /// update from the reloaded config reaches every view over one
+    /// store. `None` means no UI line. The sink itself never reads
+    /// config; the daemon sets this from the reloaded config.
+    ui_base_url: Arc<Mutex<Option<String>>>,
 }
 
 /// A webhook URL as stored: trimmed, and empty (or whitespace-only)
@@ -875,6 +960,7 @@ impl Notifier {
             noted: Arc::new(Mutex::new(HashSet::new())),
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
+            ui_base_url: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -889,6 +975,7 @@ impl Notifier {
             noted: Arc::new(Mutex::new(HashSet::new())),
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
+            ui_base_url: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -907,12 +994,21 @@ impl Notifier {
             noted: Arc::new(Mutex::new(HashSet::new())),
             pending: Arc::new(Mutex::new(Vec::new())),
             retries: Arc::new(Mutex::new(Vec::new())),
+            ui_base_url: Arc::new(Mutex::new(None)),
         }
     }
 
     /// True when at least one channel is configured.
     pub fn enabled(&self) -> bool {
         self.discord_url.is_some() || self.slack_url.is_some()
+    }
+
+    /// Point the notification link line at `base` (issue #39, leaf 4).
+    /// Shared across clones, so one call updates every view over one
+    /// store; the daemon calls it each cycle from the reloaded
+    /// config. `None` drops the UI line.
+    pub fn set_ui_base_url(&self, base: Option<String>) {
+        *lock_or_recover(&self.ui_base_url) = base;
     }
 
     /// Record an event for sending. The event is sent by `flush`,
@@ -944,7 +1040,18 @@ impl Notifier {
         {
             return false;
         }
-        pending.push(event.clone());
+        // Attach the UI link line here, not at construction: the base
+        // comes from the reloaded config, and the dedup key above
+        // already excluded it — an event notified with a base
+        // configured and the same event without one are the same
+        // notification (see `dedup_key`).
+        let ui_path = event.item().ui_path.clone();
+        let ui_base_url = lock_or_recover(&self.ui_base_url).clone();
+        let mut event = event.clone();
+        if let (Some(base), Some(path)) = (ui_base_url.as_deref(), ui_path.as_deref()) {
+            event.item_mut().ui_url = Some(format!("{base}{path}"));
+        }
+        pending.push(event);
         true
     }
 
@@ -1155,6 +1262,8 @@ mod tests {
             title: "Update foo".to_string(),
             author: "alice".to_string(),
             url: Some("https://build.opensuse.org/request/show/123".to_string()),
+            ui_url: None,
+            ui_path: Some("/item?kind=review&ref=obs%3A123&instance=default".to_string()),
         }
     }
 
@@ -1448,6 +1557,8 @@ mod tests {
             title: String::new(),
             author: String::new(),
             url: None,
+            ui_url: None,
+            ui_path: None,
         };
         assert_eq!(
             format_message(&review_queue_item(item)),
@@ -1536,6 +1647,101 @@ mod tests {
         let message = format_message(&review_queue_item(item));
         assert!(message.chars().count() <= MAX_MESSAGE_CHARS);
         assert!(message.ends_with("..."));
+    }
+
+    #[test]
+    fn item_page_path_review_encodes_reference_and_omits_empty_instance() {
+        assert_eq!(
+            item_page_path_review("obs:123", "default"),
+            "/item?kind=review&ref=obs%3A123&instance=default"
+        );
+        assert_eq!(
+            item_page_path_review("gitea:owner/repo#42", ""),
+            "/item?kind=review&ref=gitea%3Aowner%2Frepo%2342"
+        );
+    }
+
+    #[test]
+    fn item_page_path_updater_omits_empty_instance() {
+        assert_eq!(
+            item_page_path_updater("foo", ""),
+            "/item?kind=updater&package=foo"
+        );
+        assert_eq!(
+            item_page_path_updater("foo", "staging"),
+            "/item?kind=updater&package=foo&instance=staging"
+        );
+    }
+
+    #[test]
+    fn format_message_renders_ui_link_line_after_forge_link() {
+        let mut item = test_item();
+        item.ui_url = Some(
+            "https://freshcrab.lab.example/item?kind=review&ref=obs%3A123&instance=default"
+                .to_string(),
+        );
+        let message = format_message(&review_queue_item(item));
+        assert!(message.ends_with(
+            "https://build.opensuse.org/request/show/123\nhttps://freshcrab.lab.example/item?kind=review&ref=obs%3A123&instance=default"
+        ));
+    }
+
+    #[test]
+    fn notify_attaches_ui_link_from_configured_base() {
+        let (notifier, client) = test_notifier();
+        notifier.set_ui_base_url(Some("https://freshcrab.lab.example".to_string()));
+        assert!(notifier.notify(&review_queue_item(test_item())));
+        notifier.flush(&live());
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        assert!(posted[0].1.contains(
+            "https://freshcrab.lab.example/item?kind=review&ref=obs%3A123&instance=default"
+        ));
+        assert!(posted[0]
+            .1
+            .contains("https://build.opensuse.org/request/show/123"));
+    }
+
+    #[test]
+    fn notify_without_base_renders_forge_link_only() {
+        let (notifier, client) = test_notifier();
+        assert!(notifier.notify(&review_queue_item(test_item())));
+        notifier.flush(&live());
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        assert!(posted[0]
+            .1
+            .contains("https://build.opensuse.org/request/show/123"));
+        assert!(!posted[0].1.contains("freshcrab.lab.example"));
+    }
+
+    #[test]
+    fn dedup_key_ignores_ui_link() {
+        let plain = review_queue_item(test_item());
+        let mut with_ui = test_item();
+        with_ui.ui_url = Some(
+            "https://freshcrab.lab.example/item?kind=review&ref=obs%3A123&instance=default"
+                .to_string(),
+        );
+        let with_ui = review_queue_item(with_ui);
+        assert_eq!(plain.dedup_key(), with_ui.dedup_key());
+    }
+
+    #[test]
+    fn format_message_truncates_head_before_both_link_lines() {
+        let mut item = test_item();
+        item.title = "x".repeat(2500);
+        item.ui_url = Some(
+            "https://freshcrab.lab.example/item?kind=review&ref=obs%3A123&instance=default"
+                .to_string(),
+        );
+        let message = format_message(&review_queue_item(item));
+        assert!(message.chars().count() <= MAX_MESSAGE_CHARS);
+        assert!(message.contains("..."));
+        assert!(message.contains("https://build.opensuse.org/request/show/123"));
+        assert!(message.ends_with(
+            "https://freshcrab.lab.example/item?kind=review&ref=obs%3A123&instance=default"
+        ));
     }
 
     #[test]

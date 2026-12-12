@@ -1975,6 +1975,11 @@ pub fn run_daemon(
             let mut queue = lock_queue(&shared_queue);
             let mut observer = lock_observer(&shared_observer);
             maybe_reload_queue(&mut queue, queue_clean, dry_run);
+            // The notification link line follows the reloaded config
+            // (issue #39, leaf 4): a base-URL change lands this cycle.
+            queue
+                .notifier()
+                .set_ui_base_url(current.ui_base_url.clone());
             cycle(
                 geectl_http,
                 http,

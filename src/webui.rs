@@ -908,8 +908,10 @@ fn decode_query_component(value: &str) -> String {
 /// Percent-encode one query value for a link the dashboard
 /// renders: everything but alphanumerics is escaped, so a
 /// package, ref, or instance with a colon or a slash survives
-/// the round trip.
-fn encode_query_value(value: &str) -> String {
+/// the round trip. Shared with the notification link line
+/// (`crate::notify::item_page_path_review` /
+/// `item_page_path_updater`).
+pub(crate) fn encode_query_value(value: &str) -> String {
     utf8_percent_encode(value, NON_ALPHANUMERIC).to_string()
 }
 

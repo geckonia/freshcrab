@@ -100,6 +100,7 @@ const KNOWN_KEYS: &[&str] = &[
     "priority_overrides",
     "ui_bind",
     "ui_port",
+    "ui_base_url",
 ];
 
 /// Micro-dollars per 1,000,000 tokens: the unit observer prices
@@ -477,6 +478,11 @@ pub struct Config {
     /// startup — changing it needs a restart, since the listener is
     /// bound once.
     pub ui_port: u16,
+    /// The base URL the notification link line points at (issue #39,
+    /// leaf 4). Unset means no UI line in notifications. Reloaded per
+    /// cycle like other config — it only affects notification
+    /// rendering. A trailing slash is stripped at load.
+    pub ui_base_url: Option<String>,
 }
 
 impl Default for Config {
@@ -529,6 +535,7 @@ impl Default for Config {
             priority_overrides: Vec::new(),
             ui_bind: DEFAULT_UI_BIND.to_string(),
             ui_port: DEFAULT_UI_PORT,
+            ui_base_url: None,
         }
     }
 }
@@ -1294,6 +1301,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     let jira_assignees = validate_jira_assignees(require_list(map, "jira_assignees")?)?;
     let jira_projects = validate_jira_projects(require_list(map, "jira_projects")?)?;
     let jira_base_url = validate_jira_base_url(require_string(map, "jira_base_url")?)?;
+    let ui_base_url = validate_ui_base_url(require_string(map, "ui_base_url")?)?;
     validate_jira_built_jql_len(&jira_search, &jira_projects, &jira_assignees)?;
 
     Ok(Config {
@@ -1398,6 +1406,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         priority_overrides: validate_priority_overrides(require_list(map, "priority_overrides")?)?,
         ui_bind: validate_ui_bind(require_string(map, "ui_bind")?)?,
         ui_port: require_int(map, "ui_port", 1, 65535)? as u16,
+        ui_base_url,
     })
 }
 
@@ -1414,6 +1423,34 @@ fn validate_ui_bind(value: String) -> Result<String, ConfigError> {
         .parse::<std::net::IpAddr>()
         .map_err(|_| ConfigError(format!("ui_bind: expected an IP address, got {value:?}")))?;
     Ok(value)
+}
+
+/// Validate the `ui_base_url` value at config load (issue #39, leaf 4):
+/// empty means no UI link line in notifications; otherwise an
+/// `http(s)://` base URL with no query or fragment. A trailing slash
+/// is stripped, so the base joins the `/item?...` path cleanly.
+fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let base = trimmed.strip_suffix('/').unwrap_or(trimmed);
+    if !(base.starts_with("http://") || base.starts_with("https://")) {
+        return Err(ConfigError(format!(
+            "ui_base_url: expected an http:// or https:// URL, got {raw:?}"
+        )));
+    }
+    if base == "http://" || base == "https://" {
+        return Err(ConfigError(format!(
+            "ui_base_url: expected a host after the scheme, got {raw:?}"
+        )));
+    }
+    if base.chars().any(|c| c.is_whitespace() || c == '\\') || base.contains(['?', '#']) {
+        return Err(ConfigError(format!(
+            "ui_base_url: expected a base URL with no whitespace, backslash, query, or fragment, got {raw:?}"
+        )));
+    }
+    Ok(Some(base.to_string()))
 }
 
 /// Validate the `priority_overrides` value at config load: every
@@ -2767,6 +2804,43 @@ mod tests {
         assert_eq!(cfg.ui_port, 9000);
         let cfg = load_config_text("ui_bind: ::1\n").unwrap();
         assert_eq!(cfg.ui_bind, "::1");
+    }
+
+    #[test]
+    fn ui_base_url_defaults_to_no_ui_line() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.ui_base_url, None);
+        let cfg = Config::default();
+        assert_eq!(cfg.ui_base_url, None);
+    }
+
+    #[test]
+    fn ui_base_url_parses_and_strips_trailing_slash() {
+        let cfg = load_config_text("ui_base_url: https://freshcrab.lab.example\n").unwrap();
+        assert_eq!(
+            cfg.ui_base_url.as_deref(),
+            Some("https://freshcrab.lab.example")
+        );
+        let cfg = load_config_text("ui_base_url: https://freshcrab.lab.example/\n").unwrap();
+        assert_eq!(
+            cfg.ui_base_url.as_deref(),
+            Some("https://freshcrab.lab.example")
+        );
+        let cfg = load_config_text("ui_base_url: http://host:8080\n").unwrap();
+        assert_eq!(cfg.ui_base_url.as_deref(), Some("http://host:8080"));
+        // Empty is unset, like an absent key.
+        let cfg = load_config_text("ui_base_url: ''\n").unwrap();
+        assert_eq!(cfg.ui_base_url, None);
+    }
+
+    #[test]
+    fn ui_base_url_rejects_non_http_and_embedded_junk() {
+        assert!(load_config_text("ui_base_url: ftp://host.example\n").is_err());
+        assert!(load_config_text("ui_base_url: host.example\n").is_err());
+        assert!(load_config_text("ui_base_url: https://\n").is_err());
+        assert!(load_config_text("ui_base_url: 'https://host.example/a b'\n").is_err());
+        assert!(load_config_text("ui_base_url: 'https://host.example/?x=1'\n").is_err());
+        assert!(load_config_text("ui_base_url: 'https://host.example/#frag'\n").is_err());
     }
 
     #[test]
