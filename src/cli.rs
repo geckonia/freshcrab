@@ -78,6 +78,7 @@ pub struct Cli {
 /// before the report runs.
 pub const HEARTBEAT_STEPS: &[&str] = &[
     "branch",
+    "spawn", // opencode live-executor spawn step (issue #509)
     "bump",
     "build",
     "validate",
@@ -350,6 +351,7 @@ mod tests {
             HEARTBEAT_STEPS,
             &[
                 "branch",
+                "spawn",
                 "bump",
                 "build",
                 "validate",

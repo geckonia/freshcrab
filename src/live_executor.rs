@@ -18,7 +18,7 @@
 //! env is skipped, never passed empty.
 
 use crate::atomic::atomic_write;
-use crate::config::AgentSettings;
+use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
 use crate::handover::new_run_id_with_prefix;
 use crate::obs_gateway::ObsGateway;
@@ -36,6 +36,15 @@ const WORKER_BRIEF_MD: &str = include_str!("../worker/brief.md");
 /// container: the brief, the context file, and the completion
 /// file all live here, on both sides of the mount.
 pub const WORK_MOUNT: &str = "/work";
+
+/// The worker container's pids limit (issue #509): generous for
+/// an agent run — cargo-scale process trees stay well under it —
+/// bounded against a fork bomb.
+pub const CONTAINER_PIDS_LIMIT: u32 = 1024;
+/// The worker container's memory limit (issue #509): generous for
+/// an agent run that never compiles a package in-container,
+/// bounded against a runaway.
+pub const CONTAINER_MEMORY: &str = "8g";
 
 /// The brief file name inside the per-run workdir.
 pub const BRIEF_FILE: &str = "brief.md";
@@ -55,7 +64,12 @@ pub const LOG_FILE: &str = "agent-log.txt";
 /// `execute` receives no handoff, so it writes them null — the
 /// re-spawn path (collect/re-dispatch) fills them, not the
 /// spawn. Field names are the schema; a missing or mistyped
-/// field fails the collect reader fail-closed.
+/// field fails the collect reader fail-closed. The paths are
+/// in-container paths (issue #509): the workdir is mounted at
+/// `/work` inside the container, so the agent follows them
+/// literally — host-absolute paths would point where the host
+/// never looks. A host-side reader uses the spawn record's
+/// workdir, never these fields.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerContext {
     pub run_id: String,
@@ -113,12 +127,17 @@ const CREDENTIAL_ENV: &[&str] = &[
 /// The provider credential's env name for a model, on opencode's
 /// `<PROVIDER>_API_KEY` convention: the provider is the part
 /// before the `/` in the `provider/model` form. `None` when the
-/// model names no provider — the spawn then carries no provider
-/// key and the agent fails loudly at its first LLM call, instead
-/// of running on a guessed credential. A provider whose key name
-/// breaks the convention carries the key under the derived name
-/// in the deployment environment.
+/// model names no provider — a model without a `/` names none
+/// (`split('/').next()` is never `None`, so the separator is
+/// required here, issue #509) — the spawn then carries no
+/// provider key and the agent fails loudly at its first LLM call,
+/// instead of running on a guessed credential. A provider whose
+/// key name breaks the convention carries the key under the
+/// derived name in the deployment environment.
 pub fn provider_api_key_env(model: &str) -> Option<String> {
+    if !model.contains('/') {
+        return None;
+    }
     let provider = model.split('/').next()?;
     if provider.is_empty() {
         return None;
@@ -137,6 +156,23 @@ pub fn provider_api_key_env(model: &str) -> Option<String> {
         return None;
     }
     Some(format!("{upper}_API_KEY"))
+}
+
+/// Whether an env name is passed through to the worker container:
+/// present in the daemon's environment with a non-blank value
+/// (issue #509, mirroring `obs_credentials_from_env` in main.rs).
+/// An empty-valued name must not be passed: `podman run -e NAME`
+/// with an empty value sets it empty in the container, shadowing
+/// whatever the image carries. A non-UTF-8 value is passed when
+/// non-empty — podman reads the raw bytes, like before.
+fn env_present_and_nonblank(name: &str) -> bool {
+    match std::env::var_os(name) {
+        Some(v) => v
+            .to_str()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(!v.is_empty()),
+        None => false,
+    }
 }
 
 /// Every credential env name the spawner passes through for a
@@ -166,6 +202,11 @@ pub struct ContainerSpec {
     /// The per-run workdir on the host, mounted read-write at
     /// [`WORK_MOUNT`] inside the container.
     pub workdir_host: PathBuf,
+    /// The user the container runs as (`uid:gid`, issue #509):
+    /// the owner of the per-run workdir, so files the container
+    /// writes stay readable by the daemon (the collect step reads
+    /// them) instead of landing root-owned on the host.
+    pub run_as: String,
     /// Credential env var names to pass through (`-e NAME`),
     /// never values.
     pub env_passthrough: Vec<String>,
@@ -185,8 +226,9 @@ pub trait ContainerSpawner {
 
 /// The `podman run` argv for a spec, as a pure function so the
 /// shape is pinned by a unit test: detached, removed on exit,
-/// named, one read-write workdir mount, env passthrough by name
-/// only, then the image and the agent command.
+/// named, confined (issue #509), one read-write workdir mount,
+/// env passthrough by name only, then the image and the agent
+/// command.
 pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
     let mut argv = vec![
         "run".to_string(),
@@ -194,8 +236,23 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         "--rm".to_string(),
         "--name".to_string(),
         spec.container_name.clone(),
+        // Confined (issue #509): the worker runs as the workdir
+        // owner, with no capabilities, no new privileges, and
+        // bounded pids and memory. The image carries no podman,
+        // so the agent cannot run nested containers and needs
+        // none of these. The image has no passwd entry for the
+        // numeric user, so HOME would be unset — /work is the
+        // writable mount, so it is the agent's home.
+        "--user".to_string(),
+        spec.run_as.clone(),
+        "--cap-drop=ALL".to_string(),
+        "--security-opt=no-new-privileges".to_string(),
+        format!("--pids-limit={CONTAINER_PIDS_LIMIT}"),
+        format!("--memory={CONTAINER_MEMORY}"),
         "-v".to_string(),
         format!("{}:{WORK_MOUNT}:rw", spec.workdir_host.display()),
+        "-e".to_string(),
+        format!("HOME={WORK_MOUNT}"),
     ];
     for name in &spec.env_passthrough {
         argv.push("-e".to_string());
@@ -260,8 +317,8 @@ impl LiveExecutor {
     /// configured command (`opencode` by default),
     /// non-interactive, the brief mounted at [`WORK_MOUNT`], the
     /// run as the session, `--auto` (permission auto-approve —
-    /// the container is already sandboxed by podman, no new
-    /// privileges). No `--agent` flag: no `agent:` key names the
+    /// the container is confined by the `podman run` argv, see
+    /// [`podman_run_argv`]). No `--agent` flag: no `agent:` key names the
     /// opencode agent, so the default agent runs (design §3
     /// names one, but the config has no field for it).
     fn agent_command(agent: &AgentSettings, run_id: &str) -> Vec<String> {
@@ -286,18 +343,33 @@ impl LiveExecutor {
     /// `freshcrab-worker-<run_id>` name, the per-run workdir
     /// mounted read-write, the credential env names present in
     /// the daemon's environment, and the agent command.
-    fn build_spec(&self, agent: &AgentSettings, run_id: &str, workdir: &Path) -> ContainerSpec {
+    fn build_spec(
+        &self,
+        agent: &AgentSettings,
+        run_id: &str,
+        workdir: &Path,
+    ) -> Result<ContainerSpec, String> {
         let env_passthrough: Vec<String> = credential_env_names(&agent.model)
             .into_iter()
-            .filter(|name| std::env::var_os(name).is_some())
+            .filter(|name| env_present_and_nonblank(name))
             .collect();
-        ContainerSpec {
+        // The container runs as the workdir owner (issue #509):
+        // the daemon just created the workdir, so its owner is
+        // the daemon user.
+        let run_as = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(workdir)
+                .map_err(|e| format!("cannot stat run workdir {}: {e}", workdir.display()))?;
+            format!("{}:{}", meta.uid(), meta.gid())
+        };
+        Ok(ContainerSpec {
             image: agent.container_image.clone(),
             container_name: format!("freshcrab-worker-{run_id}"),
             workdir_host: workdir.to_path_buf(),
+            run_as,
             env_passthrough,
             command: Self::agent_command(agent, run_id),
-        }
+        })
     }
 }
 
@@ -339,6 +411,49 @@ impl UpdateExecutor for LiveExecutor {
                     .to_string(),
             );
         };
+        // Gate the live path on the backend and the required
+        // fields (issue #509): a Muse (or auto) backend handed to
+        // the opencode spawner, or a blank command/model/image/
+        // workdir, must fail fast here with a clear error instead
+        // of proceeding to report plus mkdir and failing
+        // obscurely. Config load already rejects most of these;
+        // the executor refuses them too, so a hand-built
+        // `AgentSettings` cannot slip one past.
+        if agent.backend != AgentBackend::Opencode {
+            return Err(format!(
+                "live opencode executor needs backend opencode, got {} — hand a {} backend to its own executor, never to the opencode spawner",
+                agent.backend.as_str(),
+                agent.backend.as_str()
+            ));
+        }
+        for (name, value) in [
+            ("command", &agent.command),
+            ("model", &agent.model),
+            ("container_image", &agent.container_image),
+            ("workdir_root", &agent.workdir_root),
+        ] {
+            if value.trim().is_empty() {
+                return Err(format!(
+                    "live opencode executor needs a non-blank agent {name}"
+                ));
+            }
+        }
+        // The workdir root feeds the `podman run -v` spec verbatim
+        // (issue #509): a relative root becomes a named volume and
+        // a `:` splits the spec, stranding the run silently —
+        // refuse both before anything is written.
+        if !Path::new(&agent.workdir_root).is_absolute() {
+            return Err(format!(
+                "agent workdir_root must be absolute, got {:?} — a relative root becomes a named volume in the -v spec",
+                agent.workdir_root
+            ));
+        }
+        if agent.workdir_root.contains(':') {
+            return Err(format!(
+                "agent workdir_root must not contain ':', got {:?} — ':' splits the -v spec",
+                agent.workdir_root
+            ));
+        }
         let run_id = new_run_id_with_prefix("opencode");
         // Report before writing: a failed report fails the
         // execution, and no brief, context, or container must
@@ -364,17 +479,28 @@ impl UpdateExecutor for LiveExecutor {
             plan: plan.clone(),
             handoff: None,
             handoff_decision: None,
-            workdir: workdir.to_string_lossy().into_owned(),
-            completion_path: workdir.join(COMPLETION_FILE).to_string_lossy().into_owned(),
-            verdict_path: workdir.join(VERDICT_FILE).to_string_lossy().into_owned(),
-            log_path: workdir.join(LOG_FILE).to_string_lossy().into_owned(),
+            // In-container paths (issue #509): the agent reads
+            // this file inside the container, where the workdir
+            // is mounted at /work.
+            workdir: WORK_MOUNT.to_string(),
+            completion_path: format!("{WORK_MOUNT}/{COMPLETION_FILE}"),
+            verdict_path: format!("{WORK_MOUNT}/{VERDICT_FILE}"),
+            log_path: format!("{WORK_MOUNT}/{LOG_FILE}"),
             max_run_secs: agent.max_run_secs,
         };
         let text = serde_json::to_string_pretty(&context)
             .map_err(|e| format!("cannot serialize worker context for {run_id}: {e}"))?;
         atomic_write(&workdir.join(CONTEXT_FILE), &text)?;
-        let spec = self.build_spec(agent, &run_id, &workdir);
-        let container_id = self.spawner.spawn_detached(&spec)?;
+        let spec = self.build_spec(agent, &run_id, &workdir)?;
+        // Name the run and the workdir in a spawn failure (issue
+        // #509): the bare podman error omits both, while the
+        // neighboring wrappers name theirs.
+        let container_id = self.spawner.spawn_detached(&spec).map_err(|e| {
+            format!(
+                "cannot spawn worker container for run {run_id} (workdir {}): {e}",
+                workdir.display()
+            )
+        })?;
         Ok(Execution::Started {
             spawn: SpawnRecord::new(
                 &run_id,
@@ -487,6 +613,10 @@ mod tests {
             Some("DEEPSEEK_AI_API_KEY".to_string())
         );
         assert_eq!(provider_api_key_env(""), None);
+        // A slash-less model names no provider (issue #509):
+        // `split('/').next()` is never `None`.
+        assert_eq!(provider_api_key_env("gpt-4"), None);
+        assert_eq!(provider_api_key_env("anthropic"), None);
         assert_eq!(provider_api_key_env("/model"), None);
         assert_eq!(provider_api_key_env("!!!/model"), None);
     }
@@ -512,11 +642,29 @@ mod tests {
     }
 
     #[test]
+    fn empty_valued_env_names_are_not_passed_through() {
+        // An empty (or blank) value is filtered like
+        // `obs_credentials_from_env` does (issue #509): passing
+        // the name would set it empty in the container. The
+        // probe name is unique to this test, so no parallel
+        // test reads it.
+        std::env::set_var("FRESHCRAB_509_TEST_VAR", "");
+        assert!(!env_present_and_nonblank("FRESHCRAB_509_TEST_VAR"));
+        std::env::set_var("FRESHCRAB_509_TEST_VAR", "   ");
+        assert!(!env_present_and_nonblank("FRESHCRAB_509_TEST_VAR"));
+        std::env::set_var("FRESHCRAB_509_TEST_VAR", "present");
+        assert!(env_present_and_nonblank("FRESHCRAB_509_TEST_VAR"));
+        assert!(!env_present_and_nonblank("FRESHCRAB_509_NO_SUCH_VAR"));
+        std::env::remove_var("FRESHCRAB_509_TEST_VAR");
+    }
+
+    #[test]
     fn podman_argv_shape() {
         let spec = ContainerSpec {
             image: "localhost/freshcrab-worker:latest".to_string(),
             container_name: "freshcrab-worker-run-1".to_string(),
             workdir_host: PathBuf::from("/srv/freshcrab/runs/run-1"),
+            run_as: "1001:1001".to_string(),
             env_passthrough: vec!["OSC_USERNAME".to_string(), "ANTHROPIC_API_KEY".to_string()],
             command: vec![
                 "opencode".to_string(),
@@ -533,8 +681,16 @@ mod tests {
                 "--rm",
                 "--name",
                 "freshcrab-worker-run-1",
+                "--user",
+                "1001:1001",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--pids-limit=1024",
+                "--memory=8g",
                 "-v",
                 "/srv/freshcrab/runs/run-1:/work:rw",
+                "-e",
+                "HOME=/work",
                 "-e",
                 "OSC_USERNAME",
                 "-e",
@@ -599,6 +755,100 @@ mod tests {
     }
 
     #[test]
+    fn execute_live_refuses_a_non_opencode_backend() {
+        // A Muse (or auto) backend handed to the opencode
+        // spawner fails fast (issue #509) instead of proceeding
+        // to report plus mkdir and failing obscurely.
+        for backend in [AgentBackend::Muse, AgentBackend::Auto] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut agent = opencode_agent(dir.path());
+            agent.backend = backend;
+            let (spawner, spawned) = FakeSpawner::new("fake-id");
+            let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+            let plan = factory_plan();
+            let gateway = FakeObsGateway::new();
+            let dry = DryRun::new(false);
+            let err = executor
+                .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+                .unwrap_err();
+            assert!(err.contains("backend opencode"), "{err}");
+            assert!(spawned.borrow().is_empty());
+            assert!(dir.path().read_dir().unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn execute_live_refuses_blank_required_fields() {
+        // A blank command, model, image, or workdir fails fast
+        // (issue #509). Each case mutates one field of an
+        // otherwise valid agent.
+        for field in ["command", "model", "container_image", "workdir_root"] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let mut agent = opencode_agent(dir.path());
+            match field {
+                "command" => agent.command = "   ".to_string(),
+                "model" => agent.model = "   ".to_string(),
+                "container_image" => agent.container_image = "   ".to_string(),
+                _ => agent.workdir_root = "   ".to_string(),
+            }
+            let (spawner, spawned) = FakeSpawner::new("fake-id");
+            let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+            let plan = factory_plan();
+            let gateway = FakeObsGateway::new();
+            let dry = DryRun::new(false);
+            let err = executor
+                .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+                .unwrap_err();
+            assert!(
+                err.contains(&format!("non-blank agent {field}")),
+                "{field}: {err}"
+            );
+            assert!(spawned.borrow().is_empty());
+            assert!(dir.path().read_dir().unwrap().next().is_none());
+        }
+    }
+
+    #[test]
+    fn execute_live_refuses_a_relative_workdir_root() {
+        // A relative root becomes a named volume in the -v spec
+        // (issue #509): refuse before anything is written.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = opencode_agent(dir.path());
+        agent.workdir_root = "relative/runs".to_string();
+        let (spawner, spawned) = FakeSpawner::new("fake-id");
+        let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.contains("must be absolute"), "{err}");
+        assert!(spawned.borrow().is_empty());
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn execute_live_refuses_a_workdir_root_with_a_colon() {
+        // A `:` splits the -v spec (issue #509): refuse before
+        // anything is written.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = opencode_agent(dir.path());
+        agent.workdir_root = "/srv/runs:extra".to_string();
+        let (spawner, spawned) = FakeSpawner::new("fake-id");
+        let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.contains("must not contain ':'"), "{err}");
+        assert!(spawned.borrow().is_empty());
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
     fn execute_live_spawns_and_parks() {
         let dir = tempfile::TempDir::new().unwrap();
         let agent = opencode_agent(dir.path());
@@ -639,14 +889,13 @@ mod tests {
         assert_eq!(context.handoff, None);
         assert_eq!(context.handoff_decision, None);
         assert_eq!(context.max_run_secs, 21600);
-        assert_eq!(
-            context.completion_path,
-            format!("{}/completion.json", context.workdir)
-        );
-        assert_eq!(
-            context.verdict_path,
-            format!("{}/verdict.json", context.workdir)
-        );
+        // In-container paths (issue #509): the agent reads this
+        // file inside the container, where the workdir is mounted
+        // at /work.
+        assert_eq!(context.workdir, "/work");
+        assert_eq!(context.completion_path, "/work/completion.json");
+        assert_eq!(context.verdict_path, "/work/verdict.json");
+        assert_eq!(context.log_path, "/work/agent-log.txt");
         // The spawner saw exactly one spec, with the image, the
         // mount, and the agent command.
         let specs = spawned.borrow();
@@ -655,6 +904,12 @@ mod tests {
         assert_eq!(spec.image, "localhost/freshcrab-worker:latest");
         assert_eq!(spec.container_name, spawn.container_name.unwrap());
         assert_eq!(spec.workdir_host, workdir);
+        // The container runs as the workdir owner (issue #509).
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = std::fs::metadata(workdir).unwrap();
+            assert_eq!(spec.run_as, format!("{}:{}", meta.uid(), meta.gid()));
+        }
         assert_eq!(
             spec.command,
             vec![
@@ -717,6 +972,15 @@ mod tests {
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
             .unwrap_err();
         assert!(err.contains("no such image"), "{err}");
+        // The failure names the run and the workdir (issue #509).
+        assert!(
+            err.contains("cannot spawn worker container for run"),
+            "{err}"
+        );
+        assert!(
+            err.contains(&dir.path().to_string_lossy().into_owned()),
+            "{err}"
+        );
         // The brief and context stay behind: inert files, the
         // dispatcher escalates the item and a later leaf
         // reclaims the workdir.
