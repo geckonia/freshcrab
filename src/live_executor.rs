@@ -22,8 +22,10 @@ use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
 use crate::handover::{new_run_id_with_prefix, strip_muse_variant_appendix};
 use crate::obs_gateway::ObsGateway;
-use crate::queue::{HandoffDecision, HandoffProgress, HandoffRecord, SpawnRecord};
-use crate::worker::{Execution, UpdateExecutor, UpdatePlan};
+use crate::queue::{
+    HandoffDecision, HandoffProgress, HandoffRecord, PendingFiling, QueueEntry, SpawnRecord,
+};
+use crate::worker::{CompletedSteps, Execution, OcrVerdict, UpdateExecutor, UpdatePlan};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -85,6 +87,235 @@ pub struct WorkerContext {
     pub verdict_path: String,
     pub log_path: String,
     pub max_run_secs: u64,
+}
+
+/// The completion file the work agent writes into the per-run
+/// workdir when step 7 finishes (worker/brief.md, "Completion
+/// file"): the contract the collect step (live executor, leaf 7)
+/// reads. Every field is required unless marked optional; the
+/// field names are the contract — the daemon validates them, it
+/// does not guess. Unknown fields fail the read: a file the
+/// daemon cannot parse exactly is not a filing, it escalates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompletionFile {
+    /// The run id from the context file (the same id as the brief
+    /// and the container name).
+    pub run_id: String,
+    /// The package name.
+    pub package: String,
+    /// The six steps the agent attests it ran.
+    pub steps: CompletedSteps,
+    /// The tree key from step 7 (gate.sh `key()`).
+    pub gate_stamp_tree: String,
+    /// The branch project the package lives in.
+    pub branch_project: String,
+    /// The filing for the submitter agent run, or `null` when no
+    /// filing is pending (the run escalated before step 7).
+    #[serde(default)]
+    pub pending_filing: Option<PendingFiling>,
+    /// The grader's verdict on the exact final tree, or `null`
+    /// when the agent never graded (the run escalated before
+    /// grading). A completion carrying a verdict is validated
+    /// through `OcrVerdict`'s constructors: a GO carries zero
+    /// lows, a NO-GO at least one low — a contradictory verdict
+    /// fails the read instead of failing later.
+    #[serde(default)]
+    pub verdict: Option<OcrVerdict>,
+    /// Metered uncached input tokens, or `null` when the backend
+    /// does not report them. Uncached means NOT including cached
+    /// tokens — never fold cache reads or writes into this number.
+    #[serde(default)]
+    pub tokens_input: Option<u64>,
+    /// Input tokens served from cache, or `null` when unreported.
+    #[serde(default)]
+    pub tokens_cache_read: Option<u64>,
+    /// Input tokens written to cache, or `null` when unreported.
+    #[serde(default)]
+    pub tokens_cache_write: Option<u64>,
+    /// Metered output tokens, or `null` when unreported.
+    #[serde(default)]
+    pub tokens_out: Option<u64>,
+    /// When this run started and finished, as epoch seconds.
+    pub started_at: u64,
+    pub finished_at: u64,
+    /// The agent's own model (not the grading model), or `null`
+    /// when the backend does not report one (a Muse worker cannot
+    /// meter its own Hatch usage; its completion carries null
+    /// tokens and a null model, and the observer's estimate
+    /// stands).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// The last 100 lines of the agent's log, as an array of
+    /// strings. Longer tails violate the contract.
+    pub log_tail: Vec<String>,
+}
+
+impl CompletionFile {
+    /// Read and parse the completion file from the per-run
+    /// workdir: a missing file, an unparseable file, or a file
+    /// whose shape contradicts the contract fails here — the
+    /// caller escalates the entry instead of filing on it.
+    pub fn read_from(workdir: &Path) -> Result<Self, String> {
+        let path = workdir.join(COMPLETION_FILE);
+        let text = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read completion file {}: {e}", path.display()))?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("cannot parse completion file {}: {e}", path.display()))
+    }
+
+    /// Validate the structural invariants that need the spawn
+    /// record and the queue entry: the completion belongs to
+    /// this run and this package; the token/model accounting is
+    /// priceable (tokens without a model cannot be accounted, so
+    /// the estimate could never be replaced); the timestamps
+    /// order; the log tail is bounded. Semantic checks (the
+    /// filing and verdict against the plan, the gate tree
+    /// against the completion tree) belong to `Worker::collect`,
+    /// not here.
+    pub fn validate_for(&self, spawn: &SpawnRecord, entry: &QueueEntry) -> Result<(), String> {
+        if self.run_id != spawn.run_id {
+            return Err(format!(
+                "completion run id {} does not match spawn run id {}",
+                self.run_id, spawn.run_id
+            ));
+        }
+        if self.package != entry.package {
+            return Err(format!(
+                "completion package {} does not match entry package {}",
+                self.package, entry.package
+            ));
+        }
+        if self.gate_stamp_tree.trim().is_empty() {
+            return Err("completion carries an empty gate_stamp_tree".to_string());
+        }
+        if self.branch_project.trim().is_empty() {
+            return Err("completion carries an empty branch_project".to_string());
+        }
+        if self.started_at == 0 || self.finished_at == 0 {
+            return Err("completion carries a zero started_at or finished_at".to_string());
+        }
+        if self.finished_at < self.started_at {
+            return Err(format!(
+                "completion finished_at {} is before started_at {}",
+                self.finished_at, self.started_at
+            ));
+        }
+        if self.log_tail.len() > 100 {
+            return Err(format!(
+                "completion log_tail carries {} lines, over the 100-line contract",
+                self.log_tail.len()
+            ));
+        }
+        let any_tokens = self.tokens_input.is_some()
+            || self.tokens_cache_read.is_some()
+            || self.tokens_cache_write.is_some()
+            || self.tokens_out.is_some();
+        if any_tokens && self.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
+            return Err(
+                "completion reports metered tokens without a model: the spend cannot be priced"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// The state of a worker container, as `podman inspect` reports
+/// it (live executor, leaf 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContainerState {
+    /// The container is still running.
+    Running,
+    /// The container exited with this code. With `--rm` a
+    /// finished container is removed at once, so this state is
+    /// only seen in the window before removal.
+    Exited { exit_code: i32 },
+    /// No such container: it never existed, or `--rm` already
+    /// removed it after exit. The completion file, not the
+    /// container, says whether the run finished.
+    Gone,
+}
+
+/// Parse the two-field `podman inspect --format` output:
+/// `<running> <exit-code>` — `true 0`, `false 1`. A pure
+/// function so the shape is pinned by a unit test.
+pub fn parse_inspect_format(output: &str) -> Result<ContainerState, String> {
+    let mut parts = output.split_whitespace();
+    let running = parts
+        .next()
+        .ok_or_else(|| format!("podman inspect printed nothing to parse: {output:?}"))?;
+    let code = parts
+        .next()
+        .ok_or_else(|| format!("podman inspect printed no exit code: {output:?}"))?;
+    let exit_code: i32 = code
+        .parse()
+        .map_err(|_| format!("podman inspect printed an unparsable exit code: {output:?}"))?;
+    match running {
+        "true" => Ok(ContainerState::Running),
+        "false" => Ok(ContainerState::Exited { exit_code }),
+        other => Err(format!(
+            "podman inspect printed an unparsable running flag {other:?}: {output:?}"
+        )),
+    }
+}
+
+/// The container-inspection seam (live executor, leaf 7): podman
+/// in production, a fake in tests.
+pub trait ContainerInspector {
+    /// Inspect the container: its state, or an error when podman
+    /// itself cannot answer. A missing container reads `Gone`,
+    /// never an error — the caller must not mistake a podman
+    /// outage for a dead agent.
+    fn inspect(&self, container_id: &str) -> Result<ContainerState, String>;
+    /// Kill a still-running container (the stale/over-backstop
+    /// path). An error leaves the entry parked: a container the
+    /// daemon cannot kill must never be collected as dead.
+    fn kill(&self, container_id: &str) -> Result<(), String>;
+}
+
+/// The production inspector: `podman inspect` / `podman kill`.
+pub struct PodmanInspector;
+
+impl ContainerInspector for PodmanInspector {
+    fn inspect(&self, container_id: &str) -> Result<ContainerState, String> {
+        let output = std::process::Command::new("podman")
+            .args([
+                "inspect",
+                "--format",
+                "{{.State.Running}} {{.State.ExitCode}}",
+                container_id,
+            ])
+            .output()
+            .map_err(|e| format!("cannot run podman inspect (failed to start: {e})"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("no such") {
+                return Ok(ContainerState::Gone);
+            }
+            return Err(format!(
+                "podman inspect failed ({}): {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
+        parse_inspect_format(&String::from_utf8_lossy(&output.stdout))
+    }
+
+    fn kill(&self, container_id: &str) -> Result<(), String> {
+        let output = std::process::Command::new("podman")
+            .args(["kill", container_id])
+            .output()
+            .map_err(|e| format!("cannot run podman kill (failed to start: {e})"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "podman kill failed ({}): {}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// Render the opencode brief from the repo brief: the same steps,
@@ -1231,6 +1462,73 @@ mod tests {
     }
 
     #[test]
+    fn completion_file_round_trips_valid() {
+        let completion = CompletionFile {
+            run_id: "run-1".to_string(),
+            package: "foo".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: "tree-abc".to_string(),
+            branch_project: "home:user:branches:foo".to_string(),
+            pending_filing: Some(PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:user:branches:foo".to_string(),
+                source_packages: vec!["foo".to_string()],
+                target_project: "devel:foo".to_string(),
+                target_releaseproject: None,
+                description: "update foo".to_string(),
+                changes_entry: "- update to 2.0".to_string(),
+                cves: vec![],
+                tree: "tree-abc".to_string(),
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+            }),
+            verdict: Some(
+                OcrVerdict::go_with_nits(
+                    "tree-abc".to_string(),
+                    "ocr".to_string(),
+                    None,
+                    "2026-12-12T00:00:00Z".to_string(),
+                    vec![],
+                )
+                .unwrap(),
+            ),
+            tokens_input: Some(1000),
+            tokens_cache_read: Some(500),
+            tokens_cache_write: Some(100),
+            tokens_out: Some(200),
+            started_at: 1000,
+            finished_at: 2000,
+            model: Some("anthropic/claude-sonnet".to_string()),
+            log_tail: vec!["done".to_string()],
+        };
+        let text = serde_json::to_string(&completion).unwrap();
+        let parsed: CompletionFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed, completion);
+    }
+
+    #[test]
+    fn completion_file_rejects_unknown_field() {
+        let text = r#"{
+            "run_id": "run-1", "package": "foo",
+            "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+            "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
+            "pending_filing": null, "verdict": null,
+            "tokens_input": null, "tokens_cache_read": null, "tokens_cache_write": null, "tokens_out": null,
+            "started_at": 1000, "finished_at": 2000, "model": null,
+            "log_tail": [], "surprise": true
+        }"#;
+        let parsed: Result<CompletionFile, _> = serde_json::from_str(text);
+        assert!(
+            parsed.is_err(),
+            "unknown field must fail the read: {parsed:?}"
+        );
+    }
+
+    #[test]
     fn stop_spawn_kills_the_opencode_container() {
         let dir = tempfile::TempDir::new().unwrap();
         let agent = opencode_agent(dir.path());
@@ -1259,5 +1557,128 @@ mod tests {
             "/srv/work/run-1",
         ));
         assert!(killed.borrow().is_empty());
+    }
+
+    #[test]
+    fn completion_file_rejects_go_with_low() {
+        let text = r#"{
+            "run_id": "run-1", "package": "foo",
+            "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+            "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
+            "pending_filing": null,
+            "verdict": {"verdict": "Go", "findings": [{"file": "foo.spec", "line": 1, "evidence": "x", "grade": "Low"}], "tree": "tree-abc", "grader": "ocr", "model": null, "at": "2026-12-12T00:00:00Z"},
+            "tokens_input": null, "tokens_cache_read": null, "tokens_cache_write": null, "tokens_out": null,
+            "started_at": 1000, "finished_at": 2000, "model": null,
+            "log_tail": []
+        }"#;
+        let parsed: Result<CompletionFile, _> = serde_json::from_str(text);
+        assert!(
+            parsed.is_err(),
+            "GO with a low must fail the read: {parsed:?}"
+        );
+    }
+
+    #[test]
+    fn completion_validate_for_rejects_wrong_run() {
+        let completion = valid_completion();
+        let spawn = SpawnRecord::new("run-other", "cid", "freshcrab-worker-run-1", "/tmp/run-1");
+        let entry = test_entry("foo");
+        let err = completion.validate_for(&spawn, &entry).unwrap_err();
+        assert!(err.contains("run-other"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn completion_validate_for_rejects_tokens_without_model() {
+        let mut completion = valid_completion();
+        completion.tokens_input = Some(100);
+        let spawn = SpawnRecord::new("run-1", "cid", "freshcrab-worker-run-1", "/tmp/run-1");
+        let entry = test_entry("foo");
+        let err = completion.validate_for(&spawn, &entry).unwrap_err();
+        assert!(err.contains("without a model"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn completion_validate_for_rejects_long_tail() {
+        let mut completion = valid_completion();
+        completion.log_tail = (0..101).map(|i| format!("line {i}")).collect();
+        let spawn = SpawnRecord::new("run-1", "cid", "freshcrab-worker-run-1", "/tmp/run-1");
+        let entry = test_entry("foo");
+        let err = completion.validate_for(&spawn, &entry).unwrap_err();
+        assert!(err.contains("101 lines"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn completion_validate_for_rejects_reversed_timestamps() {
+        let mut completion = valid_completion();
+        completion.finished_at = 999;
+        let spawn = SpawnRecord::new("run-1", "cid", "freshcrab-worker-run-1", "/tmp/run-1");
+        let entry = test_entry("foo");
+        let err = completion.validate_for(&spawn, &entry).unwrap_err();
+        assert!(err.contains("before started_at"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn parse_inspect_format_reads_states() {
+        assert_eq!(
+            parse_inspect_format("true 0").unwrap(),
+            ContainerState::Running
+        );
+        assert_eq!(
+            parse_inspect_format("false 1").unwrap(),
+            ContainerState::Exited { exit_code: 1 }
+        );
+        assert_eq!(
+            parse_inspect_format(
+                "false 0
+"
+            )
+            .unwrap(),
+            ContainerState::Exited { exit_code: 0 }
+        );
+        assert!(parse_inspect_format("maybe 0").is_err());
+        assert!(parse_inspect_format("true nope").is_err());
+        assert!(parse_inspect_format("").is_err());
+    }
+
+    #[test]
+    fn podman_inspector_missing_container_is_gone() {
+        let inspector = PodmanInspector;
+        assert_eq!(
+            inspector
+                .inspect("freshcrab-leaf7-no-such-container")
+                .unwrap(),
+            ContainerState::Gone
+        );
+    }
+
+    fn valid_completion() -> CompletionFile {
+        CompletionFile {
+            run_id: "run-1".to_string(),
+            package: "foo".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: "tree-abc".to_string(),
+            branch_project: "home:user:branches:foo".to_string(),
+            pending_filing: None,
+            verdict: None,
+            tokens_input: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 1000,
+            finished_at: 2000,
+            model: None,
+            log_tail: vec![],
+        }
+    }
+
+    fn test_entry(package: &str) -> QueueEntry {
+        QueueEntry::new(
+            package,
+            "1.0",
+            "2.0",
+            "test",
+            &Target::Factory,
+            UpdateKind::Routine,
+        )
     }
 }

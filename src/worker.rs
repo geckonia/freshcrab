@@ -56,6 +56,7 @@ use crate::error::map_obs_credentials_error;
 use crate::gates::{
     evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
 };
+use crate::live_executor::CompletionFile;
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{
     now_unix, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue, QueueEntry,
@@ -823,6 +824,28 @@ pub enum WorkerOutcome {
     Started { spawn: crate::queue::SpawnRecord },
 }
 
+/// The Factory prologue, factored for `run` and `collect`: the
+/// devel lookup, the two dedup re-checks, the branch project,
+/// and the plan. An early return is a `WorkerOutcome`, not an
+/// error — the caller returns it as the outcome.
+struct FactoryPlan {
+    devel_project: String,
+    devel_package: String,
+    plan: UpdatePlan,
+}
+
+/// The maintenance prologue, factored for `run_maintenance` and
+/// `collect`: the forge route, the maintained instance, the plan,
+/// and the maintenance target. `target` is `None` only in
+/// dry-run when the Gitea arm is missing (a note, not an
+/// escalation); live mode escalates there instead, so `collect`
+/// treats a missing target as an escalation.
+struct MaintenancePlan {
+    instance: Option<MaintainedInstance>,
+    target: Option<MaintenanceTarget>,
+    plan: UpdatePlan,
+}
+
 /// Error from worker operations (kept as a plain String in
 /// [`WorkerOutcome::Escalated`]; this type is for the plan builder).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -960,15 +983,155 @@ impl<'a> Worker<'a> {
         }
     }
 
-    pub fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
-        // Leap entries file maintenance updates, not submit
-        // requests: a different lookup, payload, and filing path.
-        // The queue is the single store the maintenance arm reads
-        // its pool-stamp proof from (and binds it into); the
-        // Factory path never touches it.
-        if entry.target.is_leap() {
-            return self.run_maintenance(entry, queue);
+    /// Finish one parked live-executor run from its completion
+    /// file (live executor, leaf 7): the collect step. The
+    /// completion is the agent's attestation that step 7
+    /// finished; the daemon re-derives the plan and the gate
+    /// from the server and files only what it can prove — a
+    /// completion the daemon cannot verify escalates the entry
+    /// instead of filing on it. The caller validated the
+    /// completion's run and package against the spawn record
+    /// (`CompletionFile::validate_for`); this method checks the
+    /// rest: every step attested, a filing and a verdict
+    /// present, the verdict a GO on the completion's tree, the
+    /// branch the plan resolves, and the rebuilt filing equal
+    /// to the completion's, field for field.
+    pub fn collect(
+        &self,
+        entry: &QueueEntry,
+        queue: &mut Queue,
+        completion: &CompletionFile,
+    ) -> WorkerOutcome {
+        // Every step attested: a completion that does not attest
+        // the whole run is not a finished run.
+        if completion.steps != CompletedSteps::all() {
+            return self.escalate(
+                entry,
+                "collect",
+                "completion does not attest all six steps".to_string(),
+                Some(completion.branch_project.as_str()),
+            );
         }
+        // A filing and a verdict are mandatory for the opencode
+        // contract: without a filing there is nothing to file,
+        // without a verdict nothing graded the tree.
+        if completion.pending_filing.is_none() {
+            return self.escalate(
+                entry,
+                "collect",
+                "completion carries no pending filing".to_string(),
+                Some(completion.branch_project.as_str()),
+            );
+        }
+        let Some(verdict) = &completion.verdict else {
+            return self.escalate(
+                entry,
+                "collect",
+                "completion carries no OCR verdict".to_string(),
+                Some(completion.branch_project.as_str()),
+            );
+        };
+        // The verdict must grade the completion's own tree: a GO
+        // on another tree grades nothing the daemon files.
+        if verdict.tree() != completion.gate_stamp_tree {
+            return self.escalate(
+                entry,
+                "collect",
+                format!(
+                    "verdict grades tree {} but the completion's gate_stamp_tree is {}",
+                    verdict.tree(),
+                    completion.gate_stamp_tree
+                ),
+                Some(completion.branch_project.as_str()),
+            );
+        }
+        // A NO-GO is not a filing: escalate with the low
+        // findings, so the dispatcher routes the run's failure
+        // with its evidence instead of filing over it.
+        if verdict.kind() == OcrVerdictKind::NoGo {
+            let lows: Vec<String> = verdict
+                .findings()
+                .iter()
+                .filter(|f| f.grade == OcrGrade::Low)
+                .map(|f| format!("{}:{} {}", f.file, f.line, f.evidence))
+                .collect();
+            return self.escalate(
+                entry,
+                "collect",
+                format!("OCR NO-GO on tree {}: {}", verdict.tree(), lows.join("; ")),
+                Some(completion.branch_project.as_str()),
+            );
+        }
+        if entry.target.is_leap() {
+            let maint = match self.resolve_maintenance_plan(entry) {
+                Ok(maint) => maint,
+                Err(outcome) => return outcome,
+            };
+            if completion.branch_project != maint.plan.branch_project.clone().unwrap_or_default() {
+                return self.escalate(
+                    entry,
+                    "collect",
+                    format!(
+                        "completion branch_project {} does not match the plan's {}",
+                        completion.branch_project,
+                        maint.plan.branch_project.clone().unwrap_or_default()
+                    ),
+                    maint.plan.branch_project.as_deref(),
+                );
+            }
+            let Some(target) = maint.target else {
+                return self.escalate(
+                    entry,
+                    "target",
+                    format!("maintenance target not built for {}", entry.package),
+                    maint.plan.branch_project.as_deref(),
+                );
+            };
+            return self.finish_maintenance(
+                entry,
+                queue,
+                maint.plan,
+                target,
+                maint.instance.as_ref(),
+                &completion.steps,
+                verdict.clone(),
+                Some(completion),
+            );
+        }
+        let factory = match self.resolve_factory_plan(entry) {
+            Ok(factory) => factory,
+            Err(outcome) => return outcome,
+        };
+        if completion.branch_project != factory.plan.branch_project.clone().unwrap_or_default() {
+            return self.escalate(
+                entry,
+                "collect",
+                format!(
+                    "completion branch_project {} does not match the plan's {}",
+                    completion.branch_project,
+                    factory.plan.branch_project.clone().unwrap_or_default()
+                ),
+                factory.plan.branch_project.as_deref(),
+            );
+        }
+        self.finish_factory(
+            entry,
+            queue,
+            factory.plan,
+            factory.devel_project,
+            factory.devel_package,
+            &completion.steps,
+            verdict.clone(),
+            Some(completion),
+        )
+    }
+
+    /// The Factory prologue (steps 1-5 of `run`): resolve the
+    /// devel project, re-check both dedups, resolve the branch
+    /// project, build the plan. An early return is the outcome
+    /// `run` would have returned at that step.
+    #[allow(clippy::result_large_err)]
+    fn resolve_factory_plan(&self, entry: &QueueEntry) -> Result<FactoryPlan, WorkerOutcome> {
         // 1. Resolve the devel project (public API read) against
         // Factory, the target the lookup reads.
         let (devel_project, devel_package) = match self
@@ -976,16 +1139,16 @@ impl<'a> Worker<'a> {
             .devel_project(geectl::obs::FACTORY_PROJECT, &entry.package)
         {
             Ok(Some((project, package))) => (project, package),
-            Ok(None) => return WorkerOutcome::NoDevelProject,
+            Ok(None) => return Err(WorkerOutcome::NoDevelProject),
             Err(e) => {
-                return self.escalate_failure(
+                return Err(self.escalate_failure(
                     entry,
                     &e,
                     &format!("devel project lookup failed for {}", entry.package),
                     AuthForge::Obs,
                     "devel",
                     None,
-                );
+                ));
             }
         };
         // 2. Dedup re-check: the devel project may already have the new
@@ -995,21 +1158,21 @@ impl<'a> Worker<'a> {
         match self.gateway.devel_version(&entry.package) {
             Ok(Some(current)) => {
                 if !is_newer(&entry.upstream_version, &current) {
-                    return WorkerOutcome::Skipped {
+                    return Err(WorkerOutcome::Skipped {
                         reason: format!("devel already has {current}"),
-                    };
+                    });
                 }
             }
             Ok(None) => {}
             Err(e) => {
-                return self.escalate_failure(
+                return Err(self.escalate_failure(
                     entry,
                     &e,
                     &format!("devel version check failed for {}", entry.package),
                     AuthForge::Obs,
                     "dedup",
                     None,
-                );
+                ));
             }
         }
         // 3. Dedup re-check: an open SR may already target the package.
@@ -1018,20 +1181,20 @@ impl<'a> Worker<'a> {
         // open SR for a renamed target.
         match self.gateway.has_open_sr(&devel_package) {
             Ok(true) => {
-                return WorkerOutcome::Skipped {
+                return Err(WorkerOutcome::Skipped {
                     reason: "open submit request already targets it".to_string(),
-                };
+                });
             }
             Ok(false) => {}
             Err(e) => {
-                return self.escalate_failure(
+                return Err(self.escalate_failure(
                     entry,
                     &e,
                     &format!("open-SR check failed for {}", entry.package),
                     AuthForge::Obs,
                     "dedup",
                     None,
-                );
+                ));
             }
         }
         // 4. Resolve the branch project (may be None; see the field docs).
@@ -1046,8 +1209,574 @@ impl<'a> Worker<'a> {
         ) {
             Ok(plan) => plan,
             Err(e) => {
-                return self.escalate(entry, "plan", e.0, branch_project.as_deref());
+                return Err(self.escalate(entry, "plan", e.0, branch_project.as_deref()));
             }
+        };
+        Ok(FactoryPlan {
+            devel_project,
+            devel_package,
+            plan,
+        })
+    }
+
+    /// The maintenance prologue (steps 1-4 of
+    /// `run_maintenance`): route the forge by release, read the
+    /// maintained instances, build the plan, build the
+    /// maintenance target. An early return is the outcome
+    /// `run_maintenance` would have returned at that step.
+    #[allow(clippy::result_large_err)]
+    fn resolve_maintenance_plan(
+        &self,
+        entry: &QueueEntry,
+    ) -> Result<MaintenancePlan, WorkerOutcome> {
+        // 1. Route the forge by release (`Target::maintenance_route`,
+        // one helper shared with the executor's branch step, so the
+        // two can never route the same release to different forges).
+        // A release with a known update project files an OBS
+        // incident; a git-maintained release (16.0/16.1, no
+        // `:Update` project — verified live) files a Gitea pull
+        // request; anything else is not maintained — refuse before
+        // any listing lookup, so a 15.5/15.4/unknown target can
+        // never fall through to the Gitea arm. The OBS arm needs
+        // the maintained-instances listing; the Gitea arm needs no
+        // OBS read at all. The OBS listing read runs before the plan
+        // is built, so a release that cannot be filed needs no
+        // further work; the Gitea pool/login reads run in step 4,
+        // after the plan is built, and a failure there escalates
+        // with the plan discarded.
+        let (maintained_project, instances) = match entry.target.maintenance_route() {
+            MaintenanceRoute::Obs { update_project } => {
+                let instances = match self
+                    .gateway
+                    .maintained_instances(&entry.package, &MaintenanceBranchOptions::new())
+                {
+                    Ok(instances) => instances,
+                    Err(e) => {
+                        return Err(self.escalate_failure(
+                            entry,
+                            &e,
+                            &format!("maintained-instances lookup failed for {}", entry.package),
+                            AuthForge::Obs,
+                            "listing",
+                            None,
+                        ));
+                    }
+                };
+                (Some(update_project), instances)
+            }
+            // No known update project: the Gitea arm, which reads
+            // the pool, not the OBS listing — no network round-trip
+            // spent here.
+            MaintenanceRoute::Gitea => (None, Vec::new()),
+            MaintenanceRoute::NotMaintained => {
+                return Err(WorkerOutcome::NotMaintained {
+                    reason: format!(
+                        "{} is not a maintained Leap release: no update project and not git-maintained, so no maintenance update can be filed for it",
+                        entry.target
+                    ),
+                });
+            }
+        };
+        // 2. Maintained instances (OBS arm only): the read that
+        // proves the package is maintained on this target and names
+        // the branch project the incident files from. The listing's
+        // source project is the maintained project found above.
+        let instance = match &maintained_project {
+            Some(maintained_project) => {
+                let Some(instance) = instances
+                    .iter()
+                    .find(|i| i.source_project == *maintained_project)
+                else {
+                    return Err(WorkerOutcome::NotMaintained {
+                        reason: format!(
+                            "no maintained instance for {} on {}: the package is not maintained on this target",
+                            entry.package, entry.target
+                        ),
+                    });
+                };
+                Some(instance)
+            }
+            None => None,
+        };
+        let branch_project = instance.map(|i| i.target_project.clone());
+        // 3. Build the plan (validates the CVE changelog rule for
+        // security entries). A Leap plan has no devel project.
+        let plan = match self.build_plan(entry, None, None, branch_project.clone()) {
+            Ok(plan) => plan,
+            Err(e) => {
+                return Err(self.escalate(entry, "plan", e.0, branch_project.as_deref()));
+            }
+        };
+        // 4. Build the maintenance target from the plan. Only the
+        // deterministic missing-arm refusal takes the payload path:
+        // in dry-run it is a planned outcome with a note, in live
+        // mode it escalates (nothing may be filed without a
+        // target). Any other target-build failure is a failed read
+        // (the Gitea pool/login reads are network reads): it
+        // escalates like the OBS listing path does, even in
+        // dry-run — a failed read must not read as planned, and an
+        // auth failure must abort the batch instead of escalating
+        // one package.
+        let target = match self.maintenance_target(&plan, instance) {
+            Ok(target) => Some(target),
+            Err(e) => {
+                if is_missing_gitea_arm(&e) {
+                    if self.dry_run.live() {
+                        return Err(self.escalate(
+                            entry,
+                            "target",
+                            e.to_string(),
+                            plan.branch_project.as_deref(),
+                        ));
+                    }
+                    self.dry_run.note(&format!(
+                        "maintenance target not built for {}: {e}",
+                        entry.package
+                    ));
+                    None
+                } else {
+                    // The forge follows the arm: the OBS arm ran
+                    // exactly when an instance matched (step 2
+                    // returns early when no instance matches), so
+                    // `instance.is_some()` means the failure came
+                    // from the OBS target build, and `None` means
+                    // it came from the Gitea pool/login reads.
+                    let forge = if instance.is_some() {
+                        AuthForge::Obs
+                    } else {
+                        AuthForge::Gitea
+                    };
+                    return Err(self.escalate_failure(
+                        entry,
+                        &e,
+                        "maintenance target build failed",
+                        forge,
+                        "target",
+                        plan.branch_project.as_deref(),
+                    ));
+                }
+            }
+        };
+        Ok(MaintenancePlan {
+            instance: instance.cloned(),
+            target,
+            plan,
+        })
+    }
+
+    /// The Factory finish (the `Completed` tail of `run`):
+    /// resolve the changelog target from the server, record the
+    /// gate run, rebuild the filing from the plan. `completion`
+    /// is `Some` on the collect path, where the recorded tree
+    /// must equal the completion's gate stamp and the rebuilt
+    /// filing must equal the completion's pending filing;
+    /// `None` on the run path, where the executor already
+    /// proved the tree.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_factory(
+        &self,
+        entry: &QueueEntry,
+        queue: &mut Queue,
+        plan: UpdatePlan,
+        devel_project: String,
+        devel_package: String,
+        steps: &CompletedSteps,
+        verdict: OcrVerdict,
+        completion: Option<&CompletionFile>,
+    ) -> WorkerOutcome {
+        let Some(branch_project) = plan.branch_project.clone() else {
+            return self.escalate(
+                entry,
+                "file",
+                "cannot file: no branch project resolved".to_string(),
+                None,
+            );
+        };
+        // The changelog target comes from the server now:
+        // geectl's resolve_changelog_target_server resolves the
+        // branch package's maintenance link origin, else the devel
+        // pair the step-1 lookup already resolved - never re-read,
+        // never the plan target as `explicit`. A failed read
+        // escalates: an unresolvable target is UNKNOWN, never
+        // targetless-green.
+        let resolved_target = match self.gateway.resolve_changelog_target_server(
+            geectl::obs::FACTORY_PROJECT,
+            &entry.package,
+            Some((devel_project.as_str(), devel_package.as_str())),
+        ) {
+            Ok(target) => target,
+            Err(e) => {
+                return self.escalate_failure(
+                    entry,
+                    &e,
+                    &format!("changelog target resolution failed for {}", plan.package),
+                    AuthForge::Obs,
+                    "target",
+                    plan.branch_project.as_deref(),
+                );
+            }
+        };
+        let tree = match self.record_gate_for_completed(
+            queue,
+            &plan,
+            steps,
+            resolved_target
+                .as_ref()
+                .map(|(project, package)| (project.as_str(), package.as_str())),
+            None,
+        ) {
+            Ok(tree) => tree,
+            Err(e) => {
+                return self.escalate_failure(
+                    entry,
+                    &e,
+                    &format!("gate run failed for {}", plan.package),
+                    AuthForge::Obs,
+                    "gate",
+                    plan.branch_project.as_deref(),
+                );
+            }
+        };
+        // Collect only: the recorded tree is the branch's real
+        // current tree — the completion's gate stamp must name
+        // exactly it, or something changed the branch after the
+        // agent finished and the filing would file the wrong tree.
+        if let Some(completion) = completion {
+            if tree != completion.gate_stamp_tree {
+                return self.escalate(
+                    entry,
+                    "gate",
+                    format!(
+                        "gate tree {tree} does not match the completion's gate_stamp_tree {}",
+                        completion.gate_stamp_tree
+                    ),
+                    plan.branch_project.as_deref(),
+                );
+            }
+        }
+        // Live: the payload build above validated the SR (step 6
+        // escalates in live mode when the branch project is
+        // unresolved, so a missing payload here is unreachable);
+        // the filing carries the same parts and the submitter
+        // rebuilds the payload from them.
+        let filing = filing_for_submit(&plan, &branch_project, &devel_project, tree);
+        // Collect only: the completion's pending filing must be
+        // exactly the filing the daemon rebuilds from the plan —
+        // the agent files what the daemon would file, field for
+        // field, or the run escalates instead of filing a filing
+        // nobody verified.
+        if let Some(completion) = completion {
+            if let Some(pending) = &completion.pending_filing {
+                if let Some(field) = pending_filing_mismatch(&filing, pending) {
+                    return self.escalate(
+                        entry,
+                        "file",
+                        format!(
+                            "completion pending_filing disagrees with the rebuilt filing on {field}"
+                        ),
+                        plan.branch_project.as_deref(),
+                    );
+                }
+            }
+        }
+        WorkerOutcome::ReadyToFile {
+            plan,
+            filing,
+            ocr_verdict: Box::new(verdict),
+        }
+    }
+
+    /// The maintenance finish (the `Completed` tail of
+    /// `run_maintenance`): resolve the changelog target, record
+    /// the gate run, pass the exact-tree pool gate on the Gitea
+    /// arm, rebuild the filing from the plan. `completion` is
+    /// `Some` on the collect path, with the same tree and
+    /// filing checks as `finish_factory`.
+    #[allow(clippy::too_many_arguments)]
+    fn finish_maintenance(
+        &self,
+        entry: &QueueEntry,
+        queue: &mut Queue,
+        plan: UpdatePlan,
+        target: MaintenanceTarget,
+        instance: Option<&MaintainedInstance>,
+        steps: &CompletedSteps,
+        verdict: OcrVerdict,
+        completion: Option<&CompletionFile>,
+    ) -> WorkerOutcome {
+        // Record the gate run for the completed plan first: the
+        // pool gate below reads the stamp, and the filing carries
+        // its tree. The changelog target comes from the server for
+        // the OBS arm: the branch package's link origin (the
+        // maintained source) via geectl's
+        // resolve_changelog_target_server, never the plan's
+        // instance pair; the Gitea arm has no OBS target snapshot.
+        // A missing branch project reads as no target - UNKNOWN,
+        // never targetless-green.
+        let resolved_target: Option<(String, String)> = match &target {
+            MaintenanceTarget::Obs(payload) => {
+                let branch_package = match payload.source_packages().first() {
+                    Some(package) => package.as_str(),
+                    None => {
+                        return self.escalate(
+                            entry,
+                            "target",
+                            format!(
+                                "cannot record the gate run for {}: maintenance payload names no source package",
+                                plan.package
+                            ),
+                            plan.branch_project.as_deref(),
+                        );
+                    }
+                };
+                match plan.branch_project.as_deref() {
+                    Some(branch_project) => {
+                        match self.gateway.resolve_changelog_target_server(
+                            branch_project,
+                            branch_package,
+                            None,
+                        ) {
+                            Ok(target) => target,
+                            Err(e) => {
+                                return self.escalate_failure(
+                                    entry,
+                                    &e,
+                                    &format!(
+                                        "changelog target resolution failed for {}",
+                                        plan.package
+                                    ),
+                                    AuthForge::Obs,
+                                    "target",
+                                    plan.branch_project.as_deref(),
+                                );
+                            }
+                        }
+                    }
+                    None => None,
+                }
+            }
+            MaintenanceTarget::Gitea { .. } => None,
+        };
+        let changelog_target = resolved_target
+            .as_ref()
+            .map(|(project, package)| (project.as_str(), package.as_str()));
+        let tree = match self.record_gate_for_completed(
+            queue,
+            &plan,
+            steps,
+            changelog_target,
+            Some(&target),
+        ) {
+            Ok(tree) => tree,
+            Err(e) => {
+                // The forge follows the arm: the Gitea arm reads
+                // ran against Gitea, the OBS arm reads against
+                // OBS, so the auth outcome names the right token
+                // to refresh.
+                let forge = match &target {
+                    MaintenanceTarget::Gitea { .. } => AuthForge::Gitea,
+                    _ => AuthForge::Obs,
+                };
+                return self.escalate_failure(
+                    entry,
+                    &e,
+                    &format!("gate run failed for {}", plan.package),
+                    forge,
+                    "gate",
+                    plan.branch_project.as_deref(),
+                );
+            }
+        };
+        // Collect only: the recorded tree is the branch's real
+        // current tree — the completion's gate stamp must name
+        // exactly it.
+        if let Some(completion) = completion {
+            if tree != completion.gate_stamp_tree {
+                return self.escalate(
+                    entry,
+                    "gate",
+                    format!(
+                        "gate tree {tree} does not match the completion's gate_stamp_tree {}",
+                        completion.gate_stamp_tree
+                    ),
+                    plan.branch_project.as_deref(),
+                );
+            }
+        }
+        // Exact-tree pool gate (#42): a Leap pool PR opens only
+        // with a GREEN build + PASS review for HEAD's exact tree
+        // and base. The gate binds to the filed PR base: the pool
+        // branch the target resolves (slfo-1.2 for a leap-16.0
+        // entry), not the entry's target (leap-16.0), which names
+        // the release, not the branch the PR lands on. The gate
+        // stamp's verdicts are bound to that base in the
+        // pool-stamp store and the route reads the store record —
+        // the gate stamp alone never authorizes a filing. No stamp,
+        // or a stamp without the build or the review, escalates
+        // instead of filing. The OBS arm files maintenance
+        // incidents, not pool PRs, so the gate does not apply
+        // there. The own-open-PR flag is false — no own PR known
+        // open — because the gateway exposes no pull-request search
+        // to ask; a route that opens when one is already open
+        // fails at the create, and the submitter backs off on the
+        // duplicate refusal instead of filing twice (see
+        // `crate::submitter`).
+        if let MaintenanceTarget::Gitea { options, .. } = &target {
+            let base = options.base.clone();
+            // The stamp was just recorded on the queue's entry, not
+            // on the passed batch clone: read it fresh, or the bind
+            // below reads no stamp.
+            let Some(fresh) = queue
+                .entries()
+                .iter()
+                .find(|e| e.package == entry.package)
+                .cloned()
+            else {
+                return self.escalate(
+                    entry,
+                    "pool-gate",
+                    format!(
+                        "no queue entry for {}: cannot bind the pool stamp",
+                        entry.package
+                    ),
+                    plan.branch_project.as_deref(),
+                );
+            };
+            if !crate::gates::record_pool_stamp_from_gate(queue, &fresh, &base, self.dry_run) {
+                return self.escalate(
+                    entry,
+                    "pool-gate",
+                    format!(
+                        "no gate stamp for {}: a pool PR opens only with a GREEN build + PASS review for HEAD's exact tree and base",
+                        entry.package
+                    ),
+                    plan.branch_project.as_deref(),
+                );
+            }
+            let Some(input) = crate::gates::pool_gate_input(queue, &fresh, &base, false) else {
+                return self.escalate(
+                    entry,
+                    "pool-gate",
+                    format!(
+                        "no pool stamp for {} on {base}: a pool PR opens only with a GREEN build + PASS review for HEAD's exact tree and base",
+                        entry.package
+                    ),
+                    plan.branch_project.as_deref(),
+                );
+            };
+            match crate::gates::pool_route(&input) {
+                // Update falls through to create: updating the
+                // already-open own PR is unsupported until the
+                // gateway exposes a pull-request search/update API.
+                // Unreachable today — the worker passes false for
+                // own_open_pr_on_base — and a route that opens when
+                // one is already open fails at the create with
+                // AlreadyExists, escalated as a duplicate for human
+                // triage.
+                crate::gates::PoolRoute::Open | crate::gates::PoolRoute::Update => {}
+                crate::gates::PoolRoute::NotReady {
+                    build_green,
+                    review_pass,
+                } => {
+                    return self.escalate(
+                        entry,
+                        "pool-gate",
+                        format!(
+                            "pool gate not met for {} on {base}: build_green={build_green}, review_pass={review_pass}",
+                            entry.package
+                        ),
+                        plan.branch_project.as_deref(),
+                    );
+                }
+                crate::gates::PoolRoute::Refused { reasons } => {
+                    return self.escalate(
+                        entry,
+                        "pool-gate",
+                        format!(
+                            "pool gate refused for {} on {base}: {}",
+                            entry.package,
+                            reasons
+                                .iter()
+                                .map(crate::gates::PoolRefusal::as_str)
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                        plan.branch_project.as_deref(),
+                    );
+                }
+            }
+        }
+        // Hand the filing to the submitter queue: the submitter
+        // rebuilds the target from the filing's plain parts and
+        // files it after re-checking the gate stamp for the exact
+        // tree. The duplicate handling that lived here (an open
+        // incident or PR may be another maintainer's, or the
+        // crash-recovery case) moves to the submitter: it checks
+        // for an open submission before filing and backs off on a
+        // failed filing instead of filing twice.
+        let filing = match (&target, instance) {
+            (MaintenanceTarget::Obs(_), Some(instance)) => {
+                filing_for_maintenance_obs(&plan, instance, tree)
+            }
+            (
+                MaintenanceTarget::Gitea {
+                    owner,
+                    repo,
+                    options,
+                },
+                _,
+            ) => filing_for_maintenance_gitea(&plan, owner, repo, options, tree),
+            _ => {
+                return self.escalate(
+                    entry,
+                    "file",
+                    format!(
+                        "maintenance target without its instance for {}",
+                        entry.package
+                    ),
+                    plan.branch_project.as_deref(),
+                );
+            }
+        };
+        // Collect only: the completion's pending filing must be
+        // exactly the filing the daemon rebuilds from the plan.
+        if let Some(completion) = completion {
+            if let Some(pending) = &completion.pending_filing {
+                if let Some(field) = pending_filing_mismatch(&filing, pending) {
+                    return self.escalate(
+                        entry,
+                        "file",
+                        format!(
+                            "completion pending_filing disagrees with the rebuilt filing on {field}"
+                        ),
+                        plan.branch_project.as_deref(),
+                    );
+                }
+            }
+        }
+        WorkerOutcome::ReadyToFile {
+            plan,
+            filing,
+            ocr_verdict: Box::new(verdict),
+        }
+    }
+
+    pub fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
+        // Leap entries file maintenance updates, not submit
+        // requests: a different lookup, payload, and filing path.
+        // The queue is the single store the maintenance arm reads
+        // its pool-stamp proof from (and binds it into); the
+        // Factory path never touches it.
+        if entry.target.is_leap() {
+            return self.run_maintenance(entry, queue);
+        }
+        let FactoryPlan {
+            devel_project,
+            devel_package,
+            plan,
+        } = match self.resolve_factory_plan(entry) {
+            Ok(factory) => factory,
+            Err(outcome) => return outcome,
         };
         // 6. Build the SR payload. When the branch project is
         // unresolved, the payload stays unbuilt: in dry-run that is
@@ -1112,66 +1841,16 @@ impl<'a> Worker<'a> {
                         plan.branch_project.as_deref(),
                     );
                 };
-                let Some(branch_project) = plan.branch_project.clone() else {
-                    return self.escalate(
-                        entry,
-                        "file",
-                        "cannot file: no branch project resolved".to_string(),
-                        None,
-                    );
-                };
-                // The changelog target comes from the server now:
-                // geectl's resolve_changelog_target_server
-                // resolves the branch package's maintenance link
-                // origin, else the devel pair the step-1 lookup
-                // already resolved - never re-read, never the plan
-                // target as `explicit`. A failed read escalates:
-                // an unresolvable target is UNKNOWN, never
-                // targetless-green.
-                let resolved_target = match self.gateway.resolve_changelog_target_server(
-                    geectl::obs::FACTORY_PROJECT,
-                    &entry.package,
-                    Some((devel_project.as_str(), devel_package.as_str())),
-                ) {
-                    Ok(target) => target,
-                    Err(e) => {
-                        return self.escalate_failure(
-                            entry,
-                            &e,
-                            &format!("changelog target resolution failed for {}", plan.package),
-                            AuthForge::Obs,
-                            "target",
-                            plan.branch_project.as_deref(),
-                        );
-                    }
-                };
-                let tree = match self.record_gate_for_completed(
+                self.finish_factory(
+                    entry,
                     queue,
-                    &plan,
-                    &steps,
-                    resolved_target
-                        .as_ref()
-                        .map(|(project, package)| (project.as_str(), package.as_str())),
-                    None,
-                ) {
-                    Ok(tree) => tree,
-                    Err(e) => {
-                        return self.escalate_failure(
-                            entry,
-                            &e,
-                            &format!("gate run failed for {}", plan.package),
-                            AuthForge::Obs,
-                            "gate",
-                            plan.branch_project.as_deref(),
-                        );
-                    }
-                };
-                let filing = filing_for_submit(&plan, &branch_project, &devel_project, tree);
-                WorkerOutcome::ReadyToFile {
                     plan,
-                    filing,
-                    ocr_verdict: Box::new(verdict),
-                }
+                    devel_project,
+                    devel_package,
+                    &steps,
+                    verdict,
+                    None,
+                )
             }
             Execution::Started { spawn } => WorkerOutcome::Started { spawn },
         }
@@ -1232,133 +1911,13 @@ impl<'a> Worker<'a> {
     /// and the fix branch is created by the live executor's apply
     /// step under the conventional name before filing.
     fn run_maintenance(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
-        // 1. Route the forge by release (`Target::maintenance_route`,
-        // one helper shared with the executor's branch step, so the
-        // two can never route the same release to different forges).
-        // A release with a known update project files an OBS
-        // incident; a git-maintained release (16.0/16.1, no
-        // `:Update` project — verified live) files a Gitea pull
-        // request; anything else is not maintained — refuse before
-        // any listing lookup, so a 15.5/15.4/unknown target can
-        // never fall through to the Gitea arm. The OBS arm needs
-        // the maintained-instances listing; the Gitea arm needs no
-        // OBS read at all. The OBS listing read runs before the plan
-        // is built, so a release that cannot be filed needs no
-        // further work; the Gitea pool/login reads run in step 4,
-        // after the plan is built, and a failure there escalates
-        // with the plan discarded.
-        let (maintained_project, instances) = match entry.target.maintenance_route() {
-            MaintenanceRoute::Obs { update_project } => {
-                let instances = match self
-                    .gateway
-                    .maintained_instances(&entry.package, &MaintenanceBranchOptions::new())
-                {
-                    Ok(instances) => instances,
-                    Err(e) => {
-                        return self.escalate_failure(
-                            entry,
-                            &e,
-                            &format!("maintained-instances lookup failed for {}", entry.package),
-                            AuthForge::Obs,
-                            "listing",
-                            None,
-                        );
-                    }
-                };
-                (Some(update_project), instances)
-            }
-            // No known update project: the Gitea arm, which reads
-            // the pool, not the OBS listing — no network round-trip
-            // spent here.
-            MaintenanceRoute::Gitea => (None, Vec::new()),
-            MaintenanceRoute::NotMaintained => {
-                return WorkerOutcome::NotMaintained {
-                    reason: format!(
-                        "{} is not a maintained Leap release: no update project and not git-maintained, so no maintenance update can be filed for it",
-                        entry.target
-                    ),
-                };
-            }
-        };
-        // 2. Maintained instances (OBS arm only): the read that
-        // proves the package is maintained on this target and names
-        // the branch project the incident files from. The listing's
-        // source project is the maintained project found above.
-        let instance = match &maintained_project {
-            Some(maintained_project) => {
-                let Some(instance) = instances
-                    .iter()
-                    .find(|i| i.source_project == *maintained_project)
-                else {
-                    return WorkerOutcome::NotMaintained {
-                        reason: format!(
-                            "no maintained instance for {} on {}: the package is not maintained on this target",
-                            entry.package, entry.target
-                        ),
-                    };
-                };
-                Some(instance)
-            }
-            None => None,
-        };
-        let branch_project = instance.map(|i| i.target_project.clone());
-        // 3. Build the plan (validates the CVE changelog rule for
-        // security entries). A Leap plan has no devel project.
-        let plan = match self.build_plan(entry, None, None, branch_project.clone()) {
-            Ok(plan) => plan,
-            Err(e) => {
-                return self.escalate(entry, "plan", e.0, branch_project.as_deref());
-            }
-        };
-        // 4. Build the maintenance target from the plan. Only the
-        // deterministic missing-arm refusal takes the payload path:
-        // in dry-run it is a planned outcome with a note, in live
-        // mode it escalates (nothing may be filed without a
-        // target). Any other target-build failure is a failed read
-        // (the Gitea pool/login reads are network reads): it
-        // escalates like the OBS listing path does, even in
-        // dry-run — a failed read must not read as planned, and an
-        // auth failure must abort the batch instead of escalating
-        // one package.
-        let target = match self.maintenance_target(&plan, instance) {
-            Ok(target) => Some(target),
-            Err(e) => {
-                if is_missing_gitea_arm(&e) {
-                    if self.dry_run.live() {
-                        return self.escalate(
-                            entry,
-                            "target",
-                            e.to_string(),
-                            plan.branch_project.as_deref(),
-                        );
-                    }
-                    self.dry_run.note(&format!(
-                        "maintenance target not built for {}: {e}",
-                        entry.package
-                    ));
-                    None
-                } else {
-                    // The forge follows the arm: the OBS arm ran
-                    // exactly when an instance matched (step 2
-                    // returns early when no instance matches), so
-                    // `instance.is_some()` means the failure came
-                    // from the OBS target build, and `None` means
-                    // it came from the Gitea pool/login reads.
-                    let forge = if instance.is_some() {
-                        AuthForge::Obs
-                    } else {
-                        AuthForge::Gitea
-                    };
-                    return self.escalate_failure(
-                        entry,
-                        &e,
-                        "maintenance target build failed",
-                        forge,
-                        "target",
-                        plan.branch_project.as_deref(),
-                    );
-                }
-            }
+        let MaintenancePlan {
+            instance,
+            target,
+            plan,
+        } = match self.resolve_maintenance_plan(entry) {
+            Ok(maint) => maint,
+            Err(outcome) => return outcome,
         };
         // 5. Execute the update steps.
         let mut report = self.progress_reporter(entry, queue);
@@ -1398,240 +1957,16 @@ impl<'a> Worker<'a> {
                         plan.branch_project.as_deref(),
                     );
                 };
-                // Record the gate run for the completed plan first:
-                // the pool gate below reads the stamp, and the
-                // filing carries its tree. The changelog target
-                // comes from the server for the OBS arm: the branch
-                // package's link origin (the maintained source)
-                // via geectl's resolve_changelog_target_server,
-                // never the plan's instance pair; the Gitea arm has
-                // no OBS target snapshot. A missing branch project
-                // reads as no target - UNKNOWN, never
-                // targetless-green.
-                let resolved_target: Option<(String, String)> = match &target {
-                    MaintenanceTarget::Obs(payload) => {
-                        let branch_package = match payload.source_packages().first() {
-                            Some(package) => package.as_str(),
-                            None => {
-                                return self.escalate(
-                                    entry,
-                                    "target",
-                                    format!(
-                                        "cannot record the gate run for {}: maintenance payload names no source package",
-                                        plan.package
-                                    ),
-                                    plan.branch_project.as_deref(),
-                                );
-                            }
-                        };
-                        match plan.branch_project.as_deref() {
-                            Some(branch_project) => {
-                                match self.gateway.resolve_changelog_target_server(
-                                    branch_project,
-                                    branch_package,
-                                    None,
-                                ) {
-                                    Ok(target) => target,
-                                    Err(e) => {
-                                        return self.escalate_failure(
-                                            entry,
-                                            &e,
-                                            &format!(
-                                                "changelog target resolution failed for {}",
-                                                plan.package
-                                            ),
-                                            AuthForge::Obs,
-                                            "target",
-                                            plan.branch_project.as_deref(),
-                                        );
-                                    }
-                                }
-                            }
-                            None => None,
-                        }
-                    }
-                    MaintenanceTarget::Gitea { .. } => None,
-                };
-                let changelog_target = resolved_target
-                    .as_ref()
-                    .map(|(project, package)| (project.as_str(), package.as_str()));
-                let tree = match self.record_gate_for_completed(
+                self.finish_maintenance(
+                    entry,
                     queue,
-                    &plan,
-                    &steps,
-                    changelog_target,
-                    Some(&target),
-                ) {
-                    Ok(tree) => tree,
-                    Err(e) => {
-                        // The forge follows the arm: the Gitea
-                        // arm reads ran against Gitea, the OBS
-                        // arm reads against OBS, so the auth outcome
-                        // names the right token to refresh.
-                        let forge = match &target {
-                            MaintenanceTarget::Gitea { .. } => AuthForge::Gitea,
-                            _ => AuthForge::Obs,
-                        };
-                        return self.escalate_failure(
-                            entry,
-                            &e,
-                            &format!("gate run failed for {}", plan.package),
-                            forge,
-                            "gate",
-                            plan.branch_project.as_deref(),
-                        );
-                    }
-                };
-                // Exact-tree pool gate (#42): a Leap pool PR opens
-                // only with a GREEN build + PASS review for HEAD's
-                // exact tree and base. The gate binds to the filed
-                // PR base: the pool branch the target resolves
-                // (slfo-1.2 for a leap-16.0 entry), not the entry's
-                // target (leap-16.0), which names the release, not
-                // the branch the PR lands on. The gate stamp's
-                // verdicts are bound to that base in the pool-stamp
-                // store and the route reads the store record — the
-                // gate stamp alone never authorizes a filing. No
-                // stamp, or a stamp without the build or the
-                // review, escalates instead of filing. The OBS
-                // arm files maintenance incidents, not pool PRs, so
-                // the gate does not apply there. The own-open-PR
-                // flag is false — no own PR known open — because
-                // the gateway exposes no pull-request search to
-                // ask; a route that opens when one is already open
-                // fails at the create, and the submitter backs off
-                // on the duplicate refusal instead of filing twice
-                // (see `crate::submitter`).
-                if let MaintenanceTarget::Gitea { options, .. } = &target {
-                    let base = options.base.clone();
-                    // The stamp was just recorded on the queue's
-                    // entry, not on the passed batch clone: read it
-                    // fresh, or the bind below reads no stamp.
-                    let Some(fresh) = queue
-                        .entries()
-                        .iter()
-                        .find(|e| e.package == entry.package)
-                        .cloned()
-                    else {
-                        return self.escalate(
-                            entry,
-                            "pool-gate",
-                            format!(
-                                "no queue entry for {}: cannot bind the pool stamp",
-                                entry.package
-                            ),
-                            plan.branch_project.as_deref(),
-                        );
-                    };
-                    if !crate::gates::record_pool_stamp_from_gate(
-                        queue,
-                        &fresh,
-                        &base,
-                        self.dry_run,
-                    ) {
-                        return self.escalate(
-                            entry,
-                            "pool-gate",
-                            format!(
-                                "no gate stamp for {}: a pool PR opens only with a GREEN build + PASS review for HEAD's exact tree and base",
-                                entry.package
-                            ),
-                            plan.branch_project.as_deref(),
-                        );
-                    }
-                    let Some(input) = crate::gates::pool_gate_input(queue, &fresh, &base, false)
-                    else {
-                        return self.escalate(
-                            entry,
-                            "pool-gate",
-                            format!(
-                                "no pool stamp for {} on {base}: a pool PR opens only with a GREEN build + PASS review for HEAD's exact tree and base",
-                                entry.package
-                            ),
-                            plan.branch_project.as_deref(),
-                        );
-                    };
-                    match crate::gates::pool_route(&input) {
-                        // Update falls through to create: updating
-                        // the already-open own PR is unsupported
-                        // until the gateway exposes a pull-request
-                        // search/update API. Unreachable today —
-                        // the worker passes false for
-                        // own_open_pr_on_base — and a route that
-                        // opens when one is already open fails at
-                        // the create with AlreadyExists, escalated
-                        // as a duplicate for human triage.
-                        crate::gates::PoolRoute::Open | crate::gates::PoolRoute::Update => {}
-                        crate::gates::PoolRoute::NotReady {
-                            build_green,
-                            review_pass,
-                        } => {
-                            return self.escalate(
-                                entry,
-                                "pool-gate",
-                                format!(
-                                    "pool gate not met for {} on {base}: build_green={build_green}, review_pass={review_pass}",
-                                    entry.package
-                                ),
-                                plan.branch_project.as_deref(),
-                            );
-                        }
-                        crate::gates::PoolRoute::Refused { reasons } => {
-                            return self.escalate(
-                                entry,
-                                "pool-gate",
-                                format!(
-                                    "pool gate refused for {} on {base}: {}",
-                                    entry.package,
-                                    reasons
-                                        .iter()
-                                        .map(crate::gates::PoolRefusal::as_str)
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                ),
-                                plan.branch_project.as_deref(),
-                            );
-                        }
-                    }
-                }
-                // Hand the filing to the submitter queue: the
-                // submitter rebuilds the target from the filing's
-                // plain parts and files it after re-checking the
-                // gate stamp for the exact tree. The duplicate
-                // handling that lived here (an open incident or PR
-                // may be another maintainer's, or the crash-recovery
-                // case) moves to the submitter: it checks for an
-                // open submission before filing and backs off on a
-                // failed filing instead of filing twice.
-                let filing = match (&target, instance) {
-                    (MaintenanceTarget::Obs(_), Some(instance)) => {
-                        filing_for_maintenance_obs(&plan, instance, tree)
-                    }
-                    (
-                        MaintenanceTarget::Gitea {
-                            owner,
-                            repo,
-                            options,
-                        },
-                        _,
-                    ) => filing_for_maintenance_gitea(&plan, owner, repo, options, tree),
-                    _ => {
-                        return self.escalate(
-                            entry,
-                            "file",
-                            format!(
-                                "maintenance target without its instance for {}",
-                                entry.package
-                            ),
-                            plan.branch_project.as_deref(),
-                        );
-                    }
-                };
-                WorkerOutcome::ReadyToFile {
                     plan,
-                    filing,
-                    ocr_verdict: Box::new(verdict),
-                }
+                    target,
+                    instance.as_ref(),
+                    &steps,
+                    verdict,
+                    None,
+                )
             }
             Execution::Started { spawn } => WorkerOutcome::Started { spawn },
         }
@@ -2343,6 +2678,63 @@ fn maintenance_incident_payload_from_plan(
         payload = payload.with_release_project(&release_project)?;
     }
     Ok(payload)
+}
+
+/// The first field where a completion's pending filing differs
+/// from the filing the daemon rebuilt from the plan, or `None`
+/// when they agree field for field (live executor, leaf 7).
+/// `retry_after` is compared too: a worker-set retry has no
+/// business in a completion filing.
+fn pending_filing_mismatch(
+    expected: &PendingFiling,
+    actual: &PendingFiling,
+) -> Option<&'static str> {
+    if expected.kind != actual.kind {
+        return Some("kind");
+    }
+    if expected.source_project != actual.source_project {
+        return Some("source_project");
+    }
+    if expected.source_packages != actual.source_packages {
+        return Some("source_packages");
+    }
+    if expected.target_project != actual.target_project {
+        return Some("target_project");
+    }
+    if expected.target_releaseproject != actual.target_releaseproject {
+        return Some("target_releaseproject");
+    }
+    if expected.description != actual.description {
+        return Some("description");
+    }
+    if expected.changes_entry != actual.changes_entry {
+        return Some("changes_entry");
+    }
+    if expected.cves != actual.cves {
+        return Some("cves");
+    }
+    if expected.gitea_owner != actual.gitea_owner {
+        return Some("gitea_owner");
+    }
+    if expected.gitea_repo != actual.gitea_repo {
+        return Some("gitea_repo");
+    }
+    if expected.gitea_head != actual.gitea_head {
+        return Some("gitea_head");
+    }
+    if expected.gitea_base != actual.gitea_base {
+        return Some("gitea_base");
+    }
+    if expected.gitea_title != actual.gitea_title {
+        return Some("gitea_title");
+    }
+    if expected.retry_after != actual.retry_after {
+        return Some("retry_after");
+    }
+    if expected.tree != actual.tree {
+        return Some("tree");
+    }
+    None
 }
 
 /// Build the pending submit filing for a completed Factory plan:
@@ -5043,6 +5435,413 @@ mod tests {
             "2026-12-09T17:30:00Z".to_string(),
         )
         .expect("grader names the OCR run")
+    }
+
+    struct CompletedExecutor;
+    impl UpdateExecutor for CompletedExecutor {
+        fn execute(
+            &self,
+            _plan: &UpdatePlan,
+            _gateway: &dyn ObsGateway,
+            _dry_run: &DryRun,
+            _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+        ) -> Result<Execution, String> {
+            Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+        }
+    }
+
+    /// Can the branch files and changelog snapshots the Leap
+    /// 15.6 gate reads: the branch tree (the OBS-maintained branch
+    /// project, dotted source package), the branch spec/changes at
+    /// the old version with the backport entry on top, and the
+    /// update project's spec/changes. Mirrors the canning in
+    /// `run_maintenance_live_ready_to_file_carries_verdict`.
+    fn can_leap_branch_files(gateway: &mut FakeObsGateway) {
+        gateway.source_files = Err(GeectlError::new(ErrorKind::NotFound, "no listing canned"));
+        gateway.source_files_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+            ),
+            gate_tree_files(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes_backport(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+    }
+
+    fn collect_completion(
+        filing: PendingFiling,
+        verdict: OcrVerdict,
+        tree: String,
+        branch_project: String,
+    ) -> CompletionFile {
+        CompletionFile {
+            run_id: "run-1".to_string(),
+            package: "foo".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: tree,
+            branch_project,
+            pending_filing: Some(filing),
+            verdict: Some(verdict),
+            tokens_input: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 1000,
+            finished_at: 2000,
+            model: None,
+            log_tail: vec![],
+        }
+    }
+
+    #[test]
+    fn collect_rejects_incomplete_steps() {
+        let gateway = gateway_for_foo("1.9", false);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let mut completion = collect_completion(
+            PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:scarabeus_iv:branches:foo".to_string(),
+                source_packages: vec!["foo".to_string()],
+                target_project: "devel:languages:python".to_string(),
+                target_releaseproject: None,
+                description: "update foo".to_string(),
+                changes_entry: "- update to 2.0".to_string(),
+                cves: vec![],
+                tree: "tree-abc".to_string(),
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+            },
+            test_verdict(),
+            "tree-abc".to_string(),
+            "home:scarabeus_iv:branches:foo".to_string(),
+        );
+        completion.steps.bump = false;
+        match worker.collect(&entry("foo"), &mut test_queue(), &completion) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("all six steps"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_rejects_missing_filing() {
+        let gateway = gateway_for_foo("1.9", false);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let mut completion = collect_completion(
+            PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:scarabeus_iv:branches:foo".to_string(),
+                source_packages: vec!["foo".to_string()],
+                target_project: "devel:languages:python".to_string(),
+                target_releaseproject: None,
+                description: "update foo".to_string(),
+                changes_entry: "- update to 2.0".to_string(),
+                cves: vec![],
+                tree: "tree-abc".to_string(),
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+            },
+            test_verdict(),
+            "tree-abc".to_string(),
+            "home:scarabeus_iv:branches:foo".to_string(),
+        );
+        completion.pending_filing = None;
+        match worker.collect(&entry("foo"), &mut test_queue(), &completion) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("no pending filing"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_rejects_missing_verdict() {
+        let gateway = gateway_for_foo("1.9", false);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let mut completion = collect_completion(
+            PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:scarabeus_iv:branches:foo".to_string(),
+                source_packages: vec!["foo".to_string()],
+                target_project: "devel:languages:python".to_string(),
+                target_releaseproject: None,
+                description: "update foo".to_string(),
+                changes_entry: "- update to 2.0".to_string(),
+                cves: vec![],
+                tree: "tree-abc".to_string(),
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+            },
+            test_verdict(),
+            "tree-abc".to_string(),
+            "home:scarabeus_iv:branches:foo".to_string(),
+        );
+        completion.verdict = None;
+        match worker.collect(&entry("foo"), &mut test_queue(), &completion) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("no OCR verdict"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_rejects_verdict_on_another_tree() {
+        let gateway = gateway_for_foo("1.9", false);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let completion = collect_completion(
+            PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:scarabeus_iv:branches:foo".to_string(),
+                source_packages: vec!["foo".to_string()],
+                target_project: "devel:languages:python".to_string(),
+                target_releaseproject: None,
+                description: "update foo".to_string(),
+                changes_entry: "- update to 2.0".to_string(),
+                cves: vec![],
+                tree: "tree-abc".to_string(),
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+            },
+            // test_verdict grades tree "abc123", not the
+            // completion's "tree-abc".
+            test_verdict(),
+            "tree-abc".to_string(),
+            "home:scarabeus_iv:branches:foo".to_string(),
+        );
+        match worker.collect(&entry("foo"), &mut test_queue(), &completion) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("verdict grades tree"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_rejects_no_go_verdict() {
+        let gateway = gateway_for_foo("1.9", false);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let verdict = OcrVerdict::no_go(
+            "tree-abc".to_string(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 3,
+                evidence: "the spec still says 1.9".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .unwrap();
+        let completion = collect_completion(
+            PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:scarabeus_iv:branches:foo".to_string(),
+                source_packages: vec!["foo".to_string()],
+                target_project: "devel:languages:python".to_string(),
+                target_releaseproject: None,
+                description: "update foo".to_string(),
+                changes_entry: "- update to 2.0".to_string(),
+                cves: vec![],
+                tree: "tree-abc".to_string(),
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+            },
+            verdict,
+            "tree-abc".to_string(),
+            "home:scarabeus_iv:branches:foo".to_string(),
+        );
+        match worker.collect(&entry("foo"), &mut test_queue(), &completion) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(reason.contains("OCR NO-GO"), "unexpected reason: {reason}");
+                assert!(reason.contains("foo.spec:3"), "unexpected reason: {reason}");
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_round_trips_a_completed_run() {
+        let mut gateway = gateway_for_leap_foo();
+        can_leap_branch_files(&mut gateway);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        // A Leap 15.6 entry: the maintenance arm's plan entry is a
+        // backport line, not an update line, so the changelog
+        // validator passes it — the Factory arm's bare "- Update
+        // to version ..." entry cannot stamp the gate today (it
+        // trips EntryNeedsDetail while the gate also demands the
+        // branch entry match the plan entry exactly), a
+        // pre-existing gap leaf 7 does not fix.
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        // Prove the filing first through the normal path: the
+        // executor completes, the worker records the gate and
+        // hands back the filing the submitter would file.
+        let run_outcome = worker.run(&entry, &mut queue);
+        let WorkerOutcome::ReadyToFile { filing, .. } = run_outcome else {
+            panic!("expected run() to reach ReadyToFile, got {run_outcome:?}");
+        };
+        // The completion attests exactly that filing, on the
+        // gate tree it carries, with a GO on that tree.
+        let verdict = OcrVerdict::go(
+            filing.tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .unwrap();
+        let completion = collect_completion(
+            filing.clone(),
+            verdict,
+            filing.tree.clone(),
+            filing.source_project.clone(),
+        );
+        match worker.collect(&entry, &mut queue, &completion) {
+            WorkerOutcome::ReadyToFile {
+                filing: collected, ..
+            } => assert_eq!(collected, filing),
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_rejects_a_tampered_filing() {
+        let mut gateway = gateway_for_leap_foo();
+        can_leap_branch_files(&mut gateway);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let run_outcome = worker.run(&entry, &mut queue);
+        let WorkerOutcome::ReadyToFile { filing, .. } = run_outcome else {
+            panic!("expected run() to reach ReadyToFile, got {run_outcome:?}");
+        };
+        let verdict = OcrVerdict::go(
+            filing.tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .unwrap();
+        let mut tampered = filing.clone();
+        tampered.description = "a different description".to_string();
+        let completion = collect_completion(
+            tampered,
+            verdict,
+            filing.tree.clone(),
+            filing.source_project.clone(),
+        );
+        match worker.collect(&entry, &mut queue, &completion) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("disagrees with the rebuilt filing on description"),
+                    "unexpected reason: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
     }
 
     fn muse_completion() -> MuseCompletion {

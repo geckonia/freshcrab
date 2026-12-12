@@ -1417,6 +1417,37 @@ impl Observer {
         self.commit(reservation_id, actual, dry_run)
     }
 
+    /// Commit the metered actuals a finished live-executor run
+    /// reported (live executor, leaf 7): the dispatch-time
+    /// estimate already stands in the ledger for this unit, so
+    /// only the overshoot over the estimate is recorded — the
+    /// ledger never understates spend, and a run under its
+    /// estimate costs nothing extra. Tokens the backend did not
+    /// report carry no overshoot (the estimate covers them). The
+    /// ledger counts every input-side token at the input price,
+    /// cache reads and writes included: exact cached-vs-fresh
+    /// accounting is the cycle rollup's job (a follow-up), the
+    /// ledger's job is the budget, and under-counting spend would
+    /// let a run slip past its cap. A zero overshoot records
+    /// nothing; an unpriced model errors, and the caller logs it
+    /// and lets the estimate stand.
+    pub fn record_metered_actual(
+        &mut self,
+        model: &str,
+        actual: TokenUsage,
+        dry_run: &DryRun,
+    ) -> Result<u64, BudgetError> {
+        let estimate = self.action_unit_estimate();
+        let overshoot = TokenUsage {
+            input: actual.input.saturating_sub(estimate.input),
+            output: actual.output.saturating_sub(estimate.output),
+        };
+        if overshoot.total() == 0 {
+            return Ok(0);
+        }
+        self.record_spend(BudgetClient::Obs, model, overshoot, dry_run)
+    }
+
     pub fn record_spend(
         &mut self,
         client: BudgetClient,
@@ -3870,5 +3901,70 @@ mod tests {
             on_disk["days"]["2000-01-01"]["clients"]["obs"]["input_tokens"],
             10
         );
+    }
+    #[test]
+    fn record_metered_actual_records_only_the_overshoot() {
+        let (dir, mut observer) = observer_with_estimate(1000, 500);
+        let _dir = dir;
+        let cost = observer
+            .record_metered_actual(
+                "test-model",
+                TokenUsage {
+                    input: 1500,
+                    output: 400,
+                },
+                &DryRun::new(false),
+            )
+            .unwrap();
+        // Overshoot: 500 input tokens only (output under estimate).
+        assert_eq!(cost, 500);
+        assert_eq!(observer.spent_today(), (500, 500));
+    }
+
+    #[test]
+    fn record_metered_actual_under_estimate_records_nothing() {
+        let (dir, mut observer) = observer_with_estimate(1000, 500);
+        let _dir = dir;
+        let cost = observer
+            .record_metered_actual(
+                "test-model",
+                TokenUsage {
+                    input: 800,
+                    output: 100,
+                },
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(cost, 0);
+        assert_eq!(observer.spent_today(), (0, 0));
+    }
+
+    #[test]
+    fn record_metered_actual_unpriced_model_errors() {
+        let (dir, mut observer) = observer_with_estimate(1000, 500);
+        let _dir = dir;
+        let err = observer
+            .record_metered_actual(
+                "no-such-model",
+                TokenUsage {
+                    input: 5000,
+                    output: 0,
+                },
+                &DryRun::new(false),
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("no price"),
+            "unexpected error: {err:?}"
+        );
+    }
+
+    fn observer_with_estimate(input: u64, output: u64) -> (tempfile::TempDir, Observer) {
+        let mut s = settings(u64::MAX / 2, u64::MAX / 2);
+        s.action_unit_estimate_input_tokens = input;
+        s.action_unit_estimate_output_tokens = output;
+        let dir = tmpdir();
+        let observer = observer_in(dir.path(), s);
+        (dir, observer)
     }
 }

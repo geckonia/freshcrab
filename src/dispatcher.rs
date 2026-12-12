@@ -94,13 +94,13 @@ use crate::dry_run::DryRun;
 use crate::notify::{strip_newlines, NotifyEvent};
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{
-    now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, Queue, QueueEntry, QueueError,
-    SpawnRecord, UpdateKind,
+    now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, PendingFiling, Queue,
+    QueueEntry, QueueError, SpawnRecord, UpdateKind,
 };
 use crate::sources::registry::{DownMatch, DownSet};
 use crate::sources::ForgeKind;
 use crate::waits::{judge_build, next_check_delay, BuildWaitVerdict, WaitState};
-use crate::worker::{AuthForge, Worker, WorkerOutcome};
+use crate::worker::{AuthForge, OcrVerdict, UpdatePlan, Worker, WorkerOutcome};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::BuildResults;
 use serde::{Deserialize, Serialize};
@@ -433,6 +433,517 @@ struct Skip<'a> {
     persist: bool,
 }
 
+/// Record one outcome in the decision ledger and save the queue
+/// immediately (issue #40, component 7): the ledger is the
+/// record of what the dispatcher decided, so it is written per
+/// entry — like a filing, which is saved immediately — never
+/// only at the end of the batch. A batch that aborts mid-way
+/// (auth rejection, budget failure, save failure) keeps the
+/// ledger records for the entries it already processed. In
+/// dry-run both steps are no-ops (`record_decision` is dry-run
+/// guarded, `save` is a no-op). A failed save drops the
+/// notifications recorded so far, like the end-of-batch save
+/// below: the next stage's flush must not send them for state
+/// that never landed. A successful save flushes them: pending
+/// never holds landed work when the next entry is processed,
+/// so a later per-entry save failure discards only the current
+/// entry's unlanded event, never a landed escalation (every arm
+/// flushes this way).
+fn record_dispatch_outcome(
+    queue: &mut Queue,
+    dry_run: &DryRun,
+    outcome: &DispatchEntryOutcome,
+) -> Result<(), QueueError> {
+    queue.record_decision(
+        DecisionRecord {
+            package: outcome.package.clone(),
+            decision: outcome.outcome.clone(),
+            landed_id: outcome.sr_id.clone(),
+            at: now_iso(),
+        },
+        dry_run,
+    );
+    // The last save on the entry's path: a failed save aborts
+    // the batch, so no later flush exists to send the retries
+    // (see `Queue::save_and_flush_last`).
+    queue.save_and_flush_last(dry_run)
+}
+
+/// Route a handoff record by its kind and its remaining budget.
+/// One record, one path — the kind is what tells the dispatcher
+/// which target the escalation is for:
+///
+/// - an `Llm` record is the LLM-side takeover: park the entry
+///   with the record (`stuck`) for re-spawn with context on the
+///   next dispatch, while the unknown still has attempts left
+///   (`handoff_max_respawns` re-spawns per fingerprint) and the
+///   remaining allocation can fit a re-spawn;
+/// - a `Human` record is the human escalation, and an `Llm`
+///   record whose attempts are spent, or whose remaining time in
+///   the item's window or remaining tokens or micro-dollars in
+///   the day's allowance are zero, escalates the same way, with
+///   the record attached — a re-spawn that cannot fit the
+///   remaining allocation does not start (fail-closed, with the
+///   record intact for the human).
+///
+/// The decision reads the record, never the live observer: the
+/// tokens and micro-dollars remainders are stamped on the record
+/// before routing (the caller passes `remaining_daily_tokens`
+/// and `remaining_daily_micros`), and the time remainder is the
+/// item-window remainder the record carries. An uncapped
+/// allowance (`None` tokens or micros) or an unmeasured time
+/// remainder (`None`) refuses nothing — there is no allocation
+/// to exceed.
+#[allow(clippy::too_many_arguments)]
+fn route_handoff(
+    queue: &mut Queue,
+    config: &Config,
+    dry_run: &DryRun,
+    package: &str,
+    instance: &str,
+    reason: &str,
+    handoff: HandoffRecord,
+    report: &mut DispatchReport,
+) -> Result<(), QueueError> {
+    let respawn = handoff.kind == HandoffKind::Llm
+        && handoff.attempt <= config.handoff_max_respawns
+        && handoff.time_remaining_secs != Some(0)
+        && handoff.tokens_remaining != Some(0)
+        && handoff.micros_remaining != Some(0);
+    if respawn {
+        queue.record_stuck_handoff_for(package, instance, handoff, dry_run)?;
+        report.stuck += 1;
+        report.outcomes.push(DispatchEntryOutcome {
+            package: package.to_string(),
+            forge: ForgeKind::Obs.as_str().to_string(),
+            instance: instance.to_string(),
+            outcome: "stuck".to_string(),
+            reason: reason.to_string(),
+            sr_id: None,
+            forward: false,
+        });
+    } else {
+        queue.escalate_with_handoff_for(package, instance, reason, Some(handoff), dry_run)?;
+        report.escalated += 1;
+        report.outcomes.push(DispatchEntryOutcome {
+            package: package.to_string(),
+            forge: ForgeKind::Obs.as_str().to_string(),
+            instance: instance.to_string(),
+            outcome: "escalated".to_string(),
+            reason: reason.to_string(),
+            sr_id: None,
+            forward: false,
+        });
+    }
+    record_dispatch_outcome(
+        queue,
+        dry_run,
+        report.outcomes.last().expect("outcome just pushed"),
+    )?;
+    Ok(())
+}
+
+/// Stamp the tokens remainder onto the handoff record, note the
+/// package for the outage detector when the record is failure
+/// evidence, and route the record by kind and remaining budget
+/// (see `route_handoff`).
+/// The `Stuck` arm and the `Escalated`-with-handoff arm route a
+/// record the same way; the one helper keeps the two arms from
+/// drifting. A router-created record is a task, not failure
+/// evidence: the Hotfix arm passes `outage_evidence` false, so
+/// ordinary fix work never declares a backend outage.
+// One argument per routing input; the three call sites pass the
+// same context, and a bundle would obscure the call sites.
+#[allow(clippy::too_many_arguments)]
+fn stamp_and_route_handoff(
+    queue: &mut Queue,
+    observer: &Option<&mut Observer>,
+    config: &Config,
+    dry_run: &DryRun,
+    package: &str,
+    instance: &str,
+    reason: &str,
+    handoff: HandoffRecord,
+    outage_evidence: bool,
+    outage_packages: &mut std::collections::HashSet<String>,
+    report: &mut DispatchReport,
+) -> Result<(), QueueError> {
+    let tokens = observer
+        .as_ref()
+        .and_then(|obs| obs.remaining_daily_tokens());
+    let micros = observer
+        .as_ref()
+        .and_then(|obs| obs.remaining_daily_micros());
+    let handoff = handoff
+        .with_tokens_remaining(tokens)
+        .with_micros_remaining(micros);
+    if outage_evidence && handoff.kind == HandoffKind::Llm {
+        outage_packages.insert(package.to_string());
+        queue.note_llm_outage_package(package);
+    }
+    route_handoff(
+        queue, config, dry_run, package, instance, reason, handoff, report,
+    )
+}
+
+/// The outcome of routing a `ReadyToFile` outcome: the filing was
+/// recorded for the submitter, or the verdict-tree mismatch
+/// escalated the entry instead.
+pub(crate) enum ReadyToFileRoute {
+    /// The filing is recorded as pending. Whether a daily-SR-cap
+    /// slot was reserved for it is reported through the
+    /// `slot_reserved` out-parameter, so the caller still knows
+    /// on the error path: a slot reserved before a later failure
+    /// must be released by the caller's cleanup.
+    Filed,
+    /// The verdict graded another tree: the entry escalated and
+    /// no cap was spent and no filing recorded.
+    TreeMismatchEscalated,
+}
+
+/// Route a `ReadyToFile` outcome (live executor, leaf 7): the
+/// shared leg the dispatcher's `ReadyToFile` arm and the collect
+/// router both run — the verdict must grade the filing's tree,
+/// the filing records as pending for the submitter, and the
+/// handoff reserves its daily-SR-cap slot unless the testing
+/// hold withholds it.
+#[allow(clippy::too_many_arguments)]
+fn route_ready_to_file(
+    queue: &mut Queue,
+    config: &Config,
+    dry_run: &DryRun,
+    testing: bool,
+    entry: &QueueEntry,
+    plan: UpdatePlan,
+    filing: PendingFiling,
+    ocr_verdict: OcrVerdict,
+    report: &mut DispatchReport,
+    slot_reserved: &mut bool,
+) -> Result<ReadyToFileRoute, QueueError> {
+    // The worker planned and gated the filing; the submitter
+    // queue files it (issues #42/#43). Record the pending filing
+    // now, so a crash after the worker returns cannot lose it.
+    // The verdict binds to the filing's tree (issue #238): the
+    // worker judged this exact tree, so a verdict on another tree
+    // never records beside this filing — the entry escalates
+    // instead, and no cap is spent and no filing is recorded.
+    if ocr_verdict.tree() != filing.tree {
+        let reason = format!(
+            "OCR verdict tree {} does not match filing tree {}",
+            ocr_verdict.tree(),
+            filing.tree
+        );
+        queue.escalate_for(&entry.package, &entry.instance, &reason, dry_run)?;
+        report.escalated += 1;
+        report.outcomes.push(DispatchEntryOutcome {
+            package: entry.package.clone(),
+            forge: ForgeKind::Obs.as_str().to_string(),
+            instance: entry.instance.clone(),
+            outcome: "escalated".to_string(),
+            reason,
+            sr_id: None,
+            forward: false,
+        });
+        record_dispatch_outcome(
+            queue,
+            dry_run,
+            report.outcomes.last().expect("outcome just pushed"),
+        )?;
+        return Ok(ReadyToFileRoute::TreeMismatchEscalated);
+    }
+    queue.record_ocr_verdict(
+        &entry.package,
+        &entry.instance,
+        ocr_verdict,
+        &filing.tree,
+        dry_run,
+    )?;
+    // The handoff spends one of the remaining cap: the submitter
+    // files it in the same pipeline run. A Gitea pull request is
+    // not an SR and spends nothing. No stop fires here in a live
+    // run: an OBS filing can only reach the handoff while the cap
+    // has room — SR-bound entries skip at the top of the loop once
+    // it is exhausted.
+    // A filing the testing hold will withhold spends none of the
+    // daily SR cap: it is held, never filed. The entry is marked
+    // testing as the filing is recorded, so a crash after the
+    // handoff cannot lose the hold — the submitter re-reads the
+    // mark, it does not infer it from the run's mode. A filing on
+    // an entry already marked testing spends nothing either: the
+    // submitter holds it in a live run too, so spending cap for it
+    // would understate the remaining cap. A graduated filing files
+    // live, so it reserves like any other filing.
+    let mut reserved = false;
+    if !entry.testing_hold_applies(testing) {
+        // Reserve the filing's cap slot in the store gate: the
+        // submitter releases it as it decides the filing, so a
+        // stale or duplicate drop never spends the cap. The
+        // pre-check passed, and nothing else consumes a slot
+        // between it and this handoff, so the reservation should
+        // always succeed here — but a pre-check/entry drift must
+        // abort the batch loudly with cleanup instead of crashing
+        // it: the caller releases the observer budget reservation
+        // — held since before the worker ran — and unlocks the
+        // entry.
+        // No cap slot is released on this path: the failed
+        // reservation took none, so `reserved` stays false. The
+        // error propagates instead of a panic.
+        if !queue.reserve_sr_slot(config.daily_sr_cap, entry) {
+            return Err(QueueError(format!(
+                "cap reservation failed for pre-check-passed entry {}",
+                entry.package
+            )));
+        }
+        reserved = true;
+    }
+    // The caller owns the flag: a slot reserved here must be
+    // released by the caller's cleanup when a later step fails,
+    // so it is reported at once, not only on the success path.
+    *slot_reserved = reserved;
+    queue.record_pending_filing_for(&entry.package, &entry.instance, filing, dry_run)?;
+    if testing {
+        queue.mark_testing_for(&entry.package, &entry.instance, dry_run)?;
+    }
+    let reason = if plan.target.is_leap() {
+        "maintenance update ready to file".to_string()
+    } else {
+        "submit request ready to file".to_string()
+    };
+    report.outcomes.push(DispatchEntryOutcome {
+        package: entry.package.clone(),
+        forge: ForgeKind::Obs.as_str().to_string(),
+        instance: entry.instance.clone(),
+        outcome: "pending-filing".to_string(),
+        reason,
+        sr_id: None,
+        forward: false,
+    });
+    record_dispatch_outcome(
+        queue,
+        dry_run,
+        report.outcomes.last().expect("outcome just pushed"),
+    )?;
+    Ok(ReadyToFileRoute::Filed)
+}
+
+/// Routes collected live-executor outcomes (live executor, leaf
+/// 7): the same per-outcome routing the dispatcher applies to
+/// worker outcomes, without a worker run in between. The collect
+/// step already ran the worker's work; this router only records
+/// what the outcome means for the queue and the report.
+pub(crate) struct CollectRouter<'a> {
+    config: &'a Config,
+    dry_run: &'a DryRun,
+    testing: bool,
+}
+
+impl<'a> CollectRouter<'a> {
+    pub(crate) fn new(config: &'a Config, dry_run: &'a DryRun, testing: bool) -> Self {
+        CollectRouter {
+            config,
+            dry_run,
+            testing,
+        }
+    }
+
+    /// Route one collected outcome. `observer` is the cycle's
+    /// observer, for the handoff token remainders. A `Stuck` or
+    /// `Escalated`-with-handoff outcome routes as outage
+    /// evidence: the run died, so the record is failure evidence
+    /// like the dispatch arms treat it.
+    pub(crate) fn route(
+        &self,
+        queue: &mut Queue,
+        observer: &Option<&mut Observer>,
+        entry: &QueueEntry,
+        outcome: WorkerOutcome,
+        report: &mut DispatchReport,
+    ) -> Result<(), QueueError> {
+        let mut outage_packages: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        match outcome {
+            WorkerOutcome::Skipped { reason } => {
+                // Already handled (devel already new, or an open SR
+                // targets it): nothing to file, mark done. The cap
+                // is not consumed — no SR was filed.
+                queue.set_status_for(&entry.package, &entry.instance, "done", self.dry_run)?;
+                report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: entry.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: entry.instance.clone(),
+                    outcome: "skipped".to_string(),
+                    reason,
+                    sr_id: None,
+                    forward: false,
+                });
+                record_dispatch_outcome(
+                    queue,
+                    self.dry_run,
+                    report.outcomes.last().expect("outcome just pushed"),
+                )?;
+            }
+            WorkerOutcome::NoDevelProject => {
+                queue.escalate_for(
+                    &entry.package,
+                    &entry.instance,
+                    "no devel project for this package",
+                    self.dry_run,
+                )?;
+                report.escalated += 1;
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: entry.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: entry.instance.clone(),
+                    outcome: "escalated".to_string(),
+                    reason: "no devel project for this package".to_string(),
+                    sr_id: None,
+                    forward: false,
+                });
+                record_dispatch_outcome(
+                    queue,
+                    self.dry_run,
+                    report.outcomes.last().expect("outcome just pushed"),
+                )?;
+            }
+            WorkerOutcome::NotMaintained { reason } => {
+                queue.escalate_for(&entry.package, &entry.instance, &reason, self.dry_run)?;
+                report.escalated += 1;
+                report.outcomes.push(DispatchEntryOutcome {
+                    package: entry.package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: entry.instance.clone(),
+                    outcome: "escalated".to_string(),
+                    reason,
+                    sr_id: None,
+                    forward: false,
+                });
+                record_dispatch_outcome(
+                    queue,
+                    self.dry_run,
+                    report.outcomes.last().expect("outcome just pushed"),
+                )?;
+            }
+            WorkerOutcome::Planned { .. } => {
+                return Err(QueueError(format!(
+                    "collect returned Planned for {}: the collect step runs live only",
+                    entry.package
+                )));
+            }
+            WorkerOutcome::Started { .. } => {
+                return Err(QueueError(format!(
+                    "collect returned Started for {}: the collect step never starts a run",
+                    entry.package
+                )));
+            }
+            WorkerOutcome::Stuck { handoff } => {
+                // The run died mid-item: the reason is the unknown
+                // itself — a stuck run carries no separate reason —
+                // and the record routes by kind and remaining budget.
+                let reason = handoff.unknown.clone();
+                stamp_and_route_handoff(
+                    queue,
+                    observer,
+                    self.config,
+                    self.dry_run,
+                    &entry.package,
+                    &entry.instance,
+                    &reason,
+                    handoff,
+                    true,
+                    &mut outage_packages,
+                    report,
+                )?;
+            }
+            WorkerOutcome::Escalated { reason, handoff } => match handoff {
+                Some(handoff) => {
+                    stamp_and_route_handoff(
+                        queue,
+                        observer,
+                        self.config,
+                        self.dry_run,
+                        &entry.package,
+                        &entry.instance,
+                        &reason,
+                        handoff,
+                        true,
+                        &mut outage_packages,
+                        report,
+                    )?;
+                }
+                None => {
+                    // No handoff record, but still an escalation,
+                    // not a clean completion.
+                    queue.escalate_for(&entry.package, &entry.instance, &reason, self.dry_run)?;
+                    report.escalated += 1;
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: entry.package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: entry.instance.clone(),
+                        outcome: "escalated".to_string(),
+                        reason,
+                        sr_id: None,
+                        forward: false,
+                    });
+                    record_dispatch_outcome(
+                        queue,
+                        self.dry_run,
+                        report.outcomes.last().expect("outcome just pushed"),
+                    )?;
+                }
+            },
+            WorkerOutcome::AuthRejected { reason, forge } => {
+                // Auth rejection is a run-level failure (bad or
+                // rotated credentials on the named forge), not a
+                // per-package problem: fail the run loudly instead
+                // of escalating package by package. The entry stays
+                // pending — the next run retries it once the
+                // credentials are fixed.
+                return Err(QueueError(match forge {
+                    AuthForge::Obs => format!(
+                        "OBS authentication rejected ({reason}); stopping collect — check OSC_USERNAME/OSC_PASSWORD"
+                    ),
+                    AuthForge::Gitea => format!(
+                        "Gitea authentication rejected ({reason}); stopping collect — check GEECTL_GITEA_TOKEN"
+                    ),
+                }));
+            }
+            WorkerOutcome::ReadyToFile {
+                plan,
+                filing,
+                ocr_verdict,
+            } => {
+                let mut slot_reserved = false;
+                match route_ready_to_file(
+                    queue,
+                    self.config,
+                    self.dry_run,
+                    self.testing,
+                    entry,
+                    plan,
+                    filing,
+                    *ocr_verdict,
+                    report,
+                    &mut slot_reserved,
+                ) {
+                    Ok(_) => {}
+                    Err(e) => {
+                        // Release the cap slot the routing reserved
+                        // before failing, like the dispatch shared
+                        // cleanup does: a slot that stays reserved
+                        // shrinks the next run's cap until restart.
+                        if slot_reserved {
+                            queue.release_sr_slot(entry);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl<'a> Dispatcher<'a> {
     pub fn new(
         worker: &'a dyn WorkerRunner,
@@ -515,94 +1026,19 @@ impl<'a> Dispatcher<'a> {
         outage_packages: &mut std::collections::HashSet<String>,
         report: &mut DispatchReport,
     ) -> Result<(), QueueError> {
-        let tokens = observer
-            .as_ref()
-            .and_then(|obs| obs.remaining_daily_tokens());
-        let micros = observer
-            .as_ref()
-            .and_then(|obs| obs.remaining_daily_micros());
-        let handoff = handoff
-            .with_tokens_remaining(tokens)
-            .with_micros_remaining(micros);
-        if outage_evidence && handoff.kind == HandoffKind::Llm {
-            outage_packages.insert(package.to_string());
-            queue.note_llm_outage_package(package);
-        }
-        self.route_handoff(queue, package, instance, reason, handoff, report)
-    }
-
-    /// Route a handoff record by its kind and its remaining budget.
-    /// One record, one path — the kind is what tells the dispatcher
-    /// which target the escalation is for:
-    ///
-    /// - an `Llm` record is the LLM-side takeover: park the entry
-    ///   with the record (`stuck`) for re-spawn with context on the
-    ///   next dispatch, while the unknown still has attempts left
-    ///   (`handoff_max_respawns` re-spawns per fingerprint) and the
-    ///   remaining allocation can fit a re-spawn;
-    /// - a `Human` record is the human escalation, and an `Llm`
-    ///   record whose attempts are spent, or whose remaining time in
-    ///   the item's window or remaining tokens or micro-dollars in
-    ///   the day's allowance are zero, escalates the same way, with
-    ///   the record attached — a re-spawn that cannot fit the
-    ///   remaining allocation does not start (fail-closed, with the
-    ///   record intact for the human).
-    ///
-    /// The decision reads the record, never the live observer: the
-    /// tokens and micro-dollars remainders are stamped on the record
-    /// before routing (the caller passes `remaining_daily_tokens`
-    /// and `remaining_daily_micros`), and the time remainder is the
-    /// item-window remainder the record carries. An uncapped
-    /// allowance (`None` tokens or micros) or an unmeasured time
-    /// remainder (`None`) refuses nothing — there is no allocation
-    /// to exceed.
-    fn route_handoff(
-        &self,
-        queue: &mut Queue,
-        package: &str,
-        instance: &str,
-        reason: &str,
-        handoff: HandoffRecord,
-        report: &mut DispatchReport,
-    ) -> Result<(), QueueError> {
-        let respawn = handoff.kind == HandoffKind::Llm
-            && handoff.attempt <= self.config.handoff_max_respawns
-            && handoff.time_remaining_secs != Some(0)
-            && handoff.tokens_remaining != Some(0)
-            && handoff.micros_remaining != Some(0);
-        if respawn {
-            queue.record_stuck_handoff_for(package, instance, handoff, self.dry_run)?;
-            report.stuck += 1;
-            report.outcomes.push(DispatchEntryOutcome {
-                package: package.to_string(),
-                forge: ForgeKind::Obs.as_str().to_string(),
-                instance: instance.to_string(),
-                outcome: "stuck".to_string(),
-                reason: reason.to_string(),
-                sr_id: None,
-                forward: false,
-            });
-        } else {
-            queue.escalate_with_handoff_for(
-                package,
-                instance,
-                reason,
-                Some(handoff),
-                self.dry_run,
-            )?;
-            report.escalated += 1;
-            report.outcomes.push(DispatchEntryOutcome {
-                package: package.to_string(),
-                forge: ForgeKind::Obs.as_str().to_string(),
-                instance: instance.to_string(),
-                outcome: "escalated".to_string(),
-                reason: reason.to_string(),
-                sr_id: None,
-                forward: false,
-            });
-        }
-        self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
-        Ok(())
+        stamp_and_route_handoff(
+            queue,
+            observer,
+            self.config,
+            self.dry_run,
+            package,
+            instance,
+            reason,
+            handoff,
+            outage_evidence,
+            outage_packages,
+            report,
+        )
     }
 
     /// Run the loop-bottom LLM-outage check for one evaluated entry.
@@ -692,19 +1128,7 @@ impl<'a> Dispatcher<'a> {
         queue: &mut Queue,
         outcome: &DispatchEntryOutcome,
     ) -> Result<(), QueueError> {
-        queue.record_decision(
-            DecisionRecord {
-                package: outcome.package.clone(),
-                decision: outcome.outcome.clone(),
-                landed_id: outcome.sr_id.clone(),
-                at: now_iso(),
-            },
-            self.dry_run,
-        );
-        // The last save on the entry's path: a failed save aborts
-        // the batch, so no later flush exists to send the retries
-        // (see `Queue::save_and_flush_last`).
-        queue.save_and_flush_last(self.dry_run)
+        record_dispatch_outcome(queue, self.dry_run, outcome)
     }
 
     /// Skip an entry whose pending filing must not reach the
@@ -1926,129 +2350,23 @@ impl<'a> Dispatcher<'a> {
                         filing,
                         ocr_verdict,
                     } => {
-                        // The worker planned and gated the filing; the
-                        // submitter queue files it (issues #42/#43).
-                        // Record the pending filing now, so a crash
-                        // after the worker returns cannot lose it.
-                        // The verdict binds to the filing's tree
-                        // (issue #238): the worker judged this exact
-                        // tree, so a verdict on another tree never
-                        // records beside this filing — the entry
-                        // escalates instead, and no cap is spent and
-                        // no filing is recorded.
-                        if ocr_verdict.tree() != filing.tree {
-                            let reason = format!(
-                                "OCR verdict tree {} does not match filing tree {}",
-                                ocr_verdict.tree(),
-                                filing.tree
-                            );
-                            queue.escalate_for(
-                                &entry.package,
-                                &entry.instance,
-                                &reason,
-                                self.dry_run,
-                            )?;
-                            report.escalated += 1;
-                            report.outcomes.push(DispatchEntryOutcome {
-                                package: entry.package.clone(),
-                                forge: ForgeKind::Obs.as_str().to_string(),
-                                instance: entry.instance.clone(),
-                                outcome: "escalated".to_string(),
-                                reason,
-                                sr_id: None,
-                                forward: false,
-                            });
-                            self.record_outcome(
-                                queue,
-                                report.outcomes.last().expect("outcome just pushed"),
-                            )?;
-                            return Ok(());
-                        }
-                        queue.record_ocr_verdict(
-                            &entry.package,
-                            &entry.instance,
-                            *ocr_verdict,
-                            &filing.tree,
-                            self.dry_run,
-                        )?;
-                        // The handoff spends one of the remaining cap:
-                        // the submitter files it in the same pipeline
-                        // run. A Gitea pull request is not an SR and
-                        // spends nothing. No stop fires here in a live
-                        // run: an OBS filing can only reach the
-                        // handoff while the cap has room — SR-bound
-                        // entries skip at the top of the loop once it
-                        // is exhausted.
-                        // A filing the testing hold will withhold
-                        // spends none of the daily SR cap: it is held,
-                        // never filed. The entry is marked testing as
-                        // the filing is recorded, so a crash after the
-                        // handoff cannot lose the hold — the submitter
-                        // re-reads the mark, it does not infer it from
-                        // the run's mode. A filing on an entry already
-                        // marked testing spends nothing either: the
-                        // submitter holds it in a live run too, so
-                        // spending cap for it would understate the
-                        // remaining cap. A graduated filing files live,
-                        // so it reserves like any other filing.
-                        if !entry.testing_hold_applies(self.testing) {
-                            // Reserve the filing's cap slot in the
-                            // store gate: the submitter releases it
-                            // as it decides the filing, so a stale
-                            // or duplicate drop never spends the
-                            // cap. The pre-check passed, and nothing
-                            // else consumes a slot between it and
-                            // this handoff, so the reservation
-                            // should always succeed here — but a
-                            // pre-check/entry drift must abort the
-                            // batch loudly with cleanup instead of
-                            // crashing it: the shared cleanup below
-                            // releases the observer budget
-                            // reservation — held since before the
-                            // worker ran — and unlocks the entry.
-                            // No cap slot is released on this path:
-                            // the failed reservation took none, so
-                            // `sr_slot_reserved` stays false. The
-                            // error propagates instead of a panic.
-                            if !queue.reserve_sr_slot(self.config.daily_sr_cap, &entry) {
-                                return Err(QueueError(format!(
-                                    "cap reservation failed for pre-check-passed entry {}",
-                                    entry.package
-                                )));
-                            }
-                            sr_slot_reserved = true;
-                        }
-                        queue.record_pending_filing_for(
-                            &entry.package,
-                            &entry.instance,
-                            filing,
-                            self.dry_run,
-                        )?;
-                        if self.testing {
-                            queue.mark_testing_for(
-                                &entry.package,
-                                &entry.instance,
-                                self.dry_run,
-                            )?;
-                        }
-                        let reason = if plan.target.is_leap() {
-                            "maintenance update ready to file".to_string()
-                        } else {
-                            "submit request ready to file".to_string()
-                        };
-                        report.outcomes.push(DispatchEntryOutcome {
-                            package: entry.package.clone(),
-                            forge: ForgeKind::Obs.as_str().to_string(),
-                            instance: entry.instance.clone(),
-                            outcome: "pending-filing".to_string(),
-                            reason,
-                            sr_id: None,
-                            forward: false,
-                        });
-                        self.record_outcome(
+                        match route_ready_to_file(
                             queue,
-                            report.outcomes.last().expect("outcome just pushed"),
-                        )?;
+                            self.config,
+                            self.dry_run,
+                            self.testing,
+                            &entry,
+                            plan,
+                            filing,
+                            *ocr_verdict,
+                            &mut report,
+                            &mut sr_slot_reserved,
+                        )? {
+                            ReadyToFileRoute::Filed => {}
+                            ReadyToFileRoute::TreeMismatchEscalated => {
+                                return Ok(());
+                            }
+                        }
                     }
                 }
                 Ok(())
@@ -7660,12 +7978,7 @@ mod tests {
         drop(queue);
 
         let mut queue = Queue::open(&path).unwrap();
-        let gateway = gateway_for_foo("1.9", false);
-        let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &live);
         let cfg = config(4, Some(20));
-        let gate = allow_gate();
-        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let mut report = DispatchReport {
             dispatched: 0,
             filed: 0,
@@ -7694,68 +8007,74 @@ mod tests {
                 time,
             )
         };
-        dispatcher
-            .route_handoff(
-                &mut queue,
-                "park",
-                "",
-                "is this build failure mechanical?",
-                record(HandoffKind::Llm, 1, Some(3000)),
-                &mut report,
-            )
-            .unwrap();
-        dispatcher
-            .route_handoff(
-                &mut queue,
-                "capped",
-                "",
-                "is this build failure mechanical?",
-                record(HandoffKind::Llm, 2, Some(3000)),
-                &mut report,
-            )
-            .unwrap();
-        dispatcher
-            .route_handoff(
-                &mut queue,
-                "no-time",
-                "",
-                "is this build failure mechanical?",
-                record(HandoffKind::Llm, 1, Some(0)),
-                &mut report,
-            )
-            .unwrap();
-        dispatcher
-            .route_handoff(
-                &mut queue,
-                "no-tokens",
-                "",
-                "is this build failure mechanical?",
-                record(HandoffKind::Llm, 1, Some(3000)).with_tokens_remaining(Some(0)),
-                &mut report,
-            )
-            .unwrap();
-        dispatcher
-            .route_handoff(
-                &mut queue,
-                "no-money",
-                "",
-                "is this build failure mechanical?",
-                record(HandoffKind::Llm, 1, Some(3000))
-                    .with_tokens_remaining(Some(3000))
-                    .with_micros_remaining(Some(0)),
-                &mut report,
-            )
-            .unwrap();
-        dispatcher
-            .route_handoff(
-                &mut queue,
-                "human",
-                "",
-                "is this build failure mechanical?",
-                record(HandoffKind::Human, 1, Some(3000)),
-                &mut report,
-            )
-            .unwrap();
+        route_handoff(
+            &mut queue,
+            &cfg,
+            &live,
+            "park",
+            "",
+            "is this build failure mechanical?",
+            record(HandoffKind::Llm, 1, Some(3000)),
+            &mut report,
+        )
+        .unwrap();
+        route_handoff(
+            &mut queue,
+            &cfg,
+            &live,
+            "capped",
+            "",
+            "is this build failure mechanical?",
+            record(HandoffKind::Llm, 2, Some(3000)),
+            &mut report,
+        )
+        .unwrap();
+        route_handoff(
+            &mut queue,
+            &cfg,
+            &live,
+            "no-time",
+            "",
+            "is this build failure mechanical?",
+            record(HandoffKind::Llm, 1, Some(0)),
+            &mut report,
+        )
+        .unwrap();
+        route_handoff(
+            &mut queue,
+            &cfg,
+            &live,
+            "no-tokens",
+            "",
+            "is this build failure mechanical?",
+            record(HandoffKind::Llm, 1, Some(3000)).with_tokens_remaining(Some(0)),
+            &mut report,
+        )
+        .unwrap();
+        route_handoff(
+            &mut queue,
+            &cfg,
+            &live,
+            "no-money",
+            "",
+            "is this build failure mechanical?",
+            record(HandoffKind::Llm, 1, Some(3000))
+                .with_tokens_remaining(Some(3000))
+                .with_micros_remaining(Some(0)),
+            &mut report,
+        )
+        .unwrap();
+        route_handoff(
+            &mut queue,
+            &cfg,
+            &live,
+            "human",
+            "",
+            "is this build failure mechanical?",
+            record(HandoffKind::Human, 1, Some(3000)),
+            &mut report,
+        )
+        .unwrap();
         assert_eq!(report.stuck, 1);
         assert_eq!(report.escalated, 5);
         assert_eq!(report.outcomes.len(), 6);
@@ -9329,5 +9648,296 @@ mod tests {
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+    fn collect_router_setup() -> (Config, DryRun, Queue) {
+        let cfg = config(4, Some(20));
+        let live = DryRun::new(false);
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        (cfg, live, queue)
+    }
+
+    fn empty_report() -> DispatchReport {
+        DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            parked: 0,
+            held: 0,
+            cap_remaining: Some(20),
+            dispatch_by_forge: std::collections::BTreeMap::new(),
+            outcomes: Vec::new(),
+        }
+    }
+
+    fn collect_plan() -> UpdatePlan {
+        UpdatePlan {
+            package: "foo".to_string(),
+            instance: String::new(),
+            factory_version: "1.9".to_string(),
+            upstream_version: "2.0".to_string(),
+            source: "repology".to_string(),
+            devel_project: Some("devel:languages:python".to_string()),
+            devel_package: Some("foo".to_string()),
+            branch_project: Some("home:scarabeus_iv".to_string()),
+            kind: UpdateKind::Routine,
+            target: Target::Factory,
+            changes_entry: "- Update to version 2.0.".to_string(),
+            description: "- Update foo to version 2.0.".to_string(),
+            cves: Vec::new(),
+            cve_regression_test: None,
+        }
+    }
+
+    fn collect_filing(tree: &str) -> PendingFiling {
+        PendingFiling {
+            kind: "submit".to_string(),
+            source_project: "home:scarabeus_iv".to_string(),
+            source_packages: vec!["foo".to_string()],
+            target_project: "devel:languages:python".to_string(),
+            target_releaseproject: None,
+            description: "- Update foo to version 2.0.".to_string(),
+            changes_entry: "- Update to version 2.0.".to_string(),
+            cves: vec![],
+            tree: tree.to_string(),
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+        }
+    }
+
+    fn collect_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::go(
+            tree.to_string(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn collect_router_skips_an_already_handled_entry() {
+        let (cfg, live, mut queue) = collect_router_setup();
+        let router = CollectRouter::new(&cfg, &live, false);
+        let mut report = empty_report();
+        router
+            .route(
+                &mut queue,
+                &None,
+                &entry("foo", UpdateKind::Routine),
+                WorkerOutcome::Skipped {
+                    reason: "devel already has 2.0".to_string(),
+                },
+                &mut report,
+            )
+            .unwrap();
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert_eq!(queue.find("foo").unwrap().status, "done");
+    }
+
+    #[test]
+    fn collect_router_escalates_no_devel_project() {
+        let (cfg, live, mut queue) = collect_router_setup();
+        let router = CollectRouter::new(&cfg, &live, false);
+        let mut report = empty_report();
+        router
+            .route(
+                &mut queue,
+                &None,
+                &entry("foo", UpdateKind::Routine),
+                WorkerOutcome::NoDevelProject,
+                &mut report,
+            )
+            .unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+    }
+
+    #[test]
+    fn collect_router_escalates_not_maintained() {
+        let (cfg, live, mut queue) = collect_router_setup();
+        let router = CollectRouter::new(&cfg, &live, false);
+        let mut report = empty_report();
+        router
+            .route(
+                &mut queue,
+                &None,
+                &entry("foo", UpdateKind::Routine),
+                WorkerOutcome::NotMaintained {
+                    reason: "not maintained on leap-15.5".to_string(),
+                },
+                &mut report,
+            )
+            .unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes[0].reason, "not maintained on leap-15.5");
+    }
+
+    #[test]
+    fn collect_router_routes_ready_to_file() {
+        let (cfg, live, mut queue) = collect_router_setup();
+        let router = CollectRouter::new(&cfg, &live, false);
+        let mut report = empty_report();
+        router
+            .route(
+                &mut queue,
+                &None,
+                &entry("foo", UpdateKind::Routine),
+                WorkerOutcome::ReadyToFile {
+                    plan: collect_plan(),
+                    filing: collect_filing("tree-abc"),
+                    ocr_verdict: Box::new(collect_verdict("tree-abc")),
+                },
+                &mut report,
+            )
+            .unwrap();
+        assert_eq!(report.outcomes[0].outcome, "pending-filing");
+        let foo = queue.find("foo").unwrap();
+        assert!(foo.pending_filing.is_some());
+        assert_eq!(foo.pending_filing.as_ref().unwrap().tree, "tree-abc");
+    }
+
+    #[test]
+    fn collect_router_escalates_verdict_tree_mismatch() {
+        let (cfg, live, mut queue) = collect_router_setup();
+        let router = CollectRouter::new(&cfg, &live, false);
+        let mut report = empty_report();
+        router
+            .route(
+                &mut queue,
+                &None,
+                &entry("foo", UpdateKind::Routine),
+                WorkerOutcome::ReadyToFile {
+                    plan: collect_plan(),
+                    filing: collect_filing("tree-abc"),
+                    ocr_verdict: Box::new(collect_verdict("tree-other")),
+                },
+                &mut report,
+            )
+            .unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(report.outcomes[0]
+            .reason
+            .contains("does not match filing tree"));
+        assert!(queue.find("foo").unwrap().pending_filing.is_none());
+    }
+
+    #[test]
+    fn collect_router_parks_a_stuck_handoff() {
+        let (cfg, live, mut queue) = collect_router_setup();
+        let router = CollectRouter::new(&cfg, &live, false);
+        let mut report = empty_report();
+        let record = HandoffRecord::new(
+            HandoffKind::Llm,
+            "collect",
+            HandoffProgress::default(),
+            vec![],
+            "the container exited before writing a completion file",
+            "podman inspect: no such container",
+            1,
+            "worker",
+            Some(3000),
+        );
+        router
+            .route(
+                &mut queue,
+                &None,
+                &entry("foo", UpdateKind::Routine),
+                WorkerOutcome::Stuck { handoff: record },
+                &mut report,
+            )
+            .unwrap();
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.outcomes[0].outcome, "stuck");
+        assert!(queue.find("foo").unwrap().handoff.is_some());
+    }
+
+    #[test]
+    fn collect_router_escalates_without_handoff() {
+        let (cfg, live, mut queue) = collect_router_setup();
+        let router = CollectRouter::new(&cfg, &live, false);
+        let mut report = empty_report();
+        router
+            .route(
+                &mut queue,
+                &None,
+                &entry("foo", UpdateKind::Routine),
+                WorkerOutcome::Escalated {
+                    reason: "devel version check failed".to_string(),
+                    handoff: None,
+                },
+                &mut report,
+            )
+            .unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+    }
+
+    #[test]
+    fn collect_router_rejects_auth_and_unexpected_outcomes() {
+        let (cfg, live, mut queue) = collect_router_setup();
+        let router = CollectRouter::new(&cfg, &live, false);
+        let mut report = empty_report();
+        let entry = entry("foo", UpdateKind::Routine);
+        assert!(router
+            .route(
+                &mut queue,
+                &None,
+                &entry,
+                WorkerOutcome::AuthRejected {
+                    reason: "unauthorized".to_string(),
+                    forge: AuthForge::Obs,
+                },
+                &mut report,
+            )
+            .is_err());
+        assert!(router
+            .route(
+                &mut queue,
+                &None,
+                &entry,
+                WorkerOutcome::Planned {
+                    plan: collect_plan(),
+                    payload: None,
+                },
+                &mut report,
+            )
+            .is_err());
+        assert!(router
+            .route(
+                &mut queue,
+                &None,
+                &entry,
+                WorkerOutcome::Started {
+                    spawn: SpawnRecord::new(
+                        "run-1",
+                        "container-1",
+                        "freshcrab-worker-run-1",
+                        "/srv/work/run-1",
+                    ),
+                },
+                &mut report,
+            )
+            .is_err());
+        assert!(report.outcomes.is_empty());
     }
 }
