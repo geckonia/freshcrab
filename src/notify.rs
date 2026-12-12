@@ -186,6 +186,31 @@ impl NotifyItem {
 /// cloud host, like the legacy rule above. A Jira issue links to
 /// its browse page on the Jira base: the stored instance URL when
 /// one is present, else the instance label when it names a host.
+/// Parse an owner/repo `#number` reference into the validated
+/// (repo, number) pair, or None. The one owner/repo validation
+/// the Gitea and GitHub `submission_url` arms both read, so a
+/// segment rule change lands once; each arm keeps only its
+/// web-base resolution and final path.
+fn parse_owner_repo_pull(reference: &str) -> Option<(String, String)> {
+    let (repo, number) = reference.rsplit_once('#')?;
+    let repo = repo.trim_matches('/');
+    if repo.is_empty() || number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    // The repo is two path segments built straight into the link
+    // line: a space, `?`, `#`, or newline in it would yield a
+    // malformed URL (or an injected line) appended raw. Only the
+    // characters an owner/repo name can carry link; anything else
+    // links nothing.
+    let mut segments = repo.split('/');
+    let owner = segments.next().unwrap_or_default();
+    let name = segments.next().unwrap_or_default();
+    if segments.next().is_some() || !is_url_path_segment(owner) || !is_url_path_segment(name) {
+        return None;
+    }
+    Some((repo.to_string(), number.to_string()))
+}
+
 pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Option<String> {
     if let Some(id) = reference.strip_prefix("obs:") {
         if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
@@ -197,22 +222,7 @@ pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Op
         return None;
     }
     if let Some(rest) = reference.strip_prefix("gitea:") {
-        let (repo, number) = rest.rsplit_once('#')?;
-        let repo = repo.trim_matches('/');
-        if repo.is_empty() || number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        // The repo is two path segments built straight into the
-        // link line: a space, `?`, `#`, or newline in it would
-        // yield a malformed URL (or an injected line) appended raw.
-        // Only the characters an owner/repo name can carry link;
-        // anything else links nothing.
-        let mut segments = repo.split('/');
-        let owner = segments.next().unwrap_or_default();
-        let name = segments.next().unwrap_or_default();
-        if segments.next().is_some() || !is_url_path_segment(owner) || !is_url_path_segment(name) {
-            return None;
-        }
+        let (repo, number) = parse_owner_repo_pull(rest)?;
         if instance_url.is_empty() {
             return None;
         }
@@ -223,20 +233,7 @@ pub fn submission_url(reference: &str, instance: &str, instance_url: &str) -> Op
         return Some(format!("{host}/{repo}/pulls/{number}"));
     }
     if let Some(rest) = reference.strip_prefix("github:") {
-        let (repo, number) = rest.rsplit_once('#')?;
-        let repo = repo.trim_matches('/');
-        if repo.is_empty() || number.is_empty() || !number.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-        // The repo is two path segments built straight into the
-        // link line, like the Gitea arm above: only the
-        // characters an owner/repo name can carry link.
-        let mut segments = repo.split('/');
-        let owner = segments.next().unwrap_or_default();
-        let name = segments.next().unwrap_or_default();
-        if segments.next().is_some() || !is_url_path_segment(owner) || !is_url_path_segment(name) {
-            return None;
-        }
+        let (repo, number) = parse_owner_repo_pull(rest)?;
         let web = forge_web_base(
             instance_url,
             instance,
