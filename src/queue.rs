@@ -4532,11 +4532,19 @@ impl Queue {
     /// this at the start of every run. Each reset goes
     /// through the dry-run guard, so in dry-run it only records the
     /// would-do. Returns how many entries were reset.
+    /// Entries with a live spawn record are never reset here: a
+    /// parked live-executor run keeps its lock and its spawn until
+    /// the collect step finishes it (opencode leaf 6) — resetting
+    /// one would drop the lock and orphan the spawn, and the next
+    /// dispatch would re-spawn the same entry. The full reclaim
+    /// integration (kill the container, clear the record) stays
+    /// leaf 8.
     pub fn reset_stale_in_progress(&mut self, dry_run: &DryRun) -> Result<usize, QueueError> {
         let stranded: Vec<(String, String)> = self
             .entries
             .iter()
             .filter(|e| e.status == "in_progress")
+            .filter(|e| e.spawn_record.is_none())
             .map(|e| (e.package.clone(), e.instance.clone()))
             .collect();
         let count = stranded.len();
@@ -11223,6 +11231,62 @@ mod tests {
         assert_eq!(q.find("foo").unwrap().status, "pending");
         // A second reset finds nothing stranded.
         assert_eq!(q.reset_stale_in_progress(&live()).unwrap(), 0);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reset_stale_in_progress_skips_entries_with_a_live_spawn() {
+        // A parked live-executor run keeps its lock and its spawn
+        // until the collect step finishes it (opencode leaf 6):
+        // the dispatch-start reset must not un-park it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.add(
+            QueueEntry::new(
+                "bar",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        // foo is parked with a live spawn; bar crashed mid-run
+        // with no spawn behind it.
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(
+                "run-1",
+                "container-1",
+                "freshcrab-worker-run-1",
+                "/srv/work/run-1",
+            ),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("bar", "in_progress", &live()).unwrap();
+        assert_eq!(q.reset_stale_in_progress(&live()).unwrap(), 1);
+        assert_eq!(q.find("foo").unwrap().status, "in_progress");
+        assert_eq!(q.find("bar").unwrap().status, "pending");
         drop(q);
         let _ = fs::remove_file(&path);
     }
