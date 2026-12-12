@@ -421,7 +421,7 @@ impl UpdateExecutor for LiveExecutor {
         // `AgentSettings` cannot slip one past.
         if agent.backend != AgentBackend::Opencode {
             return Err(format!(
-                "live opencode executor needs backend opencode, got {} — hand a {} backend to its own executor, never to the opencode spawner",
+                "live opencode executor needs backend opencode, got {} — hand the {} backend to its own executor, never to the opencode spawner",
                 agent.backend.as_str(),
                 agent.backend.as_str()
             ));
