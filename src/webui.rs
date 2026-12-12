@@ -71,8 +71,8 @@ use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{
-    day_key, day_start, now_unix, parse_day, sr_filed_in_range, LastCycleDispatch, Queue,
-    QueueEntry, UpdateKind, DAY_SECS,
+    day_key, day_start, now_unix, parse_day, sr_filed_in_range, ts_in_range, LastCycleDispatch,
+    Queue, QueueEntry, UpdateKind, DAY_SECS,
 };
 use crate::review_queue::{
     action_cap_rows, cap_reached, enumerate_instances, format_cap, format_cap_with,
@@ -3054,7 +3054,7 @@ fn record_has_activity_on_day(record: &ReviewRecord, activity: &str, day: u64) -
 /// It reads the shared `record_activity_events` source, like
 /// `activity_stats`, so a leg's definition changes once.
 fn record_has_activity_in(record: &ReviewRecord, activity: &str, from: u64, to: u64) -> bool {
-    let in_range = |ts: u64| ts >= from && ts < to;
+    let in_range = |ts: u64| ts_in_range(ts, from, to);
     record_activity_events(record).iter().any(|event| {
         if !in_range(event.ts()) {
             return false;
@@ -3218,7 +3218,7 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
     let mut cooldowns_expired = 0u64;
     let mut rejected_by_us_by_reason: BTreeMap<String, u64> = BTreeMap::new();
     let mut forward_verdicts: BTreeMap<String, u64> = BTreeMap::new();
-    let in_range = |ts: u64| ts >= from && ts < to;
+    let in_range = |ts: u64| ts_in_range(ts, from, to);
     for record in &snapshot.reviews {
         let tier = if record.tier.is_empty() {
             "unclassified"
