@@ -4987,7 +4987,7 @@ pub(crate) fn is_obs_sr_id(id: &str) -> bool {
 /// of the leg.
 pub(crate) fn sr_filed_in_range(id: &str, filed_at: Option<&str>, from: u64, to: u64) -> bool {
     is_obs_sr_id(id)
-        && filed_at.is_some_and(|at| at.parse::<u64>().is_ok_and(|ts| ts >= from && ts < to))
+        && filed_at.is_some_and(|at| at.parse::<u64>().is_ok_and(|ts| ts_in_range(ts, from, to)))
 }
 
 /// Whether an epoch-seconds timestamp falls on the given UTC day.
@@ -5024,6 +5024,15 @@ pub fn unreadable_wait(until: Option<&str>) -> bool {
 
 fn filed_on_day(ts: &str, day: u64) -> bool {
     ts.parse::<u64>().map_or(true, |t| is_on_day(t, day))
+}
+
+/// True when the epoch-seconds timestamp `ts` falls in the
+/// half-open window `[from, to)`. The one window test: the
+/// activity list filter, the activity stats, and
+/// `sr_filed_in_range` all read it, so a boundary change lands
+/// once.
+pub fn ts_in_range(ts: u64, from: u64, to: u64) -> bool {
+    ts >= from && ts < to
 }
 
 /// True when the epoch-seconds timestamp `ts` falls on UTC day `day`
@@ -6494,6 +6503,17 @@ mod tests {
         assert!(!unreadable_wait(Some(&(now + 60).to_string())));
         assert!(unreadable_wait(Some("not-a-timestamp")));
         assert!(unreadable_wait(Some("")));
+    }
+
+    #[test]
+    fn ts_in_range_is_half_open() {
+        // R4b-L3: the window includes its start and excludes its
+        // end — the boundary the activity list, the activity
+        // stats, and `sr_filed_in_range` all share.
+        assert!(!ts_in_range(9, 10, 20));
+        assert!(ts_in_range(10, 10, 20));
+        assert!(ts_in_range(19, 10, 20));
+        assert!(!ts_in_range(20, 10, 20));
     }
 
     #[test]
