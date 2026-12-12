@@ -76,37 +76,30 @@ FROM registry.opensuse.org/opensuse/tumbleweed:latest
 LABEL org.opencontainers.image.title="freshcrab"
 LABEL org.opencontainers.image.description="Automatic updater and validator for openSUSE Tumbleweed/Factory"
 
-# Worker tooling pins (live executor): the agent runtime and the
-# review grader are distro packages. opencode is unpinned: the image
-# installs whatever version Tumbleweed currently carries, because a
-# pinned version that leaves Tumbleweed fails the build (2.4.4 did
-# exactly that). open-code-review stays pinned so the image ships a
-# known grader version — bump the ARG default when it leaves
-# Tumbleweed (see docs/runbook.md).
-ARG OPEN_CODE_REVIEW_VERSION=1.14.9
+# Worker tooling (live executor): the agent runtime and the review
+# grader are distro packages, installed unpinned — the image takes
+# whatever version Tumbleweed currently carries, because a pinned
+# version that leaves Tumbleweed fails the build (2.4.4 did exactly
+# that; open-code-review 1.14.9 was the same failure waiting to
+# happen). Nothing is pinned (see docs/runbook.md).
 
 # Worker tooling: the distro versions, from the openSUSE repos.
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --no-recommends \
-        rpmcrab spec-cleaner osc bugwarden opencode \
-        "open-code-review=${OPEN_CODE_REVIEW_VERSION}" \
+        rpmcrab spec-cleaner osc bugwarden opencode open-code-review \
     && zypper clean --all
 
 # The binary.
 COPY --from=builder /src/target/release/freshcrab /usr/local/bin/freshcrab
 
 # Tool inventory (live executor): every tool the agent brief names
-# must be present in the worker image, and the pinned tool
-# (open-code-review) must be exactly the pinned version — checked
-# with rpm -q, not by parsing --version output (the --version calls
-# below are smoke tests only). opencode is unpinned, so it is only
-# checked for presence and a working --version. Otherwise the build
-# fails.
+# must be present in the worker image with a working --version
+# (smoke tests only — no tool is pinned to a version). Otherwise
+# the build fails.
 RUN set -euo pipefail; \
     for tool in rpmcrab spec-cleaner osc bugwarden ocr opencode freshcrab; do \
         command -v "${tool}" >/dev/null || { echo "worker image: ${tool} missing" >&2; exit 1; }; \
     done; \
-    [ "$(rpm -q --queryformat '%{VERSION}' open-code-review)" = "${OPEN_CODE_REVIEW_VERSION}" ] || { echo "worker image: ocr is not v${OPEN_CODE_REVIEW_VERSION}" >&2; exit 1; }; \
     opencode --version || { echo "worker image: opencode --version failed" >&2; exit 1; }; \
     ocr --version || { echo "worker image: ocr --version failed" >&2; exit 1; }; \
     freshcrab --version || { echo "worker image: freshcrab --version failed" >&2; exit 1; }; \
