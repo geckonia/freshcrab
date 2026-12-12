@@ -583,10 +583,15 @@ pub struct PoolStamp {
 /// went back to `pending` (`requeued`); items whose lock carried an
 /// action intent were escalated for manual handling (`parked`) and
 /// are never auto-retried.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ReclaimReport {
     pub requeued: usize,
     pub parked: usize,
+    /// Handover paths of the spawns the reclaim cleared: the
+    /// watcher would spawn a worker for a file whose entry no
+    /// longer has a spawn behind it, so the caller removes them
+    /// (issue #496).
+    pub cleared_handover_paths: Vec<String>,
 }
 
 /// What one reclaim pass did, across both stores: the updater
@@ -3624,14 +3629,47 @@ impl Queue {
             .find(|e| e.matches_identity(package, instance))
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         if let Some(existing) = &entry.spawn_record {
+            // The instance rides the error like `no_entry_error`:
+            // a bare package is ambiguous when two instances of
+            // one package are queued (issue #496).
             return Err(QueueError(format!(
-                "cannot record spawn for {package}: a live spawn already exists (run {})",
+                "cannot record spawn for {package:?} (instance {instance:?}): a live spawn already exists (run {})",
                 existing.run_id
             )));
         }
         entry.spawn_record = Some(spawn);
         entry.updated_at = now_iso();
         Ok(())
+    }
+
+    /// Clear the live-executor spawn record for the (package,
+    /// instance) pair (reclaim integration, opencode leaf 8 /
+    /// Muse M6): reclaiming a stale lock re-queues the entry, and
+    /// a lingering spawn record would refuse the next spawn
+    /// (`record_spawn_for` fails closed on a live spawn). Returns
+    /// the cleared spawn's handover path, if it had one, so the
+    /// caller can remove the orphaned handover file. In dry-run,
+    /// logs the would-do and changes nothing, like every other
+    /// queue mutator.
+    pub fn clear_spawn_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<Option<String>, QueueError> {
+        if !dry_run.allow(&format!("clear spawn for {package}")) {
+            return Ok(None);
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        let Some(spawn) = entry.spawn_record.take() else {
+            return Ok(None);
+        };
+        entry.updated_at = now_iso();
+        Ok(spawn.handover_path)
     }
 
     /// Record the OCR verdict for the (package, instance) pair,
@@ -4767,12 +4805,24 @@ impl Queue {
                         &format!("reclaimed with unreconciled action intent: {intent}"),
                         dry_run,
                     )?;
+                    // The escalated entry keeps no live spawn: the
+                    // stale lock is gone, so a lingering spawn
+                    // record would refuse the next spawn when the
+                    // entry is re-queued (issue #496).
+                    if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
+                        report.cleared_handover_paths.push(path);
+                    }
                     if dry_run.live() {
                         report.parked += 1;
                     }
                 }
                 None => {
                     self.set_status_for(&package, &instance, "pending", dry_run)?;
+                    // The requeued entry keeps no live spawn, for
+                    // the same reason as the escalated arm above.
+                    if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
+                        report.cleared_handover_paths.push(path);
+                    }
                     if dry_run.live() {
                         report.requeued += 1;
                     }
@@ -11968,6 +12018,50 @@ mod tests {
     }
 
     #[test]
+    fn record_spawn_for_refusal_names_the_instance() {
+        // The refusal names the (package, instance) pair like
+        // `no_entry_error`: a bare package is ambiguous when two
+        // instances of one package are queued (issue #496).
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.instance = "default".to_string();
+        queue.add(entry, DedupChecks::none(), &live()).unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "default",
+                SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1"),
+                &live(),
+            )
+            .unwrap();
+        let err = queue
+            .record_spawn_for(
+                "foo",
+                "default",
+                SpawnRecord::new_muse("run-2", "/srv/handover/run-2.json", "/srv/work/run-2"),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("(instance \"default\")"),
+            "refusal must name the instance: {err}"
+        );
+        assert!(
+            err.to_string().contains("run-1"),
+            "refusal must name the live run: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn lock_content_report_refreshes_progress_at() {
         let mut lock = ItemLock::new("worker-1", 1000);
         assert_eq!(lock.progress_at, "1000");
@@ -12032,6 +12126,24 @@ mod tests {
         assert_eq!(lock.step.as_deref(), Some("build"));
         assert_eq!(lock.progress, progress);
         assert_eq!(lock.last_progress_at, "2000");
+        assert_eq!(lock.progress_at, "2000");
+    }
+
+    #[test]
+    fn lock_content_report_with_handover_step_lands() {
+        // The Muse live-executor handover step is a known step
+        // (issue #496): the executor reports the branch project
+        // through it, and the report must land instead of being
+        // discarded as a bare heartbeat.
+        let mut lock = ItemLock::new("worker-1", 1000);
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: None,
+            pending_filing: false,
+        };
+        lock.report_content(Some("handover".to_string()), progress.clone(), 2000);
+        assert_eq!(lock.step.as_deref(), Some("handover"));
+        assert_eq!(lock.progress, progress);
         assert_eq!(lock.progress_at, "2000");
     }
 
@@ -12833,7 +12945,8 @@ mod tests {
             report,
             ReclaimReport {
                 requeued: 0,
-                parked: 0
+                parked: 0,
+                cleared_handover_paths: Vec::new(),
             }
         );
         // Nothing moved: the entry is still in progress and locked.
@@ -12859,7 +12972,8 @@ mod tests {
             report,
             ReclaimReport {
                 requeued: 1,
-                parked: 0
+                parked: 0,
+                cleared_handover_paths: Vec::new(),
             }
         );
         let entry = q.find("foo").unwrap();
@@ -12884,7 +12998,8 @@ mod tests {
             report,
             ReclaimReport {
                 requeued: 1,
-                parked: 0
+                parked: 0,
+                cleared_handover_paths: Vec::new(),
             }
         );
         let entry = q.find("foo").unwrap();
@@ -12893,6 +13008,92 @@ mod tests {
         // The attempt survives reclaim: the requeued entry is an
         // already-attempted item.
         assert_eq!(entry.attempts, 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_clears_the_spawn_and_names_its_handover_file() {
+        // A stale parked entry re-queues without its spawn: the
+        // lock is gone, so a lingering spawn record would refuse
+        // the next spawn (issue #496). The reclaimed handover
+        // path rides the report so the caller can remove the
+        // orphaned file.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1"),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 1,
+                parked: 0,
+                cleared_handover_paths: vec!["/srv/handover/run-1.json".to_string()],
+            }
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.lock.is_none());
+        assert!(entry.spawn_record.is_none());
+        // And a fresh spawn records again — the reclaim did not
+        // leave a refusal behind.
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-2", "/srv/handover/run-2.json", "/srv/work/run-2"),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().spawn_record.as_ref().unwrap().run_id,
+            "run-2"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_clears_the_spawn_on_the_escalated_arm_too() {
+        // The intent arm escalates instead of re-queuing, but the
+        // stale spawn must go there as well: the entry is
+        // re-queued later, and a lingering record would refuse
+        // the next spawn.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1"),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_action_intent("foo", "file SR 1401757 for foo", &live())
+            .unwrap();
+        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        assert_eq!(
+            report,
+            ReclaimReport {
+                requeued: 0,
+                parked: 1,
+                cleared_handover_paths: vec!["/srv/handover/run-1.json".to_string()],
+            }
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.lock.is_none());
+        assert!(entry.spawn_record.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -12911,7 +13112,8 @@ mod tests {
             report,
             ReclaimReport {
                 requeued: 0,
-                parked: 1
+                parked: 1,
+                cleared_handover_paths: Vec::new(),
             }
         );
         let entry = q.find("foo").unwrap();
@@ -12986,7 +13188,8 @@ mod tests {
             report,
             ReclaimReport {
                 requeued: 0,
-                parked: 1
+                parked: 1,
+                cleared_handover_paths: Vec::new(),
             }
         );
         let entry = q.find("foo").unwrap();
@@ -13109,7 +13312,8 @@ mod tests {
             report,
             ReclaimReport {
                 requeued: 1,
-                parked: 0
+                parked: 0,
+                cleared_handover_paths: Vec::new(),
             }
         );
         let stale = q.find_for("foo", "github:example").unwrap();
@@ -13161,7 +13365,8 @@ mod tests {
             report,
             ReclaimReport {
                 requeued: 0,
-                parked: 1
+                parked: 1,
+                cleared_handover_paths: Vec::new(),
             }
         );
         let parked = q.find_for("foo", "github:example").unwrap();
@@ -13198,7 +13403,8 @@ mod tests {
             report,
             ReclaimReport {
                 requeued: 0,
-                parked: 0
+                parked: 0,
+                cleared_handover_paths: Vec::new(),
             }
         );
         assert!(q.find("fresh").unwrap().lock.is_some());

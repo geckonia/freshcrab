@@ -1605,6 +1605,10 @@ impl<'a> Dispatcher<'a> {
             // opencode leaf 6) — a parked live-executor run keeps
             // its lock until the collect step finishes it.
             let mut keep_lock = false;
+            // The handover file the Started arm's executor wrote:
+            // set by that arm so the shared cleanup below can
+            // remove it when the spawn never landed (issue #496).
+            let mut handover_path: Option<String> = None;
             let outcome_result: Result<(), QueueError> = (|| {
                 match self.worker.run(&entry, queue) {
                     WorkerOutcome::Skipped { reason } => {
@@ -1705,6 +1709,12 @@ impl<'a> Dispatcher<'a> {
                         // The shared cleanup below releases the lock
                         // on every other outcome — `keep_lock` is the
                         // one exception, set here.
+                        // The executor already wrote the handover
+                        // file (Muse backend): from here the
+                        // dispatcher owns its cleanup — the shared
+                        // error path below removes it when the spawn
+                        // never lands.
+                        handover_path = spawn.handover_path.clone();
                         queue.record_spawn_for(
                             &entry.package,
                             &entry.instance,
@@ -1979,13 +1989,40 @@ impl<'a> Dispatcher<'a> {
                 if sr_slot_reserved {
                     queue.release_sr_slot(&entry);
                 }
-                if let Err(unlock_err) =
-                    queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)
-                {
-                    eprintln!(
-                        "failed to unlock {} after dispatch error ({e}): {unlock_err}",
-                        entry.package
-                    );
+                // A landed spawn keeps its lock: `record_spawn_for`
+                // already persisted the spawn record, so unlocking
+                // here would orphan it — the lock releases while
+                // the spawn persists, blocking the next Started
+                // and aborting the batch (issue #496). The parked
+                // entry keeps lock and spawn together until the
+                // collect step finishes it.
+                if !keep_lock {
+                    if let Err(unlock_err) =
+                        queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)
+                    {
+                        eprintln!(
+                            "failed to unlock {} after dispatch error ({e}): {unlock_err}",
+                            entry.package
+                        );
+                    }
+                    // The spawn never landed (record_spawn_for
+                    // refused it, or the outcome save failed first):
+                    // the handover file the executor already wrote
+                    // would sit `requested` with no parked entry
+                    // behind it and the watcher would spawn a
+                    // worker for nothing — remove it. Best-effort:
+                    // a missing file is already gone, any other
+                    // failure is logged and the original error
+                    // still propagates.
+                    if let Some(path) = &handover_path {
+                        if let Err(remove_err) = std::fs::remove_file(path) {
+                            if remove_err.kind() != std::io::ErrorKind::NotFound {
+                                eprintln!(
+                                    "failed to remove orphan handover file {path} after dispatch error ({e}): {remove_err}"
+                                );
+                            }
+                        }
+                    }
                 }
                 return Err(e);
             }
@@ -2008,7 +2045,18 @@ impl<'a> Dispatcher<'a> {
                         // zero spent and zero reserved for work that
                         // ran; the estimate stays counted until the
                         // reservation TTL expires instead.
-                        queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
+                        // A parked Started run keeps its lock too: the
+                        // spawn already landed, so unlocking here
+                        // would orphan it (issue #496) — the commit
+                        // failure stops the batch, it does not
+                        // release the parked run.
+                        if !keep_lock {
+                            queue.unlock_entry_for(
+                                &entry.package,
+                                &entry.instance,
+                                self.dry_run,
+                            )?;
+                        }
                         break;
                     }
                 }
@@ -2059,7 +2107,9 @@ mod tests {
     use crate::notify::{Notifier, NotifyEvent};
     use crate::obs_gateway::{FakeObsGateway, ObsGateway};
     use crate::queue::HandoffProgress;
-    use crate::queue::{DedupChecks, HandoffDecision, PendingFiling, QueueEntry, UpdateKind};
+    use crate::queue::{
+        DedupChecks, HandoffDecision, PendingFiling, QueueEntry, SpawnRecord, UpdateKind,
+    };
     use crate::sources::registry::{ForgePoll, PollOutcome};
     use crate::target::Target;
     use crate::test_support::{gateway_for_foo, gateway_for_leap_foo};
@@ -6997,6 +7047,42 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_budget_commit_failure_keeps_a_parked_spawn() {
+        // A failed budget commit after a landed spawn keeps lock
+        // and spawn together (issue #496): the commit failure
+        // stops the batch, it does not release the parked run.
+        let dir = observer_dir();
+        queue_with_two(dir.path());
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
+        // Break the ledger after the observer is up: the commit's
+        // save fails. The ledger file becomes a directory, so the
+        // atomic write cannot land.
+        let ledger = observer.path().to_path_buf();
+        fs::remove_file(&ledger).unwrap();
+        fs::create_dir(&ledger).unwrap();
+        let live = DryRun::new(false);
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let worker = StartedWorker {
+            handover_path: "/srv/handover/run-1.json".to_string(),
+        };
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let report = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        // The batch stopped after the first entry: foo parked with
+        // its spawn, bar never attempted and still pending.
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.parked, 1);
+        let foo = queue.find("foo").unwrap();
+        assert!(foo.lock.is_some());
+        assert_eq!(foo.spawn_record.as_ref().unwrap().run_id, "run-1");
+        assert_eq!(queue.find("bar").unwrap().status, "pending");
+    }
+
+    #[test]
     fn dispatch_with_observer_stops_when_the_day_allowance_is_spent() {
         let dir = observer_dir();
         queue_with_two(dir.path());
@@ -7601,6 +7687,23 @@ mod tests {
         }
     }
 
+    /// A worker that hands the entry to a live-executor backend:
+    /// returns Started with a Muse spawn record naming a handover
+    /// file the test creates. The file itself is the test's: the
+    /// double only names it, like the executor would.
+    struct StartedWorker {
+        handover_path: String,
+    }
+
+    impl WorkerRunner for StartedWorker {
+        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            let _ = entry;
+            WorkerOutcome::Started {
+                spawn: SpawnRecord::new_muse("run-1", &self.handover_path, "/srv/work/run-1"),
+            }
+        }
+    }
+
     /// A worker that spends the cap slot while it runs: the
     /// pre-check passed with a slot free, but the handoff reserve
     /// then fails — the pre-check/entry drift the reserve-failure
@@ -7714,6 +7817,134 @@ mod tests {
         assert!(queue.find("foo").unwrap().pending_filing.is_some());
         assert_eq!(queue.sr_slots_remaining(Some(1)), Some(1));
         drop(queue);
+    }
+
+    #[test]
+    fn dispatch_failed_outcome_keeps_a_landed_spawn_parked() {
+        // A failed outcome recording after a landed spawn keeps
+        // lock and spawn together (issue #496): unlocking there
+        // would orphan the spawn — the next Started is refused
+        // and the batch aborts. The handover file stays too: the
+        // watcher still has a parked run to spawn for. Mirrors
+        // dispatch_failed_outcome_releases_reserved_cap_slot: the
+        // save fails because the queue directory is gone by
+        // dispatch time — but the handover file lives outside it,
+        // so its survival is observable.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = format!(
+            "{}/freshcrab-dispatch-spawn-fail-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let handover_path = format!(
+            "{}/freshcrab-handover-run-1-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        if std::path::Path::new(&dir).exists() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        }
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&handover_path, "{}").unwrap();
+        let path = format!("{dir}/queue.json");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        // The queue directory is gone: the outcome's save cannot
+        // create its tmp file, so the dispatch errors after the
+        // spawn landed. The lock file goes with the directory —
+        // the open Queue holds its flock on the unlinked file.
+        let mut queue = Queue::open(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        fs::remove_dir(&dir).unwrap();
+        let worker = StartedWorker {
+            handover_path: handover_path.clone(),
+        };
+        let cfg = config(4, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let result = dispatcher.dispatch(&mut queue, None);
+        assert!(result.is_err(), "the outcome save must fail: {result:?}");
+        // The spawn landed before the failed save, so the entry
+        // stays parked: lock held, spawn kept, handover file kept.
+        let found = queue.find("foo").unwrap();
+        assert!(found.lock.is_some());
+        assert_eq!(found.spawn_record.as_ref().unwrap().run_id, "run-1");
+        assert!(
+            std::path::Path::new(&handover_path).exists(),
+            "a parked run keeps its handover file"
+        );
+        let _ = fs::remove_file(&handover_path);
+        drop(queue);
+    }
+
+    #[test]
+    fn dispatch_refused_spawn_removes_the_orphan_handover_file() {
+        // record_spawn_for refuses a second live spawn: the
+        // executor already wrote the handover file, so the shared
+        // cleanup removes it — otherwise it would sit `requested`
+        // with no parked entry and the watcher would spawn a
+        // worker for nothing (issue #496). The earlier spawn
+        // record is untouched.
+        let path = tmp_path();
+        let handover_path = format!(
+            "{}/freshcrab-handover-run-2-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        fs::write(&handover_path, "{}").unwrap();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new_muse("run-0", "/srv/handover/run-0.json", "/srv/work/run-0"),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let worker = StartedWorker {
+            handover_path: handover_path.clone(),
+        };
+        let cfg = config(4, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let result = dispatcher.dispatch(&mut queue, None);
+        assert!(result.is_err(), "the refused spawn must fail: {result:?}");
+        // The lock released, the earlier spawn stands, and the
+        // orphaned handover file is gone.
+        let found = queue.find("foo").unwrap();
+        assert!(found.lock.is_none());
+        assert_eq!(found.spawn_record.as_ref().unwrap().run_id, "run-0");
+        assert!(
+            !std::path::Path::new(&handover_path).exists(),
+            "orphan handover file must be removed"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]

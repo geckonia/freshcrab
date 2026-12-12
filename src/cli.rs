@@ -74,9 +74,14 @@ pub struct Cli {
 /// The known `heartbeat --step` names, in pipeline order: the
 /// updater steps (branch, bump, build, validate, file — see
 /// `worker/brief.md`, "The step names are fixed") then the review
-/// stage names (see `ReviewStage::name`). Anything else is refused
-/// before the report runs.
+/// stage names (see `ReviewStage::name`). The Muse live-executor
+/// handover step leads them: the executor reports it when the item
+/// is handed to the Muse backend, carrying the branch project —
+/// without a known step the report is heartbeat-only and the refs
+/// never land (issue #496). Anything else is refused before the
+/// report runs.
 pub const HEARTBEAT_STEPS: &[&str] = &[
+    "handover",
     "branch",
     "bump",
     "build",
@@ -344,11 +349,13 @@ mod tests {
     fn heartbeat_steps_are_the_exact_known_set() {
         // Exact set, in pipeline order: a renamed, added or
         // dropped name breaks this test instead of silently
-        // passing validation. The tail stays the review stage
-        // names (see `ReviewStage::name`).
+        // passing validation. The head is the Muse live-executor
+        // handover step (issue #496); the tail stays the review
+        // stage names (see `ReviewStage::name`).
         assert_eq!(
             HEARTBEAT_STEPS,
             &[
+                "handover",
                 "branch",
                 "bump",
                 "build",
