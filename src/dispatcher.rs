@@ -1740,6 +1740,22 @@ impl<'a> Dispatcher<'a> {
                             self.dry_run,
                         )?;
                         keep_lock = true;
+                        // Park the entry in_progress: pending-only
+                        // batch selection excludes it, so later
+                        // cycles skip it instead of re-scanning it
+                        // and recording a skip every cycle. The
+                        // status move keeps the lock (set_status
+                        // only releases it when leaving
+                        // in_progress), and the dispatch-start
+                        // reset skips entries with a live spawn
+                        // record, so the parked entry is not
+                        // reset back to pending.
+                        queue.set_status_for(
+                            &entry.package,
+                            &entry.instance,
+                            "in_progress",
+                            self.dry_run,
+                        )?;
                         report.parked += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
@@ -7103,6 +7119,26 @@ mod tests {
         }
     }
 
+    /// A worker that hands the entry to the opencode backend:
+    /// returns Started with a container spawn record (no
+    /// handover file). The container id is the test's: the
+    /// double only names it, like the executor would.
+    struct OpencodeStartedWorker;
+
+    impl WorkerRunner for OpencodeStartedWorker {
+        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            let _ = entry;
+            WorkerOutcome::Started {
+                spawn: SpawnRecord::new(
+                    "run-1",
+                    "container-1",
+                    "freshcrab-worker-run-1",
+                    "/srv/work/run-1",
+                ),
+            }
+        }
+    }
+
     #[test]
     fn dispatch_outcome_save_failure_removes_the_orphan_handover_file() {
         // A failed outcome save after a landed spawn removes the
@@ -7175,6 +7211,76 @@ mod tests {
         assert!(foo.lock.is_some());
         assert_eq!(foo.spawn_record.as_ref().unwrap().run_id, "run-1");
         assert_eq!(queue.find("bar").unwrap().status, "pending");
+    }
+
+    #[test]
+    fn dispatch_started_outcome_parks_the_entry_in_progress() {
+        // A Started outcome parks the entry in_progress with its
+        // lock held and its spawn recorded (opencode leaf 6): the
+        // agent runs the steps asynchronously and the collect step
+        // finishes it. The opencode record carries no handover
+        // file — the container is the spawn.
+        let dir = observer_dir();
+        queue_with_two(dir.path());
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
+        let live = DryRun::new(false);
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let worker = OpencodeStartedWorker;
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let report = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(report.parked, 2);
+        let foo = queue.find("foo").unwrap();
+        assert_eq!(foo.status, "in_progress");
+        assert!(foo.lock.is_some());
+        let spawn = foo.spawn_record.as_ref().unwrap();
+        assert_eq!(spawn.run_id, "run-1");
+        assert_eq!(spawn.container_id.as_deref(), Some("container-1"));
+        assert!(spawn.handover_path.is_none());
+        assert!(report
+            .outcomes
+            .iter()
+            .any(|o| o.package == "foo" && o.outcome == "started"));
+    }
+
+    #[test]
+    fn dispatch_does_not_redispatch_a_parked_started_entry() {
+        // Batch accounting (opencode leaf 6): a parked Started
+        // entry stays in_progress, so the next cycle's
+        // pending-only batch skips it — no second spawn, no
+        // second dispatch, lock and spawn record untouched.
+        // The dispatch-start reset must not un-park it either:
+        // it skips entries with a live spawn record.
+        let dir = observer_dir();
+        queue_with_two(dir.path());
+        let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
+        let live = DryRun::new(false);
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let worker = OpencodeStartedWorker;
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let first = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        assert_eq!(first.dispatched, 2);
+        assert_eq!(first.parked, 2);
+        let second = dispatcher
+            .dispatch(&mut queue, Some(&mut observer))
+            .unwrap();
+        assert_eq!(second.dispatched, 0);
+        assert_eq!(second.parked, 0);
+        assert!(second.outcomes.is_empty());
+        let foo = queue.find("foo").unwrap();
+        assert_eq!(foo.status, "in_progress");
+        assert!(foo.lock.is_some());
+        assert_eq!(foo.spawn_record.as_ref().unwrap().run_id, "run-1");
     }
 
     #[test]
