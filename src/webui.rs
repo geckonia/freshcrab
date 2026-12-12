@@ -154,11 +154,24 @@ pub(crate) struct QueueSnapshot {
     /// carries the count so the budget panel reads it without
     /// re-deriving it from the entries.
     pub(crate) srs_filed_today: usize,
+    /// Daily-SR-cap slots reserved at snapshot time: the display
+    /// reads the same exhausted rule as the gates, so the panel
+    /// never reports the cap unreached while a run is cap-stopped
+    /// on reservations.
+    pub(crate) reserved_sr_slots: usize,
     pub(crate) hygiene_watched: HashSet<String>,
     pub(crate) snapshot_at: u64,
 }
 
 impl QueueSnapshot {
+    /// True when no daily-SR-cap slot is left at snapshot time:
+    /// the snapshot side of `Queue::no_sr_slot_left`, over the
+    /// carried counts — the budget display reads it, so the panel
+    /// and the gates answer from the one rule.
+    pub(crate) fn no_sr_slot_left(&self, cap: Option<u32>) -> bool {
+        cap.is_some_and(|cap| self.srs_filed_today + self.reserved_sr_slots >= cap as usize)
+    }
+
     /// Copy the live queue into a snapshot, stamped with now.
     pub(crate) fn from_queue(queue: &Queue) -> Self {
         Self {
@@ -166,6 +179,7 @@ impl QueueSnapshot {
             reviews: queue.reviews().to_vec(),
             last_cycle_dispatch: queue.last_cycle_dispatch().cloned(),
             srs_filed_today: queue.srs_filed_today(),
+            reserved_sr_slots: queue.reserved_sr_slots(),
             hygiene_watched: queue.hygiene_watched_packages(),
             snapshot_at: now_unix(),
         }
@@ -2460,9 +2474,7 @@ impl BudgetPanel {
             total_reached: summary.total_reached,
             srs_filed_today: dashboard.snapshot.srs_filed_today,
             daily_sr_cap: config.daily_sr_cap,
-            daily_sr_cap_reached: config
-                .daily_sr_cap
-                .is_some_and(|cap| dashboard.snapshot.srs_filed_today >= cap as usize),
+            daily_sr_cap_reached: dashboard.snapshot.no_sr_slot_left(config.daily_sr_cap),
             last_cycle: dashboard.snapshot.last_cycle_dispatch.clone(),
             degraded: dashboard.budget.degraded.clone(),
             config_warning: StatusData::config_warning_for(config_error),
@@ -3764,6 +3776,7 @@ mod tests {
             }),
             hygiene_watched: HashSet::from(["zeta".to_string()]),
             srs_filed_today: 0,
+            reserved_sr_slots: 0,
             snapshot_at: 1_700_000_000,
         }
     }
@@ -4416,6 +4429,24 @@ mod tests {
             "got: {html}"
         );
         assert!(!html.contains("budget ledger degraded"), "got: {html}");
+    }
+
+    #[test]
+    fn budget_panel_counts_reserved_slots_toward_the_sr_cap() {
+        // Reservations spend the cap like filings: nine filed plus
+        // one reserved reaches a cap of ten, while nine filed alone
+        // does not — the panel used to ignore reservations, so a
+        // cap-stopped run still showed the cap unreached.
+        let mut snapshot = canned_snapshot();
+        snapshot.srs_filed_today = 9;
+        let config = Config {
+            daily_sr_cap: Some(10),
+            ..Config::default()
+        };
+        snapshot.reserved_sr_slots = 0;
+        assert!(!canned_panel(&snapshot, &config).daily_sr_cap_reached);
+        snapshot.reserved_sr_slots = 1;
+        assert!(canned_panel(&snapshot, &config).daily_sr_cap_reached);
     }
 
     #[test]
@@ -6143,6 +6174,7 @@ mod tests {
             reviews: vec![a, b, c, old],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
+            reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         }
@@ -6182,6 +6214,7 @@ mod tests {
             reviews: vec![record],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
+            reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         };
@@ -6395,6 +6428,7 @@ mod tests {
             reviews: vec![never_filed, hotfix, filed],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
+            reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         };
@@ -6439,6 +6473,7 @@ mod tests {
             reviews: vec![bare, decided],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
+            reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         };
@@ -6532,6 +6567,7 @@ mod tests {
             reviews: vec![forward, forward_only],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
+            reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         };
@@ -6555,6 +6591,7 @@ mod tests {
             reviews: vec![record],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
+            reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: now,
         };
@@ -6699,6 +6736,7 @@ mod tests {
             reviews: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
+            reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
             snapshot_at: 0,
         };
