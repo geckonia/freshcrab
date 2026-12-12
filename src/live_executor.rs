@@ -319,6 +319,18 @@ pub trait ContainerInspector {
     fn kill(&self, container_id: &str) -> Result<(), String>;
 }
 
+/// Whether a `podman inspect` failure means the container is
+/// gone, rather than podman itself failing. Podman reports a
+/// missing container as `no such container` (`podman kill`) or
+/// `no such object` (`podman inspect` on podman 6.x) — either
+/// phrase reads `Gone`. A bare `no such` would also swallow a
+/// storage/config failure (`no such file ...`) on a live
+/// container and reclaim it alive, so the match is the two
+/// exact phrases only.
+fn inspect_reports_missing(stderr: &str) -> bool {
+    stderr.contains("no such container") || stderr.contains("no such object")
+}
+
 /// The production inspector: `podman inspect` / `podman kill`.
 pub struct PodmanInspector;
 
@@ -335,7 +347,7 @@ impl ContainerInspector for PodmanInspector {
             .map_err(|e| format!("cannot run podman inspect (failed to start: {e})"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if stderr.contains("no such") {
+            if inspect_reports_missing(&stderr) {
                 return Ok(ContainerState::Gone);
             }
             return Err(format!(
@@ -359,6 +371,23 @@ impl ContainerInspector for PodmanInspector {
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
+        Ok(())
+    }
+}
+
+/// A stub inspector for tests that reclaim without spawning: no
+/// container exists, so every inspect reads `Gone` and kill is a
+/// no-op success. The reclaim kill pass never fires through it —
+/// reclaimable entries in those tests carry no spawn record.
+#[cfg(test)]
+pub(crate) struct StubInspector;
+
+#[cfg(test)]
+impl ContainerInspector for StubInspector {
+    fn inspect(&self, _container_id: &str) -> Result<ContainerState, String> {
+        Ok(ContainerState::Gone)
+    }
+    fn kill(&self, _container_id: &str) -> Result<(), String> {
         Ok(())
     }
 }
@@ -1828,6 +1857,22 @@ mod tests {
                 "unexpected inspect error without podman: {e}"
             ),
         }
+    }
+
+    #[test]
+    fn inspect_reports_missing_matches_podman_phrases_only() {
+        assert!(inspect_reports_missing("Error: no such container"));
+        assert!(inspect_reports_missing(
+            "Error: no such object: \"freshcrab-nonexistent-xyz\""
+        ));
+        // A storage/config failure is not a missing container:
+        // it must surface as an error so the caller defers.
+        assert!(!inspect_reports_missing(
+            "Error: no such file or directory: /run/containers/storage"
+        ));
+        assert!(!inspect_reports_missing(
+            "Error: unable to connect to Podman socket"
+        ));
     }
 
     fn valid_completion() -> CompletionFile {

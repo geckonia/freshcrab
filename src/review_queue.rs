@@ -14768,6 +14768,7 @@ fn follow_up_write_obs(
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
+    use crate::live_executor::StubInspector;
     use crate::queue::{QueueEntry, UpdateKind};
     use crate::target::Target;
     use crate::test_support::{dry, live, tmp_path, FakeSource};
@@ -29170,7 +29171,7 @@ mod tests {
         // `reclaim_for_cycle`): the stale lock is dropped there,
         // so the arm can take the record.
         drop(queue);
-        crate::pipeline::reclaim_for_cycle(&mut store, 5000, &live_run).unwrap();
+        crate::pipeline::reclaim_for_cycle(&mut store, 5000, &live_run, &StubInspector).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
@@ -32560,7 +32561,8 @@ mod tests {
         // `reclaim_for_cycle`): the stale lock with its persisted
         // intent parks the record there, so the arm never writes
         // the follow-up twice.
-        crate::pipeline::reclaim_for_cycle(&mut store, 1000 + 3600, &live_run).unwrap();
+        crate::pipeline::reclaim_for_cycle(&mut store, 1000 + 3600, &live_run, &StubInspector)
+            .unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = follow_up_trivial_on(
             &source,

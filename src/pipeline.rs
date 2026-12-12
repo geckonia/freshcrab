@@ -451,6 +451,92 @@ fn maintenance_gitea_client<'a>(
     select_maintenance_gitea_client(&scan, geectl_http, pool_host)
 }
 
+/// Kill the containers of reclaimable live-executor spawns before
+/// the reclaim clears their records (live executor, leaf 8): a
+/// live agent must never survive its lock. Only live mode kills:
+/// dry-run reclaims nothing, so it kills nothing. A Muse spawn
+/// runs no container, and a spawn with no container id or name
+/// has nothing to kill. A container already gone or exited needs
+/// no kill; a running container is killed, and a kill that fails
+/// for any reason other than the container already being gone
+/// defers the reclaim (the lock is heartbeated, so `reclaim_stale`
+/// below skips the entry and the next cycle retries the kill, unless
+/// the entry escalates for triage in the same pass — then a human
+/// re-queues it before any retry) — reclaiming anyway would orphan
+/// a live agent with no record.
+/// A podman outage (inspect error) defers the same way: an
+/// unprovable container is treated as alive.
+fn kill_reclaimable_spawns(
+    queue: &mut Queue,
+    now: u64,
+    dry_run: &DryRun,
+    inspector: &dyn ContainerInspector,
+) {
+    if !dry_run.live() {
+        return;
+    }
+    for (package, instance, spawn) in queue.reclaimable_spawns(now) {
+        if spawn.backend != AgentBackend::Opencode {
+            continue;
+        }
+        let Some(container) = spawn
+            .container_id
+            .as_deref()
+            .or(spawn.container_name.as_deref())
+        else {
+            continue;
+        };
+        let running = match inspector.inspect(container) {
+            Ok(ContainerState::Running) => true,
+            Ok(_) => false,
+            Err(e) => {
+                eprintln!("reclaim: {package}: podman inspect failed: {e}; deferring reclaim");
+                defer_reclaim(queue, &package, &instance, now, dry_run);
+                continue;
+            }
+        };
+        if !running {
+            continue;
+        }
+        match inspector.kill(container) {
+            Ok(()) => {}
+            Err(e) if e.contains("no such container") => {
+                // Raced with the container exiting under `--rm`:
+                // it is gone now, which is the state the kill
+                // wanted. The match is the full podman phrase:
+                // a bare `no such` would also swallow a
+                // storage/config failure (`no such file ...`)
+                // on a live container and reclaim it alive.
+            }
+            Err(e) => {
+                eprintln!("reclaim: {package}: podman kill failed: {e}; deferring reclaim");
+                defer_reclaim(queue, &package, &instance, now, dry_run);
+            }
+        }
+    }
+}
+
+/// Defer one entry's reclaim this cycle by heartbeating its lock:
+/// the lock stops being reclaimable until the worker limit passes
+/// again, so `reclaim_stale` skips it and the next cycle retries
+/// the kill. A heartbeat that fails (no lock — impossible for a
+/// reclaimable entry) is logged loudly: the entry may still be
+/// reclaimed below with its container alive.
+fn defer_reclaim(queue: &mut Queue, package: &str, instance: &str, now: u64, dry_run: &DryRun) {
+    if let Err(e) = queue.heartbeat_entry_for(
+        package,
+        instance,
+        None,
+        HandoffProgress::default(),
+        now,
+        dry_run,
+    ) {
+        eprintln!(
+            "reclaim: {package}: heartbeat to defer reclaim failed: {e}; the entry may be reclaimed with its container alive"
+        );
+    }
+}
+
 /// Reclaim stale locks and escalate content-silence once per
 /// pipeline run, for both stores: the updater queue and the review
 /// records. The one reclaim pass (M1): the dispatcher and the
@@ -474,7 +560,12 @@ pub(crate) fn reclaim_for_cycle(
     queue: &mut Queue,
     now: u64,
     dry_run: &DryRun,
+    inspector: &dyn ContainerInspector,
 ) -> Result<ReclaimSummary, String> {
+    // Live executor, leaf 8: kill the recorded containers before
+    // the reclaim clears their records — a live agent must never
+    // survive its lock (see `kill_reclaimable_spawns`).
+    kill_reclaimable_spawns(queue, now, dry_run, inspector);
     let queue_report = queue
         .reclaim_stale(now, dry_run)
         .map_err(|e| format!("reclaim failed: {e}"))?;
@@ -1674,7 +1765,7 @@ pub fn run_pipeline_once(
         None
     };
 
-    let reclaim = reclaim_for_cycle(queue, now, dry_run)?;
+    let reclaim = reclaim_for_cycle(queue, now, dry_run, &PodmanInspector)?;
     if dry_run.live() && (reclaim.queue_requeued > 0 || reclaim.queue_parked > 0) {
         eprintln!(
             "reclaimed {} stale locks ({} requeued, {} parked with unreconciled intent)",
@@ -11624,6 +11715,214 @@ mod tests {
         assert_eq!(inspector.killed.borrow().as_slice(), ["c1"]);
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A queue with one in_progress entry whose lock was taken at
+    /// `locked_at` and whose spawn record names container `c1`.
+    /// At now=4600 a lock taken at 1000 is reclaimable (held
+    /// 3600s, no progress for 3600s); a lock taken at 4600 is
+    /// fresh.
+    fn spawn_setup(tag: &str, locked_at: u64) -> (std::path::PathBuf, Queue, DryRun) {
+        let dir = test_dir(tag);
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        queue
+            .add(leap_entry(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        queue.set_status("foo", "in_progress", &dry).unwrap();
+        queue
+            .lock_entry("foo", "worker-1", locked_at, &dry)
+            .unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new("run-1", "c1", "c1", "/tmp/run-1"),
+                &dry,
+            )
+            .unwrap();
+        (dir, queue, dry)
+    }
+
+    #[test]
+    fn reclaim_kills_running_container_before_reclaiming() {
+        let (dir, mut queue, dry) = spawn_setup("reclaim-kill", 1000);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert_eq!(inspector.killed.borrow().as_slice(), ["c1"]);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.spawn_record.is_none());
+        assert!(stored.lock.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_skips_kill_for_gone_container() {
+        let (dir, mut queue, dry) = spawn_setup("reclaim-gone", 1000);
+        // No state canned: the fake defaults to Gone, the `--rm`
+        // case — the container is already gone when reclaim looks.
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert!(inspector.killed.borrow().is_empty());
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.spawn_record.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_defers_when_kill_fails() {
+        let (dir, mut queue, dry) = spawn_setup("reclaim-kill-fail", 1000);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        inspector.fail_kill("podman kill failed (exit status: 125): permission denied");
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(inspector.killed.borrow().as_slice(), ["c1"]);
+        // The reclaim deferred (the heartbeat made the lock
+        // fresh), and the content has been frozen for the reclaim
+        // window, so the same pass escalates for human judgment —
+        // with the spawn record kept, so triage sees the
+        // container that could not be killed. The next cycle
+        // retries the kill only after a human re-queues it.
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        assert!(stored.lock.is_none());
+        assert!(stored.spawn_record.is_some());
+        assert_eq!(summary.queue_content_silence, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_reclaims_when_kill_reports_no_such_container() {
+        let (dir, mut queue, dry) = spawn_setup("reclaim-kill-raced", 1000);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        inspector.fail_kill("podman kill failed (exit status: 125): no such container");
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert_eq!(inspector.killed.borrow().as_slice(), ["c1"]);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.spawn_record.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_defers_when_kill_reports_no_such_file() {
+        let (dir, mut queue, dry) = spawn_setup("reclaim-kill-nosuchfile", 1000);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        inspector.fail_kill(
+            "podman kill failed (exit status: 125): no such file or directory: /run/containers/storage",
+        );
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(inspector.killed.borrow().as_slice(), ["c1"]);
+        // A storage/config failure is not a raced `--rm` exit:
+        // the container may still be live, so the reclaim
+        // defers and the spawn record is kept for triage.
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        assert!(stored.spawn_record.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_defers_when_inspect_fails() {
+        let (dir, mut queue, dry) = spawn_setup("reclaim-inspect-fail", 1000);
+        let inspector = FakeInspector::new();
+        inspector.fail_inspect("podman inspect failed: boom");
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert!(inspector.killed.borrow().is_empty());
+        // Same deferral-then-escalation as the kill-failure case:
+        // the reclaim deferred, the frozen content escalated.
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        assert!(stored.spawn_record.is_some());
+        assert_eq!(summary.queue_content_silence, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_kills_nothing_for_muse_spawn() {
+        let dir = test_dir("reclaim-muse");
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        queue
+            .add(leap_entry(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        queue.set_status("foo", "in_progress", &dry).unwrap();
+        queue.lock_entry("foo", "worker-1", 1000, &dry).unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new_muse("run-1", "/tmp/handover/run-1.json", "/tmp/run-1"),
+                &dry,
+            )
+            .unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert!(inspector.killed.borrow().is_empty());
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.spawn_record.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_kills_nothing_for_fresh_spawn() {
+        let (dir, mut queue, dry) = spawn_setup("reclaim-fresh", 4600);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert!(inspector.killed.borrow().is_empty());
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "in_progress");
+        assert!(stored.spawn_record.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_kills_nothing_without_spawn() {
+        let dir = test_dir("reclaim-no-spawn");
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        queue
+            .add(leap_entry(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        queue.set_status("foo", "in_progress", &dry).unwrap();
+        queue.lock_entry("foo", "worker-1", 1000, &dry).unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert!(inspector.killed.borrow().is_empty());
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_kill_is_dry_run_gated() {
+        let (dir, mut queue, _live) = spawn_setup("reclaim-dry", 1000);
+        let dry = DryRun::new(true);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert!(inspector.killed.borrow().is_empty());
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "in_progress");
+        assert!(stored.spawn_record.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
