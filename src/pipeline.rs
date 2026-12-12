@@ -27,7 +27,9 @@ use crate::discovery::{
     ReviewerRoleRead,
 };
 use crate::dispatcher::GateSource;
-use crate::dispatcher::{CollectRouter, DispatchReport, Dispatcher};
+use crate::dispatcher::{
+    record_dispatch_outcome, CollectRouter, DispatchEntryOutcome, DispatchReport, Dispatcher,
+};
 use crate::dry_run::DryRun;
 use crate::error::map_obs_credentials_error;
 use crate::factory::FactoryClient;
@@ -40,9 +42,9 @@ use crate::live_executor::{
 use crate::notify::strip_newlines;
 use crate::observer::{Observer, TokenUsage};
 use crate::queue::{
-    now_iso, now_unix, DedupChecks, HandoffKind, HandoffRecord, Queue, QueueEntry, ReclaimSummary,
-    ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance, ReviewerDiscoveryRecord,
-    SubmissionBaseline,
+    now_iso, now_unix, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue, QueueEntry,
+    ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
+    ReviewerDiscoveryRecord, SubmissionBaseline, DAILY_SR_CAP_REASON,
 };
 use crate::review_queue::{
     act_accept_trivial, act_follow_up, acting_login, classify_records, discover, effective_obs_url,
@@ -529,6 +531,41 @@ fn cap_tail(action_budget: &ActionBudget, kind: ReviewActionKind) -> String {
     )
 }
 
+/// Heartbeat a parked entry's lock and persist it, so reclaim
+/// (later this run, or the next) does not clear the spawn and
+/// requeue the entry while its container may still be alive. A
+/// bare heartbeat moves only the progress timestamp — it proves
+/// the daemon saw the entry alive, not that the run made
+/// progress, so content-silence escalation still applies. A
+/// heartbeat that fails because the entry carries no lock is
+/// logged and ignored — a lockless entry is not reclaimable, so
+/// there is nothing to protect. A failed save aborts: a
+/// heartbeat that never lands protects nothing.
+fn heartbeat_parked(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    now: u64,
+    dry_run: &DryRun,
+) -> Result<(), String> {
+    if let Err(e) = queue.heartbeat_entry_for(
+        &entry.package,
+        &entry.instance,
+        None,
+        HandoffProgress::default(),
+        now,
+        dry_run,
+    ) {
+        eprintln!(
+            "collect: {}: heartbeat for parked entry failed: {e}",
+            entry.package
+        );
+        return Ok(());
+    }
+    queue
+        .save(dry_run)
+        .map_err(|e| format!("collect: {}: queue save failed: {e}", entry.package))
+}
+
 /// Collect finished live-executor runs (live executor, leaf 7):
 /// entries with a spawn record whose container finished, crashed,
 /// or went stale are finished here, before `reclaim_for_cycle`
@@ -540,15 +577,19 @@ fn cap_tail(action_budget: &ActionBudget, kind: ReviewActionKind) -> String {
 /// The state machine, per spawned entry:
 /// - opencode only: a non-opencode spawn (Muse) stays parked for
 ///   its own collector (M5 makes collect backend-agnostic).
-/// - inspect error, or a running container that is fresh and
-///   within its backstop: leave parked, log loudly on the error.
+/// - inspect error: leave parked, log loudly, and heartbeat
+///   the lock so reclaim does not clear the spawn while the
+///   container may still mutate the branch; a running container
+///   that is fresh and within its backstop: leave parked.
 /// - running + stale (no progress for the worker limit) or over
 ///   `max_run_secs`: kill, then the crash path; a kill failure
-///   leaves the entry parked.
+///   leaves the entry parked, heartbeating the lock like the
+///   inspect error.
 /// - exited non-zero: the crash path directly.
 /// - exited 0, or gone (`--rm` already removed the container):
 ///   read + validate the completion file; a valid completion
-///   commits the metered spend and runs `Worker::collect`; an
+///   runs `Worker::collect`, routes the outcome, clears the
+///   spawn, and only then commits the metered spend; an
 ///   unreadable or invalid completion takes the crash path.
 ///
 /// The crash path synthesises a `Stuck` handoff (the agent died
@@ -558,10 +599,11 @@ fn cap_tail(action_budget: &ActionBudget, kind: ReviewActionKind) -> String {
 /// there is nothing to replace it with.
 ///
 /// The spawn record clears only after successful routing, and
-/// the queue saves once at the end when anything cleared — a
-/// routing failure aborts the collect loudly instead of leaving
-/// a half-routed entry behind for the next cycle to re-collect
-/// (and re-record its spend).
+/// each routed + cleared entry saves before the next one is
+/// touched — a routing failure on a later entry aborts the
+/// collect loudly, but the entries already routed stay routed
+/// (and their spend stays recorded exactly once). A filing the
+/// cap stops stays parked with its spawn for the next cycle.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_finished_runs(
     queue: &mut Queue,
@@ -594,11 +636,18 @@ pub(crate) fn collect_finished_runs(
         .as_ref()
         .map_or(DEFAULT_AGENT_MAX_RUN_SECS, |agent| agent.max_run_secs);
     // Snapshot the spawned entries first: routing mutates the
-    // queue, so the loop must not hold a borrow on it.
+    // queue, so the loop must not hold a borrow on it. The filter
+    // is the parked states only — pending or in_progress, the same
+    // scope reclaim uses: an escalated, done, or blocked entry
+    // keeps its spawn record until human triage, and re-collecting
+    // it would flip it back to pending and overwrite that triage.
     let spawned: Vec<QueueEntry> = queue
         .entries()
         .iter()
-        .filter(|entry| entry.spawn_record.is_some())
+        .filter(|entry| {
+            entry.spawn_record.is_some()
+                && (entry.status == "pending" || entry.status == "in_progress")
+        })
         .cloned()
         .collect();
     let mut cleared_any = false;
@@ -632,6 +681,11 @@ pub(crate) fn collect_finished_runs(
                     "collect: {}: podman inspect failed: {e}, leaving parked",
                     entry.package
                 );
+                // The entry stays spawned with a stale lock, and
+                // reclaim (later this run) would clear the spawn
+                // and requeue it while the container may still
+                // mutate the branch: heartbeat before parking.
+                heartbeat_parked(queue, entry, now, dry_run)?;
                 continue;
             }
         };
@@ -663,6 +717,10 @@ pub(crate) fn collect_finished_runs(
                             "collect: {}: podman kill failed: {e}, leaving parked",
                             entry.package
                         );
+                        // The kill failed, so the container may
+                        // still be alive: heartbeat before parking,
+                        // like the inspect-error path above.
+                        heartbeat_parked(queue, entry, now, dry_run)?;
                         continue;
                     }
                 }
@@ -724,37 +782,63 @@ pub(crate) fn collect_finished_runs(
                 continue;
             }
         };
-        // Metered spend, from the completion file: the dispatch
-        // estimate already stands, so only the overshoot over it
-        // is recorded (see `record_metered_actual`). The ledger
-        // input folds cache reads and writes into the input
-        // count at the input price. A failed record logs loudly
-        // and the estimate stands — accounting never blocks a
-        // filing. No model, no observer, or no tokens: nothing
-        // to commit.
-        let any_tokens = completion.tokens_input.is_some()
-            || completion.tokens_cache_read.is_some()
-            || completion.tokens_cache_write.is_some()
-            || completion.tokens_out.is_some();
-        if any_tokens {
-            if let (Some(model), Some(observer)) =
-                (completion.model.as_deref(), observer.as_deref_mut())
-            {
-                let actual = TokenUsage {
-                    input: completion.tokens_input.unwrap_or(0)
-                        + completion.tokens_cache_read.unwrap_or(0)
-                        + completion.tokens_cache_write.unwrap_or(0),
-                    output: completion.tokens_out.unwrap_or(0),
-                };
-                if let Err(e) = observer.record_metered_actual(model, actual, dry_run) {
-                    eprintln!(
-                        "collect: {}: metered spend not recorded: {e}; the estimate stands",
-                        entry.package
-                    );
-                }
-            }
-        }
         let outcome = worker.collect(entry, queue, &completion);
+        // Cap pre-check: a filing needs an SR slot, and the cap
+        // is spent — cap-stop the entry instead of routing it.
+        // Routing would reserve, fail, and abort the whole
+        // collect (spawn uncleared, spend already recorded). The
+        // entry stays parked with its spawn and a heartbeat, so
+        // reclaim does not clear it and requeue it while the
+        // filing waits for the cap to reset; the next cycle
+        // collects it again. Non-filing outcomes need no slot and
+        // route normally. A held testing filing never consumes a
+        // slot, so it is never cap-stopped (see dispatch).
+        if matches!(outcome, WorkerOutcome::ReadyToFile { .. })
+            && queue.no_sr_slot_left(config.daily_sr_cap)
+            && Queue::sr_bound(entry)
+            && !entry.testing_hold_applies(testing)
+        {
+            report.count_cap_stopped(ForgeKind::Obs.as_str(), &entry.instance);
+            report.outcomes.push(DispatchEntryOutcome {
+                package: entry.package.clone(),
+                forge: ForgeKind::Obs.as_str().to_string(),
+                instance: entry.instance.clone(),
+                outcome: "cap-stopped".to_string(),
+                reason: DAILY_SR_CAP_REASON.to_string(),
+                sr_id: None,
+                forward: false,
+            });
+            // Heartbeat before the decision save, so the save
+            // persists it: the filing record cleared the lock, so
+            // the heartbeat is a no-op then — but if a stale lock
+            // survived, reclaim (later this run) must not clear
+            // the spawn.
+            if let Err(e) = queue.heartbeat_entry_for(
+                &entry.package,
+                &entry.instance,
+                None,
+                HandoffProgress::default(),
+                now,
+                dry_run,
+            ) {
+                eprintln!(
+                    "collect: {}: heartbeat for cap-stopped entry failed: {e}",
+                    entry.package
+                );
+            }
+            record_dispatch_outcome(
+                queue,
+                dry_run,
+                report.outcomes.last().expect("outcome just pushed"),
+            )
+            .map_err(|e| {
+                format!(
+                    "collect: {}: recording the cap-stop failed: {e}",
+                    entry.package
+                )
+            })?;
+            continue;
+        }
         router
             .route(queue, observer, entry, outcome, &mut report)
             .map_err(|e| format!("collect: {}: routing failed: {e}", entry.package))?;
@@ -766,6 +850,50 @@ pub(crate) fn collect_finished_runs(
                     entry.package
                 )
             })?;
+        // Persist the routed + cleared entry before the next one:
+        // the routing save inside route() landed the route with
+        // the spawn still present, and a failure or crash on a
+        // later entry must not re-collect this one — re-collecting
+        // would re-record the spend below and re-route an outcome
+        // already on disk.
+        queue
+            .save(dry_run)
+            .map_err(|e| format!("collect: {}: queue save failed: {e}", entry.package))?;
+        // Metered spend, from the completion file, recorded only
+        // once the routing and the clear landed (and persisted):
+        // the dispatch estimate already stands, so only the
+        // overshoot over it is recorded (see
+        // `record_metered_actual`), and a re-collection must never
+        // record the same overshoot twice. The ledger input folds
+        // cache reads and writes into the input count at the input
+        // price. A failed record logs loudly and the estimate
+        // stands — accounting never blocks a filing. No observer
+        // or no tokens: nothing to commit. The overshoot is priced
+        // at the model the estimate was committed at, never the
+        // agent-reported model from the completion.
+        let any_tokens = completion.tokens_input.is_some()
+            || completion.tokens_cache_read.is_some()
+            || completion.tokens_cache_write.is_some()
+            || completion.tokens_out.is_some();
+        if any_tokens {
+            if let Some(observer) = observer.as_deref_mut() {
+                let model = observer.action_unit_model().to_string();
+                let actual = TokenUsage {
+                    input: completion
+                        .tokens_input
+                        .unwrap_or(0)
+                        .saturating_add(completion.tokens_cache_read.unwrap_or(0))
+                        .saturating_add(completion.tokens_cache_write.unwrap_or(0)),
+                    output: completion.tokens_out.unwrap_or(0),
+                };
+                if let Err(e) = observer.record_metered_actual(&model, actual, dry_run) {
+                    eprintln!(
+                        "collect: {}: metered spend not recorded: {e}; the estimate stands",
+                        entry.package
+                    );
+                }
+            }
+        }
         cleared_any = true;
     }
     // Persist the cleared spawn records (and the routings) before
@@ -801,12 +929,22 @@ fn route_crash_handoff(
         .as_ref()
         .and_then(|lock| lock.step.clone())
         .unwrap_or_else(|| "branch".to_string());
+    // Log the full reason loudly: the handoff below keeps only
+    // the stable class, and the detail lives nowhere else but
+    // the agent log the evidence pointer names.
+    eprintln!("collect: {}: crash: {reason}", entry.package);
+    // The fingerprint is step + unknown, so the unknown must be
+    // stable across cycles: the full reason embeds the run id and
+    // the workdir path, and a fresh fingerprint per cycle means
+    // the per-fingerprint respawn cap never trips — a persistently
+    // bad completion loops stuck/pending instead of escalating.
+    let unknown = stable_crash_unknown(reason);
     let handoff = HandoffRecord::from_entry(
         entry,
         HandoffKind::Llm,
         &step,
         Vec::new(),
-        reason,
+        &unknown,
         &format!("{workdir}/{LOG_FILE}"),
         None,
     );
@@ -827,7 +965,32 @@ fn route_crash_handoff(
                 entry.package
             )
         })?;
+    // Persist the routed + cleared entry now: the routing save
+    // inside route() landed the route with the spawn still
+    // present, and a failure on a later entry must not
+    // re-synthesise this crash.
+    queue
+        .save(dry_run)
+        .map_err(|e| format!("collect: {}: queue save failed: {e}", entry.package))?;
     Ok(())
+}
+
+/// The stable crash class for a crash reason: the completion-file
+/// reasons embed the run id and the workdir path in their detail,
+/// so the raw reason is a fresh fingerprint every cycle. The class
+/// keeps the respawn cap honest — the same bad completion is the
+/// same unknown again — while the full reason is logged (see
+/// `route_crash_handoff`) and the evidence pointer names the log
+/// that holds it. The running/exited reasons are already stable
+/// (a fixed phrase, an exit code), so they pass through.
+fn stable_crash_unknown(reason: &str) -> String {
+    if reason.starts_with("completion file invalid:") {
+        "completion file invalid".to_string()
+    } else if reason.starts_with("completion file unreadable:") {
+        "completion file unreadable".to_string()
+    } else {
+        reason.to_string()
+    }
 }
 
 /// Fold a collect report into the dispatch report: the collect
@@ -848,6 +1011,16 @@ fn fold_collect_report(
     report.stuck += collect.stuck;
     report.parked += collect.parked;
     report.held += collect.held;
+    // Merge the collect's per-forge counts the same way the
+    // submitter's fold does, so the folded map sums equal the
+    // folded totals: a collect that skips or cap-stops entries
+    // must show in the per-forge breakdown, not just the totals.
+    for (key, counts) in &collect.dispatch_by_forge {
+        let slot = report.dispatch_by_forge.entry(key.clone()).or_default();
+        slot.dispatched += counts.dispatched;
+        slot.skipped += counts.skipped;
+        slot.cap_stopped += counts.cap_stopped;
+    }
     report.outcomes.extend(collect.outcomes);
 }
 
@@ -1443,6 +1616,15 @@ pub fn run_pipeline_once(
     // path runs the same pipeline, so one pass covers both. A
     // reclaim failure is fatal: the run must not act on locks
     // nobody holds.
+    // A run starts with no cap slot reserved: the daemon reuses
+    // one Queue across cycles, so a reservation that survived its
+    // run (a dispatch error, a deferred filing) must not shrink
+    // the next run's cap until restart — a run's reservations
+    // never outlive the run (see `Queue::reset_sr_reservations`).
+    // It resets here, before collect, not at dispatch start:
+    // collect reserves slots for its filings, and dispatch must
+    // account for them instead of resetting them away.
+    queue.reset_sr_reservations();
     // Collect finished live-executor runs before reclaim: a
     // collected entry's lock clears with its routing, so reclaim
     // must never see it first. Dry-run and report-only leave
@@ -11038,11 +11220,14 @@ mod tests {
         }
     }
 
-    /// A fake inspector: canned states per container, and the list
-    /// of containers it was asked to kill.
+    /// A fake inspector: canned states per container, the list of
+    /// containers it was asked to kill, and canned inspect/kill
+    /// failures for the leave-parked paths.
     struct FakeInspector {
         states: std::cell::RefCell<HashMap<String, ContainerState>>,
         killed: std::cell::RefCell<Vec<String>>,
+        inspect_err: std::cell::RefCell<Option<String>>,
+        kill_err: std::cell::RefCell<Option<String>>,
     }
 
     impl FakeInspector {
@@ -11050,6 +11235,8 @@ mod tests {
             FakeInspector {
                 states: std::cell::RefCell::new(HashMap::new()),
                 killed: std::cell::RefCell::new(Vec::new()),
+                inspect_err: std::cell::RefCell::new(None),
+                kill_err: std::cell::RefCell::new(None),
             }
         }
 
@@ -11058,10 +11245,21 @@ mod tests {
                 .borrow_mut()
                 .insert(container.to_string(), state);
         }
+
+        fn fail_inspect(&self, err: &str) {
+            *self.inspect_err.borrow_mut() = Some(err.to_string());
+        }
+
+        fn fail_kill(&self, err: &str) {
+            *self.kill_err.borrow_mut() = Some(err.to_string());
+        }
     }
 
     impl ContainerInspector for FakeInspector {
         fn inspect(&self, container_id: &str) -> Result<ContainerState, String> {
+            if let Some(err) = self.inspect_err.borrow().as_deref() {
+                return Err(err.to_string());
+            }
             Ok(self
                 .states
                 .borrow()
@@ -11072,6 +11270,9 @@ mod tests {
 
         fn kill(&self, container_id: &str) -> Result<(), String> {
             self.killed.borrow_mut().push(container_id.to_string());
+            if let Some(err) = self.kill_err.borrow().as_deref() {
+                return Err(err.to_string());
+            }
             Ok(())
         }
     }
@@ -11436,7 +11637,10 @@ mod tests {
         completion.model = Some("anthropic/claude-opus-4-1".to_string());
         write_completion(&workdir, &completion);
         let queue_path = dir.join("queue.json");
-        let mut settings = ObserverSettings::default();
+        let mut settings = ObserverSettings {
+            action_unit_model: "anthropic/claude-opus-4-1".to_string(),
+            ..ObserverSettings::default()
+        };
         settings.model_prices.insert(
             "anthropic/claude-opus-4-1".to_string(),
             ModelPrice {
@@ -11470,5 +11674,754 @@ mod tests {
         // input count: 1M uncached + 2M cached + 0 written.
         assert_eq!(observer.spent_in_current_month().0, 3_500_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_routing_failure_does_not_recollect_or_double_record_spend() {
+        // High 1–2 + OCR low: a routing failure on a later entry
+        // must not re-collect the entry an earlier entry already
+        // routed — its spend would be recorded twice, and its
+        // outcome routed twice. The proof is a second collect
+        // over the reloaded queue: the first entry stays collected
+        // (no spawn on disk) and the ledger holds exactly one
+        // overshoot.
+        let (dir, mut queue, dry, workdir, mut completion) = valid_setup("abort-spend");
+        completion.tokens_input = Some(1_000_000);
+        completion.tokens_cache_read = Some(2_000_000);
+        completion.tokens_cache_write = Some(0);
+        completion.tokens_out = Some(500_000);
+        completion.model = Some("anthropic/claude-opus-4-1".to_string());
+        write_completion(&workdir, &completion);
+        // A second, Factory entry whose devel lookup fails auth:
+        // its collect returns AuthRejected, which aborts the loop
+        // after the first entry routed.
+        let workdir2 = dir.join("run-2");
+        std::fs::create_dir_all(&workdir2).unwrap();
+        let mut bar = QueueEntry::new(
+            "bar",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        bar.spawn_record = Some(SpawnRecord::new(
+            "run-2",
+            "c2",
+            "c2",
+            workdir2.to_str().unwrap(),
+        ));
+        queue
+            .add(bar, DedupChecks::none(), &dry)
+            .expect("queue add");
+        let verdict2 = OcrVerdict::go(
+            "tree-bar".to_string(),
+            "ocr-run-2".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .unwrap();
+        let completion2 = CompletionFile {
+            run_id: "run-2".to_string(),
+            package: "bar".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: "tree-bar".to_string(),
+            branch_project: "home:scarabeus_iv:branches:bar".to_string(),
+            pending_filing: Some(PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:scarabeus_iv:branches:bar".to_string(),
+                source_packages: vec!["bar".to_string()],
+                target_project: "devel:foo".to_string(),
+                target_releaseproject: None,
+                description: "Update bar to 2.0.".to_string(),
+                changes_entry: "- Update to 2.0.\n".to_string(),
+                cves: vec![],
+                tree: "tree-bar".to_string(),
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+            }),
+            verdict: Some(verdict2),
+            tokens_input: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 1000,
+            finished_at: 2000,
+            model: None,
+            log_tail: vec![],
+        };
+        write_completion(&workdir2, &completion2);
+        let queue_path = dir.join("queue.json");
+        let mut settings = ObserverSettings {
+            action_unit_model: "anthropic/claude-opus-4-1".to_string(),
+            ..ObserverSettings::default()
+        };
+        settings.model_prices.insert(
+            "anthropic/claude-opus-4-1".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1000,
+                output_per_million_micros: 5000,
+            },
+        );
+        let mut observer =
+            Observer::initialize(&settings, queue_path.to_str().unwrap(), &dry).unwrap();
+        let mut gateway = leap_gateway();
+        gateway.devel_project = Err(GeectlError::new(ErrorKind::AuthFailed, "auth rejected"));
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        inspector.state("c2", ContainerState::Exited { exit_code: 0 });
+        let err = collect_finished_runs(
+            &mut queue,
+            &mut Some(&mut observer),
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap_err();
+        assert!(err.contains("routing failed"), "unexpected error: {err}");
+        // The first entry routed, cleared, and saved before the
+        // abort: the reloaded queue holds it collected, pending
+        // for the submitter (High 5), with its spend recorded once.
+        // The queue holds an exclusive file lock, so the live
+        // queue drops before the reload opens the same file.
+        drop(queue);
+        let mut reloaded = Queue::open(queue_path.to_str().unwrap()).unwrap();
+        let foo = reloaded.find("foo").unwrap();
+        assert!(foo.spawn_record.is_none());
+        assert!(foo.pending_filing.is_some());
+        assert_eq!(foo.status, "pending");
+        let bar = reloaded.find("bar").unwrap();
+        assert!(bar.spawn_record.is_some());
+        assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+        // A second collect over the reloaded queue re-collects
+        // only the aborted entry — and aborts on it again — while
+        // the first entry's spend stays recorded exactly once.
+        let err = collect_finished_runs(
+            &mut reloaded,
+            &mut Some(&mut observer),
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap_err();
+        assert!(err.contains("routing failed"), "unexpected error: {err}");
+        assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_ready_to_file_sets_status_pending() {
+        // High 5: collect records the filing for an entry parked
+        // in_progress, and the submitter files only pending
+        // entries — the status must flip, or the filing strands a
+        // cycle with a reserved cap slot.
+        let (dir, mut queue, dry, workdir, completion) = valid_setup("pending-status");
+        write_completion(&workdir, &completion);
+        let gateway = leap_gateway();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert!(report
+            .outcomes
+            .iter()
+            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.pending_filing.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_cap_exhausted_cap_stops_second_filing() {
+        // High 9: an exhausted cap cap-stops the entry instead of
+        // aborting the whole collect — the entry stays parked with
+        // its spawn for the next cycle, and its spend is never
+        // recorded (both completions carry tokens, only one
+        // overshoot lands in the ledger).
+        //
+        // The first entry is built like valid_setup but with a
+        // non-empty instance: a second entry for the same package
+        // needs a distinct non-empty instance, or add() treats
+        // the empty instance as a wildcard and skips it as
+        // already in flight.
+        let dir = test_dir("cap-stop");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let gateway = leap_gateway();
+        let executor = CompletedExecutor;
+        let run_worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let mut entry = leap_entry();
+        entry.instance = "first".to_string();
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-1",
+            "c1",
+            "c1",
+            workdir.to_str().unwrap(),
+        ));
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let run_outcome = run_worker.run(&entry, &mut queue);
+        let WorkerOutcome::ReadyToFile { filing, .. } = run_outcome else {
+            panic!("expected run() to reach ReadyToFile, got {run_outcome:?}");
+        };
+        let verdict = OcrVerdict::go(
+            filing.tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .unwrap();
+        let mut completion = collect_completion(
+            filing.clone(),
+            verdict,
+            filing.tree.clone(),
+            filing.source_project.clone(),
+        );
+        completion.tokens_input = Some(1_000_000);
+        completion.tokens_cache_read = Some(2_000_000);
+        completion.tokens_cache_write = Some(0);
+        completion.tokens_out = Some(500_000);
+        completion.model = Some("anthropic/claude-opus-4-1".to_string());
+        write_completion(&workdir, &completion);
+        let workdir2 = dir.join("run-2");
+        std::fs::create_dir_all(&workdir2).unwrap();
+        let mut second = leap_entry();
+        second.instance = "second".to_string();
+        second.status = "in_progress".to_string();
+        second.lock = Some(ItemLock::new("worker", now_unix()));
+        second.spawn_record = Some(SpawnRecord::new(
+            "run-2",
+            "c2",
+            "c2",
+            workdir2.to_str().unwrap(),
+        ));
+        queue
+            .add(second, DedupChecks::none(), &dry)
+            .expect("queue add");
+        let mut completion2 = completion.clone();
+        completion2.run_id = "run-2".to_string();
+        write_completion(&workdir2, &completion2);
+        let queue_path = dir.join("queue.json");
+        let mut settings = ObserverSettings {
+            action_unit_model: "anthropic/claude-opus-4-1".to_string(),
+            ..ObserverSettings::default()
+        };
+        settings.model_prices.insert(
+            "anthropic/claude-opus-4-1".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1000,
+                output_per_million_micros: 5000,
+            },
+        );
+        let mut observer =
+            Observer::initialize(&settings, queue_path.to_str().unwrap(), &dry).unwrap();
+        let mut config = test_config();
+        config.daily_sr_cap = Some(1);
+        let gateway = leap_gateway();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        inspector.state("c2", ContainerState::Exited { exit_code: 0 });
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut Some(&mut observer),
+            &config,
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert_eq!(report.cap_stopped, 1);
+        assert!(report
+            .outcomes
+            .iter()
+            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        assert!(report
+            .outcomes
+            .iter()
+            .any(|o| o.package == "foo" && o.outcome == "cap-stopped"));
+        let stored: Vec<&QueueEntry> = queue
+            .entries()
+            .iter()
+            .filter(|e| e.package == "foo")
+            .collect();
+        assert_eq!(stored.len(), 2);
+        let parked = stored
+            .iter()
+            .find(|e| e.instance == "second")
+            .expect("second instance");
+        assert!(parked.spawn_record.is_some());
+        assert!(parked.pending_filing.is_none());
+        assert_eq!(parked.status, "in_progress");
+        assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_escalated_spawn_is_not_recollected() {
+        // High 8: an escalated entry keeps its spawn record until
+        // human triage — collect must not re-collect it and flip
+        // it back to pending.
+        let dir = test_dir("escalated-spawn");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let mut entry = leap_entry();
+        entry.status = "escalated".to_string();
+        entry.lock = Some(ItemLock::new("worker", now_unix()));
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-1",
+            "c1",
+            "c1",
+            workdir.to_str().unwrap(),
+        ));
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("queue add");
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = crash_worker(&gateway, &executor, &dry);
+        let inspector = FakeInspector::new();
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert!(report.outcomes.is_empty());
+        assert_eq!(report.stuck, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        assert_eq!(stored.status, "escalated");
+        assert!(stored.handoff.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stable_crash_unknown_strips_run_specific_detail() {
+        // High 7: the completion-file reasons embed the run id
+        // and the workdir path; the class is the fingerprint
+        // input, so it must not carry them.
+        assert_eq!(
+            stable_crash_unknown(
+                "completion file unreadable: cannot read completion file /tmp/work/run-abc123/completion.json: No such file or directory (os error 2)"
+            ),
+            "completion file unreadable"
+        );
+        assert_eq!(
+            stable_crash_unknown(
+                "completion file invalid: completion run id run-2 does not match spawn run id run-1"
+            ),
+            "completion file invalid"
+        );
+        assert_eq!(
+            stable_crash_unknown("container exited with code 137"),
+            "container exited with code 137"
+        );
+        assert_eq!(
+            stable_crash_unknown("container still running: stale and over max_run_secs"),
+            "container still running: stale and over max_run_secs"
+        );
+    }
+
+    #[test]
+    fn collect_bad_completion_repeats_with_the_same_fingerprint() {
+        // High 7, end to end: a persistently unreadable completion
+        // is the same unknown on every cycle, so the
+        // per-fingerprint respawn cap can trip — the run id and
+        // workdir change between the two runs, the fingerprint
+        // must not.
+        let (dir, mut queue, dry, _workdir) = crashed_setup("bad-completion-repeat");
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = crash_worker(&gateway, &executor, &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Gone);
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert_eq!(report.stuck, 1);
+        let first = queue.find("foo").unwrap().handoff.as_ref().unwrap();
+        assert_eq!(first.unknown, "completion file unreadable");
+        assert_eq!(first.attempt, 1);
+        let fingerprint = first.fingerprint.clone();
+        // The next dispatch re-spawns the entry for a fresh run id
+        // and workdir; the completion is unreadable again.
+        let workdir2 = dir.join("run-2");
+        std::fs::create_dir_all(&workdir2).unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new("run-2", "c2", "c2", workdir2.to_str().unwrap()),
+                &dry,
+            )
+            .unwrap();
+        inspector.state("c2", ContainerState::Gone);
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        // The same unknown again is attempt 2, past the
+        // respawn cap of 1 — so the repeat escalates instead of
+        // parking stuck again. A fresh fingerprint per cycle
+        // would have reset the attempt to 1 and parked it.
+        assert_eq!(report.escalated, 1);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        let second = stored.handoff.as_ref().unwrap();
+        assert_eq!(second.fingerprint, fingerprint);
+        assert_eq!(second.attempt, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_inspect_error_heartbeats_the_parked_entry() {
+        // High 4: an inspect error leaves the entry parked with a
+        // stale lock — collect heartbeats it (and persists the
+        // heartbeat) so reclaim does not clear the spawn and
+        // requeue the entry while the container may still mutate
+        // the branch.
+        let dir = test_dir("inspect-error-heartbeat");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let now = now_unix();
+        let mut entry = leap_entry();
+        let mut lock = ItemLock::new("worker", now);
+        lock.locked_at = (now - 7200).to_string();
+        lock.last_progress_at = (now - 3600).to_string();
+        entry.lock = Some(lock);
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-1",
+            "c1",
+            "c1",
+            workdir.to_str().unwrap(),
+        ));
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("queue add");
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = crash_worker(&gateway, &executor, &dry);
+        let inspector = FakeInspector::new();
+        inspector.fail_inspect("podman inspect failed: boom");
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now,
+        )
+        .unwrap();
+        assert!(report.outcomes.is_empty());
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        assert_eq!(
+            stored.lock.as_ref().unwrap().last_progress_at,
+            now.to_string()
+        );
+        drop(queue);
+        let reloaded = Queue::open(dir.join("queue.json").to_str().unwrap()).unwrap();
+        assert_eq!(
+            reloaded
+                .find("foo")
+                .unwrap()
+                .lock
+                .as_ref()
+                .unwrap()
+                .last_progress_at,
+            now.to_string()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_kill_failure_heartbeats_the_parked_entry() {
+        // High 4, the kill arm: a stale running container whose
+        // kill fails keeps its stale lock — same heartbeat, same
+        // persistence, so reclaim does not requeue it mid-run.
+        let dir = test_dir("kill-failure-heartbeat");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let now = now_unix();
+        let mut entry = leap_entry();
+        let mut lock = ItemLock::new("worker", now);
+        lock.locked_at = (now - 7200).to_string();
+        lock.last_progress_at = (now - 3600).to_string();
+        entry.lock = Some(lock);
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-1",
+            "c1",
+            "c1",
+            workdir.to_str().unwrap(),
+        ));
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("queue add");
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = crash_worker(&gateway, &executor, &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        inspector.fail_kill("podman kill failed: boom");
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now,
+        )
+        .unwrap();
+        assert!(report.outcomes.is_empty());
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        assert_eq!(
+            stored.lock.as_ref().unwrap().last_progress_at,
+            now.to_string()
+        );
+        drop(queue);
+        let reloaded = Queue::open(dir.join("queue.json").to_str().unwrap()).unwrap();
+        assert_eq!(
+            reloaded
+                .find("foo")
+                .unwrap()
+                .lock
+                .as_ref()
+                .unwrap()
+                .last_progress_at,
+            now.to_string()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_metered_spend_priced_at_estimate_model() {
+        // Medium 3: the overshoot is priced at the model the
+        // estimate was committed at, never the agent-reported
+        // model — a completion naming an unpriced model still
+        // records its overshoot, at the estimate model's price.
+        let (dir, mut queue, dry, workdir, mut completion) = valid_setup("estimate-model-price");
+        completion.tokens_input = Some(1_000_000);
+        completion.tokens_cache_read = Some(2_000_000);
+        completion.tokens_cache_write = Some(0);
+        completion.tokens_out = Some(500_000);
+        completion.model = Some("agent-cheap-model".to_string());
+        write_completion(&workdir, &completion);
+        let queue_path = dir.join("queue.json");
+        let mut settings = ObserverSettings {
+            action_unit_model: "anthropic/claude-opus-4-1".to_string(),
+            ..ObserverSettings::default()
+        };
+        settings.model_prices.insert(
+            "anthropic/claude-opus-4-1".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1000,
+                output_per_million_micros: 5000,
+            },
+        );
+        let mut observer =
+            Observer::initialize(&settings, queue_path.to_str().unwrap(), &dry).unwrap();
+        let gateway = leap_gateway();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut Some(&mut observer),
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert!(report
+            .outcomes
+            .iter()
+            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        // 3M input tokens at 1000 micros/M + 500k output at 5000
+        // micros/M, at the estimate model's price.
+        assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_huge_token_sums_saturate_without_panic() {
+        // Medium 1: agent-controlled token counts near u64::MAX
+        // must saturate, never wrap (or panic in debug) — and the
+        // filing still routes, because accounting never blocks a
+        // filing.
+        let (dir, mut queue, dry, workdir, mut completion) = valid_setup("huge-tokens");
+        completion.tokens_input = Some(u64::MAX);
+        completion.tokens_cache_read = Some(1);
+        completion.tokens_cache_write = Some(1);
+        completion.tokens_out = Some(0);
+        completion.model = Some("anthropic/claude-opus-4-1".to_string());
+        write_completion(&workdir, &completion);
+        let queue_path = dir.join("queue.json");
+        let mut settings = ObserverSettings {
+            action_unit_model: "anthropic/claude-opus-4-1".to_string(),
+            ..ObserverSettings::default()
+        };
+        settings.model_prices.insert(
+            "anthropic/claude-opus-4-1".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1000,
+                output_per_million_micros: 5000,
+            },
+        );
+        let mut observer =
+            Observer::initialize(&settings, queue_path.to_str().unwrap(), &dry).unwrap();
+        let gateway = leap_gateway();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut Some(&mut observer),
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert!(report
+            .outcomes
+            .iter()
+            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        // The saturated input sum (u64::MAX) is what the ledger
+        // holds: (MAX * 1000 + 0) / 1M micros, u128 math.
+        assert_eq!(
+            observer.spent_in_current_month(),
+            (u64::MAX, 18_446_744_073_709_551)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fold_collect_report_merges_dispatch_by_forge() {
+        // Low 1: the fold dropped the per-forge counts — the map
+        // sums must equal the folded totals, like the submitter's
+        // fold.
+        let mut report = DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            parked: 0,
+            held: 0,
+            cap_remaining: None,
+            dispatch_by_forge: BTreeMap::new(),
+            outcomes: Vec::new(),
+        };
+        let collect = DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 3,
+            cap_stopped: 1,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            parked: 0,
+            held: 0,
+            cap_remaining: None,
+            dispatch_by_forge: BTreeMap::from([
+                (
+                    "obs/".to_string(),
+                    crate::dispatcher::ForgeDispatchCounts {
+                        dispatched: 0,
+                        skipped: 2,
+                        cap_stopped: 1,
+                    },
+                ),
+                (
+                    "obs/other".to_string(),
+                    crate::dispatcher::ForgeDispatchCounts {
+                        dispatched: 0,
+                        skipped: 1,
+                        cap_stopped: 0,
+                    },
+                ),
+            ]),
+            outcomes: Vec::new(),
+        };
+        fold_collect_report(&mut report, collect);
+        assert_eq!(report.skipped, 3);
+        assert_eq!(report.cap_stopped, 1);
+        assert_eq!(report.dispatch_by_forge["obs/"].skipped, 2);
+        assert_eq!(report.dispatch_by_forge["obs/"].cap_stopped, 1);
+        assert_eq!(report.dispatch_by_forge["obs/other"].skipped, 1);
+        assert_eq!(report.dispatch_by_forge["obs/other"].cap_stopped, 0);
     }
 }

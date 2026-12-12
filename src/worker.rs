@@ -177,6 +177,7 @@ pub enum Execution {
 /// [`UpdateExecutor`] trait promises. A step the executor does not
 /// attest leaves its checks Unknown, never Pass.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CompletedSteps {
     /// The branch step ran (branched the package).
     pub branch: bool,
@@ -245,6 +246,7 @@ pub enum OcrVerdictKind {
 
 /// One graded OCR finding: a low or a nit on the exact final diff.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OcrFinding {
     /// The file the finding is on.
     pub file: String,
@@ -465,6 +467,7 @@ pub fn muse_completion_proven(
 /// hand-built or deserialized contradictory verdict fails to load
 /// instead of failing later.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OcrVerdictShape {
     verdict: OcrVerdictKind,
     findings: Vec<OcrFinding>,
@@ -2713,7 +2716,12 @@ fn pending_filing_mismatch(
     if expected.description != actual.description {
         return Some("description");
     }
-    if expected.changes_entry != actual.changes_entry {
+    // The entries are dated at build time (second precision), so
+    // the plan's entry and the agent's entry never match exactly:
+    // compare the bodies, like the submitter does — a date or
+    // author difference is the same change, a body difference is
+    // not (see `submitter::changes_entries_match`).
+    if !crate::submitter::changes_entries_match(&expected.changes_entry, &actual.changes_entry) {
         return Some("changes_entry");
     }
     if expected.cves != actual.cves {
@@ -6438,5 +6446,45 @@ mod tests {
             .filter(|l| l.contains("would: heartbeat foo"))
             .count();
         assert_eq!(heartbeats, 4);
+    }
+
+    fn test_filing(changes_entry: &str) -> PendingFiling {
+        PendingFiling {
+            kind: "submit".to_string(),
+            source_project: "home:scarabeus_iv:branches:foo".to_string(),
+            source_packages: vec!["foo".to_string()],
+            target_project: "devel:languages:python".to_string(),
+            target_releaseproject: None,
+            description: "Update foo to 2.0.".to_string(),
+            changes_entry: changes_entry.to_string(),
+            cves: vec![],
+            tree: "abc123".to_string(),
+            gitea_owner: None,
+            gitea_repo: None,
+            gitea_head: None,
+            gitea_base: None,
+            gitea_title: None,
+            retry_after: None,
+        }
+    }
+
+    #[test]
+    fn pending_filing_mismatch_ignores_changes_entry_date_and_author() {
+        // High 3: the plan's entry is dated at plan-build time
+        // and the agent's entry when the branch was written, so
+        // the same change never matches exactly — the bodies must
+        // match, like the submitter's comparison.
+        let entry = "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n";
+        let redated = "-------------------------------------------------------------------\nWed Dec 2 07:00:05 UTC 2026 - bob@example.com\n\n- Update to 2.0\n";
+        let changed = "-------------------------------------------------------------------\nWed Dec 2 07:00:05 UTC 2026 - bob@example.com\n\n- Update to 2.1\n";
+        let expected = test_filing(entry);
+        assert_eq!(
+            pending_filing_mismatch(&expected, &test_filing(redated)),
+            None
+        );
+        assert_eq!(
+            pending_filing_mismatch(&expected, &test_filing(changed)),
+            Some("changes_entry")
+        );
     }
 }

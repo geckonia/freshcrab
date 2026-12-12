@@ -1289,6 +1289,7 @@ pub struct QueueEntry {
 /// submitter files only when the entry's stamp is still GREEN for
 /// that exact tree (the submitter's `stamp_proves_tree` check).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PendingFiling {
     /// `submit` (an SR to the devel project), `maintenance-obs` (an
     /// OBS maintenance incident), or `maintenance-gitea` (a Gitea
@@ -3599,7 +3600,7 @@ impl Queue {
     /// Record the filing the worker handed to the submitter queue
     /// for `package` (issue #43): the payload parts the submitter
     /// files, with the gate-stamp tree they were built from. The
-    /// entry stays pending — the submitter files it, and only the
+    /// entry is set pending — the submitter files it, and only the
     /// submitter files it. The lock is cleared on success, like
     /// `mark_filed`: the worker's unit is done, and the submitter
     /// takes the entry from the queue, never from a lock. In
@@ -3660,6 +3661,13 @@ impl Queue {
             }
         }
         entry.pending_filing = Some(filing);
+        // The filing is ready for the submitter, which files only
+        // pending entries: set the status, don't just leave it.
+        // Dispatch records filings for entries that are already
+        // pending, so this is a no-op there; collect records them
+        // for entries parked in_progress, which would otherwise
+        // strand a cycle with a reserved cap slot.
+        entry.status = "pending".to_string();
         entry.lock = None;
         entry.updated_at = now_iso();
         Ok(())
@@ -14611,5 +14619,28 @@ mod tests {
         assert!(q.pool_stamp("any").is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn pending_filing_rejects_unknown_fields() {
+        // Low 2: the nested filing must reject typos like the
+        // top-level completion does, instead of silently
+        // ignoring them.
+        let text = r#"{
+            "kind": "submit",
+            "source_project": "home:scarabeus_iv:branches:foo",
+            "source_packages": ["foo"],
+            "target_project": "devel:languages:python",
+            "description": "Update foo to 2.0.",
+            "changes_entry": "- Update to 2.0.\n",
+            "cves": [],
+            "tree": "abc123",
+            "bogus_field": 1
+        }"#;
+        let parsed: Result<PendingFiling, _> = serde_json::from_str(text);
+        assert!(
+            parsed.is_err(),
+            "unknown field must fail the read: {parsed:?}"
+        );
     }
 }

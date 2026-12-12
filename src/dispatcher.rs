@@ -321,7 +321,7 @@ impl DispatchReport {
     /// pre-check calls it directly, and the pipeline fold carries
     /// the submitter's cap stops into it (see
     /// `fold_submitter_report`).
-    fn count_cap_stopped(&mut self, forge: &str, instance: &str) {
+    pub(crate) fn count_cap_stopped(&mut self, forge: &str, instance: &str) {
         self.cap_stopped += 1;
         self.dispatch_by_forge
             .entry(forge_dispatch_key(forge, instance))
@@ -449,7 +449,7 @@ struct Skip<'a> {
 /// so a later per-entry save failure discards only the current
 /// entry's unlanded event, never a landed escalation (every arm
 /// flushes this way).
-fn record_dispatch_outcome(
+pub(crate) fn record_dispatch_outcome(
     queue: &mut Queue,
     dry_run: &DryRun,
     outcome: &DispatchEntryOutcome,
@@ -1198,13 +1198,6 @@ impl<'a> Dispatcher<'a> {
         queue: &mut Queue,
         observer: Option<&mut Observer>,
     ) -> Result<DispatchReport, QueueError> {
-        // A run starts with no cap slot reserved: the daemon
-        // reuses one Queue across cycles, so a reservation that
-        // survived its run (a dispatch error, a deferred filing)
-        // must not shrink the next run's cap until restart — a
-        // run's reservations never outlive the run (see
-        // `Queue::reset_sr_reservations`).
-        queue.reset_sr_reservations();
         // Lock recovery ran before this dispatch, once per
         // pipeline run (`reclaim_for_cycle` in `pipeline.rs`):
         // the reset below clears `in_progress` entries back to
@@ -8624,12 +8617,15 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_second_run_resets_leftover_cap_reservation() {
-        // A run's reservations never outlive the run: the first
-        // run leaves its handoff slot reserved (a deferred filing
-        // — no submitter ran), so without the reset at the top of
-        // `dispatch` the second run would cap-stop the same entry
-        // on a cap the first run already spent.
+    fn dispatch_keeps_reservations_for_the_pipeline_reset() {
+        // The reset moved out of `dispatch` into `run_pipeline_once`
+        // (before collect): a run's reservations never outlive the
+        // run because the pipeline resets them, and dispatch must
+        // account for the slots collect reserved instead of
+        // resetting them away. Dispatch on its own keeps a
+        // reservation across calls — the second dispatch cap-stops
+        // the same entry on the slot the first run reserved, until
+        // the pipeline reset frees it.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -8656,13 +8652,19 @@ mod tests {
         // The deferred filing's slot is still reserved: the
         // reservation survived its run.
         assert_eq!(queue.sr_slots_remaining(Some(1)), Some(0));
-        // The same entry dispatches again: the reset frees the
-        // leftover slot first, so the second run hands it over
-        // instead of cap-stopping it.
+        // Dispatch does not reset: the second call sees the
+        // leftover slot and cap-stops the entry instead of
+        // handing it over again.
         let second = dispatcher.dispatch(&mut queue, None).unwrap();
-        assert_eq!(second.cap_stopped, 0);
-        assert_eq!(second.outcomes[0].outcome, "pending-filing");
-        assert_eq!(second.outcomes[0].package, "foo");
+        assert_eq!(second.cap_stopped, 1);
+        assert_eq!(second.outcomes[0].outcome, "cap-stopped");
+        // The pipeline reset frees the leftover slot, so the next
+        // run hands the entry over again.
+        queue.reset_sr_reservations();
+        let third = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(third.cap_stopped, 0);
+        assert_eq!(third.outcomes[0].outcome, "pending-filing");
+        assert_eq!(third.outcomes[0].package, "foo");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
