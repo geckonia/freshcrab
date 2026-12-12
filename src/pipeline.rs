@@ -472,6 +472,18 @@ pub(crate) fn reclaim_for_cycle(
     let queue_report = queue
         .reclaim_stale(now, dry_run)
         .map_err(|e| format!("reclaim failed: {e}"))?;
+    // A reclaimed spawn leaves its handover file `requested` with
+    // no parked entry behind it: the watcher would spawn a worker
+    // for nothing. Remove them best-effort — a missing file is
+    // already gone, any other failure is logged, never fatal
+    // (issue #496). In dry-run the report carries none.
+    for path in &queue_report.cleared_handover_paths {
+        if let Err(e) = std::fs::remove_file(path) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                eprintln!("reclaim: cannot remove orphan handover file {path}: {e}");
+            }
+        }
+    }
     let queue_silence = queue
         .escalate_content_silence(now, dry_run)
         .map_err(|e| format!("reclaim failed: {e}"))?;
@@ -1564,7 +1576,7 @@ pub fn run_pipeline_once(
     // would persist nothing.
     queue.notifier().flush(dry_run);
     eprintln!(
-        "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} cap-stopped, {} escalated, {} stuck, {} held",
+        "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} cap-stopped, {} escalated, {} stuck, {} parked, {} held",
         report.dispatched,
         report.filed,
         report.planned,
@@ -1572,6 +1584,7 @@ pub fn run_pipeline_once(
         report.cap_stopped,
         report.escalated,
         report.stuck,
+        report.parked,
         report.held
     );
     eprintln!(

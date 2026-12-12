@@ -37802,7 +37802,8 @@ mod tests {
             report,
             ReclaimReport {
                 requeued: 0,
-                parked: 0
+                parked: 0,
+                cleared_handover_paths: Vec::new(),
             }
         );
         // Nothing moved: the locked record keeps its lock and
@@ -38345,7 +38346,8 @@ mod tests {
             report,
             ReclaimReport {
                 requeued: 1,
-                parked: 1
+                parked: 1,
+                cleared_handover_paths: Vec::new(),
             }
         );
         let parked = q.find("default", "obs:1").unwrap();

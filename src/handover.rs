@@ -200,11 +200,16 @@ pub fn render_muse_brief(
             .find("\n## ")
             .map(|i| start + i)
             .unwrap_or(brief.len());
-        let worktree = format!("/home/fluff/scratch/freshcrab-muse-{run_id}");
+        // The worktree lives under the daemon's data dir, beside
+        // the handover dir — never a hardcoded host path (issue
+        // #496): the worker clones fresh into it on noisynator.
+        let worktree = data_dir
+            .join("worktrees")
+            .join(format!("freshcrab-muse-{run_id}"));
         let tools = SSH_TOOLS_SECTION
             .replace("<data-dir>", &data_dir.to_string_lossy())
             .replace("<run_id>", run_id)
-            .replace("<worktree>", &worktree);
+            .replace("<worktree>", &worktree.to_string_lossy());
         brief.replace_range(start..end, &tools);
     }
     // 2. Step 7: old shape, new (#489) shape, or already Muse.
@@ -507,7 +512,7 @@ mod tests {
         assert!(brief.contains("never write `verdict.json`"));
         assert!(brief.contains("- Package: foo (instance default)"));
         assert!(brief.contains("/srv/freshcrab"));
-        assert!(brief.contains("/home/fluff/scratch/freshcrab-muse-run-1"));
+        assert!(brief.contains("/srv/freshcrab/worktrees/freshcrab-muse-run-1"));
         // Steps 1-6 survive verbatim.
         assert!(brief.contains("1. **Branch from the devel project.**"));
         assert!(brief.contains("6. **Adversarial audit.**"));

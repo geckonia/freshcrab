@@ -18,7 +18,7 @@ use std::fmt;
 
 /// A CVE identifier, e.g. `CVE-2026-12345`. Stored in canonical
 /// uppercase form.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct CveId(String);
 
 impl CveId {
@@ -45,6 +45,20 @@ impl CveId {
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+}
+
+/// Deserialize through `CveId::parse`: a derived impl would accept
+/// any string, bypassing the parse/uppercase normalization — a
+/// handover file (or queue file) carrying a mistyped CVE id must
+/// fail closed instead of storing it raw.
+impl<'de> Deserialize<'de> for CveId {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let s = String::deserialize(deserializer)?;
+        CveId::parse(&s).map_err(serde::de::Error::custom)
     }
 }
 
@@ -196,6 +210,19 @@ mod tests {
         assert!(CveId::parse("CVE-2026-12ab").is_err());
         assert!(CveId::parse("BUG-2026-1234").is_err());
         assert!(CveId::parse("CVE-2026-1234-extra").is_err());
+    }
+
+    #[test]
+    fn deserialize_normalizes_and_fails_closed() {
+        // Lowercase input normalizes to canonical uppercase.
+        let cve: CveId = serde_json::from_str("\"cve-2024-1234\"").unwrap();
+        assert_eq!(cve.as_str(), "CVE-2024-1234");
+        // A mistyped id fails the read instead of storing raw.
+        assert!(serde_json::from_str::<CveId>("\"CVE-2026-123\"").is_err());
+        assert!(serde_json::from_str::<CveId>("\"not-a-cve\"").is_err());
+        // And a round-trip keeps the canonical form.
+        let back: CveId = serde_json::from_str(&serde_json::to_string(&cve).unwrap()).unwrap();
+        assert_eq!(back, cve);
     }
 
     #[test]
