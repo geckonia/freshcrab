@@ -1831,14 +1831,16 @@ fn run_forward_evaluations(
                     .is_some_and(|record| forward_released_by_graduation(queue, record))
             })
             .collect();
-        // A refused hold is not a held forward: `record_testing_held`
-        // refuses a record with no forward fingerprint — the hold
-        // would be unreleasable, no decision could approve it — so
-        // the candidate is escalated, naming the missing
-        // fingerprint, instead of counted held (R2-M1). A forward
-        // reported held that was never held would file unreviewed
-        // on the next live run, the R-H2 shape for the
-        // fingerprint-less record class.
+        // A refused hold is not counted held here:
+        // `record_testing_held` refuses a record with no forward
+        // fingerprint — the hold would be unreleasable, no decision
+        // could approve it — so the candidate is escalated, naming
+        // the missing fingerprint, instead of counted held (R2-M1).
+        // The refusal is recorded on the record below, so the
+        // forward stays withheld; a forward merely reported held,
+        // with nothing recorded, would file unreviewed on the next
+        // live run, the R-H2 shape for the fingerprint-less
+        // record class.
         let held: Vec<bool> = {
             let mut reviews = ReviewQueue::new(queue);
             let held: Vec<bool> = candidates
@@ -7648,6 +7650,56 @@ mod tests {
                 .filter(|record| record.self_filed)
                 .count(),
             1
+        );
+    }
+
+    #[test]
+    fn forward_filings_file_with_unlimited_cap() {
+        let _clock = crate::observer::PinnedToday::pin();
+        // A 0 daily SR cap is unlimited (None): the live run files
+        // both DUE forwards instead of stopping at the cap — the
+        // forward half of the direct-submit pin above, which files
+        // with the same unlimited cap.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut second = forward_record();
+        second.reference = "obs:1002".to_string();
+        queue.reviews_mut().push(second);
+        let gateway = forward_filing_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(None),
+            Some("alice"),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 2);
+        assert_eq!(report.forwards_filed, 2);
+        assert_eq!(report.forwards_skipped, 0);
+        assert_eq!(report.forwards_cap_stopped, 0);
+        assert_eq!(
+            queue
+                .decisions()
+                .iter()
+                .filter(|decision| decision.decision == "filed")
+                .count(),
+            2
+        );
+        // No srs_filed_today assertion: the fake files both
+        // forwards under the same SR id, so the distinct-id tally
+        // stays 1 — the filed decisions and self_filed marks above
+        // are the pins that both forwards filed.
+        assert_eq!(
+            queue
+                .reviews()
+                .iter()
+                .filter(|record| record.self_filed)
+                .count(),
+            2
         );
     }
 
