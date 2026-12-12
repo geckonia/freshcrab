@@ -10,21 +10,6 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Write `text` to `path` atomically: a unique tmp file in the same
-/// directory (pid + nanoseconds, created with O_EXCL), fsync, rename
-/// over the target, fsync the parent directory. The tmp name is
-/// built from the target as a `PathBuf`, never through `display()`:
-/// a non-UTF8 target keeps its exact bytes in the tmp name instead
-/// of a lossy replacement. `text` is written exactly as given; the
-/// callers that need a trailing newline add it. Any failure removes
-/// the tmp file instead of leaving an orphan behind.
-///
-/// A parent-directory fsync failure is logged, not an error: the
-/// rename already landed and the file itself is fsynced, so the
-/// write succeeded — only the rename's durability is unconfirmed.
-/// Reporting failure after the write landed made the config writer
-/// exit 1 on a written config and the queue save discard
-/// notifications for a landed save.
 /// Allocate a unique tmp file next to `path`, write `text` into it and fsync it,
 /// and return the tmp path: the caller renames it (or removes it when the write
 /// is refused). The tmp name is built from the target as a `PathBuf`, never
@@ -95,6 +80,21 @@ fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Write `text` to `path` atomically: a unique tmp file in the same
+/// directory (pid + nanoseconds, created with O_EXCL), fsync, rename
+/// over the target, fsync the parent directory. The tmp name is
+/// built from the target as a `PathBuf`, never through `display()`:
+/// a non-UTF8 target keeps its exact bytes in the tmp name instead
+/// of a lossy replacement. `text` is written exactly as given; the
+/// callers that need a trailing newline add it. Any failure removes
+/// the tmp file instead of leaving an orphan behind.
+///
+/// A parent-directory fsync failure is logged, not an error: the
+/// rename already landed and the file itself is fsynced, so the
+/// write succeeded — only the rename's durability is unconfirmed.
+/// Reporting failure after the write landed made the config writer
+/// exit 1 on a written config and the queue save discard
+/// notifications for a landed save.
 pub fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
     let tmp = write_tmp_file(path, text)?;
     rename_tmp_file(&tmp, path)
@@ -134,8 +134,28 @@ pub fn atomic_write_if_unchanged(
     expected_hash: Option<u64>,
 ) -> Result<bool, String> {
     let tmp = write_tmp_file(path, text)?;
-    let current_bytes = std::fs::read(path).ok();
-    let current_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+    // Only a missing target counts as changed: any other read or
+    // metadata failure is a real error, not a change. Mapping it
+    // to `None` made a permission or transient failure read as
+    // Changed, so the caller retried up to ten times and then
+    // reported a misleading retries-exhausted instead of the error.
+    // The tmp file is removed on the error path.
+    let current_bytes = match std::fs::read(path) {
+        Ok(bytes) => Some(bytes),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot read file {path:?}: {e}"));
+        }
+    };
+    let current_mtime = match std::fs::metadata(path).and_then(|m| m.modified()) {
+        Ok(mtime) => Some(mtime),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot read metadata for {path:?}: {e}"));
+        }
+    };
     let current_hash = current_bytes.as_ref().map(|b| hash_bytes(b));
     if current_mtime != expected_mtime || current_hash != expected_hash {
         let _ = std::fs::remove_file(&tmp);
@@ -245,12 +265,34 @@ mod tests {
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let hash = hash_bytes(b"one\n");
         // A concurrent save lands after the load: the guarded write
-        // refuses and the concurrent content stands. The hash is what
-        // catches it: back-to-back writes can share one mtime tick, so
-        // the mtime alone would miss this change.
+        // refuses and the concurrent content stands. The concurrent
+        // write is forced back onto the load-time mtime tick, so the
+        // mtime gate alone would pass and only the hash catches it:
+        // back-to-back writes can share one tick.
         atomic_write(&path, "two\n").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(mtime))
+            .unwrap();
         assert!(!atomic_write_if_unchanged(&path, "three\n", Some(mtime), Some(hash)).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn atomic_write_if_unchanged_errors_on_unreadable_target() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        atomic_write(&path, "one\n").unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let hash = hash_bytes(b"one\n");
+        // The target is a directory, so reading it fails with a
+        // non-NotFound error: that is a real error, not a change —
+        // only a missing target counts as changed. The old `.ok()`
+        // mapping returned `Changed` here and the caller retried.
+        let subdir = dir.path().join("unreadable");
+        std::fs::create_dir(&subdir).unwrap();
+        assert!(atomic_write_if_unchanged(&subdir, "two\n", Some(mtime), Some(hash)).is_err());
         assert!(tmp_files(dir.path()).is_empty());
     }
 

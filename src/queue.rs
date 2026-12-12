@@ -264,6 +264,49 @@ impl ItemLock {
         self.progress_at = at;
     }
 
+    /// Merge heartbeat-owned fields from a lock read off disk into
+    /// this lock, when the disk lock is the same lock (same holder,
+    /// same take time) and its heartbeat fields are newer. The
+    /// heartbeat CLI writes lock-free through the guarded save, so
+    /// a daemon save must adopt what landed since the daemon's load
+    /// instead of overwriting it with its stale copy: a bare
+    /// heartbeat moves only `last_progress_at`; a content report
+    /// moves `progress_at` with the step and refs that changed with
+    /// it. Each ref moves only when the report carried it (`None`
+    /// keeps the recorded value, like `report_content`), and
+    /// `pending_filing` sticks once set — clearing it takes a fresh
+    /// lock. A disk lock from another holder or take time is a
+    /// different lock incarnation (re-taken after reclaim, or a
+    /// hand edit): nothing merges, the daemon's lock wins. Returns
+    /// true when any field was adopted.
+    pub fn merge_heartbeat(&mut self, disk: &ItemLock) -> bool {
+        if self.locked_by != disk.locked_by || self.locked_at != disk.locked_at {
+            return false;
+        }
+        let secs = |s: &str| s.parse::<u64>().unwrap_or(0);
+        let mut merged = false;
+        if secs(&disk.last_progress_at) > secs(&self.last_progress_at) {
+            self.last_progress_at = disk.last_progress_at.clone();
+            merged = true;
+        }
+        if secs(&disk.progress_at) > secs(&self.progress_at) {
+            self.progress_at = disk.progress_at.clone();
+            if disk.step.is_some() {
+                self.step = disk.step.clone();
+            }
+            if disk.progress.branch_project.is_some() {
+                self.progress.branch_project = disk.progress.branch_project.clone();
+            }
+            if disk.progress.gate_stamp_tree.is_some() {
+                self.progress.gate_stamp_tree = disk.progress.gate_stamp_tree.clone();
+            }
+            self.progress.pending_filing =
+                self.progress.pending_filing || disk.progress.pending_filing;
+            merged = true;
+        }
+        merged
+    }
+
     /// Epoch seconds of the last content change. An unreadable or
     /// empty value reads as the lock-take time: a lock written
     /// before this field exists carries content as old as the lock.
@@ -2496,15 +2539,6 @@ impl Queue {
     pub fn load(&mut self) -> Result<(), QueueError> {
         let text = fs::read_to_string(&self.path)
             .map_err(|e| QueueError(format!("cannot read queue file {}: {e}", self.path)))?;
-        // Record the file's mtime and content hash as loaded: the guarded
-        // save compares the live file against these stamps, so they must name
-        // the bytes just parsed, not a later save. A metadata failure leaves
-        // the mtime unset, and the guarded save then treats the file as
-        // changed.
-        self.loaded_mtime = std::fs::metadata(&self.path)
-            .and_then(|m| m.modified())
-            .ok();
-        self.loaded_hash = Some(crate::atomic::hash_bytes(text.as_bytes()));
         // A legacy file is a bare array of updater entries; anything
         // else is the store object. The shape is picked from the
         // first non-space byte so a corrupt file reports the parse
@@ -2530,6 +2564,18 @@ impl Queue {
             serde_json::from_str(&text)
                 .map_err(|e| QueueError(format!("invalid queue file {}: {e}", self.path)))?
         };
+        // Record the file's mtime and content hash as loaded, only
+        // now that the parse succeeded: the guarded save compares
+        // the live file against these stamps, so they must name the
+        // bytes just adopted. Recording them before the parse left
+        // stamps naming bytes a failed parse rejected, breaking the
+        // invariant the comment above the guarded save states. A
+        // metadata failure leaves the mtime unset, and the guarded
+        // save then treats the file as changed.
+        self.loaded_mtime = std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok();
+        self.loaded_hash = Some(crate::atomic::hash_bytes(text.as_bytes()));
         // Compact duplicates: a file can hold several entries for one
         // package. Keep the most recently updated entry per work
         // item (latest `updated_at`, later position wins ties) and
@@ -2566,14 +2612,94 @@ impl Queue {
         Ok(())
     }
 
+    /// Merge the heartbeat fields a lock-bypassing writer (the
+    /// heartbeat CLI) landed on disk since this store was loaded,
+    /// into the in-memory store, so the next save does not silently
+    /// discard them. The daemon reloads once at cycle start and its
+    /// saves are blind renames, so without this a heartbeat landing
+    /// mid-cycle returns Written and is then overwritten with the
+    /// daemon's stale copy — a silent loss that makes a live lock
+    /// look stale early (reclaim drops live locks). The merge covers
+    /// entry locks and review-record locks alike (the heartbeat
+    /// reports to both); only heartbeat-owned fields move, per lock,
+    /// and only when the disk lock is the same lock with newer
+    /// fields (see `ItemLock::merge_heartbeat`). A missing file
+    /// merges nothing; a file that cannot be read fails the merge,
+    /// so the save never overwrites bytes it could not see; a file
+    /// whose bytes do not parse carries no heartbeat (a heartbeat
+    /// always writes a well-formed store), so the save proceeds and
+    /// heals it, loudly. On a merge the load-time stamps are
+    /// refreshed to the merged-from file. Returns true when any
+    /// heartbeat field was adopted.
+    pub fn merge_heartbeat_fields(&mut self) -> Result<bool, QueueError> {
+        match fs::read_to_string(&self.path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(QueueError(format!(
+                    "cannot read queue file {} for the heartbeat merge: {e}",
+                    self.path
+                )));
+            }
+        }
+        let mut disk = Self::empty(&self.path, None);
+        if let Err(e) = disk.load() {
+            eprintln!(
+                "cannot parse queue file {} for the heartbeat merge ({e}): no heartbeat is recorded in unparsable bytes, saving the in-memory queue over it",
+                self.path
+            );
+            return Ok(false);
+        }
+        let mut merged = false;
+        for entry in self.entries.iter_mut() {
+            let Some(other) = disk
+                .entries
+                .iter()
+                .find(|e| e.matches_identity(&entry.package, &entry.instance))
+            else {
+                continue;
+            };
+            if let (Some(lock), Some(other_lock)) = (&mut entry.lock, &other.lock) {
+                if lock.merge_heartbeat(other_lock) {
+                    entry.updated_at = other.updated_at.clone();
+                    merged = true;
+                }
+            }
+        }
+        for record in self.reviews.iter_mut() {
+            let Some(other) = disk
+                .reviews
+                .iter()
+                .find(|r| r.instance == record.instance && r.reference == record.reference)
+            else {
+                continue;
+            };
+            if let (Some(lock), Some(other_lock)) = (&mut record.lock, &other.lock) {
+                if lock.merge_heartbeat(other_lock) {
+                    record.updated_at = other.updated_at.clone();
+                    merged = true;
+                }
+            }
+        }
+        if merged {
+            self.loaded_mtime = disk.loaded_mtime;
+            self.loaded_hash = disk.loaded_hash;
+        }
+        Ok(merged)
+    }
+
     /// Write the queue state file atomically. In dry-run, prints what it
-    /// WOULD write and writes nothing. Terminal review records older
-    /// than `TERMINAL_RETENTION_DAYS` are pruned from the file (not
-    /// from memory) — except records whose FIXABLE verdict still holds
-    /// the Factory forward (`ReviewRecord::hold`): a hold outlives
-    /// terminal pruning, like the skill's prune keeps a FIXABLE stamp
-    /// while it may hold the forward.
-    pub fn save(&self, dry_run: &DryRun) -> Result<(), QueueError> {
+    /// WOULD write and writes nothing. Before writing, the heartbeat
+    /// fields a lock-bypassing writer landed on disk since the load
+    /// are merged in (see `merge_heartbeat_fields`), so a daemon save
+    /// never silently discards a mid-cycle heartbeat. Terminal review
+    /// records older than `TERMINAL_RETENTION_DAYS` are pruned from
+    /// the file (not from memory) — except records whose FIXABLE
+    /// verdict still holds the Factory forward
+    /// (`ReviewRecord::hold`): a hold outlives terminal pruning,
+    /// like the skill's prune keeps a FIXABLE stamp while it may
+    /// hold the forward.
+    pub fn save(&mut self, dry_run: &DryRun) -> Result<(), QueueError> {
         // A read-only queue (`open_read`) holds no lock: refusing
         // the save keeps a read from racing a writer's
         // read-modify-write. The guarded save (`save_if_unmodified`)
@@ -2586,6 +2712,10 @@ impl Queue {
         if !dry_run.allow(&format!("write queue state file {}", self.path)) {
             return Ok(());
         }
+        // Merge first: a heartbeat that landed on disk since this
+        // store was loaded would otherwise be overwritten by the
+        // blind rename below (see `merge_heartbeat_fields`).
+        self.merge_heartbeat_fields()?;
         let text = self.serialize_for_save()?;
 
         // One atomic write (see `crate::atomic::atomic_write`): the
@@ -5970,7 +6100,7 @@ mod tests {
         q.save(&live()).unwrap();
         // The writer still holds the lock here: a second `open`
         // would fail, but the read-only open succeeds.
-        let reader = Queue::open_read(&path).unwrap();
+        let mut reader = Queue::open_read(&path).unwrap();
         assert_eq!(reader.entries().len(), 1);
         assert_eq!(reader.find("foo").unwrap().status, "pending");
         // A read-only queue holds no lock, so its save is refused:
@@ -7515,7 +7645,7 @@ mod tests {
           {"package":"foo","factory_version":"2.0","upstream_version":"2.1","source":"repology","status":"done","target":"factory","kind":"routine","created_at":"100","updated_at":"200"}
         ]"#;
         fs::write(&path, text).unwrap();
-        let q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path).unwrap();
         assert_eq!(q.entries().len(), 2);
         let foo = q.find("foo").unwrap();
         assert_eq!(foo.status, "done");
@@ -7586,7 +7716,7 @@ mod tests {
         // Force the rename to fail (the queue path becomes a directory
         // after opening): the tmp file must not be left behind.
         let path = tmp_path();
-        let q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path).unwrap();
         fs::create_dir(&path).unwrap();
         assert!(q.save(&live()).is_err());
         assert!(orphan_tmps(&path).is_empty());
@@ -11047,7 +11177,7 @@ mod tests {
         let path = tmp_path();
         let text = "[{\"package\": \"foo\", \"factory_version\": \"1.9\", \"upstream_version\": \"2.0\", \"source\": \"repology\", \"status\": \"pending\", \"target\": \"factory\", \"kind\": \"routine\", \"created_at\": \"1\", \"updated_at\": \"1\"}]";
         fs::write(&path, text).unwrap();
-        let q = Queue::open(&path).unwrap();
+        let mut q = Queue::open(&path).unwrap();
         assert_eq!(q.entries().len(), 1);
         assert!(q.reviews().is_empty());
         q.save(&live()).unwrap();
@@ -12426,6 +12556,175 @@ mod tests {
         assert_eq!(entry.action_intent.as_deref(), Some("file SR 1 for foo"));
         assert_eq!(lock.step.as_deref(), Some("build"));
         assert_eq!(lock.progress, progress);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn daemon_save_keeps_a_mid_cycle_heartbeat() {
+        // Blocker 1 (plusky CR on #493): the daemon reloads once at
+        // cycle start and its saves are blind renames, so a heartbeat
+        // landing after the reload and before the cycle-end save was
+        // silently discarded. The daemon side now merges the
+        // heartbeat fields before saving, so both writers are
+        // guarded, not just one.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon
+            .lock_entry("foo", "dispatcher", 1000, &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        // The heartbeat lands after the daemon's load: a content
+        // report at 2000.
+        let mut heartbeat = Queue::open_read(&path).unwrap();
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: true,
+        };
+        heartbeat
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                progress.clone(),
+                2000,
+                &live(),
+            )
+            .unwrap();
+        assert!(matches!(
+            heartbeat.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(heartbeat);
+        // The daemon mutates in-memory after the heartbeat landed
+        // (an action intent) and saves: the heartbeat's report must
+        // survive the save alongside the daemon's mutation.
+        daemon
+            .record_action_intent("foo", "file SR 1 for foo", &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        let entry = q.find("foo").unwrap();
+        let lock = entry.lock.clone().unwrap();
+        assert_eq!(lock.locked_by, "dispatcher");
+        assert_eq!(entry.action_intent.as_deref(), Some("file SR 1 for foo"));
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "2000");
+        assert_eq!(lock.last_progress_at, "2000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn daemon_save_keeps_a_bare_mid_cycle_heartbeat() {
+        // Same guard for a bare heartbeat: only the progress
+        // timestamp moved on disk, so only it merges — the recorded
+        // step and refs stay the daemon's.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon
+            .lock_entry("foo", "dispatcher", 1000, &live())
+            .unwrap();
+        let progress = HandoffProgress {
+            branch_project: Some("home:fluff:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        daemon
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                progress.clone(),
+                1500,
+                &live(),
+            )
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        let mut heartbeat = Queue::open_read(&path).unwrap();
+        heartbeat
+            .heartbeat_entry("foo", None, HandoffProgress::default(), 2000, &live())
+            .unwrap();
+        assert!(matches!(
+            heartbeat.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(heartbeat);
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        let lock = q.find("foo").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.step.as_deref(), Some("build"));
+        assert_eq!(lock.progress, progress);
+        assert_eq!(lock.progress_at, "1500");
+        assert_eq!(lock.last_progress_at, "2000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn daemon_save_does_not_merge_a_different_lock() {
+        // The disk lock is another lock incarnation (re-taken after
+        // reclaim): its heartbeat fields belong to that lock, not to
+        // the daemon's, so nothing merges and the daemon's lock wins.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon
+            .lock_entry("foo", "dispatcher", 1000, &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        let mut other = Queue::open_read(&path).unwrap();
+        other.unlock_entry("foo", &live()).unwrap();
+        other
+            .lock_entry("foo", "other-worker", 1500, &live())
+            .unwrap();
+        other
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                HandoffProgress::default(),
+                2000,
+                &live(),
+            )
+            .unwrap();
+        assert!(matches!(
+            other.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(other);
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        let lock = q.find("foo").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.locked_by, "dispatcher");
+        assert_eq!(lock.step, None);
+        assert_eq!(lock.last_progress_at, "1000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn load_records_stamps_only_after_a_successful_parse() {
+        // Blocker 2 (plusky CR on #493): stamps recorded before the
+        // parse named bytes the store never adopted when the file was
+        // corrupt. The stamps now move only once the parse has
+        // succeeded, so a failed load leaves the previous stamps.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.save(&live()).unwrap();
+        q.load().unwrap();
+        let mtime = q.loaded_mtime;
+        let hash = q.loaded_hash;
+        assert!(mtime.is_some() && hash.is_some());
+        std::fs::write(&path, "not json at all").unwrap();
+        assert!(q.load().is_err());
+        assert_eq!(q.loaded_mtime, mtime);
+        assert_eq!(q.loaded_hash, hash);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
