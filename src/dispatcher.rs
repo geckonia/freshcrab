@@ -368,6 +368,24 @@ fn gate_kind_name(kind: GateKind) -> &'static str {
     }
 }
 
+/// Remove an orphaned handover file after a dispatch error, live
+/// only: a dry run writes nothing, so the file stays for
+/// inspection. Best-effort: a missing file is already gone, any
+/// other failure is logged and the original error still
+/// propagates.
+fn remove_orphan_handover_file(path: &str, dry_run: &DryRun, dispatch_error: &QueueError) {
+    if !dry_run.live() {
+        return;
+    }
+    if let Err(remove_err) = std::fs::remove_file(path) {
+        if remove_err.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "failed to remove orphan handover file {path} after dispatch error ({dispatch_error}): {remove_err}"
+            );
+        }
+    }
+}
+
 pub struct Dispatcher<'a> {
     worker: &'a dyn WorkerRunner,
     config: &'a Config,
@@ -2035,18 +2053,11 @@ impl<'a> Dispatcher<'a> {
                     // the handover file the executor already wrote
                     // would sit `requested` with no parked entry
                     // behind it and the watcher would spawn a
-                    // worker for nothing — remove it. Best-effort:
-                    // a missing file is already gone, any other
-                    // failure is logged and the original error
-                    // still propagates.
+                    // worker for nothing — remove it, live only: a
+                    // dry run writes nothing, so the file stays
+                    // for inspection.
                     if let Some(path) = &handover_path {
-                        if let Err(remove_err) = std::fs::remove_file(path) {
-                            if remove_err.kind() != std::io::ErrorKind::NotFound {
-                                eprintln!(
-                                    "failed to remove orphan handover file {path} after dispatch error ({e}): {remove_err}"
-                                );
-                            }
-                        }
+                        remove_orphan_handover_file(path, self.dry_run, &e);
                     }
                 }
                 return Err(e);
@@ -8017,6 +8028,38 @@ mod tests {
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn orphan_handover_removal_is_live_only() {
+        // The dry-run contract (see `DryRun`): a dry run writes
+        // nothing — the orphan cleanup removes the handover file
+        // live and leaves it for inspection in dry-run mode
+        // (merged PR #508 OCR nit).
+        let dry_path = format!(
+            "{}/freshcrab-handover-orphan-dry-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let live_path = format!(
+            "{}/freshcrab-handover-orphan-live-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        fs::write(&dry_path, "{}").unwrap();
+        fs::write(&live_path, "{}").unwrap();
+        let err = QueueError("refused spawn".to_string());
+        remove_orphan_handover_file(&dry_path, &DryRun::new(true), &err);
+        assert!(
+            std::path::Path::new(&dry_path).exists(),
+            "a dry run keeps the orphan handover file"
+        );
+        remove_orphan_handover_file(&live_path, &DryRun::new(false), &err);
+        assert!(
+            !std::path::Path::new(&live_path).exists(),
+            "a live run removes the orphan handover file"
+        );
+        let _ = fs::remove_file(&dry_path);
     }
 
     #[test]
