@@ -7771,23 +7771,6 @@ mod tests {
         }
     }
 
-    /// A worker that hands the entry to a live-executor backend:
-    /// returns Started with a Muse spawn record naming a handover
-    /// file the test creates. The file itself is the test's: the
-    /// double only names it, like the executor would.
-    struct StartedWorker {
-        handover_path: String,
-    }
-
-    impl WorkerRunner for StartedWorker {
-        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
-            let _ = entry;
-            WorkerOutcome::Started {
-                spawn: SpawnRecord::new_muse("run-1", &self.handover_path, "/srv/work/run-1"),
-            }
-        }
-    }
-
     /// A worker that spends the cap slot while it runs: the
     /// pre-check passed with a slot free, but the handoff reserve
     /// then fails — the pre-check/entry drift the reserve-failure
@@ -7906,14 +7889,18 @@ mod tests {
     #[test]
     fn dispatch_failed_outcome_keeps_a_landed_spawn_parked() {
         // A failed outcome recording after a landed spawn keeps
-        // lock and spawn together (issue #496): unlocking there
-        // would orphan the spawn — the next Started is refused
-        // and the batch aborts. The handover file stays too: the
-        // watcher still has a parked run to spawn for. Mirrors
+        // lock and spawn together in memory (issue #496):
+        // unlocking there would orphan the spawn — the next
+        // Started is refused and the batch aborts. The handover
+        // file is removed, though: the outcome save failed, so
+        // the spawn record lives only in memory and the next
+        // queue load has no parked entry behind the file —
+        // leaving it would make the watcher spawn a worker for
+        // nothing (issue #509). Mirrors
         // dispatch_failed_outcome_releases_reserved_cap_slot: the
         // save fails because the queue directory is gone by
         // dispatch time — but the handover file lives outside it,
-        // so its survival is observable.
+        // so its removal is observable.
         use std::os::unix::fs::PermissionsExt;
         let dir = format!(
             "{}/freshcrab-dispatch-spawn-fail-{}",
@@ -7962,15 +7949,16 @@ mod tests {
         let result = dispatcher.dispatch(&mut queue, None);
         assert!(result.is_err(), "the outcome save must fail: {result:?}");
         // The spawn landed before the failed save, so the entry
-        // stays parked: lock held, spawn kept, handover file kept.
+        // stays parked in memory: lock held, spawn kept. The
+        // handover file is removed: the outcome save failed, so
+        // the spawn record lives only in memory (issue #509).
         let found = queue.find("foo").unwrap();
         assert!(found.lock.is_some());
         assert_eq!(found.spawn_record.as_ref().unwrap().run_id, "run-1");
         assert!(
-            std::path::Path::new(&handover_path).exists(),
-            "a parked run keeps its handover file"
+            !std::path::Path::new(&handover_path).exists(),
+            "a failed outcome save removes the orphan handover file"
         );
-        let _ = fs::remove_file(&handover_path);
         drop(queue);
     }
 
