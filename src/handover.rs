@@ -228,6 +228,72 @@ pub fn render_muse_brief(
     Ok(format!("{assignment}{brief}"))
 }
 
+/// The watcher spawn template (Muse backend, M2): the wrapper
+/// the watcher passes to the worker subagent, with the rendered
+/// brief embedded. Loaded from `worker/muse-spawn-template.md`
+/// so the text is reviewed as a file, not buried in a cron body.
+const SPAWN_TEMPLATE_MD: &str = include_str!("../worker/muse-spawn-template.md");
+
+/// Placeholders the spawn template may use. The renderer fills
+/// every one; an unknown placeholder is a template bug, not a
+/// missing field.
+const SPAWN_PLACEHOLDERS: [&str; 15] = [
+    "run_id",
+    "package",
+    "instance",
+    "factory_version",
+    "upstream_version",
+    "target",
+    "kind",
+    "brief_text",
+    "workdir",
+    "completion_path",
+    "verdict_path",
+    "log_path",
+    "max_run_secs",
+    "handover_path",
+    "data_dir",
+];
+
+/// Render the watcher spawn brief for one handover item: fill
+/// every `{{placeholder}}` from the item plus the handover path
+/// and data dir the watcher knows. `brief_text` is substituted
+/// last so prose in the brief can never be mistaken for a
+/// placeholder. An unfilled placeholder fails closed instead
+/// of spawning a worker with a half-filled brief.
+pub fn render_spawn_brief(
+    item: &HandoverFile,
+    handover_path: &Path,
+    data_dir: &Path,
+) -> Result<String, String> {
+    let mut rendered = SPAWN_TEMPLATE_MD
+        .replace("{{run_id}}", &item.run_id)
+        .replace("{{package}}", &item.package)
+        .replace("{{instance}}", &item.instance)
+        .replace("{{factory_version}}", &item.factory_version)
+        .replace("{{upstream_version}}", &item.upstream_version)
+        .replace("{{target}}", &item.target.to_string())
+        .replace("{{kind}}", &format!("{:?}", item.kind))
+        .replace("{{workdir}}", &item.workdir)
+        .replace("{{completion_path}}", &item.completion_path)
+        .replace("{{verdict_path}}", &item.verdict_path)
+        .replace("{{log_path}}", &item.log_path)
+        .replace("{{max_run_secs}}", &item.max_run_secs.to_string())
+        .replace("{{handover_path}}", &handover_path.to_string_lossy())
+        .replace("{{data_dir}}", &data_dir.to_string_lossy());
+    rendered = rendered.replace("{{brief_text}}", &item.brief_text);
+    for name in SPAWN_PLACEHOLDERS {
+        let marker = format!("{{{{{name}}}}}");
+        if rendered.contains(&marker) {
+            return Err(format!(
+                "spawn template placeholder {marker} has no value for {}",
+                item.run_id
+            ));
+        }
+    }
+    Ok(rendered)
+}
+
 /// The Muse-backend executor (Muse backend, M1): renders the
 /// brief + context into `<data-dir>/handover/<run_id>.json`,
 /// writes the spawn record (via the `Started` return), and
@@ -437,6 +503,68 @@ mod tests {
         // Steps 1-6 survive verbatim.
         assert!(brief.contains("1. **Branch from the devel project.**"));
         assert!(brief.contains("6. **Adversarial audit.**"));
+    }
+
+    fn spawn_fixture() -> HandoverFile {
+        let brief = render_muse_brief(
+            WORKER_BRIEF_MD,
+            &factory_plan(),
+            "run-1",
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        HandoverFile {
+            run_id: "run-1".to_string(),
+            backend: AgentBackend::Muse,
+            package: "foo".to_string(),
+            instance: "default".to_string(),
+            factory_version: "1.0".to_string(),
+            upstream_version: "2.0".to_string(),
+            target: Target::Factory,
+            kind: UpdateKind::Routine,
+            brief_text: brief,
+            plan: factory_plan(),
+            handoff: None,
+            handoff_decision: None,
+            workdir: "/srv/freshcrab/handover/work/run-1".to_string(),
+            worktree: None,
+            completion_path: "/srv/freshcrab/handover/work/run-1/completion.json".to_string(),
+            verdict_path: "/srv/freshcrab/handover/work/run-1/verdict.json".to_string(),
+            log_path: "/srv/freshcrab/handover/work/run-1/agent-log.txt".to_string(),
+            heartbeat: HandoverHeartbeat {
+                package: "foo".to_string(),
+                instance: "default".to_string(),
+            },
+            max_run_secs: 21_600,
+            observer_reservation: None,
+            state: HANDOVER_STATE_REQUESTED.to_string(),
+            created_at: "2026-12-12T09:58:29Z".to_string(),
+            revoked: None,
+        }
+    }
+
+    #[test]
+    fn render_spawn_brief_fills_every_placeholder() {
+        let item = spawn_fixture();
+        let brief = render_spawn_brief(
+            &item,
+            Path::new("/srv/freshcrab/handover/run-1.json"),
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        assert!(brief.contains("run-1"));
+        assert!(brief.contains("Package: foo (instance default)"));
+        assert!(brief.contains("/srv/freshcrab/handover/run-1.json"));
+        assert!(brief.contains("/srv/freshcrab/handover/work/run-1/completion.json"));
+        assert!(brief.contains("never write `verdict.json`"));
+        assert!(brief.contains("Hand the filing over"));
+        assert!(brief.contains("Maximum run time: 21600 seconds"));
+        for name in SPAWN_PLACEHOLDERS {
+            assert!(
+                !brief.contains(&format!("{{{{{name}}}}}")),
+                "placeholder {name} left unfilled"
+            );
+        }
     }
 
     #[test]

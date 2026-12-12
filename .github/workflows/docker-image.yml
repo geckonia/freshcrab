@@ -18,6 +18,7 @@ on:
       - 'src/**'
       - 'config.yaml'
       - 'worker/brief.md'
+      - 'worker/muse-spawn-template.md'
   pull_request:
     paths:
       - Dockerfile
@@ -26,6 +27,7 @@ on:
       - 'src/**'
       - 'config.yaml'
       - 'worker/brief.md'
+      - 'worker/muse-spawn-template.md'
 
 permissions:
   contents: read
