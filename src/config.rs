@@ -1523,9 +1523,10 @@ fn validate_ui_bind(value: String) -> Result<String, ConfigError> {
 /// Validate the `ui_base_url` value at config load (issue #39, leaf 4):
 /// empty means no UI link line in notifications; otherwise an
 /// `http(s)://` base URL — the scheme check is case-insensitive
-/// (RFC 3986), like `is_http_base` — with a non-empty authority and
-/// no query or fragment. Trailing slashes are stripped, so the base
-/// joins the `/item?...` path cleanly.
+/// (RFC 3986), like `is_http_base` — with a non-empty authority,
+/// no userinfo, and no query, fragment, or quote/angle character.
+/// Trailing slashes are stripped, so the base joins the `/item?...`
+/// path cleanly.
 fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1550,9 +1551,19 @@ fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
             "ui_base_url: expected a host after the scheme, got {raw:?}"
         )));
     }
-    if base.chars().any(|c| c.is_whitespace() || c == '\\') || base.contains(['?', '#']) {
+    // No userinfo: `https://user@host` names a host the authority
+    // only pretends to — `is_http_base` rejects it, so the config
+    // check must too (issue #505 OCR nit).
+    if authority.contains('@') {
         return Err(ConfigError(format!(
-            "ui_base_url: expected a base URL with no whitespace, backslash, query, or fragment, got {raw:?}"
+            "ui_base_url: expected a host with no userinfo, got {raw:?}"
+        )));
+    }
+    if base.chars().any(|c| c.is_whitespace() || c == '\\')
+        || base.contains(['?', '#', '"', '<', '>'])
+    {
+        return Err(ConfigError(format!(
+            "ui_base_url: expected a base URL with no whitespace, backslash, query, fragment, or quote/angle character, got {raw:?}"
         )));
     }
     Ok(Some(base.to_string()))
@@ -3119,6 +3130,14 @@ mod tests {
         assert!(load_config_text("ui_base_url: 'https://host.example/a b'\n").is_err());
         assert!(load_config_text("ui_base_url: 'https://host.example/?x=1'\n").is_err());
         assert!(load_config_text("ui_base_url: 'https://host.example/#frag'\n").is_err());
+        // Userinfo and quote/angle characters are rejected to match
+        // `is_http_base` (issue #505 OCR nit): a `user@` authority
+        // names a host it only pretends to, and `"<`>` would break
+        // (or inject lines into) the link line.
+        assert!(load_config_text("ui_base_url: https://user@host.example\n").is_err());
+        assert!(load_config_text("ui_base_url: https://user:pass@host.example\n").is_err());
+        assert!(load_config_text("ui_base_url: https://host.example/<x>\n").is_err());
+        assert!(load_config_text("ui_base_url: 'https://host.example/\"q\"'\n").is_err());
     }
 
     #[test]
