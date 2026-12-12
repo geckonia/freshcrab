@@ -58,6 +58,11 @@ base64 = "0.23"
 # the hand-rolled loops are replaced by the crate's encode sets
 # (2.3.2 is already in the lock via ureq; no new transitive deps).
 percent-encoding = "2"
+# open(2) flags for the completion-file read (O_NOFOLLOW,
+# O_NONBLOCK): the read refuses symlinks and never blocks on a
+# swapped-in FIFO. Already in the lock via geectl, so this adds
+# no new transitive dependency.
+libc = "0.2"
 # RFC 3339 timestamps (GitHub `published_at`): time's parser replaces
 # the hand-rolled parser in src/version.rs, and the status view
 # formats cycle times with it. Default features are off; only

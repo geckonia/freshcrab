@@ -1774,7 +1774,9 @@ fn cycle(
             );
             eprintln!("{}", pipeline_by_forge_line(&report.dispatch_by_forge));
             if report.save_failed {
-                eprintln!("pipeline: a reviewer-discovery or delta-watch save failed; the cycle-end save takes the rescue path");
+                eprintln!(
+                    "pipeline: a mid-cycle save failed; the cycle-end save takes the rescue path"
+                );
             }
             // The last-cycle record is what the status view shows:
             // record it even when the pass dispatched and skipped

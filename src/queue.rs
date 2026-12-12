@@ -7233,6 +7233,33 @@ mod tests {
     }
 
     #[test]
+    fn record_pending_filing_for_flips_in_progress_to_pending() {
+        // The collect fix (High 5, #534): a filing recorded for an
+        // entry parked in_progress must flip it to pending, or the
+        // submitter — which files only pending entries — strands
+        // it a cycle with a reserved cap slot. Pinned here at the
+        // queue level, not only end-to-end in pipeline.rs.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.set_status_for("foo", "", "in_progress", &live()).unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "in_progress");
+        // Lock first: the lock.is_none() assertion below must
+        // prove the filing cleared a lock that existed, not one
+        // the entry never had.
+        q.lock_entry_for("foo", "", "worker", now_unix(), &live())
+            .unwrap();
+        assert!(q.find("foo").unwrap().lock.is_some());
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn clear_pending_filing_respects_dry_run() {
         // The dry-run guard: a dry run keeps the filing and
         // reports nothing cleared; a live run clears it.

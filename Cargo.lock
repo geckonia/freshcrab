@@ -418,6 +418,7 @@ dependencies = [
  "fs2",
  "geectl",
  "html5ever",
+ "libc",
  "noyalib",
  "percent-encoding",
  "regex",
