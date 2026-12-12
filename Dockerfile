@@ -112,7 +112,8 @@ COPY --from=skill /skill /usr/share/doc/freshcrab/opensuse-packaging-skill
 # Verify the skill docs landed: a COPY from an empty stage dir would
 # otherwise pass silently, leaving the agent with no skill to read.
 RUN test -s /usr/share/doc/freshcrab/opensuse-packaging-skill/SKILL.md || { echo "worker image: packaging-skill docs missing SKILL.md" >&2; exit 1; }; \
-    test -d /usr/share/doc/freshcrab/opensuse-packaging-skill/references || { echo "worker image: packaging-skill docs missing references/" >&2; exit 1; }
+    test -d /usr/share/doc/freshcrab/opensuse-packaging-skill/references || { echo "worker image: packaging-skill docs missing references/" >&2; exit 1; }; \
+    [ -n "$(ls -A /usr/share/doc/freshcrab/opensuse-packaging-skill/references)" ] || { echo "worker image: packaging-skill docs references/ is empty" >&2; exit 1; }
 
 WORKDIR /app
 COPY config.yaml /app/config.yaml
