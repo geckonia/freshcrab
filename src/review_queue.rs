@@ -1266,9 +1266,9 @@ impl ReviewRecord {
     /// pending human review (R3b-M1): held for testing review,
     /// or refused a hold for a missing fingerprint. The one
     /// withheld-forward definition: the submitter's live-run
-    /// skip and the held-forwards listing both read it, so the
-    /// withheld set gains a third arm in one place instead of
-    /// one spelling per reader.
+    /// skip and the held-forwards listing both read it, so a new
+    /// withheld reason lands in one place instead of one
+    /// spelling per reader.
     pub fn forward_withheld(&self) -> bool {
         self.testing_held || self.testing_hold_refused
     }
@@ -35820,8 +35820,10 @@ mod tests {
     #[test]
     fn action_cap_rows_unlimited_caps_never_reached() {
         // A 0 day cap is unlimited (None): the table never marks
-        // a kind or the total reached, however much was used today
-        // — two comments would already reach a bounded cap of 2.
+        // a kind or the total reached, however much was used today.
+        // The bounded control below proves the load is real: the
+        // same usage reaches a cap of 2 comments and a total cap
+        // of 5, so only the unlimited caps keep it unreached.
         let _clock = crate::observer::PinnedToday::pin();
         let config = Config {
             max_review_actions_per_day: None,
@@ -35847,11 +35849,28 @@ mod tests {
                 fingerprint: format!("fp-{id}"),
             });
         }
-        let summary = action_cap_rows(&today_action_usage(&[record]), &config);
+        let usage = today_action_usage(&[record]);
+        let summary = action_cap_rows(&usage, &config);
         assert_eq!(summary.total_used, 5);
         assert!(summary.rows.iter().all(|row| !row.cap_reached));
         assert!(!summary.total_reached);
         assert_eq!(summary.total_cap, None);
+        // Control: the same usage under bounded caps does reach
+        // them — two comments hit a cap of 2, five actions hit a
+        // total cap of 5 — so the unreached rows above are the
+        // unlimited caps at work, not the light usage.
+        let bounded = Config {
+            max_review_actions_per_day: Some(5),
+            max_comment_actions_per_day: Some(2),
+            ..Config::default()
+        };
+        let summary = action_cap_rows(&usage, &bounded);
+        assert_eq!(summary.rows[0].kind, "comment");
+        assert_eq!(summary.rows[0].used, 2);
+        assert_eq!(summary.rows[0].day_cap, Some(2));
+        assert!(summary.rows[0].cap_reached);
+        assert!(summary.total_reached);
+        assert_eq!(summary.total_cap, Some(5));
     }
 
     #[test]
