@@ -95,7 +95,7 @@ use crate::notify::{strip_newlines, NotifyEvent};
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{
     now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, Queue, QueueEntry, QueueError,
-    UpdateKind,
+    SpawnRecord, UpdateKind,
 };
 use crate::sources::registry::{DownMatch, DownSet};
 use crate::sources::ForgeKind;
@@ -138,11 +138,19 @@ pub trait GateSource {
 /// stub returning a canned outcome.
 pub trait WorkerRunner {
     fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome;
+    /// Stop the worker container for a spawn that never landed
+    /// (issue #516). Best-effort, never propagates; the default
+    /// is a no-op for runners that spawn nothing.
+    fn stop_spawn(&self, _spawn: &SpawnRecord) {}
 }
 
 impl WorkerRunner for Worker<'_> {
     fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
         Worker::run(self, entry, queue)
+    }
+
+    fn stop_spawn(&self, spawn: &SpawnRecord) {
+        Worker::stop_spawn(self, spawn);
     }
 }
 
@@ -1781,13 +1789,30 @@ impl<'a> Dispatcher<'a> {
                             // the executor already wrote — remove it,
                             // or the watcher spawns a worker for a
                             // file with no parked entry (issue #509).
-                            // Best-effort: a missing file is already
-                            // gone, any other failure is logged and
-                            // the original error still propagates.
-                            // (Opencode spawns carry no handover
-                            // file, so there is nothing to remove
-                            // for them; the running container is
-                            // reclaimed by the stale-lock sweep.)
+                            // The in-memory spawn record goes with
+                            // it (issue #516): the cycle-end rescue
+                            // save would otherwise persist a parked
+                            // entry pointing at a deleted file, and
+                            // the next dispatch would hit a
+                            // record_spawn_for refusal while the new
+                            // spawn leaks. The opencode container
+                            // goes too: with the record rolled back,
+                            // no parked entry tracks the detached
+                            // container, so it would run to
+                            // completion uncollected. Best-effort
+                            // throughout: a missing file or container
+                            // is already gone, any other failure is
+                            // logged and the original error still
+                            // propagates.
+                            if let Err(clear_err) =
+                                queue.clear_spawn_for(&entry.package, &entry.instance, self.dry_run)
+                            {
+                                eprintln!(
+                                    "failed to roll back spawn record for {} after outcome save failure ({e}): {clear_err}",
+                                    entry.package
+                                );
+                            }
+                            self.worker.stop_spawn(&spawn);
                             if let Some(path) = &spawn.handover_path {
                                 if let Err(remove_err) = std::fs::remove_file(path) {
                                     if remove_err.kind() != std::io::ErrorKind::NotFound {
@@ -7139,6 +7164,35 @@ mod tests {
         }
     }
 
+    /// A worker that hands the entry to the opencode backend:
+    /// returns Started with an opencode spawn record carrying a
+    /// container id and no handover file. Records every
+    /// `stop_spawn` call, so the test can pin the container kill
+    /// on the outcome-save-failure path (issue #516).
+    struct StartedOpencodeWorker {
+        killed: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
+    }
+
+    impl WorkerRunner for StartedOpencodeWorker {
+        fn run(&self, entry: &QueueEntry, _queue: &mut Queue) -> WorkerOutcome {
+            let _ = entry;
+            WorkerOutcome::Started {
+                spawn: crate::queue::SpawnRecord::new(
+                    "run-1",
+                    "cid-1",
+                    "freshcrab-worker-run-1",
+                    "/srv/work/run-1",
+                ),
+            }
+        }
+
+        fn stop_spawn(&self, spawn: &crate::queue::SpawnRecord) {
+            if let Some(id) = &spawn.container_id {
+                self.killed.borrow_mut().push(id.clone());
+            }
+        }
+    }
+
     #[test]
     fn dispatch_outcome_save_failure_removes_the_orphan_handover_file() {
         // A failed outcome save after a landed spawn removes the
@@ -7174,6 +7228,13 @@ mod tests {
         assert!(
             !handover.exists(),
             "orphan handover file was not removed: {err}"
+        );
+        // The in-memory spawn record is rolled back with the file
+        // (issue #516): a rescue save must not persist a parked
+        // entry pointing at a deleted file.
+        assert!(
+            queue.find("foo").unwrap().spawn_record.is_none(),
+            "a failed outcome save rolls back the in-memory spawn record"
         );
     }
 
@@ -8004,16 +8065,19 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_failed_outcome_keeps_a_landed_spawn_parked() {
-        // A failed outcome recording after a landed spawn keeps
-        // lock and spawn together in memory (issue #496):
-        // unlocking there would orphan the spawn — the next
-        // Started is refused and the batch aborts. The handover
-        // file is removed, though: the outcome save failed, so
-        // the spawn record lives only in memory and the next
-        // queue load has no parked entry behind the file —
-        // leaving it would make the watcher spawn a worker for
-        // nothing (issue #509). Mirrors
+    fn dispatch_failed_outcome_rolls_back_the_spawn_record() {
+        // A failed outcome recording after a landed spawn rolls
+        // the in-memory spawn record back alongside the handover
+        // file (issue #516): the outcome save failed, so the
+        // spawn record lives only in memory, and the cycle-end
+        // rescue save would otherwise persist a parked entry
+        // pointing at a deleted file — the next dispatch would
+        // hit a record_spawn_for refusal while the new spawn
+        // leaks. The lock stays held: issue #496's keep-together
+        // rule is about never unlocking while a spawn persists,
+        // and with the record rolled back there is no spawn to
+        // orphan — the entry is stranded in_progress until the
+        // next cycle's reset re-queues it. Mirrors
         // dispatch_failed_outcome_releases_reserved_cap_slot: the
         // save fails because the queue directory is gone by
         // dispatch time — but the handover file lives outside it,
@@ -8066,16 +8130,88 @@ mod tests {
         let result = dispatcher.dispatch(&mut queue, None);
         assert!(result.is_err(), "the outcome save must fail: {result:?}");
         // The spawn landed before the failed save, so the entry
-        // stays parked in memory: lock held, spawn kept. The
-        // handover file is removed: the outcome save failed, so
-        // the spawn record lives only in memory (issue #509).
+        // stays parked in memory with its lock held — but the
+        // spawn record is rolled back with the handover file
+        // (issue #516): the outcome save failed, so the record
+        // lives only in memory, and keeping it would let the
+        // rescue save persist a parked entry pointing at a
+        // deleted file.
         let found = queue.find("foo").unwrap();
         assert!(found.lock.is_some());
-        assert_eq!(found.spawn_record.as_ref().unwrap().run_id, "run-1");
+        assert!(
+            found.spawn_record.is_none(),
+            "a failed outcome save rolls back the in-memory spawn record"
+        );
         assert!(
             !std::path::Path::new(&handover_path).exists(),
             "a failed outcome save removes the orphan handover file"
         );
+        drop(queue);
+    }
+
+    #[test]
+    fn dispatch_failed_outcome_stops_the_orphan_container() {
+        // A failed outcome save after a landed opencode spawn
+        // stops the container (issue #516): with the spawn record
+        // rolled back, no parked entry tracks the detached
+        // container, so it would run to completion uncollected.
+        // Mirrors dispatch_failed_outcome_rolls_back_the_spawn_record,
+        // with an opencode spawn (container id, no handover file)
+        // instead of a Muse one. The directory name is its own:
+        // the Muse variant of this test uses the same process id,
+        // and the two run in one test process.
+        use std::os::unix::fs::PermissionsExt;
+        let dir = format!(
+            "{}/freshcrab-dispatch-spawn-fail-opencode-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        if std::path::Path::new(&dir).exists() {
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
+        }
+        fs::create_dir_all(&dir).unwrap();
+        let path = format!("{dir}/queue.json");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        // The queue directory is gone: the outcome's save cannot
+        // create its tmp file, so the dispatch errors after the
+        // spawn landed. The lock file goes with the directory —
+        // the open Queue holds its flock on the unlinked file.
+        let mut queue = Queue::open(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        fs::remove_dir(&dir).unwrap();
+        let killed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let worker = StartedOpencodeWorker {
+            killed: killed.clone(),
+        };
+        let cfg = config(4, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let result = dispatcher.dispatch(&mut queue, None);
+        assert!(result.is_err(), "the outcome save must fail: {result:?}");
+        // The spawn record is rolled back and the container
+        // stopped; the lock stays held until the next cycle's
+        // reset re-queues the entry.
+        let found = queue.find("foo").unwrap();
+        assert!(found.lock.is_some());
+        assert!(
+            found.spawn_record.is_none(),
+            "a failed outcome save rolls back the in-memory spawn record"
+        );
+        assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
         drop(queue);
     }
 
