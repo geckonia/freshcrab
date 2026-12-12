@@ -1031,7 +1031,7 @@ never logged.
 
 The daemon serves a read-first dashboard of its own queue store
 (issue #39, `src/webui.rs`): the same view `freshcrab status`
-renders, over HTTP, plus the one mutation the issue allows. It is a
+renders, over HTTP, plus the mutations the issue allows. It is a
 view, not a second system — every value comes from the daemon's
 in-memory queue and observer, never from a fresh forge read, and
 every value is labelled store-read.
@@ -1051,7 +1051,8 @@ every value is labelled store-read.
   list as JSON), `GET /item?...` and `GET /api/item?...` (one item
   as HTML or JSON), `GET /api/budget` (the budget panel as JSON),
   `GET /activity` and `GET /api/activity` (the activity view),
-  `POST /api/priority` (the one mutation). Unknown paths 404,
+  `POST /api/priority` (the priority mutation), `POST /api/decide`
+  and `POST /api/review-decide` (the human decisions). Unknown paths 404,
   wrong method 405, malformed JSON 400, oversized body 413
   (64 KiB cap). Item URLs are query params:
   `?kind=updater&package=<package>&instance=<instance>` or
@@ -1087,6 +1088,26 @@ every value is labelled store-read.
   gated by dry-run or `report_only`: it edits config, not queue
   state. Each adjustment is logged to stderr (handle, old → new
   effective priority, remote address, loopback-or-token).
+- The decisions: `POST /api/decide {package, fingerprint,
+  decision, decided_by, review_event_id?, snapshot_hash?}` and
+  `POST /api/review-decide {instance, reference, decision}`
+  record a human decision through the exact CLI sequence — the
+  same queue recorders `freshcrab decide` and `--review-decide`
+  use, the same save afterwards — no new decision kinds, no
+  second path. The response names the outcome (`unparked`,
+  `testing-review-approved`, `forward-approved`, `recorded`,
+  `graduated`, `graduation-recorded`, or the `would-` forms in
+  dry-run) plus whether it was recorded and the next-cycle bound.
+  A package with no entry and no answering forward record is
+  404; a decision the recorders refuse is 400. A decide that
+  arrives while a cycle holds the queue lock is 503, retry after
+  the cycle, instead of blocking on it. In dry-run the decision
+  validates and reports would-do like the CLI instead of writing;
+  the review-decide recorder has no dry-run gate, so the handler
+  validates without calling it. Each decision is logged to stderr
+  (package, decision, outcome, remote address,
+  loopback-or-token). The item page shows the recorded decision
+  afterwards.
 - Auth: reads are open to anyone who can reach the bind address —
   the same trust boundary as the container's shell. The mutation
   requires loopback or a bearer token (`FRESHCRAB_UI_TOKEN`, env
@@ -1099,8 +1120,7 @@ every value is labelled store-read.
   notifications carry a second link line to the item's dashboard
   page after the forge link; unset means no UI line. The UI link
   is not part of the notification dedup key.
-- What the UI never does: no accept / approve / decline /
-  dismiss, no verdict recording, no `decide`, no heartbeat, no
+- What the UI never does: no verdict recording, no heartbeat, no
   kill-switch toggle (the kill switch is shown read-only as a
   banner when on), no config editing beyond the priority
   override, no forge writes of any kind. Reads never write. The
