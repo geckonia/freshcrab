@@ -1643,12 +1643,16 @@ mod tests {
     #[test]
     fn podman_inspector_missing_container_is_gone() {
         let inspector = PodmanInspector;
-        assert_eq!(
-            inspector
-                .inspect("freshcrab-leaf7-no-such-container")
-                .unwrap(),
-            ContainerState::Gone
-        );
+        match inspector.inspect("freshcrab-leaf7-no-such-container") {
+            Ok(state) => assert_eq!(state, ContainerState::Gone),
+            // No podman binary on this host (macOS CI runners): the
+            // spawn itself fails, and the collector already treats
+            // that as "leave parked" — never a wrong state.
+            Err(e) => assert!(
+                e.contains("failed to start"),
+                "unexpected inspect error without podman: {e}"
+            ),
+        }
     }
 
     fn valid_completion() -> CompletionFile {
