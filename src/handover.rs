@@ -111,6 +111,14 @@ fn civil_from_days(days: u64) -> (u64, u32, u32) {
 /// fallback keeps the spawn working where urandom is
 /// unreadable — never block a spawn on id generation.
 pub fn new_run_id() -> String {
+    new_run_id_with_prefix("muse")
+}
+
+/// A fresh run id with a fallback prefix: the UUID path is the
+/// same for every backend; only the time+pid fallback (urandom
+/// unreadable) carries the prefix, so a fallback id still names
+/// the backend that spawned it.
+pub fn new_run_id_with_prefix(prefix: &str) -> String {
     use std::io::Read;
     let mut bytes = [0u8; 16];
     let urandom = std::fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut bytes));
@@ -121,7 +129,7 @@ pub fn new_run_id() -> String {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        return format!("muse-{nanos}-{}-{n}", std::process::id());
+        return format!("{prefix}-{nanos}-{}-{n}", std::process::id());
     }
     bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
     bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 10
