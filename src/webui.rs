@@ -317,7 +317,8 @@ impl ConfigCache {
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
                     eprintln!(
-                        "freshcrab-ui: config reload failed: {message}, falling back to defaults"
+                        "freshcrab-ui: config reload failed: {}, falling back to defaults",
+                        sanitize_for_log(&message)
                     );
                 }
                 *config = Config::default();
@@ -376,7 +377,10 @@ impl ScanCache {
             Err(e) => {
                 let message = e.to_string();
                 if self.gate.note_failure(&message) {
-                    eprintln!("freshcrab-ui: instance scan failed: {message}");
+                    eprintln!(
+                        "freshcrab-ui: instance scan failed: {}",
+                        sanitize_for_log(&message)
+                    );
                 }
             }
         }
