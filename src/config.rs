@@ -244,6 +244,10 @@ impl AgentBackend {
 /// names. `model` is the provider/model form (e.g.
 /// `anthropic/claude-opus-4-1`) and must have a price entry in
 /// `observer:` prices, or the spend cannot be accounted.
+/// No `Default` impl on purpose: a default value would carry
+/// empty required fields that `require_agent` itself rejects, so
+/// the only way to build one is through `require_agent` (tests
+/// construct it literally with an explicit backend).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSettings {
     /// The agent command. Default `opencode`.
@@ -2129,10 +2133,12 @@ const AGENT_KEYS: &[&str] = &[
 /// action-unit model. A model name cannot contain whitespace,
 /// `:`, or `=` — the price entry spells it as
 /// `model=input:output`, so those characters cannot be priced.
-/// `command` defaults to `opencode` (an empty value means the
-/// default, like `ui_bind`); `max_run_secs` defaults to 6 hours
-/// and must be >= 1; `backend` defaults to `opencode`
-/// (`opencode | muse | auto`).
+/// `command` defaults to `opencode` (an empty or
+/// whitespace-only value means the default, like `ui_bind`);
+/// `container_image` and `workdir_root` are trimmed before the
+/// required checks, so a whitespace-only value is rejected at
+/// load; `max_run_secs` defaults to 6 hours and must be >= 1;
+/// `backend` defaults to `opencode` (`opencode | muse | auto`).
 fn require_agent(
     map: &serde_yaml::Mapping,
     model_prices: &BTreeMap<String, ModelPrice>,
@@ -2164,7 +2170,11 @@ fn require_agent(
             Some(_) => Err(ConfigError(format!("agent {name}: expected a string"))),
         }
     };
+    // Blank (whitespace-only) reads as empty, like `ui_bind`: a
+    // blank command means the default, not a command of spaces
+    // the spawner would fail on late.
     let command = section_string("command")?;
+    let command = command.trim().to_string();
     let command = if command.is_empty() {
         DEFAULT_AGENT_COMMAND.to_string()
     } else {
@@ -2191,8 +2201,11 @@ fn require_agent(
     // and a workdir root; the Muse backend needs none of the
     // three (no container, no priced model) and ignores them.
     let model = section_string("model")?;
-    let container_image = section_string("container_image")?;
-    let workdir_root = section_string("workdir_root")?;
+    // Trimmed before the required checks below: a whitespace-only
+    // image or workdir is blank and rejected at load, instead of
+    // failing late in the spawner.
+    let container_image = section_string("container_image")?.trim().to_string();
+    let workdir_root = section_string("workdir_root")?.trim().to_string();
     if backend != AgentBackend::Muse {
         if model.is_empty() {
             return Err(ConfigError(
@@ -4052,6 +4065,36 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.agent.as_ref().unwrap().backend, AgentBackend::Opencode);
+    }
+
+    #[test]
+    fn agent_blank_values_trimmed_or_rejected() {
+        let base = "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n";
+        // A whitespace-only command reads as empty and means the default.
+        let cfg =
+            load_config_text(&base.replace("agent:\n", "agent:\n  command: '   '\n")).unwrap();
+        assert_eq!(cfg.agent.as_ref().unwrap().command, "opencode");
+        // A whitespace-only image or workdir is rejected at load,
+        // not late in the spawner.
+        assert!(load_config_text(&base.replace(
+            "container_image: localhost/freshcrab-worker:latest",
+            "container_image: '   '",
+        ))
+        .is_err());
+        assert!(load_config_text(
+            &base.replace("workdir_root: /srv/freshcrab/runs", "workdir_root: '   '",)
+        )
+        .is_err());
+        // Padded values are stored trimmed.
+        let cfg = load_config_text(&base.replace(
+            "container_image: localhost/freshcrab-worker:latest",
+            "container_image: '  localhost/freshcrab-worker:latest  '",
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.agent.as_ref().unwrap().container_image,
+            "localhost/freshcrab-worker:latest"
+        );
     }
 
     #[test]
