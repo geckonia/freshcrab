@@ -1240,6 +1240,14 @@ impl ReviewRecord {
         }
     }
 
+    /// True when this record carries a forward fingerprint: the
+    /// parsed snapshot holds one. The hold and refusal guards and
+    /// the decision fingerprint gate all read it, so what counts
+    /// as a fingerprint changes once.
+    pub fn has_forward_fingerprint(&self) -> bool {
+        !self.forward_fingerprint().is_empty()
+    }
+
     /// The devel package this record's forward files under, from
     /// the binding target repository, on the record's forge rule
     /// (`split_repository`/`package_of_target`): one `/` for OBS,
@@ -1287,10 +1295,10 @@ impl ReviewRecord {
         if !self.forward_withheld() {
             return None;
         }
-        let fingerprint = self.forward_fingerprint();
-        if fingerprint.is_empty() {
+        if !self.has_forward_fingerprint() {
             return None;
         }
+        let fingerprint = self.forward_fingerprint();
         Some(HandoffRecord::fingerprint_for(
             TESTING_REVIEW_STEP,
             &fingerprint,
@@ -3226,7 +3234,7 @@ impl<'a> ReviewQueue<'a> {
         let Some(i) = self.position(instance, reference) else {
             return false;
         };
-        if self.records[i].forward_fingerprint().is_empty() {
+        if !self.records[i].has_forward_fingerprint() {
             return false;
         }
         let record = &mut self.records[i];
@@ -3259,7 +3267,7 @@ impl<'a> ReviewQueue<'a> {
         let Some(i) = self.position(instance, reference) else {
             return false;
         };
-        if !self.records[i].forward_fingerprint().is_empty() {
+        if self.records[i].has_forward_fingerprint() {
             return false;
         }
         let record = &mut self.records[i];
@@ -36770,6 +36778,15 @@ mod tests {
         assert!(bare.forward_withheld());
         assert_eq!(bare.testing_review_fingerprint(), None);
         assert!(!bare.testing_review_approved());
+    }
+
+    #[test]
+    fn has_forward_fingerprint_needs_a_snapshot() {
+        // R4-L9: a record with no signal snapshot carries no
+        // forward fingerprint — the hold and refusal guards both
+        // read this one predicate.
+        let record = review_record("obs:42");
+        assert!(!record.has_forward_fingerprint());
     }
 
     #[test]
