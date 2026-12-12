@@ -56,7 +56,8 @@ use crate::review_queue::{
     action_cap_rows, enumerate_instances, format_cap, instance_clients, parked_follow_up_intent,
     today_action_usage, CredentialRef, Instance, InstanceScan, ReviewRecord,
 };
-use crate::sources::ForgeKind;
+use crate::sources::jira::{jira_credentials, JiraSource};
+use crate::sources::{ForgeKind, SourceHealth};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::pull_request::{
     PullRequestBackend, PullRequestClient, PullRequestSearch, PullRequestSearchResult,
@@ -599,6 +600,7 @@ pub fn run_status_on_with_search_deadline(
     out.push_str(&review_action_caps_section(&data));
     out.push_str(&last_cycle_dispatch_section(&data));
     out.push_str(&budget_section(&data));
+    out.push_str(&jira_source_section(&data));
     Ok(out)
 }
 
@@ -1039,6 +1041,54 @@ fn budget_section(data: &StatusData) -> String {
     ));
     if let Some(warning) = &config_warning {
         out.push_str(&format!("warning: {warning}\n"));
+    }
+    out
+}
+
+/// The Jira source section: the Jira source health and the
+/// configured projects, from the loaded config and the
+/// `JIRA_USER` + `JIRA_TOKEN` credential — a config read, never
+/// a poll, so the view stays read-only and a down or
+/// unconfigured Jira never fails it. The health read is the
+/// source's own (`JiraSource::health_for`), so the view and the
+/// poll cannot disagree about what counts as configured. The
+/// section renders always, configured or not, like the held
+/// filings section: a missing Jira reads as its reason, never
+/// as a missing section.
+fn jira_source_section(data: &StatusData) -> String {
+    render_jira_source_section(&data.config, &jira_credentials())
+}
+
+/// The Jira source section, rendered from the config and the
+/// credential directly: the pure shape the tests pin, so no
+/// test has to set environment variables.
+fn render_jira_source_section(config: &Config, credentials: &Option<(String, String)>) -> String {
+    let mut out = String::new();
+    out.push_str("== jira ==\n");
+    let health = JiraSource::health_for(
+        &config.jira_search,
+        &config.jira_projects,
+        &config.jira_assignees,
+        &config.jira_base_url,
+        credentials,
+    );
+    match health {
+        SourceHealth::Up => out.push_str("health: up\n"),
+        SourceHealth::Down { reason } => {
+            out.push_str(&format!("health: down ({})\n", strip_newlines(&reason)))
+        }
+        SourceHealth::NotConfigured { reason } => out.push_str(&format!(
+            "health: not configured ({})\n",
+            strip_newlines(&reason)
+        )),
+    }
+    if config.jira_projects.is_empty() {
+        out.push_str("projects: none\n");
+    } else {
+        out.push_str(&format!(
+            "projects: {}\n",
+            strip_newlines(&config.jira_projects.join(", "))
+        ));
     }
     out
 }
@@ -1624,6 +1674,95 @@ mod tests {
     }
 
     #[test]
+    fn jira_source_section_shows_health_and_projects_when_configured() {
+        let config = Config {
+            jira_search: "issuetype = Bug".to_string(),
+            jira_projects: vec!["FOO".to_string(), "BAR".to_string()],
+            jira_assignees: vec!["abc123".to_string()],
+            jira_base_url: "https://example.atlassian.net".to_string(),
+            ..Config::default()
+        };
+        let credentials = Some(("user@example.com".to_string(), "token".to_string()));
+        let section = render_jira_source_section(&config, &credentials);
+        assert!(section.contains("== jira ==\n"), "section was: {section}");
+        assert!(section.contains("health: up\n"), "section was: {section}");
+        assert!(
+            section.contains("projects: FOO, BAR\n"),
+            "section was: {section}"
+        );
+    }
+
+    #[test]
+    fn jira_source_section_names_the_first_missing_piece() {
+        // No search configured: the reason names it, whatever the
+        // environment holds — the search check runs before the
+        // credential check, so this pins without env vars.
+        let config = Config::default();
+        let section = render_jira_source_section(&config, &None);
+        assert!(
+            section.contains("health: not configured (no jira_search configured)\n"),
+            "section was: {section}"
+        );
+        assert!(
+            section.contains("projects: none\n"),
+            "section was: {section}"
+        );
+    }
+
+    #[test]
+    fn jira_source_section_names_missing_credentials_last() {
+        // Full selection, no credential: the reason names the
+        // credential, not a selection piece.
+        let config = Config {
+            jira_search: "issuetype = Bug".to_string(),
+            jira_projects: vec!["FOO".to_string()],
+            jira_assignees: vec!["abc123".to_string()],
+            jira_base_url: "https://example.atlassian.net".to_string(),
+            ..Config::default()
+        };
+        let section = render_jira_source_section(&config, &None);
+        assert!(
+            section.contains(
+                "health: not configured (no Jira credentials configured (JIRA_USER + JIRA_TOKEN))\n"
+            ),
+            "section was: {section}"
+        );
+    }
+
+    #[test]
+    fn run_status_shows_jira_health_and_projects() {
+        // A config with a Jira search but no projects: the
+        // section names the missing piece whatever the
+        // environment holds — the projects check runs before the
+        // credential check, so this pins without env vars.
+        let config_path = missing_config_path();
+        std::fs::write(
+            &config_path,
+            "jira_search: issuetype = Bug\njira_assignees:\n  - abc123\njira_base_url: https://example.atlassian.net\n",
+        )
+        .unwrap();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &InstanceScan {
+                instances: Vec::new(),
+                unscannable: Vec::new(),
+            },
+            &missing_queue_path(),
+            &config_path,
+        )
+        .unwrap();
+        assert!(view.contains("== jira ==\n"), "view was: {view}");
+        assert!(
+            view.contains("health: not configured (no jira_projects configured)\n"),
+            "view was: {view}"
+        );
+        assert!(view.contains("projects: none\n"), "view was: {view}");
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
     fn run_status_call_site_budget_binds() {
         // Eleven OBS rows at three detail lookups each need 33
         // lookups: the call-site default budget (100) covers them
@@ -1732,17 +1871,19 @@ mod tests {
             &missing_config_path(),
         )
         .unwrap();
-        // Thirteen lines: the live header, its credential-source
+        // Sixteen lines: the live header, its credential-source
         // row (unknown: the missing store names no source), the
         // held-filings, held-forwards, escalated-entries,
         // in-progress, parked, and orphaned sections (all
         // store-read sections render even for a missing store),
         // the caps usage line, the last-cycle dispatch line, the
         // budget warning line (no ledger beside the missing
-        // store), and the config warning twice — once for the
+        // store), the Jira section (header, health, projects —
+        // not configured: no Jira selection in the missing
+        // config), and the config warning twice — once for the
         // default caps, once for the default budget (no config
         // file, so both sections warn).
-        assert_eq!(view.lines().count(), 13, "view was: {view}");
+        assert_eq!(view.lines().count(), 16, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"

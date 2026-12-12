@@ -145,6 +145,36 @@ bugzilla_search: product:openSUSE Tumbleweed
 bugzilla_assignees:
   - someone@example.com
 
+# The base JQL fragment the Jira source polls with (issue #247):
+# the operator's issue selection, e.g. an issuetype narrowing
+# (`issuetype = Bug`). The source parenthesises it and appends
+# the invariant clauses (`project IN`, `statusCategory != Done`,
+# `assignee IN`), so an operator `OR` in the base cannot escape
+# them. Empty (the default) leaves the Jira source unconfigured:
+# it reports NotConfigured and polls nothing.
+jira_search: issuetype = Bug
+
+# The Jira accountIds the Jira source polls for: only issues
+# assigned to one of these enter the queue; unassigned issues
+# never enter. Empty (the default) leaves the source unconfigured
+# with the search, so a search without assignees polls nothing.
+# An email address can never match a JQL assignee, so it fails at
+# load.
+jira_assignees:
+  - abc123def456
+
+# The Jira project keys the Jira source polls. Empty (the
+# default) leaves the source unconfigured: a Jira entry with no
+# projects polls nothing, instead of polling every project the
+# credential can see.
+jira_projects:
+  - FOO
+
+# The Jira Cloud instance base URL, e.g.
+# `https://<site>.atlassian.net`, validated at load as an `https`
+# URL. Empty (the default) leaves the instance unnamed.
+jira_base_url: https://example.atlassian.net
+
 # The GitHub repos the GitHub source polls (`owner/repo`
 # spellings). Required for the GitHub source: a GitHub entry with
 # no repos polls nothing. Each entry is validated at load; an
@@ -199,6 +229,10 @@ names the gap and nothing is polled for it. A deployment with a
 single non-default host (only `github:ghe.example.com`) must set
 `GITHUB_TOKEN_GHE_EXAMPLE_COM`: the plain token serves the default
 host only, so the plain token alone leaves that host unconfigured.
+The Jira credential is the same shape: `JIRA_USER` + `JIRA_TOKEN`
+in the environment or a mounted secret, read once per cycle; a
+half-configured pair reads as no credential, so the Jira source
+reports NotConfigured instead of polling with a missing half.
 The tokens are never logged, never stored in the queue, and never
 appear in an error.
 
@@ -236,6 +270,40 @@ human-decided records are never swept. The re-check retires an
 excluded-component bug on fresh by-id state; the full split is in
 `docs/review-queue.md` (Scope retirement). No severity, priority, or
 keyword selection: the queue does not triage by them.
+
+## Jira issues
+
+The daemon polls Jira Cloud through the Jira source once per poll
+cycle (`planner.poll_interval_seconds`, 600 seconds by default). An
+issue becomes a review record like any other bug: backend `jira`,
+reference `jira:<instance>:<key>`, instance the configured Jira
+entry. The record is binding-less and triage-only: the acting
+stages refuse binding-less records, so a Jira record is visible
+for overview and triage and never acted on. Jira writes stay
+human-authorized; the daemon never writes to Jira.
+
+Scope: the base JQL fragment (`jira_search`) is the issue scope,
+plus the three invariant clauses the source appends (`project IN`
+the configured projects, `statusCategory != Done`, `assignee IN`
+the configured accountIds). The poll selects issues assigned to
+one of the configured accountIds; unassigned issues never enter.
+A Jira entry with no projects polls nothing, instead of polling
+every project the credential can see.
+
+Status: the JQL asks the server for non-Done issues, so a Done
+issue never reaches the client; the client-side open-status check
+reads the status category key (`new` and `indeterminate` are
+open), refreshed on re-poll. The record carries the Jira status.
+An issue absent from a complete Jira poll is swept terminal; a
+truncated, down, or unconfigured poll never sweeps, and
+human-decided records are never swept. No severity, priority, or
+keyword selection: the queue does not triage by them.
+
+`freshcrab status` shows the Jira source health and the
+configured projects: `health: up` when the selection and the
+credential are configured, otherwise `health: not configured`
+with the first missing piece (search, projects, assignees, base
+URL, credential, in that order).
 
 ## GitHub and GitLab discovery
 

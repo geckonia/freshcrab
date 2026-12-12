@@ -210,6 +210,17 @@ incomplete instead of reporting nothing pending.
   detail budget is shared across the legs: one
   deployment's budget, not one per leg; each leg keeps up to
   the row cap on its own.
+- Jira issues enter as review records through the Jira poll, not
+  the discovery legs: the poll selects issues matching the
+  operator's base JQL (`jira_search`) in one of the configured
+  projects (`jira_projects`), in a non-Done status category, and
+  assigned to one of the configured accountIds (`jira_assignees`)
+  on the configured Cloud instance (`jira_base_url`). An issue
+  becomes a binding-less triage-only record, like a Bugzilla bug:
+  visible for overview and triage, never acted on. A Jira entry
+  with no projects polls nothing; a search without assignees
+  polls nothing. `freshcrab status` shows the Jira source health
+  and the configured projects.
 - Discovery runs across ALL configured instances: every OBS instance
   and every Gitea instance in the config, not just the default. If
   more instances are defined, they are all scanned. A submission on
