@@ -4998,6 +4998,19 @@ pub(crate) fn is_obs_sr_id(id: &str) -> bool {
     !id.starts_with("gitea:")
 }
 
+/// One SR-filed leg in [from, to): an OBS SR id whose filed
+/// timestamp parses and falls in the window. The activity display
+/// reads it for both its legs (entry + record), so the display
+/// never restates the leg rule. The cap count (`srs_filed_on_day`)
+/// keeps its own `filed_on_day`: an unparsable timestamp counts
+/// toward the cap (fail-closed for a rate limit) while the display
+/// drops it — that difference is deliberate, not a second spelling
+/// of the leg.
+pub(crate) fn sr_filed_in_range(id: &str, filed_at: Option<&str>, from: u64, to: u64) -> bool {
+    is_obs_sr_id(id)
+        && filed_at.is_some_and(|at| at.parse::<u64>().is_ok_and(|ts| ts >= from && ts < to))
+}
+
 /// Whether an epoch-seconds timestamp falls on the given UTC day.
 /// An unparsable timestamp counts toward the cap (fail-closed for
 /// a rate limit). Only program-written epoch seconds ever occur
