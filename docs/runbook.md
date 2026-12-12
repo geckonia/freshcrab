@@ -10,6 +10,19 @@ podman build -t freshcrab -f Dockerfile .
 podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab
 ```
 
+The daemon also serves its web UI dashboard on loopback
+(`http://127.0.0.1:8080` by default). Map the port to reach it
+from the host:
+
+```sh
+podman run --rm -p 127.0.0.1:8080:8080 -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab
+```
+
+The dashboard is a read-first view of the queue
+(docs/architecture.md); the only write it offers is the priority
+override, which needs loopback or the `FRESHCRAB_UI_TOKEN` bearer
+token.
+
 The default config watches all of Factory except the exclusions, so a
 full run takes a while (one Repology/Anitya/Distrowatch query per
 package, at the collectors' rate limits). For a quick smoke test, pass
@@ -72,6 +85,14 @@ review_canary_size: 3
 kill_switch: false
 report_only: true
 dry_run: true
+
+# The web UI dashboard (docs/architecture.md): bound at daemon
+# startup, so changing the bind or the port needs a restart.
+# The base URL is reloaded each cycle; empty means notifications
+# carry no dashboard link.
+ui_bind: 127.0.0.1
+ui_port: 8080
+ui_base_url: ""
 
 # The OBS home project the worker branches into (empty = derive it
 # from the OBS username, home:{OSC_USERNAME}).
@@ -693,6 +714,10 @@ deployment. All four review-queue events notify: the
 review-queue landing, the escalation, the cooldown expiry, and
 the hotfix arrival. Without either URL the run sends no
 notifications.
+
+The UI mutation token is the same shape: pass `FRESHCRAB_UI_TOKEN`
+with `-e`. Empty or unset means the priority mutation is
+loopback-only.
 
 ## Run the tests
 

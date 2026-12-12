@@ -670,6 +670,10 @@ reviewers decline.
   link to the submission on the forge. Informational only: approval
   stays on the forge, and a notification never carries an approve
   action.
+- With `ui_base_url` configured, the message carries a second link
+  line to the item's dashboard page, after the forge link; unset
+  means no UI line. The dashboard link is not part of the dedup
+  key, so a base-URL change neither re-notifies nor suppresses.
 - Four events notify: an item lands in the human review
   queue, a self-owned submission's cooldown expires (24 hours), a
   hotfix-priority item arrives, an item becomes blocked or
