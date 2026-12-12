@@ -3161,6 +3161,18 @@ mod tests {
     }
 
     #[test]
+    fn ui_base_url_accepts_at_in_path() {
+        // The `@` check is scoped to the authority only: a path
+        // segment may carry `@` (issue #514 OCR nit). A future
+        // over-broadening to `base.contains('@')` must fail here.
+        let cfg = load_config_text("ui_base_url: https://host.example/@user\n").unwrap();
+        assert_eq!(
+            cfg.ui_base_url.as_deref(),
+            Some("https://host.example/@user")
+        );
+    }
+
+    #[test]
     fn ui_bind_rejects_hostnames_and_port_bounds() {
         assert!(load_config_text("ui_bind: localhost\n").is_err());
         assert!(load_config_text("ui_bind: 999.1.1.1\n").is_err());
