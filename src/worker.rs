@@ -5593,9 +5593,16 @@ mod tests {
         completion.steps.bump = false;
         match worker.collect(&entry("foo"), &mut test_queue(), &completion) {
             WorkerOutcome::Escalated { reason, .. } => {
+                // The reason is never interpolated into the message:
+                // it can carry the branch project (home:{username}),
+                // and CodeQL flags username-to-log flows
+                // (rust/cleartext-logging) since the message prints
+                // to stderr on failure. The username is a public
+                // identifier, not a secret; the contains() check
+                // already proves the point.
                 assert!(
                     reason.contains("all six steps"),
-                    "unexpected reason: {reason}"
+                    "collect must escalate on incomplete steps"
                 );
             }
             other => panic!("expected Escalated, got {other:?}"),
@@ -5635,7 +5642,7 @@ mod tests {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("no pending filing"),
-                    "unexpected reason: {reason}"
+                    "collect must escalate without a pending filing"
                 );
             }
             other => panic!("expected Escalated, got {other:?}"),
@@ -5675,7 +5682,7 @@ mod tests {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("no OCR verdict"),
-                    "unexpected reason: {reason}"
+                    "collect must escalate without an OCR verdict"
                 );
             }
             other => panic!("expected Escalated, got {other:?}"),
@@ -5716,7 +5723,7 @@ mod tests {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("verdict grades tree"),
-                    "unexpected reason: {reason}"
+                    "collect must escalate when the verdict grades another tree"
                 );
             }
             other => panic!("expected Escalated, got {other:?}"),
@@ -5766,8 +5773,14 @@ mod tests {
         );
         match worker.collect(&entry("foo"), &mut test_queue(), &completion) {
             WorkerOutcome::Escalated { reason, .. } => {
-                assert!(reason.contains("OCR NO-GO"), "unexpected reason: {reason}");
-                assert!(reason.contains("foo.spec:3"), "unexpected reason: {reason}");
+                assert!(
+                    reason.contains("OCR NO-GO"),
+                    "collect must escalate on an OCR NO-GO"
+                );
+                assert!(
+                    reason.contains("foo.spec:3"),
+                    "collect must carry the low finding in the NO-GO reason"
+                );
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
@@ -5947,7 +5960,7 @@ mod tests {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
                     reason.contains("disagrees with the rebuilt filing on description"),
-                    "unexpected reason: {reason}"
+                    "collect must escalate when the rebuilt filing disagrees on description"
                 );
             }
             other => panic!("expected Escalated, got {other:?}"),
