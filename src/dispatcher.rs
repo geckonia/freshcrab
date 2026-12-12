@@ -1120,7 +1120,7 @@ impl<'a> Dispatcher<'a> {
             // any other filing: `testing_hold_applies` is the one
             // spelling of "will this filing be held", shared with
             // the submitter's hold and the handoff reserve.
-            if queue.sr_slots_remaining(self.config.daily_sr_cap) == Some(0)
+            if queue.no_sr_slot_left(self.config.daily_sr_cap)
                 && Queue::sr_bound(entry)
                 && !entry.testing_hold_applies(self.testing)
             {

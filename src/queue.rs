@@ -4826,6 +4826,26 @@ impl Queue {
             )
     }
 
+    /// True when no daily-SR-cap slot is left: the filed-plus-
+    /// reserved count has reached the cap. `None` (unlimited) never
+    /// binds. The one exhausted rule, read by the cap gates, by
+    /// `reserve_sr_slot`, and (through the snapshot) by the budget
+    /// display, so it changes once. It reads the same counters
+    /// `sr_slots_remaining` subtracts, so the two agree by
+    /// construction; the remaining count stays the count reader.
+    pub fn no_sr_slot_left(&self, cap: Option<u32>) -> bool {
+        cap.is_some_and(|cap| {
+            self.srs_filed_today() + self.reserved_sr_slots as usize >= cap as usize
+        })
+    }
+
+    /// Reserved daily-SR-cap slots, for the snapshot: the display
+    /// reads the same exhausted rule as the gates, so the snapshot
+    /// carries the count the gates see.
+    pub(crate) fn reserved_sr_slots(&self) -> usize {
+        self.reserved_sr_slots as usize
+    }
+
     /// Reserve one daily-SR-cap slot for this entry's filing: a
     /// non-SR-bound entry takes nothing and always succeeds; an
     /// SR-bound entry reserves when a slot is free. Returns false
@@ -4838,7 +4858,7 @@ impl Queue {
         let Some(cap) = cap else {
             return true;
         };
-        if self.srs_filed_today() + self.reserved_sr_slots as usize >= cap as usize {
+        if self.no_sr_slot_left(Some(cap)) {
             return false;
         }
         self.reserved_sr_slots += 1;

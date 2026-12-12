@@ -436,7 +436,7 @@ fn run_direct_filings(
         // first: the check reads the gate, and a filing that
         // already holds a slot must not count against itself.
         queue.release_sr_slot(&entry);
-        if Queue::sr_bound(&entry) && queue.sr_slots_remaining(config.daily_sr_cap) == Some(0) {
+        if Queue::sr_bound(&entry) && queue.no_sr_slot_left(config.daily_sr_cap) {
             report.count_direct_cap_stopped(ForgeKind::Obs.as_str(), &instance);
             report.outcomes.push(SubmitterEntryOutcome {
                 package: package.clone(),
@@ -2634,7 +2634,7 @@ fn file_forward(
     // The daily SR cap bounds the run: forwards stop when the cap
     // is reached. The gate counts the dispatcher's reservations
     // too, so a forward never takes a slot a direct filing holds.
-    if queue.sr_slots_remaining(config.daily_sr_cap) == Some(0) {
+    if queue.no_sr_slot_left(config.daily_sr_cap) {
         return Ok(ForwardOutcome::CapStopped(
             crate::queue::DAILY_SR_CAP_REASON.to_string(),
         ));
