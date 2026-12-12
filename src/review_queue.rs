@@ -10310,8 +10310,10 @@ fn verify_canary(
 /// follow-up leg is the exception to the closed rule: a close
 /// without merging proves the fix never reached the target —
 /// Gitea closes, never declines, and OBS declines, never
-/// closes — so a follow-up stays paused on a closed request
-/// exactly as on a decline. A deleted request does not verify
+/// closes — so a follow-up stays paused on a closed request,
+/// though not by the same path as a decline: a decline fails
+/// at the status gate, while a close reaches the follow-up
+/// leg and pauses as inconclusive from `follow_up_landed`. A deleted request does not verify
 /// either: its id
 /// no longer exists, so the re-read fails. A record that
 /// reached terminal verifies only through the same re-read:
