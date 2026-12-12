@@ -1072,7 +1072,11 @@ fn render_jira_source_section(config: &Config, credentials: &Option<(String, Str
         credentials,
     );
     match health {
-        SourceHealth::Up => out.push_str("health: up\n"),
+        // "configured", not "up": the health read is a pure config
+        // check that never contacts Jira, so "up" would claim a
+        // reachability the view never verifies — a down instance
+        // would still read "up".
+        SourceHealth::Up => out.push_str("health: configured\n"),
         SourceHealth::Down { reason } => {
             out.push_str(&format!("health: down ({})\n", strip_newlines(&reason)))
         }
@@ -1684,7 +1688,10 @@ mod tests {
         let credentials = Some(("user@example.com".to_string(), "token".to_string()));
         let section = render_jira_source_section(&config, &credentials);
         assert!(section.contains("== jira ==\n"), "section was: {section}");
-        assert!(section.contains("health: up\n"), "section was: {section}");
+        assert!(
+            section.contains("health: configured\n"),
+            "section was: {section}"
+        );
         assert!(
             section.contains("projects: FOO, BAR\n"),
             "section was: {section}"

@@ -300,10 +300,12 @@ human-decided records are never swept. No severity, priority, or
 keyword selection: the queue does not triage by them.
 
 `freshcrab status` shows the Jira source health and the
-configured projects: `health: up` when the selection and the
-credential are configured, otherwise `health: not configured`
-with the first missing piece (search, projects, assignees, base
-URL, credential, in that order).
+configured projects: `health: configured` when the selection and
+the credential are configured — a config check only, not a
+reachability probe, so a down instance still reads `configured`
+— otherwise `health: not configured` with the first missing
+piece (search, projects, assignees, base URL, credential, in
+that order).
 
 ## GitHub and GitLab discovery
 
