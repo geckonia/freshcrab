@@ -9501,11 +9501,20 @@ pub struct ActionCapSummary {
     pub total_reached: bool,
 }
 
+/// Render an optional cap for display: the value, formatted,
+/// or `unlimited` when the cap is unset. The one `unlimited`
+/// fallback: the review-action caps, the budget month/today/
+/// pacing lines in both surfaces, and the money lines all read
+/// it, so the wording changes once.
+pub(crate) fn format_cap_with<T>(cap: Option<T>, format: impl FnOnce(T) -> String) -> String {
+    cap.map_or("unlimited".to_string(), format)
+}
+
 /// Render a review-action cap for display: the number, or
 /// `unlimited` when the cap is unset — the same wording the
 /// budget section uses for the month caps.
 pub(crate) fn format_cap(cap: Option<usize>) -> String {
-    cap.map_or("unlimited".to_string(), |cap| cap.to_string())
+    format_cap_with(cap, |cap| cap.to_string())
 }
 
 /// True when a cap binds: the used count reached the cap, or the

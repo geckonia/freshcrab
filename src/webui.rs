@@ -75,8 +75,8 @@ use crate::queue::{
     QueueEntry, UpdateKind, DAY_SECS,
 };
 use crate::review_queue::{
-    action_cap_rows, cap_reached, enumerate_instances, format_cap, today_action_usage,
-    ActionCapRow, InstanceScan, ReviewRecord, TERMINAL_RETENTION_DAYS,
+    action_cap_rows, cap_reached, enumerate_instances, format_cap, format_cap_with,
+    today_action_usage, ActionCapRow, InstanceScan, ReviewRecord, TERMINAL_RETENTION_DAYS,
 };
 use crate::status::{
     credential_sources, escalated_entries, escalated_records, format_cycle_time, format_micros,
@@ -2503,26 +2503,24 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
     ));
     let (spent_tokens, spent_micros) = snapshot.spent_month;
     let (token_cap, money_cap) = snapshot.month_caps;
-    let cap_tokens = token_cap.map_or("unlimited".to_string(), |cap| cap.to_string());
-    let cap_money = money_cap.map_or("unlimited".to_string(), format_micros);
+    let cap_tokens = format_cap_with(token_cap, |cap| cap.to_string());
+    let cap_money = format_cap_with(money_cap, format_micros);
     out.push_str(&format!(
         "<p>month {spent_tokens}/{cap_tokens} tokens, {}/{cap_money}</p>\n",
         format_micros(spent_micros)
     ));
     let (today_tokens, today_micros) = snapshot.spent_today;
     let (allowance_tokens, allowance_micros) = snapshot.daily_allowances;
-    let allowance_tokens =
-        allowance_tokens.map_or("unlimited".to_string(), |allowance| allowance.to_string());
-    let allowance_money = allowance_micros.map_or("unlimited".to_string(), format_micros);
+    let allowance_tokens = format_cap_with(allowance_tokens, |allowance| allowance.to_string());
+    let allowance_money = format_cap_with(allowance_micros, format_micros);
     out.push_str(&format!(
         "<p>today {today_tokens}/{allowance_tokens} tokens, {}/{allowance_money}</p>\n",
         format_micros(today_micros)
     ));
     let (pacing_tokens, pacing_micros, days_remaining) = snapshot.pacing;
     if pacing_tokens.is_some() || pacing_micros.is_some() {
-        let pacing_tokens =
-            pacing_tokens.map_or("unlimited".to_string(), |remaining| remaining.to_string());
-        let pacing_money = pacing_micros.map_or("unlimited".to_string(), format_micros);
+        let pacing_tokens = format_cap_with(pacing_tokens, |remaining| remaining.to_string());
+        let pacing_money = format_cap_with(pacing_micros, format_micros);
         let days = if days_remaining == 1 {
             "1 day".to_string()
         } else {

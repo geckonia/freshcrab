@@ -53,8 +53,9 @@ use crate::notify::strip_newlines;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, VerdictProof};
 use crate::review_queue::{
-    action_cap_rows, enumerate_instances, format_cap, instance_clients, parked_follow_up_intent,
-    today_action_usage, CredentialRef, Instance, InstanceScan, ReviewRecord,
+    action_cap_rows, enumerate_instances, format_cap, format_cap_with, instance_clients,
+    parked_follow_up_intent, today_action_usage, CredentialRef, Instance, InstanceScan,
+    ReviewRecord,
 };
 use crate::sources::jira::{jira_credentials, JiraSource};
 use crate::sources::{ForgeKind, SourceHealth};
@@ -950,8 +951,8 @@ fn render_budget_section(snapshot: &BudgetSnapshot, ledger_path: &str) -> String
     let mut out = String::new();
     let (spent_tokens, spent_micros) = snapshot.spent_month;
     let (token_cap, money_cap) = snapshot.month_caps;
-    let cap_tokens = token_cap.map_or("unlimited".to_string(), |cap| cap.to_string());
-    let cap_money = money_cap.map_or("unlimited".to_string(), format_micros);
+    let cap_tokens = format_cap_with(token_cap, |cap| cap.to_string());
+    let cap_money = format_cap_with(money_cap, format_micros);
     out.push_str(&format!(
         "== budget (ledger-read from {}): {}\n",
         strip_newlines(ledger_path),
@@ -963,18 +964,16 @@ fn render_budget_section(snapshot: &BudgetSnapshot, ledger_path: &str) -> String
     ));
     let (today_tokens, today_micros) = snapshot.spent_today;
     let (allowance_tokens, allowance_micros) = snapshot.daily_allowances;
-    let allowance_tokens =
-        allowance_tokens.map_or("unlimited".to_string(), |allowance| allowance.to_string());
-    let allowance_money = allowance_micros.map_or("unlimited".to_string(), format_micros);
+    let allowance_tokens = format_cap_with(allowance_tokens, |allowance| allowance.to_string());
+    let allowance_money = format_cap_with(allowance_micros, format_micros);
     out.push_str(&format!(
         "today {today_tokens}/{allowance_tokens} tokens, {}/{allowance_money}\n",
         format_micros(today_micros)
     ));
     let (pacing_tokens, pacing_micros, days_remaining) = snapshot.pacing;
     if pacing_tokens.is_some() || pacing_micros.is_some() {
-        let pacing_tokens =
-            pacing_tokens.map_or("unlimited".to_string(), |remaining| remaining.to_string());
-        let pacing_money = pacing_micros.map_or("unlimited".to_string(), format_micros);
+        let pacing_tokens = format_cap_with(pacing_tokens, |remaining| remaining.to_string());
+        let pacing_money = format_cap_with(pacing_micros, format_micros);
         let days = if days_remaining == 1 {
             "1 day".to_string()
         } else {
