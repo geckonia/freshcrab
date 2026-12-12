@@ -9415,6 +9415,23 @@ impl ReviewActionKind {
             ReviewActionKind::Accept => 3,
         }
     }
+
+    /// The config's day cap for this kind, or None when
+    /// unlimited. The one kind-to-day-cap mapping: the cap table
+    /// and the action budget both read it, so a new kind or a
+    /// renamed config field lands once.
+    pub fn day_cap(&self, config: &Config) -> Option<usize> {
+        match self {
+            ReviewActionKind::Comment => config.max_comment_actions_per_day.map(|cap| cap as usize),
+            ReviewActionKind::RequestChanges => config
+                .max_request_changes_actions_per_day
+                .map(|cap| cap as usize),
+            ReviewActionKind::FollowUp => {
+                config.max_follow_up_actions_per_day.map(|cap| cap as usize)
+            }
+            ReviewActionKind::Accept => config.max_accept_actions_per_day.map(|cap| cap as usize),
+        }
+    }
 }
 
 /// Today's landed review actions, per kind, read from the
@@ -9532,26 +9549,13 @@ pub(crate) fn cap_reached(cap: Option<usize>, used: usize) -> bool {
 /// lands here, and both surfaces follow.
 pub fn action_cap_rows(usage: &TodayActionUsage, config: &Config) -> ActionCapSummary {
     let rows = [
-        (
-            ReviewActionKind::Comment,
-            config.max_comment_actions_per_day.map(|cap| cap as usize),
-        ),
-        (
-            ReviewActionKind::RequestChanges,
-            config
-                .max_request_changes_actions_per_day
-                .map(|cap| cap as usize),
-        ),
-        (
-            ReviewActionKind::FollowUp,
-            config.max_follow_up_actions_per_day.map(|cap| cap as usize),
-        ),
-        (
-            ReviewActionKind::Accept,
-            config.max_accept_actions_per_day.map(|cap| cap as usize),
-        ),
+        ReviewActionKind::Comment,
+        ReviewActionKind::RequestChanges,
+        ReviewActionKind::FollowUp,
+        ReviewActionKind::Accept,
     ]
-    .map(|(kind, day_cap)| {
+    .map(|kind| {
+        let day_cap = kind.day_cap(config);
         let used = usage.count(kind);
         ActionCapRow {
             kind: kind.name(),
@@ -9972,12 +9976,10 @@ impl ActionBudget {
                 config.max_accept_actions_per_run.map(|cap| cap as usize),
             ],
             per_kind_day_limits: [
-                config.max_comment_actions_per_day.map(|cap| cap as usize),
-                config
-                    .max_request_changes_actions_per_day
-                    .map(|cap| cap as usize),
-                config.max_follow_up_actions_per_day.map(|cap| cap as usize),
-                config.max_accept_actions_per_day.map(|cap| cap as usize),
+                ReviewActionKind::Comment.day_cap(config),
+                ReviewActionKind::RequestChanges.day_cap(config),
+                ReviewActionKind::FollowUp.day_cap(config),
+                ReviewActionKind::Accept.day_cap(config),
             ],
             canary_size: config.review_canary_size as usize,
             delay_ms,
@@ -36775,6 +36777,24 @@ mod tests {
         assert!(bare.forward_withheld());
         assert_eq!(bare.testing_review_fingerprint(), None);
         assert!(!bare.testing_review_approved());
+    }
+
+    #[test]
+    fn review_action_kind_day_cap_reads_the_config_field() {
+        // R4-L7: each kind reads its own config field, and None
+        // stays unlimited — the cap table and the action budget
+        // both read this one mapping.
+        let config = Config {
+            max_comment_actions_per_day: Some(2),
+            max_request_changes_actions_per_day: None,
+            max_follow_up_actions_per_day: Some(3),
+            max_accept_actions_per_day: Some(7),
+            ..Config::default()
+        };
+        assert_eq!(ReviewActionKind::Comment.day_cap(&config), Some(2));
+        assert_eq!(ReviewActionKind::RequestChanges.day_cap(&config), None);
+        assert_eq!(ReviewActionKind::FollowUp.day_cap(&config), Some(3));
+        assert_eq!(ReviewActionKind::Accept.day_cap(&config), Some(7));
     }
 
     #[test]
