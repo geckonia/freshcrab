@@ -4909,6 +4909,29 @@ impl Queue {
         Ok(report)
     }
 
+    /// Snapshot the reclaimable entries carrying a live-executor
+    /// spawn record (live executor, leaf 8): the reclaim kill pass
+    /// in `reclaim_for_cycle` kills their containers before the
+    /// reclaim clears the records. Same filter as `reclaim_stale`
+    /// (status pending/in_progress, lock reclaimable) plus a spawn
+    /// record. Pure: no mutation, so the caller can inspect and
+    /// kill first and reclaim after.
+    pub fn reclaimable_spawns(&self, now: u64) -> Vec<(String, String, SpawnRecord)> {
+        self.entries
+            .iter()
+            .filter(|e| e.status == "in_progress" || e.status == "pending")
+            .filter(|e| e.spawn_record.is_some())
+            .filter(|e| e.lock.as_ref().is_some_and(|lock| lock.reclaimable(now)))
+            .map(|e| {
+                (
+                    e.package.clone(),
+                    e.instance.clone(),
+                    e.spawn_record.clone().expect("filtered on spawn_record"),
+                )
+            })
+            .collect()
+    }
+
     /// Escalate locks whose content has not advanced for the
     /// reclaim window while heartbeats continue: a worker alive
     /// and not advancing — a hung build, a step that never
@@ -11308,6 +11331,64 @@ mod tests {
         assert_eq!(q.reset_stale_in_progress(&live()).unwrap(), 1);
         assert_eq!(q.find("foo").unwrap().status, "in_progress");
         assert_eq!(q.find("bar").unwrap().status, "pending");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reclaimable_spawns_snapshot() {
+        // foo: reclaimable lock + spawn -> included. bar:
+        // reclaimable lock, no spawn -> excluded. baz: fresh
+        // lock + spawn -> excluded. qux: pending + reclaimable
+        // lock + spawn -> included.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for name in ["foo", "bar", "baz", "qux"] {
+            q.add(
+                QueueEntry::new(
+                    name,
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        }
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("run-1", "c1", "c1", "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("bar", "in_progress", &live()).unwrap();
+        q.lock_entry("bar", "worker-1", 1000, &live()).unwrap();
+        q.set_status("baz", "in_progress", &live()).unwrap();
+        q.lock_entry("baz", "worker-1", 4600, &live()).unwrap();
+        q.record_spawn_for(
+            "baz",
+            "",
+            SpawnRecord::new("run-2", "c2", "c2", "/tmp/run-2"),
+            &live(),
+        )
+        .unwrap();
+        q.record_spawn_for(
+            "qux",
+            "",
+            SpawnRecord::new("run-3", "c3", "c3", "/tmp/run-3"),
+            &live(),
+        )
+        .unwrap();
+        q.lock_entry("qux", "worker-1", 1000, &live()).unwrap();
+        let spawns = q.reclaimable_spawns(4600);
+        let names: Vec<&str> = spawns.iter().map(|(p, _, _)| p.as_str()).collect();
+        assert_eq!(names, ["foo", "qux"]);
         drop(q);
         let _ = fs::remove_file(&path);
     }

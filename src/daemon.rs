@@ -43,6 +43,7 @@ use crate::config::{load_config, Config, ForgeScope};
 use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_for_obs;
+use crate::live_executor::PodmanInspector;
 use crate::notify::{Notifier, NotifyEvent};
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
 use crate::pipeline::{reclaim_for_cycle, run_pipeline_once};
@@ -96,7 +97,7 @@ pub fn reclaim_at_startup(
     // once at start, and the pipeline runs it once per cycle, so
     // the startup and per-cycle reclaims are the same driver, not
     // two copies of the same four store calls.
-    reclaim_for_cycle(queue, now, dry_run)
+    reclaim_for_cycle(queue, now, dry_run, &PodmanInspector)
 }
 
 /// Probe the budget headroom for one cycle: a `check` with a zero
