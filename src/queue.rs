@@ -954,6 +954,39 @@ impl HandoffDecision {
     }
 }
 
+/// The record of a live-executor spawn on an entry (live
+/// executor, leaf 1): what the agent was invoked with, so later
+/// cycles can collect or reclaim it. Written by the spawn step
+/// (leaf 5); read by the collect step (leaf 7) and the reclaim
+/// integration (leaf 8).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpawnRecord {
+    /// The run id: the agent session id, shared by the brief file,
+    /// the completion file, and the container name.
+    pub run_id: String,
+    /// The podman container id of the spawned worker container.
+    pub container_id: String,
+    /// The podman container name of the spawned worker container.
+    pub container_name: String,
+    /// When the spawn happened (epoch seconds, like `updated_at`).
+    pub started_at: String,
+    /// The per-run workdir mounted into the container (the brief,
+    /// the context file, and the completion file live here).
+    pub workdir: String,
+}
+
+impl SpawnRecord {
+    pub fn new(run_id: &str, container_id: &str, container_name: &str, workdir: &str) -> Self {
+        SpawnRecord {
+            run_id: run_id.to_string(),
+            container_id: container_id.to_string(),
+            container_name: container_name.to_string(),
+            started_at: now_iso(),
+            workdir: workdir.to_string(),
+        }
+    }
+}
+
 /// One queued update.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueEntry {
@@ -1128,6 +1161,14 @@ pub struct QueueEntry {
     /// leaf. Queue files without this field load with `false`.
     #[serde(default)]
     pub testing_graduated: bool,
+    /// The live-executor spawn record (live executor, leaf 1):
+    /// what the agent was invoked with (run id, container id and
+    /// name, start time, per-run workdir), so later cycles can
+    /// collect or reclaim it. Written by the spawn step (leaf 5).
+    /// None until the executor spawns an agent for this entry.
+    /// Queue files without a `spawn_record` field load with `None`.
+    #[serde(default)]
+    pub spawn_record: Option<SpawnRecord>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1359,6 +1400,7 @@ impl QueueEntry {
             testing: false,
             testing_graduation_streak: 0,
             testing_graduated: false,
+            spawn_record: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -11450,6 +11492,43 @@ mod tests {
         assert_eq!(old.progress_at, "");
         assert_eq!(old.progress_at_secs(), 1000);
         assert_eq!(old.action_intent, None);
+    }
+
+    #[test]
+    fn spawn_record_defaults_to_none_on_old_entries() {
+        // A queue entry written before the spawn record existed
+        // loads with no record — old queue files keep loading.
+        let old: QueueEntry = serde_json::from_str(
+            r#"{"package":"foo","factory_version":"1.9","upstream_version":"2.0","status":"pending","created_at":"0","updated_at":"0"}"#,
+        )
+        .unwrap();
+        assert_eq!(old.spawn_record, None);
+    }
+
+    #[test]
+    fn spawn_record_round_trips() {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-1",
+            "abc123container",
+            "freshcrab-run-1",
+            "/srv/freshcrab/runs/run-1",
+        ));
+        let text = serde_json::to_string(&entry).unwrap();
+        let back: QueueEntry = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.spawn_record, entry.spawn_record);
+        assert_eq!(back.spawn_record.as_ref().unwrap().run_id, "run-1");
+        assert_eq!(
+            back.spawn_record.as_ref().unwrap().container_id,
+            "abc123container"
+        );
     }
 
     #[test]

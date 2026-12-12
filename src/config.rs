@@ -3,7 +3,7 @@
 //! The config file is YAML, but only the documented subset is supported
 //! (see `docs/runbook.md`): top-level `key: value` scalars (string,
 //! integer, boolean) and top-level `key:` followed by `  - item` string
-//! lists, plus the `observer:` and `planner:` sections. The file is
+//! lists, plus the `observer:`, `planner:`, and `agent:` sections. The file is
 //! parsed with noyalib; a lexical pre-pass (`check_subset_syntax`)
 //! rejects the YAML the subset never allowed (inline flow syntax,
 //! `0x`/`0o`/`0b` integers, leading-zero integers, YAML 1.1 booleans,
@@ -85,6 +85,7 @@ const KNOWN_KEYS: &[&str] = &[
     "hygiene_projects",
     "observer",
     "planner",
+    "agent",
     "forges",
     "maintenance_gitea_host",
     "bugzilla_search",
@@ -190,6 +191,54 @@ impl Default for PlannerSettings {
     fn default() -> Self {
         PlannerSettings {
             poll_interval_seconds: 600,
+        }
+    }
+}
+
+/// The default agent command (live executor, leaf 1): `opencode`.
+pub const DEFAULT_AGENT_COMMAND: &str = "opencode";
+
+/// The absolute backstop for one agent run, in seconds (live
+/// executor, leaf 1): 6 hours. The collect step kills a run past
+/// it. One home for the number: `AgentSettings::default` and the
+/// `require_agent` absent-key default below both read this.
+pub const DEFAULT_AGENT_MAX_RUN_SECS: u64 = 6 * 60 * 60;
+
+/// The live-executor agent settings (the `agent:` section of
+/// config.yaml, live executor leaf 1): how the daemon spawns one
+/// agent per dispatched item. The section is optional — absent
+/// means the live executor is not configured and live mode keeps
+/// refusing, like today (`DryRunExecutor`). The command is config,
+/// not code: the spawner (leaf 5) drives whatever `command`
+/// names. `model` is the provider/model form (e.g.
+/// `anthropic/claude-opus-4-1`) and must have a price entry in
+/// `observer:` prices, or the spend cannot be accounted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSettings {
+    /// The agent command. Default `opencode`.
+    pub command: String,
+    /// The model the agent runs on, provider/model form. Required
+    /// when the section is present.
+    pub model: String,
+    /// The worker container image the agent runs in (leaf 2 builds
+    /// it). Required when the section is present.
+    pub container_image: String,
+    /// The root the spawner creates per-run workdirs under.
+    /// Required when the section is present.
+    pub workdir_root: String,
+    /// The absolute backstop for one agent run, in seconds.
+    /// Default 6 hours; must be >= 1.
+    pub max_run_secs: u64,
+}
+
+impl Default for AgentSettings {
+    fn default() -> Self {
+        AgentSettings {
+            command: DEFAULT_AGENT_COMMAND.to_string(),
+            model: String::new(),
+            container_image: String::new(),
+            workdir_root: String::new(),
+            max_run_secs: DEFAULT_AGENT_MAX_RUN_SECS,
         }
     }
 }
@@ -368,6 +417,12 @@ pub struct Config {
     /// The planner schedule (the `planner:` section): how often
     /// the daemon wakes to poll the forges. Default: 600 seconds.
     pub planner: PlannerSettings,
+    /// The live-executor agent settings (the `agent:` section):
+    /// `None` when the section is absent — the live executor is
+    /// not configured and live mode keeps refusing. `Some` when
+    /// the section is present; the dispatcher swap (leaf 10)
+    /// constructs the live executor from it.
+    pub agent: Option<AgentSettings>,
     /// The forges the daemon polls each cycle (`src/sources/`):
     /// any of `obs`, `gitea`, `bugwarden`, `github`, `gitlab`,
     /// `jira`. Empty (the default) polls no forge; a newly listed
@@ -513,6 +568,7 @@ impl Default for Config {
             hygiene_projects: Vec::new(),
             observer: ObserverSettings::default(),
             planner: PlannerSettings::default(),
+            agent: None,
             forges: Vec::new(),
             maintenance_gitea_host: String::new(),
             bugzilla_search: String::new(),
@@ -677,6 +733,30 @@ impl Config {
             ForgeScope::Shared => self.watched_repository(target),
         }
     }
+
+    /// True when the `agent:` section is present: the live
+    /// executor is configured. The dispatcher swap (leaf 10)
+    /// constructs the live executor from it; absent, live mode
+    /// keeps refusing.
+    pub fn agent_configured(&self) -> bool {
+        self.agent.is_some()
+    }
+
+    /// Refuse a live run without agent config: live mode needs
+    /// the `agent:` section (command, model, container image,
+    /// workdir root, `max_run_secs`) or there is nothing to
+    /// spawn. Dry-run and testing runs pass: nothing spawns
+    /// there. The dispatcher swap (leaf 10) calls this before
+    /// constructing the executor.
+    pub fn require_agent_for_live(&self, live: bool) -> Result<(), ConfigError> {
+        if live && self.agent.is_none() {
+            return Err(ConfigError(
+                "live mode requires an agent: section (command, model, container_image, workdir_root, max_run_secs) — live mode refuses without one"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// True when `target` is admitted by a Listed scope: membership
@@ -745,7 +825,7 @@ fn strip_comment(line: &str) -> &str {
 /// rejected them.
 /// The check is lexical — quote- and comment-aware — and mirrors
 /// the old hand-rolled parser's state machine: a `key:` with no
-/// value opens a list (or, for `observer:`/`planner:`, a section),
+/// value opens a list (or, for `observer:`/`planner:`/`agent:`, a section),
 /// a `key: value` line closes it, and a list item belongs to the
 /// most recent open list. It never decides validity beyond these
 /// shapes; types and values are the parser's and `validate`'s job.
@@ -876,7 +956,7 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             section_open = false;
             list_key = None;
             if value.is_empty() {
-                if key == "observer" || key == "planner" {
+                if key == "observer" || key == "planner" || key == "agent" {
                     section_open = true;
                     seen_section.clear();
                 } else {
@@ -912,7 +992,7 @@ fn is_null_scalar(value: &str) -> bool {
 }
 
 /// Whether `key` takes a list or a section value: the top-level
-/// list keys and the two sections, plus `prices:` inside the
+/// list keys and the three sections, plus `prices:` inside the
 /// `observer:` section (`in_section`).
 fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
     if in_section {
@@ -932,6 +1012,7 @@ fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
                 | "priority_overrides"
                 | "observer"
                 | "planner"
+                | "agent"
         )
     }
 }
@@ -1295,6 +1376,8 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     let jira_projects = validate_jira_projects(require_list(map, "jira_projects")?)?;
     let jira_base_url = validate_jira_base_url(require_string(map, "jira_base_url")?)?;
     validate_jira_built_jql_len(&jira_search, &jira_projects, &jira_assignees)?;
+    let observer = require_observer(map)?;
+    let agent = require_agent(map, &observer.model_prices)?;
 
     Ok(Config {
         packages: validate_packages(require_list(map, "packages")?)?,
@@ -1366,8 +1449,9 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         review_accept_stage: require_bool(map, "review_accept_stage", false)?,
         review_follow_up_stage: require_bool(map, "review_follow_up_stage", false)?,
         hygiene_projects: validate_hygiene_projects(require_list(map, "hygiene_projects")?)?,
-        observer: require_observer(map)?,
+        observer,
         planner: require_planner(map)?,
+        agent,
         forges,
         maintenance_gitea_host: validate_maintenance_gitea_host(require_string(
             map,
@@ -1980,6 +2064,120 @@ fn require_planner(map: &serde_yaml::Mapping) -> Result<PlannerSettings, ConfigE
     Ok(PlannerSettings {
         poll_interval_seconds,
     })
+}
+
+/// The `agent:` section's subkeys.
+const AGENT_KEYS: &[&str] = &[
+    "command",
+    "model",
+    "container_image",
+    "workdir_root",
+    "max_run_secs",
+];
+
+/// Validate the `agent:` section into `AgentSettings` (live
+/// executor, leaf 1). Absent (or an empty section) means the live
+/// executor is not configured: `None`, and live mode keeps
+/// refusing. A present section requires a model, a container
+/// image, and a workdir root; the model must have a price entry
+/// in `observer:` prices, or the spend cannot be accounted —
+/// the same fail-fast rule as the observer's action-unit model.
+/// A model name cannot contain whitespace, `:`, or `=` — the
+/// price entry spells it as `model=input:output`, so those
+/// characters cannot be priced. `command` defaults to `opencode`
+/// (an empty value means the default, like `ui_bind`);
+/// `max_run_secs` defaults to 6 hours and must be >= 1.
+fn require_agent(
+    map: &serde_yaml::Mapping,
+    model_prices: &BTreeMap<String, ModelPrice>,
+) -> Result<Option<AgentSettings>, ConfigError> {
+    let Some(section) = map.get("agent") else {
+        return Ok(None);
+    };
+    if matches!(section, serde_yaml::Value::Null) {
+        return Ok(None);
+    }
+    let serde_yaml::Value::Mapping(section) = section else {
+        return Err(ConfigError("agent: expected a section".to_string()));
+    };
+    let unknown: Vec<String> = section
+        .keys()
+        .map(|k| key_as_str(k))
+        .filter(|k| !AGENT_KEYS.contains(&k.as_str()))
+        .collect();
+    if !unknown.is_empty() {
+        return Err(ConfigError(format!(
+            "unknown agent keys: {}",
+            unknown.join(", ")
+        )));
+    }
+    let section_string = |name: &str| -> Result<String, ConfigError> {
+        match section.get(name) {
+            None => Ok(String::new()),
+            Some(serde_yaml::Value::String(s)) => Ok(s.clone()),
+            Some(_) => Err(ConfigError(format!("agent {name}: expected a string"))),
+        }
+    };
+    let command = section_string("command")?;
+    let command = if command.is_empty() {
+        DEFAULT_AGENT_COMMAND.to_string()
+    } else {
+        command
+    };
+    let model = section_string("model")?;
+    if model.is_empty() {
+        return Err(ConfigError(
+            "agent model: required when the agent: section is present".to_string(),
+        ));
+    }
+    if model.contains(char::is_whitespace) || model.contains(':') || model.contains('=') {
+        return Err(ConfigError(format!("agent model: invalid model {model:?}")));
+    }
+    if !model_prices.contains_key(&model) {
+        return Err(ConfigError(format!(
+            "agent model: no price configured for model {model:?}"
+        )));
+    }
+    let container_image = section_string("container_image")?;
+    if container_image.is_empty() {
+        return Err(ConfigError(
+            "agent container_image: required when the agent: section is present".to_string(),
+        ));
+    }
+    let workdir_root = section_string("workdir_root")?;
+    if workdir_root.is_empty() {
+        return Err(ConfigError(
+            "agent workdir_root: required when the agent: section is present".to_string(),
+        ));
+    }
+    let max_run_secs = match section.get("max_run_secs") {
+        None => DEFAULT_AGENT_MAX_RUN_SECS,
+        Some(serde_yaml::Value::Number(n)) => {
+            let Some(n) = n.as_i64() else {
+                return Err(ConfigError(
+                    "agent max_run_secs: expected an integer".to_string(),
+                ));
+            };
+            if n < 1 {
+                return Err(ConfigError(format!(
+                    "agent max_run_secs: must be >= 1, got {n}"
+                )));
+            }
+            n as u64
+        }
+        Some(_) => {
+            return Err(ConfigError(
+                "agent max_run_secs: expected an integer".to_string(),
+            ));
+        }
+    };
+    Ok(Some(AgentSettings {
+        command,
+        model,
+        container_image,
+        workdir_root,
+        max_run_secs,
+    }))
 }
 
 /// One configured forge: the forge name and the instance label
@@ -3694,6 +3892,87 @@ mod tests {
         // Duplicate subkey.
         assert!(load_config_text(
             "planner:\n  poll_interval_seconds: 60\n  poll_interval_seconds: 120\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn agent_absent_by_default() {
+        let cfg = load_config_text("").unwrap();
+        assert_eq!(cfg.agent, None);
+        assert!(!cfg.agent_configured());
+        // Dry-run passes without agent config; live refuses.
+        assert!(cfg.require_agent_for_live(false).is_ok());
+        assert!(cfg.require_agent_for_live(true).is_err());
+    }
+
+    #[test]
+    fn agent_section_parses() {
+        let cfg = load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+        )
+        .unwrap();
+        let agent = cfg.agent.clone().unwrap();
+        assert_eq!(agent.command, "opencode");
+        assert_eq!(agent.model, "test-model");
+        assert_eq!(agent.container_image, "localhost/freshcrab-worker:latest");
+        assert_eq!(agent.workdir_root, "/srv/freshcrab/runs");
+        assert_eq!(agent.max_run_secs, 6 * 60 * 60);
+        assert!(cfg.agent_configured());
+        assert!(cfg.require_agent_for_live(true).is_ok());
+        // Command and backstop override.
+        let cfg = load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  command: opencode\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  max_run_secs: 3600\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.as_ref().unwrap().max_run_secs, 3600);
+        // An empty section means not configured.
+        let cfg = load_config_text("agent:\n").unwrap();
+        assert_eq!(cfg.agent, None);
+    }
+
+    #[test]
+    fn agent_section_rejected() {
+        // Not a section.
+        assert!(load_config_text("agent: opencode\n").is_err());
+        // Unknown subkey.
+        assert!(load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  bogus: 1\n"
+        )
+        .is_err());
+        // A present section needs a model, an image, and a workdir.
+        assert!(load_config_text(
+            "agent:\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n"
+        )
+        .is_err());
+        assert!(load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  workdir_root: /srv/freshcrab/runs\n"
+        )
+        .is_err());
+        assert!(load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n"
+        )
+        .is_err());
+        // The model must have a price entry, or the spend cannot be
+        // accounted — the same fail-fast rule as the observer's
+        // action-unit model.
+        assert!(load_config_text(
+            "agent:\n  model: unpriced-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n"
+        )
+        .is_err());
+        // A model name with whitespace cannot be priced.
+        assert!(load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: \"test model\"\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n"
+        )
+        .is_err());
+        // A zero backstop would kill every run at once.
+        assert!(load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  max_run_secs: 0\n"
+        )
+        .is_err());
+        // Wrong type.
+        assert!(load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  max_run_secs: soon\n"
         )
         .is_err());
     }
