@@ -690,12 +690,12 @@ podman build -t localhost/freshcrab-worker:latest -f Dockerfile .
 That is the tag the `agent: container_image` config points at. The
 image carries every tool in the table above, and the build verifies
 the inventory: each of the seven tools must be present, and the two
-pinned tools must be exactly the pinned versions, or the build
-fails.
+pinned tools must be exactly the pinned versions (checked with
+`rpm -q`, not by parsing `--version` output), or the build fails.
 
 The pins live in the Dockerfile as `ARG OPENCODE_VERSION` (2.4.4)
 and `ARG OPEN_CODE_REVIEW_VERSION` (1.14.9). They are pinned so
-the image is reproducible; when a pinned version leaves
+the image ships known versions; when a pinned version leaves
 Tumbleweed the build fails closed — bump the ARG defaults to the
 new versions and rebuild. `opencode` and `ocr` are distro
 packages, like the rest of the worker tooling; only the
@@ -708,7 +708,7 @@ injected at run time via environment, like the OBS credentials
 To re-check the inventory of a built image without rebuilding:
 
 ```sh
-podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner osc bugwarden ocr opencode freshcrab; do command -v "$tool" >/dev/null || exit 1; done; opencode --version; ocr --version; freshcrab --version'
+podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner osc bugwarden ocr opencode freshcrab; do command -v "$tool" >/dev/null || { echo "$tool missing" >&2; exit 1; }; done; opencode --version || { echo "opencode --version failed" >&2; exit 1; }; ocr --version || { echo "ocr --version failed" >&2; exit 1; }; freshcrab --version || { echo "freshcrab --version failed" >&2; exit 1; }'
 ```
 
 ## Credentials

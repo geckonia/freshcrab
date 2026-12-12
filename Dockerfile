@@ -4,9 +4,9 @@
 #   1. builder: build the static Rust binary (cargo build --release).
 #   2. skill: fetch the opensuse-packaging-skill docs at a tagged release.
 #   3. runtime: a minimal openSUSE image with the binary plus the distro
-#      worker tools (rpmcrab, spec-cleaner, osc, bugwarden) installed with
-#      zypper from the openSUSE repos. Nothing is built from source in the
-#      runtime stage.
+#      worker tools (rpmcrab, spec-cleaner, osc, bugwarden, opencode,
+#      open-code-review) installed with zypper from the openSUSE repos.
+#      Nothing is built from source in the runtime stage.
 #
 #      The runtime stage ships no sandbox tooling on purpose: no
 #      `bubblewrap`, no `rpm-build`. A container refuses the mounts a
@@ -76,8 +76,8 @@ LABEL org.opencontainers.image.title="freshcrab"
 LABEL org.opencontainers.image.description="Automatic updater and validator for openSUSE Tumbleweed/Factory"
 
 # Worker tooling pins (live executor): the agent runtime and the
-# review grader are distro packages, pinned so the image is
-# reproducible. A pinned version that leaves Tumbleweed fails the
+# review grader are distro packages, pinned so the image ships known
+# versions. A pinned version that leaves Tumbleweed fails the
 # build — bump the ARG defaults (see docs/runbook.md).
 ARG OPENCODE_VERSION=2.4.4
 ARG OPEN_CODE_REVIEW_VERSION=1.14.9
@@ -86,7 +86,7 @@ ARG OPEN_CODE_REVIEW_VERSION=1.14.9
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --no-recommends \
         rpmcrab spec-cleaner osc bugwarden \
-        "opencode-${OPENCODE_VERSION}" "open-code-review-${OPEN_CODE_REVIEW_VERSION}" \
+        "opencode-${OPENCODE_VERSION}" "open-code-review=${OPEN_CODE_REVIEW_VERSION}" \
     && zypper clean --all
 
 # The binary.
@@ -94,19 +94,28 @@ COPY --from=builder /src/target/release/freshcrab /usr/local/bin/freshcrab
 
 # Tool inventory (live executor): every tool the agent brief names
 # must be present in the worker image, and the two pinned tools must
-# be exactly the pinned versions — otherwise the build fails.
-RUN set -eu; \
+# be exactly the pinned versions — checked with rpm -q, not by parsing
+# --version output (the --version calls below are smoke tests only).
+# Otherwise the build fails.
+RUN set -euo pipefail; \
     for tool in rpmcrab spec-cleaner osc bugwarden ocr opencode freshcrab; do \
         command -v "${tool}" >/dev/null || { echo "worker image: ${tool} missing" >&2; exit 1; }; \
     done; \
-    opencode --version | grep -q "^opencode v${OPENCODE_VERSION}$" || { echo "worker image: opencode is not v${OPENCODE_VERSION}" >&2; exit 1; }; \
-    ocr --version | grep -q "^open-code-review v${OPEN_CODE_REVIEW_VERSION} " || { echo "worker image: ocr is not v${OPEN_CODE_REVIEW_VERSION}" >&2; exit 1; }; \
-    freshcrab --version; \
-    rpmcrab --version; \
-    spec-cleaner --version
+    [ "$(rpm -q --queryformat '%{VERSION}' opencode)" = "${OPENCODE_VERSION}" ] || { echo "worker image: opencode is not v${OPENCODE_VERSION}" >&2; exit 1; }; \
+    [ "$(rpm -q --queryformat '%{VERSION}' open-code-review)" = "${OPEN_CODE_REVIEW_VERSION}" ] || { echo "worker image: ocr is not v${OPEN_CODE_REVIEW_VERSION}" >&2; exit 1; }; \
+    opencode --version || { echo "worker image: opencode --version failed" >&2; exit 1; }; \
+    ocr --version || { echo "worker image: ocr --version failed" >&2; exit 1; }; \
+    freshcrab --version || { echo "worker image: freshcrab --version failed" >&2; exit 1; }; \
+    rpmcrab --version || { echo "worker image: rpmcrab --version failed" >&2; exit 1; }; \
+    spec-cleaner --version || { echo "worker image: spec-cleaner --version failed" >&2; exit 1; }
 
 # The opensuse-packaging-skill docs (fetched at build time, see the skill stage).
 COPY --from=skill /skill /usr/share/doc/freshcrab/opensuse-packaging-skill
+
+# Verify the skill docs landed: a COPY from an empty stage dir would
+# otherwise pass silently, leaving the agent with no skill to read.
+RUN test -s /usr/share/doc/freshcrab/opensuse-packaging-skill/SKILL.md || { echo "worker image: packaging-skill docs missing SKILL.md" >&2; exit 1; }; \
+    test -d /usr/share/doc/freshcrab/opensuse-packaging-skill/references || { echo "worker image: packaging-skill docs missing references/" >&2; exit 1; }
 
 WORKDIR /app
 COPY config.yaml /app/config.yaml
