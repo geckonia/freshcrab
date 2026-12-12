@@ -43,7 +43,7 @@ use crate::notify::strip_newlines;
 use crate::observer::{Observer, TokenUsage};
 use crate::queue::{
     now_iso, now_unix, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue, QueueEntry,
-    ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
+    QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
     ReviewerDiscoveryRecord, SubmissionBaseline, DAILY_SR_CAP_REASON,
 };
 use crate::review_queue::{
@@ -638,6 +638,13 @@ fn heartbeat_parked(
     now: u64,
     dry_run: &DryRun,
 ) -> Result<(), String> {
+    // Only a stale lock needs the heartbeat: a fresh lock already
+    // exempts the entry from reclaim, and a lockless entry is not
+    // reclaimable — heartbeating either would save every cycle for
+    // a timestamp nothing reads.
+    if !entry.lock.as_ref().is_some_and(|lock| lock.is_stale(now)) {
+        return Ok(());
+    }
     if let Err(e) = queue.heartbeat_entry_for(
         &entry.package,
         &entry.instance,
@@ -655,6 +662,27 @@ fn heartbeat_parked(
     queue
         .save(dry_run)
         .map_err(|e| format!("collect: {}: queue save failed: {e}", entry.package))
+}
+
+/// Heartbeat a parked entry, logging instead of failing, and
+/// report whether the heartbeat's save failed: a heartbeat that
+/// never lands protects nothing, but one entry's save failure
+/// must not strand every entry behind it in snapshot order — the
+/// entry stays parked, unspent, with no filing, so the cycle
+/// continues and the next cycle retries it. The caller folds the
+/// failure into the report's `save_failed`, so the cycle-end save
+/// takes the rescue path instead of the flush shortcut (see
+/// `finish_cycle`): without it the next reload would drop the
+/// heartbeat the entry's reclaim protection depends on.
+fn heartbeat_parked_log(queue: &mut Queue, entry: &QueueEntry, now: u64, dry_run: &DryRun) -> bool {
+    if let Err(e) = heartbeat_parked(queue, entry, now, dry_run) {
+        eprintln!(
+            "collect: {}: heartbeat for parked entry failed: {e}; continuing with the next entry",
+            entry.package
+        );
+        return true;
+    }
+    false
 }
 
 /// Collect finished live-executor runs (live executor, leaf 7):
@@ -689,12 +717,12 @@ fn heartbeat_parked(
 /// estimate stands on a crash: without a validated completion
 /// there is nothing to replace it with.
 ///
-/// The spawn record clears only after successful routing, and
-/// each routed + cleared entry saves before the next one is
-/// touched — a routing failure on a later entry aborts the
-/// collect loudly, but the entries already routed stay routed
-/// (and their spend stays recorded exactly once). A filing the
-/// cap stops stays parked with its spawn for the next cycle.
+/// The spawn record clears before routing, and the routing save
+/// inside route() lands the routed + cleared state in one save —
+/// a routing failure on a later entry aborts the collect loudly,
+/// but the entries already routed stay routed (and their spend
+/// stays recorded exactly once). A filing the cap stops stays
+/// parked with its spawn for the next cycle.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_finished_runs(
     queue: &mut Queue,
@@ -752,6 +780,15 @@ pub(crate) fn collect_finished_runs(
                 "collect: {}: backend {:?} has no collector yet, leaving parked",
                 entry.package, spawn.backend
             );
+            // No collector exists for this backend yet (M5 makes
+            // collect backend-agnostic), so the entry stays parked
+            // — but a stale lock would let reclaim clear the spawn
+            // and requeue it while the run may still mutate the
+            // branch: heartbeat first, like the inspect-error and
+            // kill-failure paths.
+            if heartbeat_parked_log(queue, entry, now, dry_run) {
+                report.save_failed = true;
+            }
             continue;
         }
         let Some(container) = spawn
@@ -763,6 +800,13 @@ pub(crate) fn collect_finished_runs(
                 "collect: {}: spawn record carries no container id or name, leaving parked",
                 entry.package
             );
+            // Same hazard as the backend path above: the container
+            // is unknown, so its state cannot be proven — heartbeat
+            // before parking so reclaim does not clear the spawn
+            // while the run may still be alive.
+            if heartbeat_parked_log(queue, entry, now, dry_run) {
+                report.save_failed = true;
+            }
             continue;
         };
         let state = match inspector.inspect(container) {
@@ -776,7 +820,9 @@ pub(crate) fn collect_finished_runs(
                 // reclaim (later this run) would clear the spawn
                 // and requeue it while the container may still
                 // mutate the branch: heartbeat before parking.
-                heartbeat_parked(queue, entry, now, dry_run)?;
+                if heartbeat_parked_log(queue, entry, now, dry_run) {
+                    report.save_failed = true;
+                }
                 continue;
             }
         };
@@ -811,7 +857,9 @@ pub(crate) fn collect_finished_runs(
                         // The kill failed, so the container may
                         // still be alive: heartbeat before parking,
                         // like the inspect-error path above.
-                        heartbeat_parked(queue, entry, now, dry_run)?;
+                        if heartbeat_parked_log(queue, entry, now, dry_run) {
+                            report.save_failed = true;
+                        }
                         continue;
                     }
                 }
@@ -900,10 +948,12 @@ pub(crate) fn collect_finished_runs(
                 forward: false,
             });
             // Heartbeat before the decision save, so the save
-            // persists it: the filing record cleared the lock, so
-            // the heartbeat is a no-op then — but if a stale lock
-            // survived, reclaim (later this run) must not clear
-            // the spawn.
+            // persists it: no filing is recorded on this path
+            // (routing is skipped), so nothing cleared the lock —
+            // the heartbeat is the operative protection, not a
+            // no-op: without it reclaim (later this run) would
+            // clear the spawn and requeue the entry while the
+            // filing waits for the cap.
             if let Err(e) = queue.heartbeat_entry_for(
                 &entry.package,
                 &entry.instance,
@@ -917,41 +967,46 @@ pub(crate) fn collect_finished_runs(
                     entry.package
                 );
             }
-            record_dispatch_outcome(
+            // A failed recording must not abort the whole collect:
+            // the entry stays parked with its spawn and a
+            // heartbeat, so the next cycle retries it — one entry's
+            // disk error must not strand every entry behind it in
+            // snapshot order. The failure still rides the report's
+            // `save_failed` to the cycle-end rescue save (see
+            // `finish_cycle`): without it the flush shortcut would
+            // report clean and the next reload would drop the
+            // cap-stop decision the heartbeat exists to protect.
+            if let Err(e) = record_dispatch_outcome(
                 queue,
                 dry_run,
                 report.outcomes.last().expect("outcome just pushed"),
-            )
-            .map_err(|e| {
-                format!(
-                    "collect: {}: recording the cap-stop failed: {e}",
+            ) {
+                eprintln!(
+                    "collect: {}: recording the cap-stop failed: {e}; continuing with the next entry",
                     entry.package
-                )
-            })?;
+                );
+                report.save_failed = true;
+            }
             continue;
         }
-        router
-            .route(queue, observer, entry, outcome, &mut report)
-            .map_err(|e| format!("collect: {}: routing failed: {e}", entry.package))?;
-        queue
-            .clear_spawn_for(&entry.package, &entry.instance, dry_run)
-            .map_err(|e| {
-                format!(
-                    "collect: {}: clearing the spawn record failed: {e}",
-                    entry.package
-                )
-            })?;
-        // Persist the routed + cleared entry before the next one:
-        // the routing save inside route() landed the route with
-        // the spawn still present, and a failure or crash on a
-        // later entry must not re-collect this one — re-collecting
-        // would re-record the spend below and re-route an outcome
-        // already on disk.
-        queue
-            .save(dry_run)
-            .map_err(|e| format!("collect: {}: queue save failed: {e}", entry.package))?;
+        // Clear the spawn before routing (see
+        // `route_and_clear_spawn`): the routing save inside
+        // route() then lands the routed + cleared state in one
+        // save, so a crash or save failure can never leave a
+        // routed-but-spawned entry behind for the next cycle to
+        // re-collect.
+        route_and_clear_spawn(
+            queue,
+            &router,
+            observer,
+            entry,
+            outcome,
+            &mut report,
+            dry_run,
+        )
+        .map_err(|e| format!("collect: {}: routing failed: {e}", entry.package))?;
         // Metered spend, from the completion file, recorded only
-        // once the routing and the clear landed (and persisted):
+        // once the routing save landed the routed + cleared entry:
         // the dispatch estimate already stands, so only the
         // overshoot over it is recorded (see
         // `record_metered_actual`), and a re-collection must never
@@ -998,12 +1053,89 @@ pub(crate) fn collect_finished_runs(
     Ok(report)
 }
 
+/// Route one collected outcome and clear the spawn record before
+/// the routing save lands, so the routed + cleared state persists
+/// in a single save: a crash or save failure between the route
+/// save and a later clear save used to leave a routed-but-spawned
+/// entry behind, and re-collecting it rebuilt the crash handoff
+/// with attempt+1 and escalated instead of parking stuck. The
+/// router never reads the queue's spawn record (it routes the
+/// snapshot entry), so clearing first changes nothing it sees.
+/// On a routing failure the spawn rolls back only when routing
+/// failed before mutating — a Started/Planned/AuthRejected-style
+/// early error, where the stored entry is unchanged: the route
+/// never landed, so the entry must stay collectable next cycle.
+/// When routing mutated the entry and then its save failed, the
+/// in-memory entry is already routed; restoring the spawn would
+/// re-create routed+spawned, and the cycle-end rescue would
+/// persist it for the next collect to re-collect (duplicate
+/// decision, attempt bump via fingerprint match, and — for a
+/// ReadyToFile outcome — a second cap reservation). The one-shot
+/// path has no rescue save: it aborts without saving, so disk
+/// keeps the unrouted+spawned state for a clean retry. A
+/// non-save failure after a mutation — the cap reservation
+/// failing after the verdict recorded — likewise keeps the
+/// cleared spawn: the entry carries a verdict but no filing, and
+/// the next dispatch drives it, not the next collect. The
+/// rollback decision compares the stored entry against its
+/// pre-clear snapshot, so it holds whatever the failure was, not
+/// just the outcome being routed: the spawn record and
+/// `updated_at` are excluded, since the clear itself takes the
+/// spawn and stamps the time.
+fn route_and_clear_spawn(
+    queue: &mut Queue,
+    router: &CollectRouter<'_>,
+    observer: &Option<&mut Observer>,
+    entry: &QueueEntry,
+    outcome: WorkerOutcome,
+    report: &mut DispatchReport,
+    dry_run: &DryRun,
+) -> Result<(), QueueError> {
+    let before = queue.find_for(&entry.package, &entry.instance).cloned();
+    let spawn = entry.spawn_record.clone();
+    queue.clear_spawn_for(&entry.package, &entry.instance, dry_run)?;
+    if let Err(e) = router.route(queue, observer, entry, outcome, report) {
+        let mutated = match (&before, queue.find_for(&entry.package, &entry.instance)) {
+            (Some(before), Some(after)) => {
+                let mut before = before.clone();
+                let mut after = after.clone();
+                before.spawn_record = None;
+                after.spawn_record = None;
+                before.updated_at = after.updated_at.clone();
+                before != after
+            }
+            // The entry vanished mid-route: nothing to compare
+            // against, so keep the cleared spawn rather than
+            // restoring one onto an entry that no longer exists.
+            _ => true,
+        };
+        if mutated {
+            eprintln!(
+                "collect: {}: routing failed after mutating the entry; keeping the cleared spawn so the rescue persists the routed state: {e}",
+                entry.package
+            );
+        } else if let Some(spawn) = spawn {
+            if let Err(rollback) =
+                queue.record_spawn_for(&entry.package, &entry.instance, spawn, dry_run)
+            {
+                eprintln!(
+                    "collect: {}: could not roll back the spawn record after a routing failure: {rollback}",
+                    entry.package
+                );
+            }
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
 /// The crash path: synthesise the `Stuck` handoff for a run that
-/// died without attesting its steps, route it like dispatch does,
-/// and clear the spawn record once the routing landed. The step
-/// is the lock's step, or "branch" when the run died before the
-/// lock recorded one; the unknown is the stable crash reason; the
-/// evidence pointer is the agent log in the per-run workdir.
+/// died without attesting its steps and route it like dispatch
+/// does, with the spawn cleared before routing (see
+/// `route_and_clear_spawn`). The step is the lock's step, or
+/// "branch" when the run died before the lock recorded one; the
+/// unknown is the stable crash reason; the evidence pointer is
+/// the agent log in the per-run workdir.
 #[allow(clippy::too_many_arguments)]
 fn route_crash_handoff(
     queue: &mut Queue,
@@ -1039,30 +1171,20 @@ fn route_crash_handoff(
         &format!("{workdir}/{LOG_FILE}"),
         None,
     );
-    router
-        .route(
-            queue,
-            observer,
-            entry,
-            WorkerOutcome::Stuck { handoff },
-            report,
-        )
-        .map_err(|e| format!("collect: {}: crash routing failed: {e}", entry.package))?;
-    queue
-        .clear_spawn_for(&entry.package, &entry.instance, dry_run)
-        .map_err(|e| {
-            format!(
-                "collect: {}: clearing the spawn record failed: {e}",
-                entry.package
-            )
-        })?;
-    // Persist the routed + cleared entry now: the routing save
-    // inside route() landed the route with the spawn still
-    // present, and a failure on a later entry must not
-    // re-synthesise this crash.
-    queue
-        .save(dry_run)
-        .map_err(|e| format!("collect: {}: queue save failed: {e}", entry.package))?;
+    route_and_clear_spawn(
+        queue,
+        router,
+        observer,
+        entry,
+        WorkerOutcome::Stuck { handoff },
+        report,
+        dry_run,
+    )
+    .map_err(|e| format!("collect: {}: crash routing failed: {e}", entry.package))?;
+    // No per-entry save here: the routing save inside route()
+    // already landed the routed + cleared entry, and the
+    // end-of-collect save persists the batch — a redundant save
+    // could spuriously abort a fully-landed entry.
     Ok(())
 }
 
@@ -1102,6 +1224,11 @@ fn fold_collect_report(
     report.stuck += collect.stuck;
     report.parked += collect.parked;
     report.held += collect.held;
+    // The collect's save failures ride the flag like discovery's
+    // and the delta watch's do (see `run_pipeline_once`): a
+    // heartbeat or cap-stop save that never landed must take the
+    // cycle-end rescue path, not the flush shortcut.
+    report.save_failed |= collect.save_failed;
     // Merge the collect's per-forge counts the same way the
     // submitter's fold does, so the folded map sums equal the
     // folded totals: a collect that skips or cap-stops entries
@@ -2253,8 +2380,11 @@ pub fn run_pipeline_once(
     );
     // The one-shot path prints this report and fails the run
     // on a save failure: the flag rides the stdout JSON so a
-    // failed discovery or delta-watch save is visible, not silent.
-    report.save_failed = save_failed;
+    // failed discovery, delta-watch, or collect save is visible,
+    // not silent. The fold above already OR'd the collect's flag
+    // in, so this ORs the discovery/delta flag without clobbering
+    // it.
+    report.save_failed |= save_failed;
     let json = serde_json::to_string_pretty(&report)
         .map_err(|e| format!("cannot serialize dispatch report: {e}"))?;
     Ok(PipelineReport {
@@ -2268,7 +2398,7 @@ pub fn run_pipeline_once(
         parked: report.parked,
         held: report.held,
         dispatch_by_forge: report.dispatch_by_forge,
-        save_failed,
+        save_failed: report.save_failed,
         stdout_json: json,
     })
 }
@@ -11600,6 +11730,196 @@ mod tests {
     }
 
     #[test]
+    fn route_and_clear_spawn_rolls_back_on_routing_failure() {
+        // The spawn clears before routing so the route's save
+        // lands the routed + cleared state in one save — but a
+        // routing failure before any mutation must roll it back,
+        // or the entry strands cleared-but-unrouted (the
+        // cycle-end save would persist it, and no later step
+        // re-collects a spawnless entry). WorkerOutcome::Started
+        // fails routing before any mutation, which is the
+        // rollback case: a failure after mutation keeps the
+        // cleared spawn instead (see
+        // `collect_crash_route_save_failure_keeps_the_cleared_spawn`).
+        let dir = test_dir("route-clear-rollback");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let config = test_config();
+        let mut entry = leap_entry();
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-1",
+            "c1",
+            "c1",
+            workdir.to_str().unwrap(),
+        ));
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let router = CollectRouter::new(&config, &dry, false);
+        let mut report = DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            parked: 0,
+            held: 0,
+            cap_remaining: None,
+            dispatch_by_forge: std::collections::BTreeMap::new(),
+            outcomes: Vec::new(),
+        };
+        let spawn = SpawnRecord::new("run-1", "c1", "c1", workdir.to_str().unwrap());
+        let err = route_and_clear_spawn(
+            &mut queue,
+            &router,
+            &None,
+            &entry,
+            WorkerOutcome::Started { spawn },
+            &mut report,
+            &dry,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("collect returned Started"),
+            "unexpected error: {err}"
+        );
+        let stored = queue.find("foo").unwrap();
+        assert!(
+            stored.spawn_record.is_some(),
+            "a failed route must roll the spawn record back"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_crash_routed_entry_is_not_recollected() {
+        // LOW 1, end to end: a crashed entry routes once (stuck,
+        // attempt 1) with its spawn cleared in the same save — a
+        // second collect over the reloaded queue must leave it
+        // alone instead of rebuilding the crash handoff with
+        // attempt+1 and escalating it to a human.
+        let (dir, mut queue, dry, _workdir) = crashed_setup("crash-no-recollect");
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = crash_worker(&gateway, &executor, &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 1 });
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert_eq!(report.stuck, 1);
+        drop(queue);
+        let mut reloaded = Queue::open(dir.join("queue.json").to_str().unwrap()).unwrap();
+        let stored = reloaded.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert_eq!(stored.handoff.as_ref().unwrap().attempt, 1);
+        let report = collect_finished_runs(
+            &mut reloaded,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.escalated, 0);
+        let stored = reloaded.find("foo").unwrap();
+        assert_eq!(stored.handoff.as_ref().unwrap().attempt, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn collect_crash_route_save_failure_keeps_the_cleared_spawn() {
+        // Round-3 ordering test, failure-injection variant: the
+        // ordering test passes under both clear orders — the crash
+        // window is the routing save itself failing. When it
+        // fails, the entry is already routed in memory, so the
+        // spawn must stay cleared: rolling it back would re-create
+        // routed+spawned, and the rescue persist would hand the
+        // next collect a duplicate decision with attempt+1. The
+        // read-only queue dir fails the routing save (the atomic
+        // write allocates its tmp file there).
+        let (dir, mut queue, dry, _workdir) = crashed_setup("crash-save-fails");
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = crash_worker(&gateway, &executor, &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 1 });
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let err = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("crash routing failed"),
+            "unexpected error: {err}"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The routing mutated the entry before its save failed,
+        // so the spawn stays cleared — no rollback.
+        let stored = queue.find("foo").unwrap();
+        assert!(
+            stored.spawn_record.is_none(),
+            "a post-mutation save failure must not roll the spawn back"
+        );
+        assert_eq!(stored.handoff.as_ref().unwrap().attempt, 1);
+        // The rescue persist lands the routed + cleared entry,
+        // and the next collect leaves it alone.
+        queue.save(&dry).unwrap();
+        drop(queue);
+        let mut reloaded = Queue::open(dir.join("queue.json").to_str().unwrap()).unwrap();
+        let stored = reloaded.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert_eq!(stored.handoff.as_ref().unwrap().attempt, 1);
+        let report = collect_finished_runs(
+            &mut reloaded,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.escalated, 0);
+        let stored = reloaded.find("foo").unwrap();
+        assert_eq!(stored.handoff.as_ref().unwrap().attempt, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn collect_running_fresh_leaves_parked() {
         let (dir, mut queue, dry, _workdir) = crashed_setup("running-fresh");
         let gateway = gateway_for_leap_foo();
@@ -12476,7 +12796,7 @@ mod tests {
             now.to_string()
         );
         drop(queue);
-        let reloaded = Queue::open(dir.join("queue.json").to_str().unwrap()).unwrap();
+        let mut reloaded = Queue::open(dir.join("queue.json").to_str().unwrap()).unwrap();
         assert_eq!(
             reloaded
                 .find("foo")
@@ -12487,6 +12807,76 @@ mod tests {
                 .last_progress_at,
             now.to_string()
         );
+        // The heartbeat must exempt the entry from reclaim, not
+        // just persist a timestamp: a future reclaim change that
+        // ignored last_progress_at must fail here.
+        let summary = reclaim_for_cycle(&mut reloaded, now, &dry).unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        let kept = reloaded.find("foo").unwrap();
+        assert!(kept.spawn_record.is_some());
+        assert!(kept.lock.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn collect_heartbeat_save_failure_sets_save_failed() {
+        // Medium 1: a heartbeat whose save never lands must ride
+        // the report's save_failed to the cycle-end rescue save —
+        // the flush shortcut would report clean and the next
+        // reload would drop the heartbeat reclaim depends on. The
+        // failure is the read-only queue dir (the atomic write
+        // allocates its tmp file there); the collect itself
+        // continues past the entry instead of aborting.
+        let dir = test_dir("heartbeat-save-fails");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let now = now_unix();
+        let mut entry = leap_entry();
+        let mut lock = ItemLock::new("worker", now);
+        lock.locked_at = (now - 7200).to_string();
+        lock.last_progress_at = (now - 3600).to_string();
+        entry.lock = Some(lock);
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-1",
+            "c1",
+            "c1",
+            workdir.to_str().unwrap(),
+        ));
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("queue add");
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = crash_worker(&gateway, &executor, &dry);
+        let inspector = FakeInspector::new();
+        inspector.fail_inspect("podman inspect failed: boom");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now,
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(
+            report.save_failed,
+            "a failed heartbeat save must set save_failed"
+        );
+        assert!(report.outcomes.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12540,7 +12930,7 @@ mod tests {
             now.to_string()
         );
         drop(queue);
-        let reloaded = Queue::open(dir.join("queue.json").to_str().unwrap()).unwrap();
+        let mut reloaded = Queue::open(dir.join("queue.json").to_str().unwrap()).unwrap();
         assert_eq!(
             reloaded
                 .find("foo")
@@ -12551,6 +12941,14 @@ mod tests {
                 .last_progress_at,
             now.to_string()
         );
+        // The heartbeat must exempt the entry from reclaim, not
+        // just persist a timestamp: a future reclaim change that
+        // ignored last_progress_at must fail here.
+        let summary = reclaim_for_cycle(&mut reloaded, now, &dry).unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        let kept = reloaded.find("foo").unwrap();
+        assert!(kept.spawn_record.is_some());
+        assert!(kept.lock.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12722,5 +13120,45 @@ mod tests {
         assert_eq!(report.dispatch_by_forge["obs/"].cap_stopped, 1);
         assert_eq!(report.dispatch_by_forge["obs/other"].skipped, 1);
         assert_eq!(report.dispatch_by_forge["obs/other"].cap_stopped, 0);
+    }
+
+    #[test]
+    fn fold_collect_report_merges_save_failed() {
+        // Medium 1: the fold must carry the collect's save_failed
+        // into the dispatch report, or the cycle-end rescue path
+        // never sees a heartbeat or cap-stop save failure.
+        let mut report = DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 0,
+            escalated: 0,
+            save_failed: false,
+            stuck: 0,
+            parked: 0,
+            held: 0,
+            cap_remaining: None,
+            dispatch_by_forge: BTreeMap::new(),
+            outcomes: Vec::new(),
+        };
+        let collect = DispatchReport {
+            dispatched: 0,
+            filed: 0,
+            planned: 0,
+            skipped: 0,
+            cap_stopped: 1,
+            escalated: 0,
+            save_failed: true,
+            stuck: 0,
+            parked: 0,
+            held: 0,
+            cap_remaining: None,
+            dispatch_by_forge: BTreeMap::new(),
+            outcomes: Vec::new(),
+        };
+        fold_collect_report(&mut report, collect);
+        assert!(report.save_failed);
+        assert_eq!(report.cap_stopped, 1);
     }
 }

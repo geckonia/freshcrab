@@ -171,10 +171,24 @@ impl CompletionFile {
     /// caller escalates the entry instead of filing on it.
     pub fn read_from(workdir: &Path) -> Result<Self, String> {
         let path = workdir.join(COMPLETION_FILE);
-        // The file is agent-written: bound the read before it
-        // allocates (metadata first, then the bytes actually read —
-        // the file can grow between the two, so both checks stand).
-        if let Ok(metadata) = std::fs::metadata(&path) {
+        // The file is agent-written: bound the read itself, not
+        // just the checks around it. A metadata pre-check catches
+        // the steady-state over-cap file, but the file can grow
+        // between the check and the read — and a FIFO reports
+        // length 0 yet blocks forever on read — so non-regular
+        // files are refused before opening, and the read goes
+        // through Read::take so the allocation itself is bounded
+        // to the cap plus one byte (the extra byte proves the
+        // over-cap case instead of truncating silently). The
+        // pre-check uses symlink_metadata, not metadata: a
+        // symlink to a file outside the workdir must be refused,
+        // not followed. The open itself carries O_NOFOLLOW and
+        // O_NONBLOCK, and the opened fd is re-validated with
+        // fstat, so a path swapped between the check and the open
+        // cannot hang the open or smuggle an out-of-workdir read
+        // past the checks — the checks apply to the opened file,
+        // not the path that named it.
+        if let Ok(metadata) = std::fs::symlink_metadata(&path) {
             if metadata.len() > MAX_COMPLETION_FILE_BYTES {
                 return Err(format!(
                     "completion file {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
@@ -182,8 +196,43 @@ impl CompletionFile {
                     metadata.len()
                 ));
             }
+            if !metadata.is_file() {
+                return Err(format!(
+                    "completion file {} is not a regular file",
+                    path.display()
+                ));
+            }
         }
-        let text = std::fs::read_to_string(&path)
+        let file = {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(&path)
+        }
+        .map_err(|e| format!("cannot read completion file {}: {e}", path.display()))?;
+        // Validate the opened fd, not the path: the fd is the
+        // file the read sees, whatever the path names now.
+        let opened = file
+            .metadata()
+            .map_err(|e| format!("cannot read completion file {}: {e}", path.display()))?;
+        if !opened.is_file() {
+            return Err(format!(
+                "completion file {} is not a regular file",
+                path.display()
+            ));
+        }
+        if opened.len() > MAX_COMPLETION_FILE_BYTES {
+            return Err(format!(
+                "completion file {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
+                path.display(),
+                opened.len()
+            ));
+        }
+        let mut text = String::new();
+        use std::io::Read as _;
+        file.take(MAX_COMPLETION_FILE_BYTES + 1)
+            .read_to_string(&mut text)
             .map_err(|e| format!("cannot read completion file {}: {e}", path.display()))?;
         if text.len() as u64 > MAX_COMPLETION_FILE_BYTES {
             return Err(format!(
@@ -1749,6 +1798,75 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn completion_file_rejects_fifo_without_blocking() {
+        // LOW 3, the FIFO half: a FIFO reports length 0, so the
+        // metadata pre-check passes it — but read_to_string would
+        // block forever on it. The read refuses non-regular files
+        // before opening, so this must fail promptly instead.
+        let dir = std::env::temp_dir().join(format!(
+            "freshcrab-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let status = std::process::Command::new("mkfifo")
+            .arg(dir.join("completion.json"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let err = CompletionFile::read_from(&dir).unwrap_err();
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn completion_file_refuses_symlink_out_of_workdir() {
+        // Medium 2, the symlink half: metadata() follows
+        // symlinks, so an agent-planted link to a file outside
+        // the workdir would read out-of-workdir content. The
+        // read refuses symlinks — symlink_metadata pre-check,
+        // and O_NOFOLLOW on the open for a link swapped in after
+        // the check — so this must fail instead. The target's
+        // content is valid, so only the link itself refuses it.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "freshcrab-symlink-work-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = std::env::temp_dir().join(format!(
+            "freshcrab-symlink-outside-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(
+            outside.join("completion.json"),
+            r#"{"run_id": "run-1", "package": "foo", "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true}, "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo", "started_at": 1000, "finished_at": 2000, "log_tail": []}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.join("completion.json"), dir.join("completion.json"))
+            .unwrap();
+        let err = CompletionFile::read_from(&dir).unwrap_err();
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
     fn completion_validate_for_rejects_oversized_tail() {
         // Medium 2, the tail half: 100 lines fit the line cap,
         // but their bytes exceed the tail cap.
@@ -1810,6 +1928,24 @@ mod tests {
         assert!(
             parsed.is_err(),
             "typo in verdict findings must fail the read: {parsed:?}"
+        );
+        // The verdict object itself: an unknown field directly on
+        // it must fail the read too, or a future removal of
+        // OcrVerdictShape's deny_unknown_fields goes unnoticed.
+        let verdict_object_typo = r#"{
+            "run_id": "run-1", "package": "foo",
+            "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+            "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo",
+            "pending_filing": null,
+            "verdict": {"verdict": "Go", "findings": [], "tree": "tree-abc", "grader": "ocr", "model": null, "at": "2026-12-12T00:00:00Z", "bogus": 1},
+            "tokens_input": null, "tokens_cache_read": null, "tokens_cache_write": null, "tokens_out": null,
+            "started_at": 1000, "finished_at": 2000, "model": null,
+            "log_tail": []
+        }"#;
+        let parsed: Result<CompletionFile, _> = serde_json::from_str(verdict_object_typo);
+        assert!(
+            parsed.is_err(),
+            "typo on the verdict object must fail the read: {parsed:?}"
         );
     }
 
