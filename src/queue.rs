@@ -1992,6 +1992,7 @@ impl std::error::Error for QueueError {}
 
 /// The outcome of a guarded save (`save_if_unmodified`): the write landed,
 /// or the file changed under the caller and nothing was written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuardedSave {
     /// The write landed.
     Written,
@@ -12474,10 +12475,10 @@ mod tests {
                 &live(),
             )
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             heartbeat.save_if_unmodified(&live()).unwrap(),
             GuardedSave::Written
-        ));
+        );
         drop(heartbeat);
         // The daemon drops without saving: its in-memory queue predates the
         // heartbeat, and a save here would overwrite the report.
@@ -12528,10 +12529,10 @@ mod tests {
             .unwrap();
         daemon.save(&live()).unwrap();
         // The first guarded save refuses: the file moved under the load.
-        assert!(matches!(
+        assert_eq!(
             heartbeat.save_if_unmodified(&live()).unwrap(),
             GuardedSave::Changed
-        ));
+        );
         // Reload, re-apply the same report, save again: it lands now.
         heartbeat.load().unwrap();
         heartbeat
@@ -12543,10 +12544,10 @@ mod tests {
                 &live(),
             )
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             heartbeat.save_if_unmodified(&live()).unwrap(),
             GuardedSave::Written
-        ));
+        );
         drop(heartbeat);
         drop(daemon);
         let q = Queue::open_read(&path).unwrap();
@@ -12592,10 +12593,10 @@ mod tests {
                 &live(),
             )
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             heartbeat.save_if_unmodified(&live()).unwrap(),
             GuardedSave::Written
-        ));
+        );
         drop(heartbeat);
         // The daemon mutates in-memory after the heartbeat landed
         // (an action intent) and saves: the heartbeat's report must
@@ -12648,10 +12649,10 @@ mod tests {
         heartbeat
             .heartbeat_entry("foo", None, HandoffProgress::default(), 2000, &live())
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             heartbeat.save_if_unmodified(&live()).unwrap(),
             GuardedSave::Written
-        ));
+        );
         drop(heartbeat);
         daemon.save(&live()).unwrap();
         drop(daemon);
@@ -12691,10 +12692,10 @@ mod tests {
                 &live(),
             )
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             other.save_if_unmodified(&live()).unwrap(),
             GuardedSave::Written
-        ));
+        );
         drop(other);
         daemon.save(&live()).unwrap();
         drop(daemon);
@@ -12745,10 +12746,10 @@ mod tests {
         heartbeat
             .heartbeat_entry("foo", None, HandoffProgress::default(), 2000, &dry())
             .unwrap();
-        assert!(matches!(
+        assert_eq!(
             heartbeat.save_if_unmodified(&dry()).unwrap(),
             GuardedSave::Written
-        ));
+        );
         assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

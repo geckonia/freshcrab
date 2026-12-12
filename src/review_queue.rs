@@ -37915,10 +37915,10 @@ mod tests {
             2000,
             &live()
         ));
-        assert!(matches!(
+        assert_eq!(
             hb.save_if_unmodified(&live()).unwrap(),
             GuardedSave::Written
-        ));
+        );
         drop(hb);
         drop(hb_store);
         // The daemon saves again from its stale in-memory store:
