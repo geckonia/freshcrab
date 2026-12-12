@@ -20,7 +20,7 @@
 use crate::atomic::atomic_write;
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
-use crate::handover::new_run_id_with_prefix;
+use crate::handover::{new_run_id_with_prefix, strip_muse_variant_appendix};
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{HandoffDecision, HandoffProgress, HandoffRecord, SpawnRecord};
 use crate::worker::{Execution, UpdateExecutor, UpdatePlan};
@@ -105,7 +105,7 @@ pub fn render_opencode_brief(brief_md: &str, plan: &UpdatePlan, run_id: &str) ->
         plan.target,
         run_id,
     );
-    format!("{assignment}{brief_md}")
+    format!("{assignment}{}", strip_muse_variant_appendix(brief_md))
 }
 
 /// The credential env vars the spawner passes through to the
@@ -717,6 +717,7 @@ mod tests {
         // worker runs the brief as written.
         assert!(brief.contains("## Tools in the container"));
         assert!(!brief.contains("## Tools via SSH"));
+        assert!(!brief.contains("## Muse variant"));
         assert!(brief.contains("1. **Branch from the devel project.**"));
         assert!(brief.contains("7. **Grade the final diff and hand the filing over"));
     }

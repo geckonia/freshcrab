@@ -175,7 +175,7 @@ pub enum Execution {
 /// build, rpmcrab, and the adversarial audit — the step list the
 /// [`UpdateExecutor`] trait promises. A step the executor does not
 /// attest leaves its checks Unknown, never Pass.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletedSteps {
     /// The branch step ran (branched the package).
     pub branch: bool,
@@ -396,6 +396,67 @@ impl OcrVerdict {
     pub fn at(&self) -> &str {
         &self.at
     }
+}
+
+/// The completion file a Muse worker writes (`completion.json`,
+/// Muse design §3): the same contract as the opencode
+/// completion, with the two Muse deltas — the verdict is always
+/// null (the OCR delegate owns the sidecar; the worker never
+/// writes its own verdict) and the metered tokens and model are
+/// null (a Muse worker cannot meter its own Hatch usage — the
+/// daemon commits the observer's estimate instead). Field names
+/// are the schema; a missing or mistyped field fails the
+/// collect reader fail-closed, so the shape is pinned by the
+/// schema test below, not by convention. Collect (opencode leaf
+/// 7 / Muse M5) reads this shape; M3 pins it here so the
+/// contract is fixed before collect is built.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuseCompletion {
+    pub run_id: String,
+    pub package: String,
+    pub steps: CompletedSteps,
+    pub gate_stamp_tree: String,
+    pub branch_project: String,
+    pub pending_filing: Option<PendingFiling>,
+    /// Always null for Muse: the worker never writes a verdict.
+    /// A completion carrying one is contradictory and never
+    /// proven (see [`muse_completion_proven`]).
+    pub verdict: Option<OcrVerdict>,
+    pub tokens_in: Option<u64>,
+    pub tokens_cache_read: Option<u64>,
+    pub tokens_cache_write: Option<u64>,
+    pub tokens_out: Option<u64>,
+    pub started_at: u64,
+    pub finished_at: u64,
+    /// Always null for Muse: the worker's model is not metered.
+    pub model: Option<String>,
+    pub log_tail: Vec<String>,
+}
+
+/// Whether a Muse completion is proven — complete and
+/// consistent, so collect may route it. Proven only when every
+/// step is attested, the completion itself carries no verdict
+/// (the worker never writes its own), a verdict sidecar is
+/// present, and the sidecar judged the completion's exact
+/// gate-stamp tree. A missing sidecar is NOT-PROVEN, never a
+/// pass: the run stays parked until the delegate grades it.
+/// The verdict KIND is not judged here — a NO-GO sidecar with a
+/// matching tree is a proven completion whose verdict refuses
+/// the filing; collect routes it to Escalated, not ReadyToFile.
+pub fn muse_completion_proven(
+    completion: &MuseCompletion,
+    verdict_sidecar: Option<&OcrVerdict>,
+) -> bool {
+    if completion.verdict.is_some() {
+        return false;
+    }
+    if completion.steps != CompletedSteps::all() {
+        return false;
+    }
+    let Some(verdict) = verdict_sidecar else {
+        return false;
+    };
+    verdict.tree() == completion.gate_stamp_tree
 }
 
 /// The deserialized shape of [`OcrVerdict`]: the same fields, with
@@ -4968,6 +5029,113 @@ mod tests {
             "2026-12-09T17:30:00Z".to_string(),
         )
         .expect("grader names the OCR run")
+    }
+
+    fn muse_completion() -> MuseCompletion {
+        MuseCompletion {
+            run_id: "muse-run-1".to_string(),
+            package: "foo".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: "abc123".to_string(),
+            branch_project: "home:scarabeus_iv".to_string(),
+            pending_filing: None,
+            verdict: None,
+            tokens_in: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 1_797_069_509,
+            finished_at: 1_797_069_600,
+            model: None,
+            log_tail: vec!["done".to_string()],
+        }
+    }
+
+    fn muse_completion_json() -> serde_json::Value {
+        serde_json::json!({
+            "run_id": "muse-run-1",
+            "package": "foo",
+            "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true},
+            "gate_stamp_tree": "abc123",
+            "branch_project": "home:scarabeus_iv",
+            "pending_filing": null,
+            "verdict": null,
+            "tokens_in": null,
+            "tokens_cache_read": null,
+            "tokens_cache_write": null,
+            "tokens_out": null,
+            "started_at": 1797069509,
+            "finished_at": 1797069600,
+            "model": null,
+            "log_tail": ["done"]
+        })
+    }
+
+    #[test]
+    fn muse_completion_shape_parses_and_round_trips() {
+        let value = muse_completion_json();
+        let completion: MuseCompletion =
+            serde_json::from_value(value.clone()).expect("Muse-shaped completion parses");
+        assert_eq!(completion, muse_completion());
+        let back: serde_json::Value =
+            serde_json::to_value(&completion).expect("completion serializes");
+        assert_eq!(back, value);
+    }
+
+    #[test]
+    fn muse_completion_missing_verdict_sidecar_is_not_proven() {
+        assert!(!muse_completion_proven(&muse_completion(), None));
+    }
+
+    #[test]
+    fn muse_completion_matching_sidecar_is_proven() {
+        assert!(muse_completion_proven(
+            &muse_completion(),
+            Some(&test_verdict())
+        ));
+    }
+
+    #[test]
+    fn muse_completion_tree_mismatch_is_not_proven() {
+        let sidecar = OcrVerdict::go(
+            "different-tree".to_string(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .expect("grader names the OCR run");
+        assert!(!muse_completion_proven(&muse_completion(), Some(&sidecar)));
+    }
+
+    #[test]
+    fn muse_completion_worker_verdict_is_not_proven() {
+        let mut completion = muse_completion();
+        completion.verdict = Some(test_verdict());
+        assert!(!muse_completion_proven(&completion, Some(&test_verdict())));
+    }
+
+    #[test]
+    fn muse_completion_unattested_step_is_not_proven() {
+        let mut completion = muse_completion();
+        completion.steps.rpmcrab = false;
+        assert!(!muse_completion_proven(&completion, Some(&test_verdict())));
+    }
+
+    #[test]
+    fn muse_completion_nogo_sidecar_is_proven_but_refuses() {
+        // Proven means complete and consistent, not fileable: a
+        // NO-GO sidecar with a matching tree proves the run and
+        // refuses the filing — collect routes it to Escalated.
+        let sidecar = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![test_finding()],
+        )
+        .expect("NO-GO carries a low");
+        assert!(muse_completion_proven(&muse_completion(), Some(&sidecar)));
+        assert_eq!(sidecar.kind(), OcrVerdictKind::NoGo);
     }
 
     fn test_finding() -> OcrFinding {

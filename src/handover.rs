@@ -144,46 +144,65 @@ pub fn new_run_id_with_prefix(prefix: &str) -> String {
     )
 }
 
-/// The Muse brief variant's tools section: the worker runs host
-/// tools on noisynator via SSH, never a container (Muse design
-/// §3). `<data-dir>`, `<run_id>`, and `<worktree>` are filled in
-/// by the renderer.
-const SSH_TOOLS_SECTION: &str = "## Tools via SSH
+/// The Muse variant appendix in `worker/brief.md`: the variant
+/// sections the renderer splices into the base brief (Muse
+/// backend, M3). The brief file is the single source of truth —
+/// the renderer extracts, it never hardcodes the variant text.
+const MUSE_VARIANT_HEADING: &str = "## Muse variant";
+/// The subsection headings inside the variant appendix.
+const MUSE_TOOLS_HEADING: &str = "### Tools via SSH";
+const MUSE_STEP_7_HEADING: &str = "### Step 7 (Muse)";
+const MUSE_COMPLETION_HEADING: &str = "### Completion file (Muse)";
 
-You work in a fresh clone on noisynator; run cargo, `gh`, `geectl`, `rpmcrab`, `spec-cleaner`, and `osc` natively there. No container is involved. Clone fresh once into `<worktree>` and work there.
+/// Extract one subsection from the variant appendix: the text
+/// after `heading` up to the next `### ` heading or the end of
+/// the appendix. `None` when the heading is absent.
+fn variant_subsection<'a>(appendix: &'a str, heading: &str) -> Option<&'a str> {
+    let start = appendix.find(heading)? + heading.len();
+    let rest = &appendix[start..];
+    let end = rest
+        .find("\n### ")
+        .map(|i| start + i)
+        .unwrap_or(appendix.len());
+    Some(appendix[start..end].trim_matches('\n'))
+}
 
-- `rpmcrab` — the linter. Run it over the built RPMs: `rpmcrab <rpm>`. Target: 0 errors / 0 warnings.
-- `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
-- `osc` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
-- `bugwarden` — the Bugzilla helper. It is not on the host: for bug-involved items, run it inside the worker-image container (`podman run --rm localhost/freshcrab-worker:latest bugwarden ...`); until that image exists, escalate the bug-reading part instead of improvising it.
-- opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
-- Heartbeat via the worktree (no `freshcrab` binary on the host): `cargo run --quiet --manifest-path <worktree>/Cargo.toml --bin freshcrab -- --queue <data-dir>/queue.json --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — compile happens once, cached after.
-- Push only via `push-guarded.sh` as Tomáš Chvátal <tomas.chvatal@gmail.com>; never file (step 7 rewritten: report `--step file --pending-filing` and carry the filing refs in the completion file; the submitter files).
-- On completion, write `completion.json` into the workdir (via SSH) and report the final handoff to the watcher turn; never write `verdict.json` (the OCR delegate owns it).
-";
+/// The end of the `## ` section starting at `start`: the next
+/// `## ` heading or the end of the text.
+fn section_end(text: &str, start: usize) -> usize {
+    text[start..]
+        .find("\n## ")
+        .map(|i| start + i)
+        .unwrap_or(text.len())
+}
 
-/// Step 7 for the Muse worker: never files, hands the filing to
-/// the submitter run, and never writes the verdict sidecar (the
-/// OCR delegate owns it — Muse design §5).
-const MUSE_STEP_7: &str = "7. **Hand the filing over — you never file in this run.** A separate submitter agent run files the SR, after the gate-stamp re-check. You prepare the filing and prove the final tree is graded:
-   - Freeze the tree: make no further edits after this point. If you must edit after grading, grade again — the verdict must judge the exact final tree.
-   - Compute the tree key the way gate.sh `key()` does: one line `<md5>  <name>` per file in the branch package except `_link` and `_service:*`, names sorted, sha256 over the whole text. This is the gate-stamp tree.
-   - Write the completion file (see \"Completion file\") in the per-run workdir — the directory holding this brief — and report `--step file --pending-filing` through the heartbeat CLI. The filing is pending with the submitter run once both are done.
-   - Never file in this run, by any path: no `osc api ... /request?cmd=create`, no `osc submitrequest`, no SR creation of any kind. The SR carries exactly one new `.changes` entry — the submitter run enforces that, not you.
-   - Never write `verdict.json`: the OCR delegate grades the final diff and writes the verdict sidecar. Your completion file carries `verdict: null`.
-";
+/// Drop the Muse variant appendix from a brief: the opencode
+/// renderer passes the brief through verbatim, and the appendix
+/// is the Muse renderer's source, never content the opencode
+/// worker sees (worker/brief.md). A brief without the appendix
+/// is returned unchanged.
+pub fn strip_muse_variant_appendix(brief_md: &str) -> String {
+    let Some(pos) = brief_md.find(MUSE_VARIANT_HEADING) else {
+        return brief_md.to_string();
+    };
+    let end = section_end(brief_md, pos);
+    let mut out = brief_md[..pos].to_string();
+    out.push_str(&brief_md[end..]);
+    out
+}
 
 /// Render the Muse brief from the repo brief: the same 7 steps,
-/// with the tools section replaced by the SSH section and step 7
-/// replaced by the Muse step 7, plus an assignment block naming
-/// the concrete item. Handles both the pre-#489 step 7 ("File
-/// the SR") and the post-#489 one ("Grade the final diff and
-/// hand the filing over"), and leaves an already-Muse brief
-/// alone — so a #489 merge first never breaks the render. An
-/// unknown shape fails closed instead of handing the worker a
-/// brief that tells it to file or to run a grader it cannot run.
-/// M3 owns the brief-variant refinement; this is the render the
-/// handover file carries until then.
+/// with the variant appendix spliced in — the SSH tools section
+/// in place of "Tools in the container", the Muse step 7 in place
+/// of step 7, and the Muse completion section in place of
+/// "Completion file" — plus an assignment block naming the
+/// concrete item. The appendix itself is dropped from the output:
+/// it is the source, not content. A brief that already carries
+/// the Muse sections is left alone, so re-rendering a rendered
+/// brief changes nothing but the assignment block. A brief with
+/// no appendix and no Muse sections fails closed instead of
+/// handing the worker a brief that tells it to file or to run a
+/// grader it cannot run.
 pub fn render_muse_brief(
     brief_md: &str,
     plan: &UpdatePlan,
@@ -191,42 +210,65 @@ pub fn render_muse_brief(
     data_dir: &Path,
 ) -> Result<String, String> {
     let mut brief = brief_md.to_string();
-    // 1. Tools section: "## Tools in the container" -> SSH.
-    if !brief.contains("## Tools via SSH") {
-        let start = brief
+    // The guard needs the top-level heading: the appendix's own
+    // "### Tools via SSH" contains "## Tools via SSH" as a
+    // substring, so a bare contains() would mistake the raw
+    // brief for an already-rendered one.
+    if !brief.contains("\n## Tools via SSH\n") {
+        let appendix_start = brief
+            .find(MUSE_VARIANT_HEADING)
+            .ok_or_else(|| "brief has no Muse variant appendix to render from".to_string())?;
+        let appendix_end = section_end(&brief, appendix_start);
+        let appendix = brief[appendix_start..appendix_end].to_string();
+        let tools = variant_subsection(&appendix, MUSE_TOOLS_HEADING)
+            .ok_or_else(|| "Muse variant appendix has no Tools via SSH subsection".to_string())?;
+        let step_7 = variant_subsection(&appendix, MUSE_STEP_7_HEADING)
+            .ok_or_else(|| "Muse variant appendix has no Step 7 subsection".to_string())?;
+        let completion = variant_subsection(&appendix, MUSE_COMPLETION_HEADING)
+            .ok_or_else(|| "Muse variant appendix has no Completion file subsection".to_string())?;
+        // Tools: replace "## Tools in the container" with the
+        // variant tools, promoted to a top-level section.
+        let tools_start = brief
             .find("## Tools in the container")
             .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
-        let end = brief[start..]
-            .find("\n## ")
-            .map(|i| start + i)
-            .unwrap_or(brief.len());
+        let tools_end = section_end(&brief, tools_start);
         // The worktree lives under the daemon's data dir, beside
         // the handover dir — never a hardcoded host path (issue
         // #496): the worker clones fresh into it on noisynator.
         let worktree = data_dir
             .join("worktrees")
             .join(format!("freshcrab-muse-{run_id}"));
-        let tools = SSH_TOOLS_SECTION
+        let tools = format!("## Tools via SSH\n\n{tools}")
             .replace("<data-dir>", &data_dir.to_string_lossy())
             .replace("<run_id>", run_id)
             .replace("<worktree>", &worktree.to_string_lossy());
-        brief.replace_range(start..end, &tools);
-    }
-    // 2. Step 7: old shape, new (#489) shape, or already Muse.
-    if !brief.contains("Hand the filing over — you never file in this run") {
-        let old = "7. **File the SR.**";
-        let new = "7. **Grade the final diff and hand the filing over";
-        let start = brief
-            .find(old)
-            .or_else(|| brief.find(new))
+        brief.replace_range(tools_start..tools_end, &tools);
+        // Step 7: replace from the "7. " line to the next section,
+        // whatever shape step 7 has in the base brief.
+        let steps_start = brief
+            .find("## Steps (in order)")
+            .ok_or_else(|| "brief has no Steps section".to_string())?;
+        let step_start = brief[steps_start..]
+            .find("\n7. ")
+            .map(|i| steps_start + i + 1)
             .ok_or_else(|| "brief step 7 has an unknown shape".to_string())?;
-        let end = brief[start..]
-            .find("\n## ")
-            .map(|i| start + i)
-            .unwrap_or(brief.len());
-        brief.replace_range(start..end, MUSE_STEP_7);
+        let step_end = section_end(&brief, step_start);
+        brief.replace_range(step_start..step_end, step_7.trim_matches('\n'));
+        // Completion file: replace the whole section.
+        let completion_start = brief
+            .find("## Completion file")
+            .ok_or_else(|| "brief has no Completion file section to replace".to_string())?;
+        let completion_end = section_end(&brief, completion_start);
+        let completion = format!("## Completion file\n\n{completion}");
+        brief.replace_range(completion_start..completion_end, &completion);
+        // Drop the appendix itself: it was the source.
+        let appendix_start = brief
+            .find(MUSE_VARIANT_HEADING)
+            .expect("appendix found above");
+        let appendix_end = section_end(&brief, appendix_start);
+        brief.replace_range(appendix_start..appendix_end, "");
     }
-    // 3. Assignment block: the concrete item, up front.
+    // Assignment block: the concrete item, up front.
     let assignment = format!(
         "## Assignment\n\n- Package: {} (instance {})\n- Factory version: {} → upstream {}\n- Devel project: {}\n- Branch project: {}\n- Target: {}\n- Run id: {}\n\n",
         plan.package,
@@ -516,6 +558,12 @@ mod tests {
         // Steps 1-6 survive verbatim.
         assert!(brief.contains("1. **Branch from the devel project.**"));
         assert!(brief.contains("6. **Adversarial audit.**"));
+        // The appendix is the source, never content: it is dropped.
+        assert!(!brief.contains("## Muse variant"));
+        // The Muse step 7 never tells the worker to run the grader.
+        assert!(!brief.contains("ocr review --format json"));
+        // The Muse completion section pins the null verdict/tokens.
+        assert!(brief.contains("always `null`"));
     }
 
     fn spawn_fixture() -> HandoverFile {
@@ -582,12 +630,50 @@ mod tests {
 
     #[test]
     fn render_handles_post_489_step_7() {
-        let post_489 = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **Grade the final diff and hand the filing over — you never\n   file in this run.** A separate submitter agent run files the SR.\n\n## Completion file\n\nWrite `completion.json`.\n";
+        let post_489 = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **Grade the final diff and hand the filing over — you never\n   file in this run.** A separate submitter agent run files the SR.\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
         let brief =
             render_muse_brief(post_489, &factory_plan(), "run-1", Path::new("/srv")).unwrap();
         assert!(brief.contains("Hand the filing over — you never file in this run"));
         assert!(!brief.contains("Grade the final diff and hand the filing over"));
         assert!(brief.contains("## Tools via SSH"));
+        assert!(brief.contains("Muse completion."));
+        assert!(!brief.contains("## Muse variant"));
+    }
+
+    #[test]
+    fn render_refuses_a_brief_without_the_variant_appendix() {
+        let no_appendix = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n";
+        let err = render_muse_brief(no_appendix, &factory_plan(), "run-1", Path::new("/srv"))
+            .unwrap_err();
+        assert!(err.contains("Muse variant appendix"), "{err}");
+    }
+
+    #[test]
+    fn strip_muse_variant_appendix_drops_the_appendix_only() {
+        let with_appendix = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Muse variant (Muse backend only)\n\n### Tools via SSH\n\nWork natively.\n\n## Steps (in order)\n\n1. **Branch.**\n";
+        let stripped = strip_muse_variant_appendix(with_appendix);
+        assert!(!stripped.contains("Muse variant"));
+        assert!(!stripped.contains("Tools via SSH"));
+        assert!(stripped.contains("## Tools in the container"));
+        assert!(stripped.contains("## Steps (in order)"));
+        let plain = "## Tools in the container\n\n- `osc` — the OBS client.\n";
+        assert_eq!(strip_muse_variant_appendix(plain).as_str(), plain);
+    }
+
+    #[test]
+    fn render_is_idempotent_on_a_rendered_brief() {
+        let once = render_muse_brief(
+            WORKER_BRIEF_MD,
+            &factory_plan(),
+            "run-1",
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        let twice = render_muse_brief(&once, &factory_plan(), "run-1", Path::new("/srv/freshcrab"))
+            .unwrap();
+        assert_eq!(twice.matches("## Tools via SSH").count(), 1);
+        assert!(!twice.contains("## Muse variant"));
+        assert!(!twice.contains("## Tools in the container"));
     }
 
     #[test]
