@@ -1051,7 +1051,7 @@ impl Response {
             405,
             "Method Not Allowed",
             json,
-            "{\"error\":\"method not allowed, use POST\"}",
+            &Self::json_error_body("method not allowed, use POST"),
             "method not allowed, use POST",
         )
     }
@@ -1064,7 +1064,7 @@ impl Response {
             415,
             "Unsupported Media Type",
             json,
-            "{\"error\":\"unsupported media type, use application/json\"}",
+            &Self::json_error_body("unsupported media type, use application/json"),
             "unsupported media type, use application/json",
         )
     }
@@ -1076,7 +1076,7 @@ impl Response {
             403,
             "Forbidden",
             json,
-            "{\"error\":\"forbidden\"}",
+            &Self::json_error_body("forbidden"),
             "forbidden",
         )
     }
@@ -1089,7 +1089,7 @@ impl Response {
             500,
             "Internal Server Error",
             json,
-            "{\"error\":\"internal error\"}",
+            &Self::json_error_body("internal error"),
             "internal error",
         )
     }
@@ -1312,10 +1312,7 @@ fn handle_priority(
             ""
         }
     );
-    Response::ok(
-        "application/json",
-        serde_json::to_string_pretty(&body).unwrap_or_else(|_| "{}".to_string()),
-    )
+    Response::json(&body)
 }
 
 /// Route one request (§2.2): `GET /` is the dashboard, `GET
@@ -3952,6 +3949,16 @@ mod tests {
                 Response::method_not_allowed(true),
                 "method not allowed, use GET",
             ),
+            (
+                Response::method_not_allowed_post(true),
+                "method not allowed, use POST",
+            ),
+            (
+                Response::unsupported_media_type(true),
+                "unsupported media type, use application/json",
+            ),
+            (Response::forbidden(true), "forbidden"),
+            (Response::internal_error(true), "internal error"),
             (Response::payload_too_large(true), "request too large"),
             (
                 Response::service_unavailable(true, "no queue snapshot yet"),
