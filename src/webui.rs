@@ -1607,8 +1607,9 @@ fn handle_decide(
     // nothing.
     if let Err(e) = locked.save(&dry_run) {
         eprintln!(
-            "freshcrab-ui: decide save failed for {}: {e}",
-            sanitize_for_log(&body.package)
+            "freshcrab-ui: decide save failed for {}: {}",
+            sanitize_for_log(&body.package),
+            sanitize_for_log(&e.to_string())
         );
         return Response::internal_error(true);
     }
@@ -1749,9 +1750,10 @@ fn handle_review_decide(
         Ok(true) => {
             if let Err(e) = records.save(&dry_run) {
                 eprintln!(
-                    "freshcrab-ui: review-decide save failed for {} on {}: {e}",
+                    "freshcrab-ui: review-decide save failed for {} on {}: {}",
                     sanitize_for_log(&reference),
-                    sanitize_for_log(&instance)
+                    sanitize_for_log(&instance),
+                    sanitize_for_log(&e.to_string())
                 );
                 return Response::internal_error(true);
             }
