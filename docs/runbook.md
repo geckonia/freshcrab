@@ -657,6 +657,8 @@ them by name:
 | `spec-cleaner` | the spec cleaner | `spec-cleaner -i --remove-groups --suse-copyright <spec>` (full mode, final step) |
 | `osc` | the OBS client | branch, build, commit, file SRs via the OBS API |
 | `bugwarden` | the Bugzilla helper | read bugs, post comments |
+| `opencode` | the agent runtime | the live executor spawns it as the agent command (`opencode run`, see the `agent:` config) |
+| `ocr` | the review grader (open-code-review) | the agent runs it over the final diff; its verdict goes verbatim into the completion file (see `worker/brief.md`) |
 | opensuse-packaging-skill docs | the packaging skill (fetched at build time, tag v4.2.1) | read at `/usr/share/doc/freshcrab/opensuse-packaging-skill/` — `SKILL.md` first, then the `references/` section for the block in progress |
 
 The skill docs are NOT in this repo. They are fetched at image build
@@ -669,6 +671,40 @@ The tag is bumped by the weekly skill-tag-bump workflow
 (`.github/workflows/skill-tag-bump.yml`), which opens a PR when a new
 tag is released — Dependabot's docker ecosystem tracks FROM image
 tags only.
+
+## Worker image (live executor)
+
+The live executor (issue #467) runs its agent in a worker container,
+not on the daemon host. The worker image is the runtime image from
+the Dockerfile — same build, tagged for the worker:
+
+```sh
+podman build -t localhost/freshcrab-worker:latest -f Dockerfile .
+```
+
+That is the tag the `agent: container_image` config points at. The
+image carries every tool in the table above, and the build verifies
+the inventory: each of the seven tools must be present, and the two
+pinned tools must be exactly the pinned versions, or the build
+fails.
+
+The pins live in the Dockerfile as `ARG OPENCODE_VERSION` (2.4.4)
+and `ARG OPEN_CODE_REVIEW_VERSION` (1.14.9). They are pinned so
+the image is reproducible; when a pinned version leaves
+Tumbleweed the build fails closed — bump the ARG defaults to the
+new versions and rebuild. `opencode` and `ocr` are distro
+packages, like the rest of the worker tooling; only the
+packaging-skill docs are fetched from outside the distro.
+
+The opencode provider credential is NOT in the image: it is
+injected at run time via environment, like the OBS credentials
+(see Credentials below); the image never carries key material.
+
+To re-check the inventory of a built image without rebuilding:
+
+```sh
+podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner osc bugwarden ocr opencode freshcrab; do command -v "$tool" >/dev/null || exit 1; done; opencode --version; ocr --version; freshcrab --version'
+```
 
 ## Credentials
 

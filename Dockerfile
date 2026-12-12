@@ -65,19 +65,42 @@ RUN zypper --non-interactive refresh && \
     rm -rf /tmp/packaging-skill
 
 # --- Stage 3: runtime ------------------------------------------------------
+# This stage is the worker image for the live executor: the runtime
+# image plus the pinned agent runtime and review grader below.
 FROM registry.opensuse.org/opensuse/tumbleweed:latest
 
 LABEL org.opencontainers.image.title="freshcrab"
 LABEL org.opencontainers.image.description="Automatic updater and validator for openSUSE Tumbleweed/Factory"
 
+# Worker tooling pins (live executor): the agent runtime and the
+# review grader are distro packages, pinned so the image is
+# reproducible. A pinned version that leaves Tumbleweed fails the
+# build — bump the ARG defaults (see docs/runbook.md).
+ARG OPENCODE_VERSION=2.4.4
+ARG OPEN_CODE_REVIEW_VERSION=1.14.9
+
 # Worker tooling: the distro versions, from the openSUSE repos.
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --no-recommends \
         rpmcrab spec-cleaner osc bugwarden \
+        "opencode-${OPENCODE_VERSION}" "open-code-review-${OPEN_CODE_REVIEW_VERSION}" \
     && zypper clean --all
 
 # The binary.
 COPY --from=builder /src/target/release/freshcrab /usr/local/bin/freshcrab
+
+# Tool inventory (live executor): every tool the agent brief names
+# must be present in the worker image, and the two pinned tools must
+# be exactly the pinned versions — otherwise the build fails.
+RUN set -eu; \
+    for tool in rpmcrab spec-cleaner osc bugwarden ocr opencode freshcrab; do \
+        command -v "${tool}" >/dev/null || { echo "worker image: ${tool} missing" >&2; exit 1; }; \
+    done; \
+    opencode --version | grep -q "^opencode v${OPENCODE_VERSION}$" || { echo "worker image: opencode is not v${OPENCODE_VERSION}" >&2; exit 1; }; \
+    ocr --version | grep -q "^open-code-review v${OPEN_CODE_REVIEW_VERSION} " || { echo "worker image: ocr is not v${OPEN_CODE_REVIEW_VERSION}" >&2; exit 1; }; \
+    freshcrab --version; \
+    rpmcrab --version; \
+    spec-cleaner --version
 
 # The opensuse-packaging-skill docs (fetched at build time, see the skill stage).
 COPY --from=skill /skill /usr/share/doc/freshcrab/opensuse-packaging-skill
