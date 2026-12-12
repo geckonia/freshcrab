@@ -266,7 +266,10 @@ impl ItemLock {
 
     /// Merge heartbeat-owned fields from a lock read off disk into
     /// this lock, when the disk lock is the same lock (same holder,
-    /// same take time) and its heartbeat fields are newer. The
+    /// same take time) and its heartbeat fields are newer, or as new
+    /// with different content: the stamps are second-resolution, so
+    /// a same-second report still carries new content, and a strict
+    /// newer-than drops it. The
     /// heartbeat CLI writes lock-free through the guarded save, so
     /// a daemon save must adopt what landed since the daemon's load
     /// instead of overwriting it with its stale copy: a bare
@@ -285,11 +288,22 @@ impl ItemLock {
         }
         let secs = |s: &str| s.parse::<u64>().unwrap_or(0);
         let mut merged = false;
-        if secs(&disk.last_progress_at) > secs(&self.last_progress_at) {
+        // Same-second reports merge too: the stamps are
+        // second-resolution, so two reports in one second carry the
+        // same stamp with different content, and a strict `>` drops
+        // the second one. The inequality is the guard against a
+        // no-op re-merge of an identical report.
+        if secs(&disk.last_progress_at) >= secs(&self.last_progress_at)
+            && disk.last_progress_at != self.last_progress_at
+        {
             self.last_progress_at = disk.last_progress_at.clone();
             merged = true;
         }
-        if secs(&disk.progress_at) > secs(&self.progress_at) {
+        if secs(&disk.progress_at) >= secs(&self.progress_at)
+            && (disk.progress_at != self.progress_at
+                || disk.step != self.step
+                || disk.progress != self.progress)
+        {
             self.progress_at = disk.progress_at.clone();
             if disk.step.is_some() {
                 self.step = disk.step.clone();
@@ -2402,6 +2416,13 @@ const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1
 /// error for this report, not a lost agent.
 pub const HEARTBEAT_SAVE_ATTEMPTS: u32 = 10;
 
+/// Back-off between guarded-save retries in the heartbeat CLI: the
+/// daemon save that moved the file is still in flight when a retry
+/// starts, so a retry with no sleep spins the attempts away before
+/// it lands. Fifty milliseconds bounds ten retries to half a second
+/// worst case, well inside a heartbeat's patience.
+pub const HEARTBEAT_SAVE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(50);
+
 /// The reason recorded when the daily SR cap stops a filing, shared
 /// by the dispatcher's skip and the submitter's refusal so both
 /// stages record the same reason for one entry.
@@ -2539,6 +2560,17 @@ impl Queue {
     pub fn load(&mut self) -> Result<(), QueueError> {
         let text = fs::read_to_string(&self.path)
             .map_err(|e| QueueError(format!("cannot read queue file {}: {e}", self.path)))?;
+        self.load_from_text(text)
+    }
+
+    /// Parse queue state already read from the file: the parse half
+    /// of `load`, so the heartbeat merge can read once and parse the
+    /// same bytes instead of a pre-check read plus a `load` re-read —
+    /// the file can move between the two reads, and the second read
+    /// can then name different bytes than the pre-check approved.
+    /// The stamps are recorded only once the parse succeeded, so they
+    /// name the bytes just adopted.
+    fn load_from_text(&mut self, text: String) -> Result<(), QueueError> {
         // A legacy file is a bare array of updater entries; anything
         // else is the store object. The shape is picked from the
         // first non-space byte so a corrupt file reports the parse
@@ -2632,8 +2664,11 @@ impl Queue {
     /// refreshed to the merged-from file. Returns true when any
     /// heartbeat field was adopted.
     pub fn merge_heartbeat_fields(&mut self) -> Result<bool, QueueError> {
-        match fs::read_to_string(&self.path) {
-            Ok(_) => {}
+        // One read: this text is both the existence check and the
+        // parse input, so the merge can never approve one version of
+        // the file and parse another that landed in between.
+        let text = match fs::read_to_string(&self.path) {
+            Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => {
                 return Err(QueueError(format!(
@@ -2641,9 +2676,9 @@ impl Queue {
                     self.path
                 )));
             }
-        }
+        };
         let mut disk = Self::empty(&self.path, None);
-        if let Err(e) = disk.load() {
+        if let Err(e) = disk.load_from_text(text) {
             eprintln!(
                 "cannot parse queue file {} for the heartbeat merge ({e}): no heartbeat is recorded in unparsable bytes, saving the in-memory queue over it",
                 self.path
@@ -12077,6 +12112,61 @@ mod tests {
     }
 
     #[test]
+    fn merge_heartbeat_adopts_a_same_second_content_change() {
+        // The stamps are second-resolution: a report landing in the
+        // same second as the recorded one carries the same stamp
+        // with different content, and a strict newer-than drops it.
+        // Same second plus different content merges.
+        let mut lock = ItemLock::new("worker-1", 1000);
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        lock.report_content(Some("build".to_string()), progress.clone(), 2000);
+        let mut disk = ItemLock::new("worker-1", 1000);
+        disk.report_content(Some("validate".to_string()), progress.clone(), 2000);
+        assert!(lock.merge_heartbeat(&disk));
+        assert_eq!(lock.step.as_deref(), Some("validate"));
+        assert_eq!(lock.progress_at, "2000");
+    }
+
+    #[test]
+    fn merge_heartbeat_ignores_an_identical_same_second_report() {
+        // Same second and same content is a no-op re-merge, not a
+        // merge: the inequality is what keeps a re-read from
+        // reporting a merge that adopted nothing.
+        let mut lock = ItemLock::new("worker-1", 1000);
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        lock.report_content(Some("build".to_string()), progress.clone(), 2000);
+        let mut disk = ItemLock::new("worker-1", 1000);
+        disk.report_content(Some("build".to_string()), progress.clone(), 2000);
+        assert!(!lock.merge_heartbeat(&disk));
+    }
+
+    #[test]
+    fn merge_heartbeat_ignores_an_older_report() {
+        // An older disk report never overwrites a newer in-memory
+        // one, even when the content differs.
+        let mut lock = ItemLock::new("worker-1", 1000);
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        lock.report_content(Some("validate".to_string()), progress.clone(), 3000);
+        let mut disk = ItemLock::new("worker-1", 1000);
+        disk.report_content(Some("build".to_string()), progress.clone(), 2000);
+        assert!(!lock.merge_heartbeat(&disk));
+        assert_eq!(lock.step.as_deref(), Some("validate"));
+        assert_eq!(lock.progress_at, "3000");
+    }
+
+    #[test]
     fn handoff_progress_from_lock_is_the_locks_snapshot() {
         let mut lock = ItemLock::new("worker-1", 1000);
         assert_eq!(
@@ -12614,6 +12704,94 @@ mod tests {
         assert_eq!(lock.progress, progress);
         assert_eq!(lock.progress_at, "2000");
         assert_eq!(lock.last_progress_at, "2000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_heartbeat_fields_returns_false_when_the_file_is_missing() {
+        // A missing file means no heartbeat landed: the merge is a
+        // no-op, not an error — the daemon's first save creates it.
+        let path = tmp_path();
+        let mut q = Queue::empty(&path, None);
+        assert!(!q.merge_heartbeat_fields().unwrap());
+    }
+
+    #[test]
+    fn merge_heartbeat_fields_returns_false_for_an_unparsable_file() {
+        // Unparsable bytes carry no heartbeat to adopt: the merge
+        // heals loudly (the save proceeds over them) instead of
+        // erroring the daemon's save.
+        let path = tmp_path();
+        fs::write(&path, "not json at all").unwrap();
+        let mut q = Queue::empty(&path, None);
+        assert!(!q.merge_heartbeat_fields().unwrap());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn merge_heartbeat_fields_adopts_a_same_second_report() {
+        // The fields-level half of the same-second fix: a heartbeat
+        // landing in the same second as the daemon's recorded content,
+        // with a different step, survives the daemon's save.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon
+            .lock_entry("foo", "dispatcher", 1000, &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        let progress = HandoffProgress {
+            branch_project: Some("home:worker:branches:foo".to_string()),
+            gate_stamp_tree: Some("abc123".to_string()),
+            pending_filing: false,
+        };
+        // A first report lands at 2000; the daemon reloads, so its
+        // in-memory content is the 2000 report too.
+        let mut first = Queue::open_read(&path).unwrap();
+        first
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                progress.clone(),
+                2000,
+                &live(),
+            )
+            .unwrap();
+        assert!(matches!(
+            first.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(first);
+        daemon.load().unwrap();
+        // A second report lands in the same second with a new step.
+        let mut heartbeat = Queue::open_read(&path).unwrap();
+        heartbeat
+            .heartbeat_entry(
+                "foo",
+                Some("validate".to_string()),
+                progress.clone(),
+                2000,
+                &live(),
+            )
+            .unwrap();
+        assert!(matches!(
+            heartbeat.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(heartbeat);
+        // The daemon mutates in-memory and saves: the same-second
+        // report must survive alongside the daemon's mutation.
+        daemon
+            .record_action_intent("foo", "file SR 1 for foo", &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        let entry = q.find("foo").unwrap();
+        let lock = entry.lock.clone().unwrap();
+        assert_eq!(lock.step.as_deref(), Some("validate"));
+        assert_eq!(lock.progress_at, "2000");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

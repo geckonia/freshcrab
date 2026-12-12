@@ -116,6 +116,17 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
 /// written and fsynced, immediately before the rename, so the
 /// check-then-write window is one read plus one rename, not the whole tmp
 /// write: a concurrent save landing during the tmp write is still caught.
+/// A residual window remains all the same: the check and the rename are
+/// two separate steps, and POSIX offers no rename compare-and-swap, so a
+/// concurrent save landing between the check and the rename is not caught
+/// — the later rename wins and the earlier save is lost. The window is
+/// one read plus one rename, and the callers that race (the heartbeat
+/// retry loop, the daemon's merge-then-save) re-read or re-merge on the
+/// next attempt, so the loss is bounded to one attempt's report, never
+/// silent corruption. A true guard would take a short-lived flock
+/// shared by both save paths (`save` and `save_if_unmodified`) around
+/// the check and the rename; that is the direction if the window ever
+/// bites.
 /// The mtime must still equal `expected_mtime`, and the target's bytes must
 /// still hash to `expected_hash`. The hash is the gate that makes the check
 /// reliable: the mtime alone is not, two back-to-back writes can share one
