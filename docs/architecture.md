@@ -1027,6 +1027,86 @@ never logged.
   deterministic executor only; no secret is mounted into an agent or
   worker sandbox.
 
+## Web UI
+
+The daemon serves a read-first dashboard of its own queue store
+(issue #39, `src/webui.rs`): the same view `freshcrab status`
+renders, over HTTP, plus the one mutation the issue allows. It is a
+view, not a second system — every value comes from the daemon's
+in-memory queue and observer, never from a fresh forge read, and
+every value is labelled store-read.
+
+- Hosting: inside the daemon binary, same container. The daemon
+  spawns one server thread at startup on `ui_bind:ui_port`
+  (defaults `127.0.0.1:8080`); a thread that fails to bind is fatal
+  to the daemon. Each request takes a fresh snapshot under a
+  `try_lock`, falling back to the last snapshot taken while the
+  daemon holds the lock, with the snapshot time shown on the page;
+  a request before any snapshot exists gets 503. A handler panic
+  drops that connection; a server-thread panic ends the dashboard,
+  not the daemon. One request per connection, no keep-alive. The
+  Dockerfile exposes no port; the lab maps it at the podman level
+  (`-p 127.0.0.1:8080:8080`).
+- Routes: `GET /` (the dashboard page), `GET /api/queue` (the same
+  list as JSON), `GET /item?...` and `GET /api/item?...` (one item
+  as HTML or JSON), `GET /api/budget` (the budget panel as JSON),
+  `GET /activity` and `GET /api/activity` (the activity view),
+  `POST /api/priority` (the one mutation). Unknown paths 404,
+  wrong method 405, malformed JSON 400, oversized body 413
+  (64 KiB cap). Item URLs are query params:
+  `?kind=updater&package=<package>&instance=<instance>` or
+  `?kind=review&ref=<reference>&instance=<instance>`.
+- The list: updater entries and review records together, with
+  filters for queue, state, forge/instance, kind, text search, a
+  needs-a-human preset, and a day/activity filter. Default sort
+  mirrors dispatch order (effective priority, then oldest first);
+  100 rows per page, the cut disclosed (`N of M shown`). Below the
+  list, the store-read sections from `freshcrab status` in the
+  same order: budget panel, held filings, escalated, in-progress,
+  parked, orphaned. The live forge search (open SRs/PRs across
+  instances) stays in `freshcrab status` only — the dashboard is
+  store-only.
+- The budget panel: month spent vs caps (tokens and money), today
+  spent vs daily allowances, live reservations, the review-action
+  caps with cap-reached marking, the daily SR cap, the last-cycle
+  dispatch line, and the pacing line (the allowance math, so the
+  operator sees why today's allowance is what it is). A missing or
+  unreadable ledger warns, never a silent zero.
+- The activity view: an aggregation over the snapshot's review
+  records and updater entries — % rejected by us, % rejected to
+  us, the supporting counts, and a per-day table with a per-day %
+  graph — over a 7 / 30 / 90-day preset or a custom range,
+  default 30 days, capped at 90 days back. Every stat traces to
+  a recorded field; nothing is invented.
+- The one mutation: `POST /api/priority {handle, priority}`
+  stores a priority override through the same
+  `config::set_priority_override` the `prioritize` CLI uses
+  (validate + atomic write, read-back confirmed), and answers
+  `{handle, priority, effective}` plus the next-cycle bound. A
+  handle matching no current item warns, never refuses. It is not
+  gated by dry-run or `report_only`: it edits config, not queue
+  state. Each adjustment is logged to stderr (handle, old → new
+  effective priority, remote address, loopback-or-token).
+- Auth: reads are open to anyone who can reach the bind address —
+  the same trust boundary as the container's shell. The mutation
+  requires loopback or a bearer token (`FRESHCRAB_UI_TOKEN`, env
+  only, never in config.yaml; compared by sha256, empty counts as
+  unset, i.e. loopback-only mutation). Anything else is refused
+  with 403 and logged. A non-loopback bind logs a warning at
+  startup: the dashboard has no authentication, so anyone who can
+  reach it can read the queue.
+- The notification link: with `ui_base_url` configured,
+  notifications carry a second link line to the item's dashboard
+  page after the forge link; unset means no UI line. The UI link
+  is not part of the notification dedup key.
+- What the UI never does: no accept / approve / decline /
+  dismiss, no verdict recording, no `decide`, no heartbeat, no
+  kill-switch toggle (the kill switch is shown read-only as a
+  banner when on), no config editing beyond the priority
+  override, no forge writes of any kind. Reads never write. The
+  UI never shows secrets: `credential_ref` names the source,
+  never the value; tokens never appear in responses or logs.
+
 ## Layout
 
 ```
@@ -1041,6 +1121,9 @@ src/
   config.rs            load + validate config.yaml (noyalib + strict subset validation)
   version.rs           rpmvercmp core (sandogasa-rpmvercmp) + EVR comparison
   http.rs              HTTP client trait (ureq) + fake for tests
+  webui.rs             web UI dashboard (issue #39): in-daemon HTTP
+                       server, dashboard + item + activity pages,
+                       JSON API, the one priority mutation
   sources/             ForgeSource trait + registry (one boxed source per
                        configured forge, rebuilt each poll cycle):
                        github.rs + gitlab.rs (direct REST over the
