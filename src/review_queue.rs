@@ -1785,6 +1785,12 @@ pub struct SignalSnapshot {
     pub package: PackageSignal,
     #[serde(default)]
     pub server: ServerSignal,
+    /// The validator signal: the validator registry run over the
+    /// submission's file sets. `status` is `clean` | `warnings` |
+    /// `errors` | `unknown`. Unknown for snapshots written before
+    /// the signal existed, so an unread check never reads as clean.
+    #[serde(default)]
+    pub validator: ValidatorSignal,
     /// Signal reads that failed, in the form `signal: error`.
     #[serde(default)]
     pub read_errors: Vec<String>,
@@ -1829,6 +1835,7 @@ impl SignalSnapshot {
                 cve_ids: Vec::new(),
             },
             server: ServerSignal::unknown(),
+            validator: ValidatorSignal::unknown(None),
             read_errors,
             stamp_inputs: None,
         }
@@ -2036,6 +2043,126 @@ impl DiffSignal {
 }
 
 impl Default for DiffSignal {
+    fn default() -> Self {
+        Self::unknown(None)
+    }
+}
+/// One validator finding: a registry rule's verdict on the
+/// submission. `severity` is `error` | `warning`, the registry's
+/// own vocabulary; `rule` is the registry rule id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatorFinding {
+    #[serde(default)]
+    pub rule: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub message: String,
+}
+
+/// The validator signal: the validator registry run over the
+/// submission's file sets. `status` is `clean` | `warnings` |
+/// `errors` | `unknown`. The status comes from the findings, in
+/// order: `unknown` when the run never happened (the fetch failed
+/// or the run errored, named in `reason`), `errors` when any
+/// finding is an error, `warnings` when any finding is a warning
+/// and none is an error, `clean` otherwise. Skipped rules never
+/// change the status on their own: a run that could not run some
+/// rules still reports the status its findings support.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatorSignal {
+    #[serde(default = "default_unknown")]
+    pub status: String,
+    /// The rule ids of the findings, in registry order,
+    /// deduplicated.
+    #[serde(default)]
+    pub rules: Vec<String>,
+    /// The findings, in registry order, for the record and for
+    /// comment rendering.
+    #[serde(default)]
+    pub findings: Vec<ValidatorFinding>,
+    /// The rules the run could not run, verbatim from the registry.
+    #[serde(default)]
+    pub skipped: Vec<String>,
+    /// Why the status is `unknown`, when it is — never silent.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// The expanded revisions the file sets were read at (the
+    /// `srcmd5` the listings were pinned to). None when the
+    /// corresponding side was not read.
+    #[serde(default)]
+    pub source_srcmd5: Option<String>,
+    #[serde(default)]
+    pub target_srcmd5: Option<String>,
+}
+
+impl ValidatorSignal {
+    /// A signal for a run that never happened: the fetch failed
+    /// or the run errored. The reason is named, never silent.
+    pub fn unknown(reason: Option<String>) -> Self {
+        ValidatorSignal {
+            status: "unknown".to_string(),
+            rules: Vec::new(),
+            findings: Vec::new(),
+            skipped: Vec::new(),
+            reason,
+            source_srcmd5: None,
+            target_srcmd5: None,
+        }
+    }
+
+    /// A clean run: no findings. The stamps name the revisions
+    /// the file sets were read at, when they were read.
+    pub fn clean(source_srcmd5: Option<String>, target_srcmd5: Option<String>) -> Self {
+        ValidatorSignal {
+            status: "clean".to_string(),
+            rules: Vec::new(),
+            findings: Vec::new(),
+            skipped: Vec::new(),
+            reason: None,
+            source_srcmd5,
+            target_srcmd5,
+        }
+    }
+
+    /// Build the signal from a registry run: the status is
+    /// derived from the findings (errors dominate warnings,
+    /// warnings dominate clean); `rules` carries the finding
+    /// rule ids in order, deduplicated. Skipped rules are
+    /// recorded but never change the status on their own.
+    pub fn from_findings(
+        findings: Vec<ValidatorFinding>,
+        skipped: Vec<String>,
+        source_srcmd5: Option<String>,
+        target_srcmd5: Option<String>,
+    ) -> Self {
+        let status = if findings.iter().any(|f| f.severity == "error") {
+            "errors"
+        } else if findings.iter().any(|f| f.severity == "warning") {
+            "warnings"
+        } else {
+            "clean"
+        }
+        .to_string();
+        let mut rules: Vec<String> = Vec::new();
+        for finding in &findings {
+            if !rules.contains(&finding.rule) {
+                rules.push(finding.rule.clone());
+            }
+        }
+        ValidatorSignal {
+            status,
+            rules,
+            findings,
+            skipped,
+            reason: None,
+            source_srcmd5,
+            target_srcmd5,
+        }
+    }
+}
+
+impl Default for ValidatorSignal {
     fn default() -> Self {
         Self::unknown(None)
     }
@@ -6330,6 +6457,7 @@ pub fn read_signals(
         author,
         package,
         server,
+        validator: ValidatorSignal::default(),
         read_errors,
         stamp_inputs,
     }
@@ -21701,10 +21829,131 @@ mod tests {
             },
             read_errors: Vec::new(),
             stamp_inputs: None,
+            validator: ValidatorSignal::default(),
         };
         let json = serde_json::to_string(&snapshot).unwrap();
         let back: SignalSnapshot = serde_json::from_str(&json).unwrap();
         assert_eq!(snapshot, back);
+    }
+    #[test]
+    fn validator_signal_unknown_carries_reason() {
+        let signal = ValidatorSignal::unknown(Some("fetch failed".to_string()));
+        assert_eq!(signal.status, "unknown");
+        assert_eq!(signal.reason, Some("fetch failed".to_string()));
+        assert!(signal.rules.is_empty());
+        assert!(signal.findings.is_empty());
+        assert!(signal.skipped.is_empty());
+        assert_eq!(signal.source_srcmd5, None);
+        assert_eq!(signal.target_srcmd5, None);
+    }
+
+    #[test]
+    fn validator_signal_default_is_unknown() {
+        let signal = ValidatorSignal::default();
+        assert_eq!(signal.status, "unknown");
+        assert_eq!(signal.reason, None);
+        // A snapshot written before the field existed deserializes
+        // with the default: an unread check never reads as clean.
+        let back: ValidatorSignal = serde_json::from_str("{}").unwrap();
+        assert_eq!(back, signal);
+        let snapshot: SignalSnapshot = serde_json::from_str("{\"read_at\":\"0\"}").unwrap();
+        assert_eq!(snapshot.validator.status, "unknown");
+    }
+
+    #[test]
+    fn validator_signal_clean() {
+        let signal =
+            ValidatorSignal::clean(Some("src-md5".to_string()), Some("tgt-md5".to_string()));
+        assert_eq!(signal.status, "clean");
+        assert_eq!(signal.reason, None);
+        assert_eq!(signal.source_srcmd5, Some("src-md5".to_string()));
+        assert_eq!(signal.target_srcmd5, Some("tgt-md5".to_string()));
+    }
+
+    fn validator_finding(rule: &str, severity: &str) -> ValidatorFinding {
+        ValidatorFinding {
+            rule: rule.to_string(),
+            severity: severity.to_string(),
+            message: format!("{rule} fired"),
+        }
+    }
+
+    #[test]
+    fn validator_signal_errors_dominate_warnings() {
+        let signal = ValidatorSignal::from_findings(
+            vec![
+                validator_finding("copyright-holder", "warning"),
+                validator_finding("changelog", "error"),
+                validator_finding("changelog", "error"),
+            ],
+            vec!["source-urls".to_string()],
+            None,
+            None,
+        );
+        assert_eq!(signal.status, "errors");
+        assert_eq!(signal.rules, vec!["copyright-holder", "changelog"]);
+        assert_eq!(signal.findings.len(), 3);
+        assert_eq!(signal.skipped, vec!["source-urls"]);
+        assert_eq!(signal.reason, None);
+    }
+
+    #[test]
+    fn validator_signal_warnings_without_errors() {
+        let signal = ValidatorSignal::from_findings(
+            vec![validator_finding("copyright-holder", "warning")],
+            Vec::new(),
+            None,
+            None,
+        );
+        assert_eq!(signal.status, "warnings");
+        assert_eq!(signal.rules, vec!["copyright-holder"]);
+    }
+
+    #[test]
+    fn validator_signal_clean_from_empty_findings() {
+        let signal = ValidatorSignal::from_findings(Vec::new(), Vec::new(), None, None);
+        assert_eq!(signal.status, "clean");
+        assert!(signal.rules.is_empty());
+    }
+
+    #[test]
+    fn validator_signal_skipped_never_changes_status() {
+        // Skipped rules on their own never move the status: a
+        // first submission (no base) with skipped base-dependent
+        // rules and no findings is clean.
+        let signal = ValidatorSignal::from_findings(
+            Vec::new(),
+            vec![
+                "copyright-holder".to_string(),
+                "version-downgrade".to_string(),
+            ],
+            Some("src-md5".to_string()),
+            None,
+        );
+        assert_eq!(signal.status, "clean");
+        assert_eq!(signal.skipped.len(), 2);
+        // And skipped rules beside a warning leave the status
+        // at warnings.
+        let signal = ValidatorSignal::from_findings(
+            vec![validator_finding("copyright-holder", "warning")],
+            vec!["source-urls".to_string()],
+            None,
+            None,
+        );
+        assert_eq!(signal.status, "warnings");
+    }
+
+    #[test]
+    fn validator_signal_round_trips() {
+        let signal = ValidatorSignal::from_findings(
+            vec![validator_finding("changelog", "error")],
+            vec!["source-urls".to_string()],
+            Some("src-md5".to_string()),
+            Some("tgt-md5".to_string()),
+        );
+        let json = serde_json::to_string(&signal).unwrap();
+        let back: ValidatorSignal = serde_json::from_str(&json).unwrap();
+        assert_eq!(signal, back);
     }
 
     #[test]
@@ -24266,6 +24515,7 @@ mod tests {
             },
             read_errors: Vec::new(),
             stamp_inputs: None,
+            validator: ValidatorSignal::default(),
         }
     }
 
