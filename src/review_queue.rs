@@ -24810,6 +24810,7 @@ mod tests {
         assert_eq!(verdict.action, "comment");
         assert_eq!(verdict.rule.as_deref(), Some("validator-warnings"));
         assert!(verdict.reason.contains("Human accept"));
+        assert!(verdict.reason.contains("a triage comment is posted"));
         assert!(!verdict.reason.contains("names them"));
     }
 
