@@ -1797,10 +1797,12 @@ const MAX_VALIDATOR_FILE_BYTES: usize = 1_048_576;
 /// files, tens of KiB each), while capping the per-refresh
 /// allocation at 16 MiB. Listing sizes are charged before
 /// each read, so the bound fires before the bytes are
-/// materialized; the listing is server-generated at the pinned
-/// rev, so the charged size is the size that will be read.
-/// Over the budget the run fails closed to unknown, like the
-/// per-file cap.
+/// materialized; the charge is reconciled to the actual read
+/// size after the read (`reconcile_validator_content_bytes`),
+/// so the budget bounds the bytes actually materialized — a
+/// listing size is only ever a pre-read estimate, never the
+/// final charge. Over the budget the run fails closed to
+/// unknown, like the per-file cap.
 const MAX_VALIDATOR_CONTENT_BYTES: u64 = 16 * 1_048_576;
 
 /// Refuse a validator content read the listing already sizes
@@ -1921,25 +1923,25 @@ fn provider_file_size(
     }
 }
 
-/// Count one more validator content read against the
-/// file-count cap (`MAX_DIFF_FILES`, the bound the diff path
-/// enforces): the count bounds the reads on this side. The
-/// bytes those reads materialize are bounded separately by
-/// the total-bytes budget shared across both sides
+/// Pre-count the `.spec`/`.changes` files one side names
+/// against the file-count cap (`MAX_DIFF_FILES`, the bound
+/// the diff path enforces): the count bounds the reads on
+/// this side, and counting before any read means an over-cap
+/// side is refused without reading a single file. The bytes
+/// those reads materialize are bounded separately by the
+/// total-bytes budget shared across both sides
 /// (`charge_validator_content_bytes`): each read is capped
 /// at 1 MiB, but the count alone would still allow ~10 GiB
 /// per refresh. Over the cap the run fails closed to
 /// unknown, like an oversized file.
-fn count_validator_content_read(
-    content_reads: &mut usize,
-    file: &str,
+fn check_validator_content_count(
+    count: usize,
     side: &str,
     read_errors: &mut Vec<String>,
 ) -> Result<(), String> {
-    *content_reads += 1;
-    if *content_reads > MAX_DIFF_FILES {
+    if count > MAX_DIFF_FILES {
         let reason = format!(
-            "validator: refusing {file:?}: the {side} effective package names more than {MAX_DIFF_FILES} files to read"
+            "validator: refusing {side}: the effective package names more than {MAX_DIFF_FILES} files to read ({count} named)"
         );
         read_errors.push(reason.clone());
         return Err(reason);
@@ -1976,6 +1978,43 @@ fn charge_validator_content_bytes(
     Ok(())
 }
 
+/// Reconcile one validator content read's charge with the
+/// bytes actually read: the pre-read charge is the listing
+/// size, an estimate — the read can return fewer bytes than
+/// the listing claims (a stale or overstated size, or a
+/// decoded string shorter than the raw file) or more (the
+/// provider level's file differing from the listing that
+/// sized it). The budget bounds the bytes actually
+/// materialized, so the charge is corrected to the read size:
+/// a short read refunds the difference, an over-long read
+/// charges the excess — and an excess that pushes the total
+/// over the budget fails the run closed to unknown, like an
+/// oversized file. The bytes are already materialized at that
+/// point, but the refusal stops every further read, so the
+/// overrun stays bounded by one file's excess.
+fn reconcile_validator_content_bytes(
+    content_bytes: &mut u64,
+    file: &str,
+    charged: u64,
+    actual: u64,
+    read_errors: &mut Vec<String>,
+) -> Result<(), String> {
+    if actual > charged {
+        let excess = actual - charged;
+        if content_bytes.saturating_add(excess) > MAX_VALIDATOR_CONTENT_BYTES {
+            let reason = format!(
+                "validator: refusing {file:?}: the validator content reads for this submission exceed the {MAX_VALIDATOR_CONTENT_BYTES}-byte total budget (read {actual} bytes, charged {charged})"
+            );
+            read_errors.push(reason.clone());
+            return Err(reason);
+        }
+        *content_bytes += excess;
+    } else {
+        *content_bytes = content_bytes.saturating_sub(charged - actual);
+    }
+    Ok(())
+}
+
 /// The effective package of one side of a submission: the
 /// listing's files resolved — expanded through the link when
 /// the listing carries one — with `.spec`/`.changes` contents
@@ -1986,11 +2025,12 @@ fn charge_validator_content_bytes(
 /// the 1 MiB validator cap (listing size pre-checked, read
 /// length post-checked); an oversized file, a file the listing
 /// carries no size for, or a side naming more than
-/// `MAX_DIFF_FILES` content files fails closed to unknown. The
+/// `MAX_DIFF_FILES` content files fails closed to unknown —
+/// the count is checked before any read on the side. The
 /// validator content reads for one submission share a 16 MiB
 /// total budget across both sides (listing sizes charged
-/// before each read); over the budget the run fails closed to
-/// unknown. An
+/// before each read, reconciled to the actual read size
+/// after); over the budget the run fails closed to unknown. An
 /// expanded file sizes from its provider level's listing at
 /// the pinned rev — the merge itself carries no sizes. A
 /// rev-less expansion level fails closed too: its files are
@@ -2019,9 +2059,6 @@ fn read_effective_package(
     // per level per side, not one per file.
     let mut provider_listings: BTreeMap<(String, String, String), DirectoryListing> =
         BTreeMap::new();
-    // Content files read so far on this side, against the
-    // file-count cap.
-    let mut content_reads = 0usize;
     if linked {
         let expanded = match source.expand_link(project, package, pin) {
             Ok(expanded) => expanded,
@@ -2035,6 +2072,18 @@ fn read_effective_package(
                 return Err(format!("validator: link expansion failed: {e}"));
             }
         };
+        // Pre-count the content files the expansion names:
+        // an over-cap side is refused before any of its files
+        // is read.
+        check_validator_content_count(
+            expanded
+                .files
+                .iter()
+                .filter(|entry| is_spec_or_changes(&entry.name))
+                .count(),
+            side,
+            read_errors,
+        )?;
         for entry in &expanded.files {
             let text = if is_spec_or_changes(&entry.name) {
                 let Some((level_project, level_package, level_rev)) =
@@ -2104,28 +2153,61 @@ fn read_effective_package(
                     &format!("expanded {side}"),
                     read_errors,
                 )?;
-                count_validator_content_read(&mut content_reads, &entry.name, side, read_errors)?;
                 charge_validator_content_bytes(content_bytes, &entry.name, size, read_errors)?;
-                read_validator_content(
+                let text = read_validator_content(
                     source,
                     level_project,
                     level_package,
                     &entry.name,
                     Some(&level_rev),
                     read_errors,
-                )?
+                )?;
+                reconcile_validator_content_bytes(
+                    content_bytes,
+                    &entry.name,
+                    size,
+                    text.len() as u64,
+                    read_errors,
+                )?;
+                text
             } else {
                 String::new()
             };
             files.push((entry.name.clone(), text));
         }
     } else {
+        // Pre-count the content files the listing names:
+        // an over-cap side is refused before any of its files
+        // is read.
+        check_validator_content_count(
+            listing
+                .entries
+                .iter()
+                .filter(|entry| is_spec_or_changes(&entry.name))
+                .count(),
+            side,
+            read_errors,
+        )?;
         for entry in &listing.entries {
             let text = if is_spec_or_changes(&entry.name) {
                 let size = check_validator_file_size(&entry.name, entry.size, side, read_errors)?;
-                count_validator_content_read(&mut content_reads, &entry.name, side, read_errors)?;
                 charge_validator_content_bytes(content_bytes, &entry.name, size, read_errors)?;
-                read_validator_content(source, project, package, &entry.name, pin, read_errors)?
+                let text = read_validator_content(
+                    source,
+                    project,
+                    package,
+                    &entry.name,
+                    pin,
+                    read_errors,
+                )?;
+                reconcile_validator_content_bytes(
+                    content_bytes,
+                    &entry.name,
+                    size,
+                    text.len() as u64,
+                    read_errors,
+                )?;
+                text
             } else {
                 String::new()
             };
@@ -2169,7 +2251,8 @@ fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 /// source, no source rev — fails closed to unknown instead of
 /// reading at latest. The validator content reads for this
 /// submission share one 16 MiB total budget across both
-/// sides, charged from the listing sizes before each read.
+/// sides, charged from the listing sizes before each read and
+/// reconciled to the actual read size after.
 fn read_validator_signal(
     source: &dyn PullRequestSource,
     request: &Request,
@@ -25994,6 +26077,11 @@ mod tests {
             snapshot.validator.reason
         );
         assert_eq!(
+            source.source_file_calls(),
+            0,
+            "the pre-count refuses before any file is read"
+        );
+        assert_eq!(
             snapshot.validator.source_srcmd5,
             Some("a".repeat(32)),
             "the already-read source stamp is kept"
@@ -26009,7 +26097,9 @@ mod tests {
         // seventeen 1 MiB files would allocate 17 MiB before
         // any check fired. The listing sizes are charged
         // before each read, so the seventeenth file is refused
-        // without being read.
+        // without being read. The fake returns full-size
+        // content here, so the charged sizes are the bytes
+        // read and the reconcile changes nothing.
         let mut entries = Vec::with_capacity(17);
         for i in 0..17 {
             entries.push(SourceFile {
@@ -26034,7 +26124,7 @@ mod tests {
                 None,
             )),
         )
-        .with_source_file_default("");
+        .with_source_file_default(&"x".repeat(MAX_VALIDATOR_FILE_BYTES));
         let snapshot = validator_snapshot(&source);
         assert_eq!(snapshot.validator.status, "unknown");
         assert!(
@@ -26101,7 +26191,7 @@ mod tests {
                 srcmd5: Some("d".repeat(32)),
             }),
         )
-        .with_source_file_default("");
+        .with_source_file_default(&"x".repeat(MAX_VALIDATOR_FILE_BYTES));
         let snapshot = validator_snapshot(&source);
         assert_eq!(snapshot.validator.status, "unknown");
         assert!(
@@ -26118,6 +26208,109 @@ mod tests {
             source.source_file_calls(),
             16,
             "nine source reads plus seven target reads; the refused eighth target file is never read"
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_content_bytes_reconcile_refunds_short_reads() {
+        // The charge is the listing size, an estimate: when the
+        // read returns fewer bytes than the listing claims, the
+        // difference is refunded, so the budget bounds the bytes
+        // actually materialized. Seventeen 1 MiB listings whose
+        // reads return empty do not trip the budget — every
+        // named file is read and no total-budget refusal fires.
+        let mut entries = Vec::with_capacity(17);
+        for i in 0..17 {
+            entries.push(SourceFile {
+                name: format!("spec{i:02}.spec"),
+                size: Some(MAX_VALIDATOR_FILE_BYTES as u64),
+                mtime: None,
+                md5: Some("e".repeat(32)),
+            });
+        }
+        let source = capture_source(
+            Ok(DirectoryListing {
+                entries,
+                linkinfo: None,
+                link_error: None,
+                serviceinfo: None,
+                srcmd5: Some("a".repeat(32)),
+            }),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_source_file_default("");
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(
+            source.source_file_calls(),
+            18,
+            "all seventeen source files plus the target file are read"
+        );
+        assert!(
+            !snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("total budget"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_content_bytes_reconcile_charges_long_reads() {
+        // The other direction: when the read returns more bytes
+        // than the listing claims, the excess is charged, and an
+        // excess that pushes the total over the budget fails the
+        // run closed — after the read, so the refused file was
+        // read, unlike the pre-read charge refusal. Seventeen
+        // 1-byte listings whose reads return 1,000,000 bytes
+        // each total 17,000,000 bytes; the seventeenth read's
+        // reconcile pushes past the 16 MiB budget.
+        let mut entries = Vec::with_capacity(17);
+        for i in 0..17 {
+            entries.push(SourceFile {
+                name: format!("spec{i:02}.spec"),
+                size: Some(1),
+                mtime: None,
+                md5: Some("e".repeat(32)),
+            });
+        }
+        let source = capture_source(
+            Ok(DirectoryListing {
+                entries,
+                linkinfo: None,
+                link_error: None,
+                serviceinfo: None,
+                srcmd5: Some("a".repeat(32)),
+            }),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_source_file_default(&"x".repeat(1_000_000));
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("total budget"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+        assert_eq!(
+            source.source_file_calls(),
+            17,
+            "every named file is read; the refusal comes from the reconcile after the seventeenth read, not the pre-read charge"
         );
     }
 
