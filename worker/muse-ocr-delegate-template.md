@@ -30,7 +30,7 @@ Recompute the gate-stamp tree key from the checked-out branch files in `/home/fl
 
 Review the exact final diff adversarially: every finding's logic, every test pin, every completion claim re-verified, severity justified. Grade findings Low or Nit with file:line and evidence. GO means zero lows (nits allowed) — the diff is correct as it stands; NO-GO needs at least one low with proof.
 
-Write the verdict to {{verdict_path}} via SSH, atomically (write a temp file in the same dir, then `mv` it into place), in the daemon's `OcrVerdictShape` form — exactly this JSON shape; the field names are the contract, and a contradictory verdict fails the daemon's read. Before writing, check whether a verdict is already present at {{verdict_path}}: if one is, stop and report that instead of overwriting it — another delegate already graded this run, and the first verdict stands.
+Write the verdict to {{verdict_path}} via SSH, in the daemon's `OcrVerdictShape` form — exactly this JSON shape; the field names are the contract, and a contradictory verdict fails the daemon's read. Claim the path atomically: write a temp file in the same dir with a unique name (e.g. `mktemp <verdict-dir>/verdict.XXXXXX`, so two delegates never share one), then `ln <temp> {{verdict_path}}` and remove the temp file — the link fails if a verdict is already there, so the first verdict stands and a second delegate never overwrites it. If the link fails, remove the temp file and check whether a verdict is now present at {{verdict_path}}: if one is, stop and report that another delegate already graded this run instead of writing a verdict; if none is, report the link error instead:
 
 - `verdict`: `Go` or `NoGo`
 - `findings`: each `file`, `line`, `evidence`, `grade` — `Low` or `Nit`
