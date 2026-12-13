@@ -449,7 +449,7 @@ pub struct Config {
     /// confirms with a graduation decision.
     pub testing_graduate_after: Option<u32>,
     /// The OBS home project the worker branches into (e.g.
-    /// `home:scarabeus_iv`). Empty (the default) means "derive it from
+    /// `home:<username>`). Empty (the default) means "derive it from
     /// the OBS username" (`home:{OSC_USERNAME}`). The worker needs a
     /// branch project to build an SR payload; without it, live filing
     /// escalates and dry-run planning notes the gap.
