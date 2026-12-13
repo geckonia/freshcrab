@@ -35,6 +35,7 @@ use crate::error::map_obs_credentials_error;
 use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardVerdict;
+use crate::handover::revoke_handover_file;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::live_executor::{
     CompletionFile, ContainerInspector, ContainerState, LiveExecutor, PodmanInspector, LOG_FILE,
@@ -569,16 +570,18 @@ pub(crate) fn reclaim_for_cycle(
     let queue_report = queue
         .reclaim_stale(now, dry_run)
         .map_err(|e| format!("reclaim failed: {e}"))?;
-    // A reclaimed spawn leaves its handover file `requested` with
-    // no parked entry behind it: the watcher would spawn a worker
-    // for nothing. Remove them best-effort — a missing file is
-    // already gone, any other failure is logged, never fatal
-    // (issue #496). In dry-run the report carries none.
-    for path in &queue_report.cleared_handover_paths {
-        if let Err(e) = std::fs::remove_file(path) {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                eprintln!("reclaim: cannot remove orphan handover file {path}: {e}");
-            }
+    // A reclaimed Muse spawn leaves its handover file behind: the
+    // watcher closes the worker on a revoked file (M6), so write
+    // `revoked` into it instead of deleting it — deleting would
+    // leave the worker mutating with no signal until its next
+    // heartbeat. A file still `requested` was never claimed, so
+    // no worker exists to close: the revoke removes it, like the
+    // orphan cleanup before it (issue #496). Best-effort — a
+    // missing file is already gone, any other failure is logged,
+    // never fatal. In dry-run the report carries none.
+    for (path, reason) in &queue_report.cleared_handover_paths {
+        if let Err(e) = revoke_handover_file(std::path::Path::new(path), reason) {
+            eprintln!("reclaim: cannot revoke handover file {path}: {e}");
         }
     }
     let queue_silence = queue
@@ -11290,6 +11293,7 @@ mod gate_tests {
 mod tests {
     use super::*;
     use crate::config::{AgentSettings, ModelPrice, ObserverSettings};
+    use crate::handover::{HandoverFile, HandoverHeartbeat};
     use crate::obs_gateway::ObsGateway;
     use crate::queue::{
         HandoffDecision, HandoffProgress, ItemLock, PendingFiling, SpawnRecord, UpdateKind,
@@ -12558,6 +12562,164 @@ mod tests {
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "pending");
         assert!(stored.spawn_record.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_muse_handover(handover_dir: &std::path::Path, run_id: &str) -> std::path::PathBuf {
+        let workdir = handover_dir.join("work").join(run_id);
+        std::fs::create_dir_all(&workdir).unwrap();
+        let file = HandoverFile {
+            run_id: run_id.to_string(),
+            backend: AgentBackend::Muse,
+            package: "foo".to_string(),
+            instance: String::new(),
+            factory_version: "1.9".to_string(),
+            upstream_version: "2.0".to_string(),
+            target: Target::Factory,
+            kind: UpdateKind::Routine,
+            brief_text: "brief".to_string(),
+            plan: factory_plan(),
+            handoff: None,
+            handoff_decision: None,
+            workdir: workdir.to_string_lossy().into_owned(),
+            worktree: None,
+            completion_path: workdir
+                .join("completion.json")
+                .to_string_lossy()
+                .into_owned(),
+            verdict_path: workdir.join("verdict.json").to_string_lossy().into_owned(),
+            log_path: workdir.join("agent-log.txt").to_string_lossy().into_owned(),
+            heartbeat: HandoverHeartbeat {
+                package: "foo".to_string(),
+                instance: String::new(),
+            },
+            max_run_secs: 21_600,
+            observer_reservation: None,
+            state: "requested".to_string(),
+            created_at: "2026-12-12T09:58:29Z".to_string(),
+            revoked: None,
+        };
+        let path = handover_dir.join(format!("{run_id}.json"));
+        std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        path
+    }
+
+    fn read_muse_handover(path: &std::path::Path) -> HandoverFile {
+        let text = std::fs::read_to_string(path).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn muse_spawn_setup(
+        tag: &str,
+        locked_at: u64,
+    ) -> (std::path::PathBuf, Queue, DryRun, std::path::PathBuf) {
+        let dir = test_dir(tag);
+        let handover_dir = dir.join("handover");
+        std::fs::create_dir_all(&handover_dir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        queue
+            .add(leap_entry(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        queue.set_status("foo", "in_progress", &dry).unwrap();
+        queue
+            .lock_entry("foo", "worker-1", locked_at, &dry)
+            .unwrap();
+        let handover_path = write_muse_handover(&handover_dir, "run-1");
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new_muse("run-1", &handover_path.to_string_lossy(), "/tmp/run-1"),
+                &dry,
+            )
+            .unwrap();
+        (dir, queue, dry, handover_path)
+    }
+
+    #[test]
+    fn reclaim_revokes_claimed_muse_handover() {
+        let (dir, mut queue, dry, handover_path) = muse_spawn_setup("reclaim-muse-revoke", 1000);
+        // The watcher claimed the file: the live file is the
+        // claimed variant, the recorded path is stale.
+        let claimed = dir.join("handover").join("run-1.claimed.json");
+        std::fs::copy(&handover_path, &claimed).unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert!(inspector.killed.borrow().is_empty());
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.spawn_record.is_none());
+        let revoked = read_muse_handover(&claimed);
+        assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
+        assert_eq!(revoked.state, "revoked");
+        // The recorded file is untouched: the watcher claimed it away.
+        let original = read_muse_handover(&handover_path);
+        assert_eq!(original.revoked, None);
+        assert_eq!(original.state, "requested");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_removes_unclaimed_muse_handover() {
+        let (dir, mut queue, dry, handover_path) = muse_spawn_setup("reclaim-muse-remove", 1000);
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert!(!handover_path.exists());
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.spawn_record.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_revokes_escalated_muse_handover_with_intent_reason() {
+        let (dir, mut queue, dry, handover_path) = muse_spawn_setup("reclaim-muse-intent", 1000);
+        queue
+            .record_action_intent_for("foo", "", "file", &dry)
+            .unwrap();
+        let claimed = dir.join("handover").join("run-1.claimed.json");
+        std::fs::copy(&handover_path, &claimed).unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_parked, 1);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        assert!(stored.spawn_record.is_none());
+        let revoked = read_muse_handover(&claimed);
+        assert_eq!(
+            revoked.revoked.as_deref(),
+            Some("reclaimed with unreconciled action intent: file")
+        );
+        assert_eq!(revoked.state, "revoked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_keeps_completed_muse_run_parked() {
+        let (dir, mut queue, dry, handover_path) = muse_spawn_setup("reclaim-muse-done", 1000);
+        // The worker finished: its completion file is present,
+        // so the next cycle collects it instead of reclaiming
+        // the spawn and the handover away from under it.
+        std::fs::write(
+            dir.join("handover")
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(summary.queue_parked, 0);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "in_progress");
+        assert!(stored.spawn_record.is_some());
+        let untouched = read_muse_handover(&handover_path);
+        assert_eq!(untouched.revoked, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
