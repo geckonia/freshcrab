@@ -37,7 +37,7 @@ use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardVerdict;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::live_executor::{
-    CompletionFile, ContainerInspector, ContainerState, PodmanInspector, LOG_FILE,
+    CompletionFile, ContainerInspector, ContainerState, LiveExecutor, PodmanInspector, LOG_FILE,
 };
 use crate::notify::strip_newlines;
 use crate::observer::{Observer, TokenUsage};
@@ -60,7 +60,7 @@ use crate::sources::registry::DownSet;
 use crate::sources::{env_token, ForgeKind, ForgeSource, PollScope};
 use crate::testing::Testing;
 use crate::watcher::{WatchCoverage, Watcher};
-use crate::worker::{DryRunExecutor, Worker, WorkerOutcome};
+use crate::worker::{DryRunExecutor, UpdateExecutor, Worker, WorkerOutcome};
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::{BuildResults, DevelRecord};
@@ -1242,6 +1242,22 @@ fn fold_collect_report(
     report.outcomes.extend(collect.outcomes);
 }
 
+/// The executor the dispatcher drives (live executor, leaf 10):
+/// the live executor when the `agent:` section is present, else
+/// the dry-run executor — and live mode keeps refusing without
+/// one. The choice is by config presence only, never by dry-run:
+/// in dry-run the live executor logs the would-spawn plan and
+/// returns Planned, like the dry-run executor. The collect
+/// worker keeps its own dry-run executor (see
+/// `run_pipeline_once`): collect routes finished runs, it never
+/// executes update steps.
+fn executor_for_dispatch(config: &Config) -> Box<dyn UpdateExecutor> {
+    match &config.agent {
+        Some(agent) => Box::new(LiveExecutor::with_podman(Some(agent.clone()))),
+        None => Box::new(DryRunExecutor),
+    }
+}
+
 /// Run one full pipeline pass over `queue` with `config`.
 ///
 /// The clients (`geectl_http`, `obs`, `factory`, `watcher`) are
@@ -1850,6 +1866,10 @@ pub fn run_pipeline_once(
     // only in live mode. The collect report folds into the
     // dispatch report after dispatch, below.
     let collect_report = if dry_run.live() && !config.report_only {
+        // The collect worker keeps the dry-run executor: collect
+        // routes finished runs (`worker.collect`), it never
+        // executes update steps, so the swap (leaf 10) is the
+        // dispatch site only.
         let collect_executor = DryRunExecutor;
         let mut collect_gateway = crate::obs_gateway::GeectlObsGateway::new(obs);
         if let Some(gitea) = gitea_client.as_ref() {
@@ -2258,10 +2278,11 @@ pub fn run_pipeline_once(
     // The dispatcher drives the queued entries through the worker and
     // files submit requests to the devel projects. Dry-run (default
     // true) still applies: the worker logs the plan and the exact SR
-    // payload and files nothing. The live executor is the agent/CI
-    // step and is the remaining work, so in live mode the DryRunExecutor
-    // refuses and the entries escalate instead of filing.
-    let executor = DryRunExecutor;
+    // payload and files nothing. The executor is the live one when
+    // the `agent:` section is present, else the dry-run executor —
+    // and in live mode without one the entries refuse and escalate
+    // instead of filing (see `executor_for_dispatch`).
+    let executor = executor_for_dispatch(config);
     // The worker drives OBS through the gateway (geectl behind it);
     // the Factory collector keeps the raw ObsClient (its public
     // reads are geectl calls, not freshcrab OBS logic). The gateway
@@ -2275,7 +2296,7 @@ pub fn run_pipeline_once(
     }
     let worker = Worker::new(
         &gateway,
-        &executor,
+        executor.as_ref(),
         credentials.as_ref(),
         &config.home_project,
         dry_run,
@@ -11262,6 +11283,7 @@ mod gate_tests {
 mod tests {
     use super::*;
     use crate::config::{AgentSettings, ModelPrice, ObserverSettings};
+    use crate::live_executor::{BRIEF_FILE, CONTEXT_FILE};
     use crate::obs_gateway::ObsGateway;
     use crate::queue::{HandoffProgress, ItemLock, PendingFiling, SpawnRecord, UpdateKind};
     use crate::target::Target;
@@ -11324,6 +11346,137 @@ mod tests {
             "2026-12-09T17:30:00Z".to_string(),
         )
         .expect("grader names the OCR run")
+    }
+
+    fn factory_plan() -> UpdatePlan {
+        UpdatePlan {
+            package: "foo".to_string(),
+            instance: "default".to_string(),
+            factory_version: "1.9".to_string(),
+            upstream_version: "2.0".to_string(),
+            source: "repology".to_string(),
+            devel_project: Some("devel:languages:python".to_string()),
+            devel_package: Some("foo".to_string()),
+            branch_project: Some("home:scarabeus_iv".to_string()),
+            kind: UpdateKind::Routine,
+            target: Target::Factory,
+            changes_entry: "- Update to version 2.0.".to_string(),
+            description: "Update foo to 2.0.".to_string(),
+            cves: Vec::new(),
+            cve_regression_test: None,
+        }
+    }
+
+    fn dispatch_agent(workdir_root: &std::path::Path) -> AgentSettings {
+        AgentSettings {
+            command: "fake-agent".to_string(),
+            model: "anthropic/claude-opus-4-1".to_string(),
+            container_image: "localhost/freshcrab-leaf10-absent:latest".to_string(),
+            workdir_root: workdir_root.to_string_lossy().into_owned(),
+            max_run_secs: 6 * 60 * 60,
+            backend: AgentBackend::Opencode,
+            agent: None,
+        }
+    }
+
+    #[test]
+    fn executor_for_dispatch_without_agent_refuses_live() {
+        // Live mode without an `agent:` section keeps refusing:
+        // the dispatcher still drives the dry-run executor, so
+        // an unexecuted plan escalates instead of filing.
+        let config = Config {
+            agent: None,
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.contains("not configured"), "{err}");
+    }
+
+    #[test]
+    fn executor_for_dispatch_without_agent_plans_in_dry_run() {
+        let config = Config {
+            agent: None,
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(true);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(execution, Execution::Planned);
+    }
+
+    #[test]
+    fn executor_for_dispatch_with_agent_plans_spawn_in_dry_run() {
+        // With an `agent:` section the dispatcher drives the live
+        // executor: in dry-run it logs the would-spawn plan (and
+        // names the configured workdir root) instead of the
+        // dry-run executor's would-do steps.
+        let dir = test_dir("leaf10-dry-run");
+        let config = Config {
+            agent: Some(dispatch_agent(&dir)),
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(true);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(execution, Execution::Planned);
+        let plan_lines = dry.plan();
+        assert!(
+            plan_lines
+                .iter()
+                .any(|l| l.contains("would spawn the worker container for foo 1.9 -> 2.0")),
+            "dry-run plan: {plan_lines:?}"
+        );
+        assert!(
+            plan_lines
+                .iter()
+                .any(|l| l.contains(&dir.to_string_lossy().into_owned())),
+            "dry-run plan names the workdir root: {plan_lines:?}"
+        );
+        assert!(dir.read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn executor_for_dispatch_with_agent_engages_spawn_in_live() {
+        // With an `agent:` section live mode engages the spawn
+        // path with a fake agent command: the run workdir is
+        // created and the brief + context written, and the spawn
+        // itself fails at podman — the image is deliberately
+        // absent (`localhost/…` fails fast, no registry contact),
+        // so no container ever runs. The failure names podman,
+        // never "not configured": the refusal is gone.
+        let dir = test_dir("leaf10-live");
+        let config = Config {
+            agent: Some(dispatch_agent(&dir)),
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.contains("podman"), "{err}");
+        assert!(!err.contains("not configured"), "{err}");
+        let mut children = dir.read_dir().unwrap();
+        let run_dir = children.next().unwrap().unwrap();
+        assert!(children.next().is_none(), "one run workdir");
+        assert!(run_dir.path().join(BRIEF_FILE).is_file());
+        assert!(run_dir.path().join(CONTEXT_FILE).is_file());
     }
 
     struct CompletedExecutor;
