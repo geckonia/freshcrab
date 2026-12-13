@@ -21288,7 +21288,7 @@ mod tests {
                     })
                 } else {
                     Err(err(
-                        ErrorKind::ConfigError,
+                        ErrorKind::CredentialsNotForwarded,
                         "no credentials configured for https://src.opensuse.org; the credentials configured for the default instance are never forwarded to another instance",
                     ))
                 }
@@ -21300,7 +21300,7 @@ mod tests {
                     })
                 } else {
                     Err(err(
-                        ErrorKind::ConfigError,
+                        ErrorKind::CredentialsNotForwarded,
                         "no credentials configured for https://api.opensuse.org; the credentials configured for the default instance are never forwarded to another instance",
                     ))
                 }
@@ -21672,7 +21672,7 @@ mod tests {
                     })
                 } else {
                     Err(err(
-                        ErrorKind::ConfigError,
+                        ErrorKind::CredentialsNotForwarded,
                         "no credentials configured for https://src.opensuse.org; the credentials configured for the default instance are never forwarded to another instance",
                     ))
                 }
@@ -21684,7 +21684,7 @@ mod tests {
                     })
                 } else {
                     Err(err(
-                        ErrorKind::ConfigError,
+                        ErrorKind::CredentialsNotForwarded,
                         "no credentials configured for https://api.opensuse.org; the credentials configured for the default instance are never forwarded to another instance",
                     ))
                 }
@@ -21728,7 +21728,7 @@ mod tests {
                     })
                 } else {
                     Err(err(
-                        ErrorKind::ConfigError,
+                        ErrorKind::CredentialsNotForwarded,
                         "no credentials configured for https://src.opensuse.org; the credentials configured for the default instance are never forwarded to another instance",
                     ))
                 }
