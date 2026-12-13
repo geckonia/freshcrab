@@ -1799,9 +1799,11 @@ const MAX_VALIDATOR_FILE_BYTES: usize = 1_048_576;
 /// each read, so the bound fires before the bytes are
 /// materialized; the charge is reconciled to the actual read
 /// size after the read (`reconcile_validator_content_bytes`),
-/// so the budget bounds the bytes actually materialized — a
-/// listing size is only ever a pre-read estimate, never the
-/// final charge. Over the budget the run fails closed to
+/// so the budget bounds the bytes actually graded — a listing
+/// size is only ever a pre-read estimate, never the final
+/// charge, and one over-long read can transiently materialize
+/// up to one file's excess past the budget before the
+/// reconcile refuses. Over the budget the run fails closed to
 /// unknown, like the per-file cap.
 const MAX_VALIDATOR_CONTENT_BYTES: u64 = 16 * 1_048_576;
 
