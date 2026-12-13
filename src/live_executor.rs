@@ -384,15 +384,18 @@ pub trait ContainerInspector {
     fn kill(&self, container_id: &str) -> Result<(), String>;
 }
 
-/// Whether a `podman inspect` failure means the container is
-/// gone, rather than podman itself failing. Podman reports a
-/// missing container as `no such container` (`podman kill`) or
-/// `no such object` (`podman inspect` on podman 6.x) — either
-/// phrase reads `Gone`. A bare `no such` would also swallow a
-/// storage/config failure (`no such file ...`) on a live
-/// container and reclaim it alive, so the match is the two
+/// Whether a podman failure means the container is gone,
+/// rather than podman itself failing. Podman reports a missing
+/// container as `no such container` (`podman kill`) or `no such
+/// object` (`podman inspect` on podman 6.x) — either phrase reads
+/// gone, whichever command reported it. The one missing-container
+/// classification: the inspect path, the kill-error sites, and
+/// the orphan-stop path all read this predicate, so the phrases
+/// live once instead of once per command. A bare `no such` would
+/// also swallow a storage/config failure (`no such file ...`) on
+/// a live container and reclaim it alive, so the match is the two
 /// exact phrases only.
-fn inspect_reports_missing(stderr: &str) -> bool {
+pub(crate) fn reports_missing_container(stderr: &str) -> bool {
     stderr.contains("no such container") || stderr.contains("no such object")
 }
 
@@ -412,7 +415,7 @@ impl ContainerInspector for PodmanInspector {
             .map_err(|e| format!("cannot run podman inspect (failed to start: {e})"))?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            if inspect_reports_missing(&stderr) {
+            if reports_missing_container(&stderr) {
                 return Ok(ContainerState::Gone);
             }
             return Err(format!(
@@ -989,7 +992,7 @@ impl UpdateExecutor for LiveExecutor {
         if let Err(e) = self.spawner.kill_container(container_id) {
             // A missing container is already gone (see the
             // kill_container doc): log only other failures.
-            if !e.contains("no such container") {
+            if !reports_missing_container(&e) {
                 eprintln!(
                     "failed to stop orphan worker container {container_id} for run {}: {e}",
                     spawn.run_id
@@ -2071,18 +2074,26 @@ mod tests {
     }
 
     #[test]
-    fn inspect_reports_missing_matches_podman_phrases_only() {
-        assert!(inspect_reports_missing("Error: no such container"));
-        assert!(inspect_reports_missing(
+    fn reports_missing_container_matches_podman_phrases_only() {
+        assert!(reports_missing_container("Error: no such container"));
+        assert!(reports_missing_container(
             "Error: no such object: \"freshcrab-nonexistent-xyz\""
         ));
         // A storage/config failure is not a missing container:
         // it must surface as an error so the caller defers.
-        assert!(!inspect_reports_missing(
+        assert!(!reports_missing_container(
             "Error: no such file or directory: /run/containers/storage"
         ));
-        assert!(!inspect_reports_missing(
+        assert!(!reports_missing_container(
             "Error: unable to connect to Podman socket"
+        ));
+        // The kill-error shape carries the phrase inside a
+        // longer message: the kill sites read the same predicate.
+        assert!(reports_missing_container(
+            "podman kill failed (exit status: 125): no such container"
+        ));
+        assert!(!reports_missing_container(
+            "podman kill failed (exit status: 125): no such file or directory"
         ));
     }
 

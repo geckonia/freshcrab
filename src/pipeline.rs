@@ -38,7 +38,8 @@ use crate::forward::ForwardVerdict;
 use crate::handover::revoke_handover_file;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::live_executor::{
-    CompletionFile, ContainerInspector, ContainerState, LiveExecutor, PodmanInspector, LOG_FILE,
+    reports_missing_container, CompletionFile, ContainerInspector, ContainerState, LiveExecutor,
+    PodmanInspector, LOG_FILE,
 };
 use crate::notify::strip_newlines;
 use crate::observer::{Observer, TokenUsage};
@@ -497,13 +498,14 @@ fn kill_reclaimable_spawns(
         }
         match inspector.kill(container) {
             Ok(()) => {}
-            Err(e) if e.contains("no such container") => {
+            Err(e) if reports_missing_container(&e) => {
                 // Raced with the container exiting under `--rm`:
                 // it is gone now, which is the state the kill
-                // wanted. The match is the full podman phrase:
-                // a bare `no such` would also swallow a
-                // storage/config failure (`no such file ...`)
-                // on a live container and reclaim it alive.
+                // wanted. The match is the shared predicate (see
+                // `reports_missing_container`): a bare `no such`
+                // would also swallow a storage/config failure
+                // (`no such file ...`) on a live container and
+                // reclaim it alive.
             }
             Err(e) => {
                 eprintln!("reclaim: {package}: podman kill failed: {e}; deferring reclaim");
