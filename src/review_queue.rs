@@ -1743,6 +1743,16 @@ fn capture_obs_stamp_inputs(
 /// Whether the registry reads `name`'s content: `.spec` and
 /// `.changes` files, matched case-insensitively, like the
 /// filing check — every other file is present by name only.
+/// Whether any of the named files is a `.spec` file: the
+/// case-insensitive suffix test geectl's
+/// `EffectivePackage::has_spec` applies, so a side this
+/// returns false for is exactly the side the registry run
+/// skips downstream — no content read on such a side can
+/// ever be graded.
+fn names_have_spec<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
+    names.any(|name| name.to_ascii_lowercase().ends_with(".spec"))
+}
+
 fn is_spec_or_changes(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     lower.ends_with(".spec") || lower.ends_with(".changes")
@@ -2028,7 +2038,13 @@ fn reconcile_validator_content_bytes(
 /// length post-checked); an oversized file, a file the listing
 /// carries no size for, or a side naming more than
 /// `MAX_DIFF_FILES` content files fails closed to unknown —
-/// the count is checked before any read on the side. The
+/// the count is checked before any read on the side. A
+/// spec-less source side returns the names with empty
+/// contents before the count check instead: the registry run
+/// is skipped downstream on `has_spec`, so its contents
+/// would only be read to be thrown away. The target side is
+/// never skipped this way — its `.changes` contents feed the
+/// diff validators even when it carries no `.spec` file. The
 /// validator content reads for one submission share a 16 MiB
 /// total budget across both sides (listing sizes charged
 /// before each read, reconciled to the actual read size
@@ -2074,6 +2090,26 @@ fn read_effective_package(
                 return Err(format!("validator: link expansion failed: {e}"));
             }
         };
+        // A spec-less source side has nothing to validate:
+        // the registry run is skipped downstream on
+        // `has_spec`, so every content read here would be
+        // thrown away. Return the expanded names with empty
+        // contents before the count check and before any
+        // provider listing or content read. The target side
+        // is never skipped this way: its `.changes` contents
+        // feed the diff validators even when it carries no
+        // `.spec` file.
+        if side == "source"
+            && !names_have_spec(expanded.files.iter().map(|entry| entry.name.as_str()))
+        {
+            return Ok(EffectivePackage::new(
+                expanded
+                    .files
+                    .iter()
+                    .map(|entry| (entry.name.clone(), String::new()))
+                    .collect(),
+            ));
+        }
         // Pre-count the content files the expansion names:
         // an over-cap side is refused before any of its files
         // is read.
@@ -2178,6 +2214,22 @@ fn read_effective_package(
             files.push((entry.name.clone(), text));
         }
     } else {
+        // A spec-less source side has nothing to validate:
+        // the registry run is skipped downstream on
+        // `has_spec`, so every content read here would be
+        // thrown away. Return the names with empty contents
+        // before the count check and before any content read.
+        if side == "source"
+            && !names_have_spec(listing.entries.iter().map(|entry| entry.name.as_str()))
+        {
+            return Ok(EffectivePackage::new(
+                listing
+                    .entries
+                    .iter()
+                    .map(|entry| (entry.name.clone(), String::new()))
+                    .collect(),
+            ));
+        }
         // Pre-count the content files the listing names:
         // an over-cap side is refused before any of its files
         // is read.
@@ -26589,7 +26641,10 @@ mod tests {
     fn read_signals_validator_no_spec_is_clean_with_skipped() {
         // The source carries no `.spec`: the check is skipped
         // the way the filing check skips it, and the skip is
-        // recorded — the target is never read.
+        // recorded — the target is never read. No content read
+        // is canned on purpose: an uncanned read fails into
+        // unknown, so the clean outcome proves the `.changes`
+        // content was never read.
         let source = capture_source(
             Ok(test_listing(
                 Some(&"a".repeat(32)),
@@ -26604,13 +26659,76 @@ mod tests {
                 &[("foo.spec", &"e".repeat(32))],
                 None,
             )),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "clean");
+        assert_eq!(
+            snapshot.validator.skipped,
+            vec!["skipped: source-vs-base validators: no .spec file in home:alice/foo".to_string()]
+        );
+        assert_eq!(snapshot.validator.target_srcmd5, None);
+    }
+
+    #[test]
+    fn read_signals_validator_no_spec_linked_reads_no_content() {
+        // The source is a `_link` whose expansion names no
+        // `.spec`: the skip happens after the expansion — the
+        // delta alone carries no spec, so a run on the delta
+        // would have skipped wrongly — and before any content
+        // read. No content read or provider listing is canned
+        // on purpose: an uncanned read fails into unknown, so
+        // the clean outcome proves neither happened. The
+        // target is never read.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("_link", &"f".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                Some(("home:alice", "base")),
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
         )
-        .with_source_file(
+        .with_expand_link(
             "home:alice",
             "foo",
-            "foo.changes",
             Some(&"a".repeat(32)),
-            Ok(validator_changes("1.1")),
+            Ok(ExpandedLink {
+                files: vec![
+                    SourceFile {
+                        name: "foo-1.2.tar.gz".to_string(),
+                        size: None,
+                        mtime: None,
+                        md5: Some("t".repeat(32)),
+                    },
+                    SourceFile {
+                        name: "foo.changes".to_string(),
+                        size: None,
+                        mtime: None,
+                        md5: Some("c".repeat(32)),
+                    },
+                ],
+                target: Some(("home:alice".to_string(), "base".to_string())),
+                baserev: None,
+                branch: false,
+                levels: vec![ExpandedLinkLevel {
+                    project: "home:alice".to_string(),
+                    package: "base".to_string(),
+                    rev: Some(RevisionSpec::Md5("b".repeat(32))),
+                    files: [
+                        ("foo.changes".to_string(), Some("c".repeat(32))),
+                        ("foo-1.2.tar.gz".to_string(), Some("t".repeat(32))),
+                    ]
+                    .into_iter()
+                    .collect(),
+                }],
+            }),
         );
         let snapshot = validator_snapshot(&source);
         assert_eq!(snapshot.validator.status, "clean");
