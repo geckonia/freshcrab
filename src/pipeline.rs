@@ -12810,7 +12810,7 @@ mod tests {
         // The heartbeat must exempt the entry from reclaim, not
         // just persist a timestamp: a future reclaim change that
         // ignored last_progress_at must fail here.
-        let summary = reclaim_for_cycle(&mut reloaded, now, &dry).unwrap();
+        let summary = reclaim_for_cycle(&mut reloaded, now, &dry, &inspector).unwrap();
         assert_eq!(summary.queue_requeued, 0);
         let kept = reloaded.find("foo").unwrap();
         assert!(kept.spawn_record.is_some());
@@ -12944,7 +12944,7 @@ mod tests {
         // The heartbeat must exempt the entry from reclaim, not
         // just persist a timestamp: a future reclaim change that
         // ignored last_progress_at must fail here.
-        let summary = reclaim_for_cycle(&mut reloaded, now, &dry).unwrap();
+        let summary = reclaim_for_cycle(&mut reloaded, now, &dry, &inspector).unwrap();
         assert_eq!(summary.queue_requeued, 0);
         let kept = reloaded.find("foo").unwrap();
         assert!(kept.spawn_record.is_some());
