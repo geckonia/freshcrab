@@ -4879,31 +4879,42 @@ impl Queue {
     /// same package. Each reclaim goes through the
     /// dry-run guard. Returns what happened (in dry-run the report
     /// is all zeros: nothing was requeued or parked, only planned).
+    /// The reclaimable entries: `in_progress` or `pending` with a
+    /// lock reclaimable at `now`. The one reclaimable-entry filter:
+    /// `reclaim_stale` and `reclaimable_spawns` both read it, so the
+    /// kill pass can never kill containers the reclaim does not
+    /// reclaim, or miss ones it does. A lock may be taken while the
+    /// entry is still `pending` (the worker transitions it to
+    /// `in_progress` after locking), so a worker that dies between
+    /// the lock and the transition strands a reclaimable lock on a
+    /// `pending` entry. (`escalate_content_silence` shares only the
+    /// status half, with a different lock predicate, so it is not
+    /// part of this filter.)
+    pub fn reclaimable_entries(&self, now: u64) -> impl Iterator<Item = &QueueEntry> {
+        self.entries.iter().filter(move |e| {
+            (e.status == "in_progress" || e.status == "pending")
+                && e.lock.as_ref().is_some_and(|lock| lock.reclaimable(now))
+        })
+    }
+
     pub fn reclaim_stale(
         &mut self,
         now: u64,
         dry_run: &DryRun,
     ) -> Result<ReclaimReport, QueueError> {
         let reclaimable: Vec<(String, String, Option<String>)> = self
-            .entries
-            .iter()
-            .filter(|e| e.status == "in_progress" || e.status == "pending")
+            .reclaimable_entries(now)
             // A finished Muse run stays parked for collect (M6
             // re-attach): the worker wrote its completion, so the
             // next cycle collects it instead of reclaiming the
             // spawn and the handover away from under it.
             .filter(|e| !e.muse_spawn_finished())
-            .filter_map(|e| {
-                e.lock
-                    .as_ref()
-                    .filter(|lock| lock.reclaimable(now))
-                    .map(|_| {
-                        (
-                            e.package.clone(),
-                            e.instance.clone(),
-                            e.action_intent.clone(),
-                        )
-                    })
+            .map(|e| {
+                (
+                    e.package.clone(),
+                    e.instance.clone(),
+                    e.action_intent.clone(),
+                )
             })
             .collect();
         let mut report = ReclaimReport::default();
@@ -4944,16 +4955,12 @@ impl Queue {
     /// Snapshot the reclaimable entries carrying a live-executor
     /// spawn record (live executor, leaf 8): the reclaim kill pass
     /// in `reclaim_for_cycle` kills their containers before the
-    /// reclaim clears the records. Same filter as `reclaim_stale`
-    /// (status pending/in_progress, lock reclaimable) plus a spawn
-    /// record. Pure: no mutation, so the caller can inspect and
-    /// kill first and reclaim after.
+    /// reclaim clears the records. The shared `reclaimable_entries`
+    /// filter plus a spawn record. Pure: no mutation, so the caller
+    /// can inspect and kill first and reclaim after.
     pub fn reclaimable_spawns(&self, now: u64) -> Vec<(String, String, SpawnRecord)> {
-        self.entries
-            .iter()
-            .filter(|e| e.status == "in_progress" || e.status == "pending")
+        self.reclaimable_entries(now)
             .filter(|e| e.spawn_record.is_some())
-            .filter(|e| e.lock.as_ref().is_some_and(|lock| lock.reclaimable(now)))
             .map(|e| {
                 (
                     e.package.clone(),
@@ -11533,6 +11540,146 @@ mod tests {
         assert_eq!(names, ["foo", "qux"]);
         drop(q);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reclaimable_entries_reclaim_stale_and_spawns_agree() {
+        // The one reclaimable-entry filter, plus the reclaim-only
+        // guard: foo (reclaimable + spawn), bar (reclaimable, no
+        // spawn), baz (fresh lock + spawn), qux (pending +
+        // reclaimable + spawn), quux (reclaimable + finished Muse
+        // spawn, completion written). `reclaimable_spawns` is the
+        // entries with spawn records, guard-free; `reclaim_stale`
+        // is the entries minus the finished Muse runs, which stay
+        // parked for collect. A filter drift in any one reader
+        // splits the kill pass from the reclaim.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for name in ["foo", "bar", "baz", "qux", "quux"] {
+            q.add(
+                QueueEntry::new(
+                    name,
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        }
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("run-1", "c1", "c1", "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("bar", "in_progress", &live()).unwrap();
+        q.lock_entry("bar", "worker-1", 1000, &live()).unwrap();
+        q.set_status("baz", "in_progress", &live()).unwrap();
+        q.lock_entry("baz", "worker-1", 4600, &live()).unwrap();
+        q.record_spawn_for(
+            "baz",
+            "",
+            SpawnRecord::new("run-2", "c2", "c2", "/tmp/run-2"),
+            &live(),
+        )
+        .unwrap();
+        q.record_spawn_for(
+            "qux",
+            "",
+            SpawnRecord::new("run-3", "c3", "c3", "/tmp/run-3"),
+            &live(),
+        )
+        .unwrap();
+        q.lock_entry("qux", "worker-1", 1000, &live()).unwrap();
+        // quux: a finished Muse run — its handover file shows a
+        // completion, so the reclaim guard leaves it parked for
+        // collect instead of reclaiming the spawn and the
+        // handover away from under it.
+        let handover_path = format!(
+            "{}/freshcrab-handover-finished-muse-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        std::fs::write(
+            &handover_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "run_id": "run-4",
+                "backend": "muse",
+                "package": "quux",
+                "instance": "",
+                "factory_version": "1.9",
+                "upstream_version": "2.0",
+                "target": "factory",
+                "kind": "routine",
+                "brief_text": "brief",
+                "plan": {
+                    "package": "quux",
+                    "instance": "",
+                    "factory_version": "1.9",
+                    "upstream_version": "2.0",
+                    "source": "repology",
+                    "devel_project": null,
+                    "devel_package": null,
+                    "branch_project": null,
+                    "kind": "routine",
+                    "target": "factory",
+                    "changes_entry": "- Update to 2.0.",
+                    "description": "Update quux to 2.0.",
+                    "cves": [],
+                    "cve_regression_test": null
+                },
+                "workdir": "/tmp/run-4",
+                "completion_path": "/tmp/run-4/completion.json",
+                "verdict_path": "/tmp/run-4/verdict.json",
+                "log_path": "/tmp/run-4/agent-log.txt",
+                "heartbeat": {"package": "quux", "instance": ""},
+                "max_run_secs": 21600,
+                "state": "completed",
+                "created_at": "2026-12-12T09:58:29Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        q.set_status("quux", "in_progress", &live()).unwrap();
+        q.lock_entry("quux", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "quux",
+            "",
+            SpawnRecord::new_muse("run-4", &handover_path, "/tmp/run-4"),
+            &live(),
+        )
+        .unwrap();
+        let entries: Vec<&str> = q
+            .reclaimable_entries(4600)
+            .map(|e| e.package.as_str())
+            .collect();
+        assert_eq!(entries, ["foo", "bar", "qux", "quux"]);
+        let spawns = q.reclaimable_spawns(4600);
+        let names: Vec<&str> = spawns.iter().map(|(p, _, _)| p.as_str()).collect();
+        // No guard on the spawn snapshot: the finished Muse run
+        // is still listed, so the kill pass sees the same set
+        // the entries carry.
+        assert_eq!(names, ["foo", "qux", "quux"]);
+        let report = q.reclaim_stale(4600, &live()).unwrap();
+        assert_eq!(report.requeued, 3);
+        assert_eq!(report.parked, 0);
+        // The finished Muse run stays parked for collect: still
+        // in_progress, spawn record intact, still reclaimable
+        // once its completion is collected.
+        let quux = q.find("quux").unwrap();
+        assert_eq!(quux.status, "in_progress");
+        assert!(quux.spawn_record.is_some());
+        assert_eq!(q.reclaimable_entries(4600).count(), 1);
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&handover_path);
     }
 
     #[test]
