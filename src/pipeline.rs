@@ -12276,7 +12276,7 @@ mod tests {
         // the test binary runs tests in parallel, so the
         // deleted-cwd half runs in a subprocess: this test
         // re-invokes itself with FRESHCRAB_TEST_DELETED_CWD set.
-        // The child output must show exactly one passed test —
+        // The child summary line must show exactly one passed test —
         // a filter miss would exit 0 with zero tests run.
         if std::env::var_os("FRESHCRAB_TEST_DELETED_CWD").is_none() {
             let exe = std::env::current_exe().expect("test binary path");
@@ -12293,7 +12293,7 @@ mod tests {
             );
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
-                stdout.contains("1 passed"),
+                stdout.contains("test result: ok. 1 passed; 0 failed"),
                 "subprocess must run exactly one test: {stdout}"
             );
             return;
