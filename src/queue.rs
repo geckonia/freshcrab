@@ -152,7 +152,7 @@ pub struct ItemLock {
     /// worker limit is stale.
     pub last_progress_at: String,
     /// The mutating action the holder recorded before acting,
-    /// as pre-H8 queue files carry it (see `Queue::load`): the
+    /// as older queue files carry it (see `Queue::load`): the
     /// intent moved onto the entry, but an old file's lock may
     /// still carry one. Read on load and migrated onto the entry;
     /// never written (`skip_serializing`), so the next save drops
@@ -436,7 +436,7 @@ pub enum SourceState {
     Lost,
 }
 
-/// One reviewer-discovery bucket item (issue #40): the pull-request
+/// One reviewer-discovery bucket item: the pull-request
 /// handle plus the package it targets, so the dispatch gate can
 /// match contributor items to queued packages without re-reading
 /// the forge. `package` is empty when the target repository does
@@ -448,7 +448,7 @@ pub struct ReviewerDiscoveryBucketItem {
     pub package: String,
 }
 
-/// One instance's reviewer-discovery outcome (issue #40): the leg
+/// One instance's reviewer-discovery outcome: the leg
 /// outcomes as typed `LegOutcome`s — stored as their leg strings
 /// (`known`, `unknown: <reason>`, `truncated: <shown>`) — the
 /// five buckets, the unreadable items, and the loud warnings.
@@ -482,11 +482,11 @@ pub struct ReviewerDiscoveryInstance {
     pub bucket_github: Vec<ReviewerDiscoveryBucketItem>,
     #[serde(default)]
     pub bucket_gitlab: Vec<ReviewerDiscoveryBucketItem>,
-    /// Per-host GitHub legs (gap 6 leaf 4): host → leg outcome.
+    /// Per-host GitHub legs: host → leg outcome.
     /// The single `github_leg` above stays the primary host's
     /// leg (the default host when one is configured, else the
     /// first configured host); queue files written before this
-    /// leaf load with an empty map here.
+    /// field existed load with an empty map here.
     #[serde(default)]
     pub github_legs: BTreeMap<String, LegOutcome>,
     /// Per-host GitLab legs, as above.
@@ -533,7 +533,7 @@ impl ReviewerDiscoveryInstance {
     }
 }
 
-/// The latest reviewer-discovery run (issue #40), one outcome per
+/// The latest reviewer-discovery run, one outcome per
 /// scanned instance. A run replaces the record wholesale: the
 /// buckets are a snapshot of the forge at `recorded_at`, never an
 /// accumulation.
@@ -551,7 +551,7 @@ pub struct ReviewerDiscoveryRecord {
     pub unresolved_devel_packages: Vec<String>,
 }
 
-/// The submission baseline for the delta watch (issue #40): the
+/// The submission baseline for the delta watch: the
 /// last-seen state per handle, per leg — outgoing devel→Factory
 /// submit requests, incoming requests into devel projects, and
 /// the acting identity's own Gitea pull requests. The daemon diffs
@@ -618,7 +618,7 @@ pub struct ReclaimReport {
     /// revoke reason each carries: the caller writes `revoked`
     /// into a claimed file — the watcher closes the worker on
     /// sight — and removes a file still `requested`, which no
-    /// worker was ever spawned for (issue #496).
+    /// worker was ever spawned for.
     pub cleared_handover_paths: Vec<(String, String)>,
 }
 
@@ -652,8 +652,8 @@ pub struct ReclaimSummary {
 pub const HANDOFF_TRIED_CAP: usize = 8;
 pub const HANDOFF_TEXT_CAP: usize = 2000;
 
-/// The step name a testing-review decision answers (testing-operation
-/// leaf 4): the fingerprint for a held filing's review is
+/// The step name a testing-review decision answers: the fingerprint
+/// for a held filing's review is
 /// `testing-review:<filing tree>`, so the decision answers "this
 /// tree, as reviewed" — never another tree, never a filing with no
 /// tree. The approval value is the literal `approve` (see
@@ -663,7 +663,7 @@ pub const TESTING_REVIEW_STEP: &str = "testing-review";
 /// The graduation step: the fingerprint `testing-graduation:<package>`
 /// names the graduation question for a package — whether its
 /// consecutive clean-GO streak makes it eligible and a human confirms
-/// graduation (testing-operation leaf 5).
+/// graduation.
 pub const TESTING_GRADUATION_STEP: &str = "testing-graduation";
 
 /// The graduation fingerprint for a package:
@@ -674,7 +674,7 @@ pub fn testing_graduation_fingerprint_for(package: &str) -> String {
 }
 
 /// The handoff step for a GO-with-nits verdict waiting on the OCR
-/// fix loop (R-M2): `ocr-review:<filing tree>`, so the decision
+/// fix loop: `ocr-review:<filing tree>`, so the decision
 /// answers "these nits, on this tree" — never another tree, never
 /// a filing with no tree. The waiver value is the literal `approve`
 /// (see [`QueueEntry::ocr_nits_waived`]).
@@ -1031,19 +1031,18 @@ impl HandoffDecision {
     }
 }
 
-/// The record of a live-executor spawn on an entry (live
-/// executor, leaf 1): what the agent was invoked with, so later
-/// cycles can collect or reclaim it. Written by the spawn step
-/// (leaf 5); read by the collect step (leaf 7) and the reclaim
-/// integration (leaf 8).
+/// The record of a live-executor spawn on an entry: what the
+/// agent was invoked with, so later cycles can collect or reclaim
+/// it. Written by the spawn step; read by the collect step and
+/// the reclaim integration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnRecord {
     /// The run id: the agent session id, shared by the brief file,
     /// the completion file, and the container name.
     pub run_id: String,
-    /// The backend the item runs on (Muse backend, M1): which
-    /// agent the spawn belongs to. Records written before the
-    /// field existed (leaf 1) load as `opencode` (serde default).
+    /// The backend the item runs on: which agent the spawn belongs
+    /// to. Records written before the field existed load as
+    /// `opencode` (serde default).
     #[serde(default)]
     pub backend: AgentBackend,
     /// The podman container id of the spawned worker container.
@@ -1083,7 +1082,7 @@ impl SpawnRecord {
     }
 
     /// A Muse-backend spawn: no container, the handover file is
-    /// the spawn's record (Muse backend, M1).
+    /// the spawn's record.
     pub fn new_muse(run_id: &str, handover_path: &str, workdir: &str) -> Self {
         SpawnRecord {
             run_id: run_id.to_string(),
@@ -1166,7 +1165,7 @@ pub struct QueueEntry {
     /// with an empty map.
     #[serde(default)]
     pub source_states: BTreeMap<String, SourceState>,
-    /// The bounded-wait state for this entry (issue #40): the last
+    /// The bounded-wait state for this entry: the last
     /// build verdict, when to check again, and why. None when the
     /// entry is not waiting. Queue files without a `wait` field load
     /// with `None`.
@@ -1219,7 +1218,7 @@ pub struct QueueEntry {
     #[serde(default)]
     pub handoff_decision: Option<HandoffDecision>,
     /// The human's answer to the graduation question
-    /// (`testing-graduation:<package>`, testing-operation leaf 5):
+    /// (`testing-graduation:<package>`):
     /// recorded by `Queue::record_graduation_decision`, never by
     /// the filing-review path. A separate slot from
     /// `handoff_decision` — a graduation answer must never disturb
@@ -1242,7 +1241,7 @@ pub struct QueueEntry {
     /// separate record the daemon core owns (see `src/gates.rs`).
     #[serde(default)]
     pub gate_stamp: Option<GateStamp>,
-    /// The OCR verdict recorded beside the filing (issue #238):
+    /// The OCR verdict recorded beside the filing:
     /// the independent verdict on the exact final diff, bound to
     /// the gate-stamp tree key it judged. None until the dispatcher
     /// records the worker's verdict with the filing; a tree move
@@ -1250,8 +1249,8 @@ pub struct QueueEntry {
     /// `ocr_verdict` field load with `None`.
     #[serde(default)]
     pub ocr_verdict: Option<OcrVerdict>,
-    /// The filing the worker built and handed to the submitter queue
-    /// (issue #43): the SR payload (or maintenance target) the
+    /// The filing the worker built and handed to the submitter queue:
+    /// the SR payload (or maintenance target) the
     /// submitter files, as plain data — geectl's payload types
     /// carry no serde shape, so the parts are stored, never the
     /// payload. None until the worker hands a filing over; the
@@ -1269,7 +1268,7 @@ pub struct QueueEntry {
     #[serde(default)]
     pub testing: bool,
     /// Consecutive human-approved testing runs for this entry with a
-    /// clean GO verdict (testing-operation leaf 5): the confidence
+    /// clean GO verdict: the confidence
     /// instrument for per-package graduation. A decline resets it to
     /// zero, a NO-GO verdict resets it, and an approve on a run
     /// without a clean GO leaves it unchanged. Queue files without
@@ -1281,14 +1280,14 @@ pub struct QueueEntry {
     /// is still held. Set only by the graduation decision, never
     /// automatically; survives a refresh (a new update does not
     /// un-graduate the package). A later decline resets the streak
-    /// but does not revoke graduation — revocation is not this
-    /// leaf. Queue files without this field load with `false`.
+    /// but does not revoke graduation. Queue files without this
+    /// field load with `false`.
     #[serde(default)]
     pub testing_graduated: bool,
-    /// The live-executor spawn record (live executor, leaf 1):
-    /// what the agent was invoked with (run id, container id and
-    /// name, start time, per-run workdir), so later cycles can
-    /// collect or reclaim it. Written by the spawn step (leaf 5).
+    /// The live-executor spawn record: what the agent was invoked
+    /// with (run id, container id and name, start time, per-run
+    /// workdir), so later cycles can collect or reclaim it.
+    /// Written by the spawn step.
     /// None until the executor spawns an agent for this entry.
     /// Queue files without a `spawn_record` field load with `None`.
     #[serde(default)]
@@ -1458,8 +1457,8 @@ pub struct GateRpms {
     pub recorded_at: String,
 }
 
-/// The recorded OCR verdict's standing for a filing's tree (issue
-/// #238): the classification the submitter's verdict leg and the
+/// The recorded OCR verdict's standing for a filing's tree: the
+/// classification the submitter's verdict leg and the
 /// held-filings listing share, so the two verdicts agree on the
 /// verdict dimension. A verdict on another tree never binds this
 /// filing.
@@ -1478,7 +1477,7 @@ pub enum VerdictProof {
     WrongTree,
 }
 
-/// Whether a testing hold still withholds its filing (R2-L2):
+/// Whether a testing hold still withholds its filing:
 /// the hold applies while it is recorded and no release lifts
 /// it — neither an exact approval for the held tree nor a
 /// graduation release. The one hold-release rule, read by the
@@ -1490,7 +1489,7 @@ pub(crate) fn testing_hold_withholds(held: bool, approved: bool, released: bool)
     held && !approved && !released
 }
 
-/// Whether graduation releases a testing hold (R3-L2): a graduated
+/// Whether graduation releases a testing hold: a graduated
 /// package files live, unless its current tree was declined. The one
 /// graduation-release conjunction, read by the direct leg (whose
 /// graduation lives on the entry) and the forward leg (whose
@@ -1572,7 +1571,7 @@ impl QueueEntry {
     }
 
     /// True when this entry's Muse run finished: its handover
-    /// file shows a completion (M6 re-attach). Reclaim and
+    /// file shows a completion. Reclaim and
     /// content-silence escalation both leave such a run parked
     /// for collect, which owns it — reclaiming or escalating it
     /// would drop the run collect is about to finish.
@@ -1635,8 +1634,8 @@ impl QueueEntry {
         build_green && review_pass
     }
 
-    /// Classify the recorded OCR verdict for `filing`'s tree (issue
-    /// #238). The submitter's verdict leg and the held-filings
+    /// Classify the recorded OCR verdict for `filing`'s tree. The
+    /// submitter's verdict leg and the held-filings
     /// listing share this classification: a clean GO files, a GO
     /// with nits waits, a NO-GO refuses, and no verdict — or a
     /// verdict for another tree — leaves the filing unproved.
@@ -1655,7 +1654,7 @@ impl QueueEntry {
     }
 
     /// The fingerprint a testing-review decision must carry to answer
-    /// this entry's held filing (testing-operation leaf 4): the
+    /// this entry's held filing: the
     /// `testing-review` step with the pending filing's tree. None
     /// when the entry carries no pending filing — there is nothing
     /// to review. The fingerprint is short by construction (a step
@@ -1693,7 +1692,7 @@ impl QueueEntry {
     /// `fingerprint`. The one spelling of "recorded approve for
     /// this fingerprint", read by the approval rule, the streak
     /// replay guard, and the stale-approve clear, so the three
-    /// agree on case as well as on shape (R2-L4).
+    /// agree on case as well as on shape.
     pub fn has_recorded_approve_for(&self, fingerprint: &str) -> bool {
         self.handoff_decision.as_ref().is_some_and(|decision| {
             decision.decision.eq_ignore_ascii_case("approve") && decision.fingerprint == fingerprint
@@ -1701,7 +1700,7 @@ impl QueueEntry {
     }
 
     /// Whether this entry's filing will be held for human review
-    /// in a testing run (R2-L1): the run is testing, or the entry
+    /// in a testing run: the run is testing, or the entry
     /// was marked testing in an earlier run, and no exact approval
     /// releases it, and graduation does not exempt it (a graduated
     /// package files live, unless its current tree was declined).
@@ -1741,8 +1740,7 @@ impl QueueEntry {
 
     /// The graduation fingerprint for this entry:
     /// `testing-graduation:<package>`. The `freshcrab decide`
-    /// fingerprint that names the graduation question (testing-
-    /// operation leaf 5).
+    /// fingerprint that names the graduation question.
     pub fn testing_graduation_fingerprint(&self) -> String {
         testing_graduation_fingerprint_for(&self.package)
     }
@@ -1750,7 +1748,7 @@ impl QueueEntry {
     /// Reset the consecutive clean-GO run: a decline or a NO-GO
     /// breaks it. The one transition, called from the decide path
     /// and the verdict path alike, so a third break-event lands
-    /// here instead of a third bare `= 0` (R2-L9).
+    /// here instead of a third bare `= 0`.
     pub fn reset_graduation_streak(&mut self) {
         self.testing_graduation_streak = 0;
     }
@@ -1767,7 +1765,7 @@ impl QueueEntry {
     /// Whether the entry is eligible for graduation: it has not
     /// graduated already and its consecutive clean-GO streak meets
     /// the threshold. The threshold is the configured
-    /// `testing_graduate_after` count; unset means the Q4 default
+    /// `testing_graduate_after` count; unset means the default
     /// of one clean GO. Eligibility never graduates the package —
     /// a human still confirms with a graduation decision.
     pub fn testing_graduation_eligible(&self, threshold: Option<u32>) -> bool {
@@ -1775,14 +1773,14 @@ impl QueueEntry {
             return false;
         }
         // A zero threshold would make every package eligible with
-        // no clean GO at all; clamp it to the Q4 default of one.
+        // no clean GO at all; clamp it to the default of one.
         // (The config loader already rejects 0 as unset and values
         // above u32::MAX — this holds the invariant for any caller.)
         self.testing_graduation_streak >= threshold.unwrap_or(1).max(1)
     }
 
     /// The fingerprint a decision must carry to waive this entry's
-    /// GO-with-nits verdict (R-M2): the `ocr-review` step with the
+    /// GO-with-nits verdict: the `ocr-review` step with the
     /// pending filing's tree. None when the entry carries no
     /// pending filing — there is nothing to waive. Mirrors
     /// `testing_review_fingerprint`: the same step shape, the
@@ -1962,9 +1960,9 @@ impl QueueEntry {
     /// Drop the whole stamp (a red run deletes it). Returns false
     /// when there is no stamp. The recorded verdict goes with it:
     /// it judged the stamp's tree, so a verdict without its stamp
-    /// binds nothing (testing-operation leaf 6, tree-move clearing
-    /// rule — the verdict is cleared when the stamp moves, same
-    /// rule as the review sub-record it sits beside).
+    /// binds nothing (tree-move clearing rule — the verdict is
+    /// cleared when the stamp moves, same rule as the review
+    /// sub-record it sits beside).
     pub fn drop_gate_stamp(&mut self) -> bool {
         if self.gate_stamp.is_none() {
             return false;
@@ -2148,7 +2146,7 @@ fn carry_lock_intent(kept: &mut QueueEntry, dropped: &QueueEntry) {
     }
 }
 
-/// One dispatcher decision (issue #40, component 7): the outcome
+/// One dispatcher decision: the outcome
 /// for a package in a dispatch run, with the landed submit-request
 /// id when the decision was `filed`. The ledger is the record of
 /// what the dispatcher decided — and what landed where — so a later
@@ -2257,20 +2255,20 @@ struct QueueStoreFile {
     /// load with none (no sweep has run).
     #[serde(default)]
     cleanup_last_run_unix: Option<u64>,
-    /// The latest reviewer-discovery run (issue #40). Queue files
+    /// The latest reviewer-discovery run. Queue files
     /// without the field load with none (no run has recorded yet).
     #[serde(default)]
     reviewer_discovery: Option<ReviewerDiscoveryRecord>,
-    /// The submission baseline for the delta watch (issue #40).
+    /// The submission baseline for the delta watch.
     /// Queue files without the field load with none (no run has
     /// established it yet).
     #[serde(default)]
     submission_baseline: Option<SubmissionBaseline>,
-    /// The decision ledger (issue #40): one record per dispatcher
+    /// The decision ledger: one record per dispatcher
     /// decision. Queue files without the field load with none.
     #[serde(default)]
     decisions: Vec<DecisionRecord>,
-    /// The dispatch scan cursor (issue #40): the package the last
+    /// The dispatch scan cursor: the package the last
     /// scan stopped at, or None before the first scan. Queue files
     /// without the field load with none (scan from the start).
     #[serde(default)]
@@ -2299,15 +2297,15 @@ struct QueueStoreFile {
     /// with none.
     #[serde(default)]
     llm_outage_packages: std::collections::HashSet<String>,
-    /// The last pipeline pass's per-forge dispatch counts (gap 10,
-    /// leaf 3). Queue files without the field load with none (no
+    /// The last pipeline pass's per-forge dispatch counts. Queue files
+    /// without the field load with none (no
     /// pass has recorded yet).
     #[serde(default)]
     last_cycle_dispatch: Option<LastCycleDispatch>,
 }
 
-/// The last pipeline pass's per-forge dispatch counts (gap 10,
-/// leaf 3): what the cycle log printed and the status view shows.
+/// The last pipeline pass's per-forge dispatch counts: what the cycle
+/// log printed and the status view shows.
 /// Persisted with the store (see `QueueStoreFile`), so a separate
 /// `freshcrab status` invocation reads the last
 /// counts-changing pass's counts. None before the first
@@ -2388,15 +2386,15 @@ pub struct Queue {
     /// sweep has run since the store was created. Persisted with
     /// the store (see `QueueStoreFile`).
     cleanup_last_run_unix: Option<u64>,
-    /// The latest reviewer-discovery run (issue #40), or None
+    /// The latest reviewer-discovery run, or None
     /// before the first run. Persisted with the store (see
     /// `QueueStoreFile`).
     reviewer_discovery: Option<ReviewerDiscoveryRecord>,
-    /// The submission baseline for the delta watch (issue #40),
+    /// The submission baseline for the delta watch,
     /// or None before the first run. Persisted with the store (see
     /// `QueueStoreFile`).
     submission_baseline: Option<SubmissionBaseline>,
-    /// The decision ledger (issue #40): one record per dispatcher
+    /// The decision ledger: one record per dispatcher
     /// decision. Persisted with the store (see `QueueStoreFile`).
     decisions: Vec<DecisionRecord>,
     /// The dispatch scan cursor: the package the last scan stopped
@@ -2414,8 +2412,8 @@ pub struct Queue {
     /// outage declaration or clear. Persisted with the store (see
     /// `QueueStoreFile`).
     llm_outage_packages: std::collections::HashSet<String>,
-    /// The last pipeline pass's per-forge dispatch counts (gap 10,
-    /// leaf 3), or None before the first pass has recorded.
+    /// The last pipeline pass's per-forge dispatch counts, or None
+    /// before the first pass has recorded.
     /// Persisted with the store (see `QueueStoreFile`).
     last_cycle_dispatch: Option<LastCycleDispatch>,
     /// Daily-SR-cap slots the dispatcher has reserved for handoffs
@@ -2676,7 +2674,7 @@ impl Queue {
         // drop the rest, so the file converges to one entry per work
         // item on the next save.
         self.entries = compact(store.entries);
-        // Migrate lock-carried action intents (pre-H8 files): the
+        // Migrate lock-carried action intents (older files): the
         // intent moved onto the entry, but an old file's lock may
         // still carry one — a crashed mid-filing entry's guard.
         // Move it onto the entry (first-wins: an entry intent
@@ -2915,7 +2913,7 @@ impl Queue {
     }
 
     /// Persist the store, then notify for what landed (the stage
-    /// contract, M4): a successful save flushes the notifications
+    /// contract): a successful save flushes the notifications
     /// the run recorded; a failed save discards the pending events
     /// and returns the error. The discard is the point: the pending
     /// set is shared across views of the store, so without it the
@@ -3307,7 +3305,7 @@ impl Queue {
     /// insertion order. `now` is the epoch second the dispatch batch
     /// started, a snapshot for the batch: an entry whose wait state's
     /// next-check time is in the future is not due and is skipped
-    /// (bounded waits, issue #40), and one that becomes due
+    /// (bounded waits), and one that becomes due
     /// mid-batch waits for the next run — the judge, stamps, and
     /// locks read fresh clocks, the batch view does not.
     pub fn pending_prioritized(
@@ -3443,7 +3441,7 @@ impl Queue {
     }
 
     /// Record one pipeline pass's per-forge dispatch counts with
-    /// the time it ran, as epoch seconds (gap 10, leaf 3). The
+    /// the time it ran, as epoch seconds. The
     /// method takes the instant and formats it — one spelling, so
     /// callers never choose between `now_iso()` and `now_unix()`.
     /// Returns true when the record changed, so the cycle-end save
@@ -3562,7 +3560,7 @@ impl Queue {
 
     /// The review record for (`instance`, `reference`), if the store
     /// holds one. The one (instance, reference) record lookup for
-    /// callers holding the store (R3-L3): the forward evaluation
+    /// callers holding the store: the forward evaluation
     /// scans read it instead of spelling the match per scan, so the
     /// record identity gains a third key in one place. The review
     /// queue side reads the same key through its index (see
@@ -3575,7 +3573,7 @@ impl Queue {
 
     /// The review record for (`instance`, `reference`), mutably, if
     /// the store holds one. The mutable sibling of `find_review`
-    /// (R3b-L3): the fix-work routing marks the record it found,
+    /// The fix-work routing marks the record it found,
     /// so the (instance, reference) match lives once for both read
     /// and mark callers.
     pub fn find_review_mut(
@@ -3589,8 +3587,8 @@ impl Queue {
     }
 
     /// The packages the cleanup sweep is currently watching under
-    /// its hygiene grace (issue #39, leaf 1: the dashboard's
-    /// cleanup-queue filter). The first-seen keys are
+    /// its hygiene grace (the dashboard's cleanup-queue filter).
+    /// The first-seen keys are
     /// `pkg:<project>/<package>` (see `cleanup::stale_package_key`),
     /// so the package is the part after the last `/`; keys without
     /// one name no package and are skipped.
@@ -3660,7 +3658,7 @@ impl Queue {
     }
 
     /// Record the filing the worker handed to the submitter queue
-    /// for `package` (issue #43): the payload parts the submitter
+    /// for `package`: the payload parts the submitter
     /// files, with the gate-stamp tree they were built from. The
     /// entry is set pending — the submitter files it, and only the
     /// submitter files it. The lock is cleared on success, like
@@ -3764,12 +3762,12 @@ impl Queue {
     }
 
     /// Record the live-executor spawn for the (package, instance)
-    /// pair (Muse backend, M1): the spawn record the executor
+    /// pair: the spawn record the executor
     /// wrote the handover file (or spawned the container) for.
     /// In dry-run, logs the would-do and changes nothing, like
     /// every other queue mutator. A spawn record already on the
     /// entry fails closed: a live spawn exists, and only the
-    /// reclaim integration (opencode leaf 8 / Muse M6) may clear
+    /// reclaim integration may clear
     /// it — overwriting it here would lose the running agent's
     /// refs.
     pub fn record_spawn_for(
@@ -3790,7 +3788,7 @@ impl Queue {
         if let Some(existing) = &entry.spawn_record {
             // The instance rides the error like `no_entry_error`:
             // a bare package is ambiguous when two instances of
-            // one package are queued (issue #496).
+            // one package are queued.
             return Err(QueueError(format!(
                 "cannot record spawn for {package:?} (instance {instance:?}): a live spawn already exists (run {})",
                 existing.run_id
@@ -3802,8 +3800,8 @@ impl Queue {
     }
 
     /// Clear the live-executor spawn record for the (package,
-    /// instance) pair (reclaim integration, opencode leaf 8 /
-    /// Muse M6): reclaiming a stale lock re-queues the entry, and
+    /// instance) pair (reclaim integration): reclaiming a stale lock
+    /// re-queues the entry, and
     /// a lingering spawn record would refuse the next spawn
     /// (`record_spawn_for` fails closed on a live spawn). Returns
     /// the cleared spawn's handover path, if it had one, so the
@@ -3832,7 +3830,7 @@ impl Queue {
     }
 
     /// Record the OCR verdict for the (package, instance) pair,
-    /// bound to the tree key the caller passes (issue #238).
+    /// bound to the tree key the caller passes.
     /// Matches strictly (see `QueueEntry::matches_identity`), so a
     /// verdict lands on the entry that built the filing, never
     /// another instance's entry for the same package. The verdict
@@ -3867,8 +3865,8 @@ impl Queue {
             )));
         }
         // A NO-GO verdict resets the graduation streak: the
-        // consecutive clean-GO run is broken (testing-operation
-        // leaf 5, Q4). A GO verdict leaves the streak alone — the
+        // consecutive clean-GO run is broken. A GO verdict leaves the
+        // streak alone — the
         // bump happens on the human's approve, never on the
         // verdict itself.
         let is_no_go = verdict.kind() == OcrVerdictKind::NoGo;
@@ -4233,7 +4231,7 @@ impl Queue {
     /// field gets the value, plus the graduation flag where
     /// applicable — so the handoff arms, the graduation path, and
     /// the forward path all record through this one tail instead
-    /// of restating its three steps (R2-M2).
+    /// of restating its three steps.
     fn record_decision_tail<T: DecisionTarget>(
         target: &mut T,
         action: &str,
@@ -4252,7 +4250,7 @@ impl Queue {
 
     /// The entry a decision may be recorded on: the lookup plus
     /// the Hotfix guard, one refusal spelling for both decide
-    /// functions (R2-M7). `record_handoff_decision` calls it only
+    /// functions. `record_handoff_decision` calls it only
     /// after its no-entry forward fallback: a decision for a
     /// package with no entry may answer a held forward, so the
     /// prelude errors only when nothing answers.
@@ -4318,7 +4316,7 @@ impl Queue {
     ///
     /// A testing review answers a different unknown: a pending
     /// testing-held entry's held filing, fingerprinted as
-    /// `testing-review:<filing tree>` (testing-operation leaf 4).
+    /// `testing-review:<filing tree>`.
     /// The decision records on the already-pending entry — no
     /// unpark, no status change, the filing stays — and the
     /// submitter files an approved filing next cycle while a
@@ -4347,7 +4345,7 @@ impl Queue {
         // missing, Hotfix, or mismatched entry errors like the live
         // path instead of reporting a would-do.
         // No entry: the decision may answer a held forward on a
-        // review record (R-H2) — a forward has no queue entry to
+        // review record — a forward has no queue entry to
         // decide on — so the forward lookup runs before the entry
         // prelude errors.
         if !self.entries.iter().any(|e| e.package == package) {
@@ -4388,10 +4386,10 @@ impl Queue {
                     package,
                 ));
             }
-            // The graduation streak (testing-operation leaf 5):
+            // The graduation streak:
             // a decline breaks the consecutive run, so the streak
             // resets to zero; an approve counts only on a clean GO
-            // for the held filing's tree (Q4: a GO with nits does
+            // for the held filing's tree (a GO with nits does
             // not count, it waits for the fix loop) — an approve
             // without a clean GO leaves the streak unchanged.
             // The streak inputs are read before the tail records the
@@ -4482,7 +4480,7 @@ impl Queue {
         }
         // OCR-review path: a pending entry parked with an
         // ocr-review handoff answers a decision for that
-        // handoff's fingerprint (R-M2) — the waiver for a
+        // handoff's fingerprint — the waiver for a
         // GO-with-nits verdict. The fingerprint must match the
         // stored handoff exactly, and the step must be the
         // ocr-review step: a decision for another unknown never
@@ -4511,7 +4509,7 @@ impl Queue {
             }
         }
         // The entry is in no decidable state: the decision may
-        // answer a held forward on a review record (R-H2).
+        // answer a held forward on a review record.
         if let Some(changed) =
             self.try_record_forward_testing_decision(package, &decision, dry_run)?
         {
@@ -4524,7 +4522,7 @@ impl Queue {
     }
 
     /// Record a human decision answering a testing-held forward
-    /// (R-H2): scan the review records for a held forward whose
+    /// Scan the review records for a held forward whose
     /// testing-review fingerprint is the decision's and whose
     /// forward package is the CLI package, and record the
     /// decision on it. The package scope matters: the fingerprint
@@ -4569,8 +4567,8 @@ impl Queue {
         Ok(Some(false))
     }
 
-    /// Record a human's graduation decision for a package
-    /// (testing-operation leaf 5): the fingerprint
+    /// Record a human's graduation decision for a package:
+    /// the fingerprint
     /// `testing-graduation:<package>` names the graduation
     /// question, and the decision answers it. An `approve`
     /// graduates the package — but only when it is eligible (its
@@ -4645,11 +4643,11 @@ impl Queue {
     /// would-do. Returns how many entries were reset.
     /// Entries with a live spawn record are never reset here: a
     /// parked live-executor run keeps its lock and its spawn until
-    /// the collect step finishes it (opencode leaf 6) — resetting
-    /// one would drop the lock and orphan the spawn, and the next
-    /// dispatch would re-spawn the same entry. The full reclaim
-    /// integration (kill the container, clear the record) stays
-    /// leaf 8.
+    /// the collect step finishes it — resetting one would drop
+    /// the lock and orphan the spawn, and the next dispatch would
+    /// re-spawn the same entry. The full reclaim (kill the
+    /// container, clear the record) is the reclaim integration's
+    /// job, not this reset's.
     pub fn reset_stale_in_progress(&mut self, dry_run: &DryRun) -> Result<usize, QueueError> {
         let stranded: Vec<(String, String)> = self
             .entries
@@ -4965,8 +4963,8 @@ impl Queue {
     ) -> Result<ReclaimReport, QueueError> {
         let reclaimable: Vec<(String, String, Option<String>)> = self
             .reclaimable_entries(now)
-            // A finished Muse run stays parked for collect (M6
-            // re-attach): the worker wrote its completion, so the
+            // A finished Muse run stays parked for collect: the worker
+            // wrote its completion, so the
             // next cycle collects it instead of reclaiming the
             // spawn and the handover away from under it.
             .filter(|e| !e.muse_spawn_finished())
@@ -4987,7 +4985,7 @@ impl Queue {
                     // The escalated entry keeps no live spawn: the
                     // stale lock is gone, so a lingering spawn
                     // record would refuse the next spawn when the
-                    // entry is re-queued (issue #496).
+                    // entry is re-queued.
                     if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
                         report.cleared_handover_paths.push((path, reason));
                     }
@@ -5014,7 +5012,7 @@ impl Queue {
     }
 
     /// Snapshot the reclaimable entries carrying a live-executor
-    /// spawn record (live executor, leaf 8): the reclaim kill pass
+    /// spawn record: the reclaim kill pass
     /// in `reclaim_for_cycle` kills their containers before the
     /// reclaim clears the records. The shared `reclaimable_entries`
     /// filter plus a spawn record. Pure: no mutation, so the caller
@@ -5129,7 +5127,7 @@ impl Queue {
         Ok(())
     }
 
-    /// Record a reviewer-discovery run (issue #40), replacing the
+    /// Record a reviewer-discovery run, replacing the
     /// previous record wholesale. In dry-run the record is not
     /// persisted.
     pub fn record_reviewer_discovery(&mut self, record: ReviewerDiscoveryRecord, dry_run: &DryRun) {
@@ -5144,7 +5142,7 @@ impl Queue {
         self.reviewer_discovery.as_ref()
     }
 
-    /// Record a submission baseline (issue #40), replacing the
+    /// Record a submission baseline, replacing the
     /// previous baseline wholesale. In dry-run the baseline is not
     /// persisted.
     pub fn set_submission_baseline(&mut self, baseline: SubmissionBaseline, dry_run: &DryRun) {
@@ -5159,7 +5157,7 @@ impl Queue {
         self.submission_baseline.as_ref()
     }
 
-    /// Record a dispatcher decision (issue #40): one ledger entry
+    /// Record a dispatcher decision: one ledger entry
     /// per dispatched package, with the landed SR id when the
     /// decision filed one. The ledger is capped at
     /// `DECISION_LEDGER_CAP` entries — the oldest drop first. In
@@ -5190,7 +5188,7 @@ impl Queue {
             .and_then(|e| e.source_states.get(source).copied())
     }
 
-    /// Record a bounded-wait state for `package` (issue #40), on
+    /// Record a bounded-wait state for `package`, on
     /// the entry with no instance (see `set_wait_state_for`).
     /// Errors when there is no entry for the package. In dry-run,
     /// logs the would-do and changes nothing.
@@ -5244,7 +5242,7 @@ impl Queue {
         Ok(())
     }
 
-    /// Clear the bounded-wait state for `package` (issue #40): the
+    /// Clear the bounded-wait state for `package`: the
     /// build recovered, so the entry waits no longer. Errors when
     /// there is no entry for the package. In dry-run, logs the
     /// would-do and changes nothing.
@@ -5510,7 +5508,7 @@ impl Queue {
     /// (the day number from [`day_of_epoch`]). Direct filings count
     /// through the entry's `sr_id` and its `filed_at`; forward
     /// filings count through the durable mark on the review record
-    /// (`self_filed_id` and `self_filed_at`, R-H1) — a forward has
+    /// (`self_filed_id` and `self_filed_at`) — a forward has
     /// no queue entry to mark, so the record carries the filed id
     /// and time instead of only the bounded decision ledger. A
     /// direct filing leaves both an entry mark and a decision, so
@@ -5663,8 +5661,8 @@ pub fn day_of_epoch(secs: u64) -> u64 {
 }
 
 /// The start (00:00 UTC) of the day an epoch timestamp falls on:
-/// the day-start helper M17's home named, derived from the one
-/// `day_of_epoch` primitive so a window change lands once.
+/// derived from the one `day_of_epoch` primitive so a window
+/// change lands once.
 pub fn day_start(ts: u64) -> u64 {
     day_of_epoch(ts) * DAY_SECS
 }
@@ -7125,7 +7123,7 @@ mod tests {
 
     #[test]
     fn ts_in_range_is_half_open() {
-        // R4b-L3: the window includes its start and excludes its
+        // The window includes its start and excludes its
         // end — the boundary the activity list, the activity
         // stats, and `sr_filed_in_range` all share.
         assert!(!ts_in_range(9, 10, 20));
@@ -7416,7 +7414,7 @@ mod tests {
 
     #[test]
     fn record_pending_filing_for_flips_in_progress_to_pending() {
-        // The collect fix (High 5, #534): a filing recorded for an
+        // A filing recorded for an
         // entry parked in_progress must flip it to pending, or the
         // submitter — which files only pending entries — strands
         // it a cycle with a reserved cap slot. Pinned here at the
@@ -8182,7 +8180,7 @@ mod tests {
 
     #[test]
     fn srs_filed_today_counts_forward_after_ledger_drain() {
-        // R-H1: a filed forward counts through the durable record
+        // A filed forward counts through the durable record
         // mark, not only through the bounded decision ledger — so
         // flooding the ledger past its cap cannot drain it out of
         // today's count.
@@ -8320,7 +8318,7 @@ mod tests {
 
     #[test]
     fn store_write_after_filing_does_not_redate_the_filing() {
-        // H1: a store write to a filed entry must not move its
+        // A store write to a filed entry must not move its
         // filing to today. File yesterday (move `filed_at` back a
         // day), then write through `set_source_state_for` — the
         // write bumps `updated_at` to now, but the filing still
@@ -8463,7 +8461,7 @@ mod tests {
     fn cap_remaining_counts_reservations() {
         // The one remaining-cap read is slot-aware: a reserved slot
         // shrinks it, where the old filed-only fold formula would
-        // have read the full cap — the drift R-M12 filed.
+        // have read the full cap, ignoring the reservations.
         let _clock = crate::observer::PinnedToday::pin();
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -9172,7 +9170,7 @@ mod tests {
 
     #[test]
     fn record_handoff_decision_answers_a_refused_forward_with_a_fingerprint() {
-        // R3b-L2: a decision for a refusal-only forward records
+        // A decision for a refusal-only forward records
         // on the review record once the record carries a
         // fingerprint — a forward has no queue entry to decide
         // on, and the refusal alone must not make it undecidable.
@@ -9246,7 +9244,7 @@ mod tests {
 
     #[test]
     fn record_handoff_decision_answers_a_held_forward() {
-        // R-H2: a decision for a held forward records on the
+        // A decision for a held forward records on the
         // review record — a forward has no queue entry to decide
         // on. A wrong fingerprint errors, and a dry-run decision
         // changes nothing.
@@ -9287,7 +9285,7 @@ mod tests {
 
     #[test]
     fn record_handoff_decision_falls_through_to_a_held_forward() {
-        // R-H2: an entry in no decidable state does not block the
+        // An entry in no decidable state does not block the
         // forward arm — a done entry for the package falls through
         // to the held forward on the record.
         let path = tmp_path();
@@ -9348,7 +9346,7 @@ mod tests {
 
     #[test]
     fn record_handoff_decision_answers_an_ocr_review_handoff() {
-        // R-M2: a decision for a parked ocr-review handoff records
+        // A decision for a parked ocr-review handoff records
         // on the entry — the waiver for a GO-with-nits verdict. A
         // wrong fingerprint errors, and a dry-run decision changes
         // nothing.
@@ -9407,7 +9405,7 @@ mod tests {
 
     #[test]
     fn record_handoff_decision_ignores_a_non_ocr_review_handoff() {
-        // R-M2: the OCR arm answers only an ocr-review handoff —
+        // The OCR arm answers only an ocr-review handoff —
         // a decision for another step's parked handoff falls
         // through to the not-escalated error instead of recording
         // a waiver against the wrong unknown.
@@ -9442,7 +9440,7 @@ mod tests {
 
     #[test]
     fn record_handoff_decision_ocr_arm_requires_pending() {
-        // Fix round: the OCR-review arm answers only a pending
+        // The OCR-review arm answers only a pending
         // entry. `mark_filed` retains the handoff, so a replayed
         // decision on a done entry must not mutate its decision
         // slot, and one on an in-progress entry must not record
@@ -9578,7 +9576,7 @@ mod tests {
 
     #[test]
     fn testing_mixed_case_approve_bumps_streak() {
-        // #455: the streak is_approve in record_handoff_decision
+        // The streak is_approve in record_handoff_decision
         // folds case like testing_review_approved — "Approve" on a
         // clean GO bumps the streak instead of resetting it.
         let path = tmp_path();
@@ -9606,7 +9604,7 @@ mod tests {
 
     #[test]
     fn has_recorded_approve_for_folds_case() {
-        // R2-L4: the one "recorded approve for this fingerprint"
+        // The one "recorded approve for this fingerprint"
         // predicate folds case — a capitalized `Approve` recorded
         // for the fingerprint counts, while a non-approve value or
         // a fingerprint for another tree does not.
@@ -9629,7 +9627,7 @@ mod tests {
 
     #[test]
     fn testing_hold_withholds_needs_a_hold_and_no_release() {
-        // R2-L2: the one hold-release rule — a hold withholds
+        // The one hold-release rule — a hold withholds
         // while it is recorded and no approval or graduation
         // release lifts it.
         assert!(testing_hold_withholds(true, false, false));
@@ -9641,7 +9639,7 @@ mod tests {
 
     #[test]
     fn testing_hold_applies_follows_graduation() {
-        // R2-L1: the one "will this filing be held" predicate —
+        // The one "will this filing be held" predicate —
         // a testing run holds an unreviewed filing, and graduation
         // exempts it.
         let path = tmp_path();
@@ -9657,7 +9655,7 @@ mod tests {
 
     #[test]
     fn replayed_capitalized_approve_does_not_inflate_streak() {
-        // R2-L4: the replay guard reads the shared predicate, so a
+        // The replay guard reads the shared predicate, so a
         // capitalized `Approve` recorded for the fingerprint counts
         // as an approve — re-approving the same clean-GO run does
         // not bump the streak again.
@@ -9692,7 +9690,7 @@ mod tests {
 
     #[test]
     fn testing_replayed_mixed_case_approve_does_not_inflate_streak() {
-        // #455: the replay guard already_approved folds case — a
+        // The replay guard already_approved folds case — a
         // re-run of the same approve in a different casing is the
         // same approve, not a new streak step.
         let path = tmp_path();
@@ -9733,7 +9731,7 @@ mod tests {
 
     #[test]
     fn testing_review_declined_ignores_case_variants_of_approve() {
-        // #455: testing_review_declined folds case like
+        // Case folds in testing_review_declined like
         // testing_review_approved — "Approve" is an approve, never
         // a decline, so it is neither approved-and-declined nor a
         // refusal of the tree.
@@ -9764,7 +9762,7 @@ mod tests {
 
     #[test]
     fn no_go_clears_stale_mixed_case_approve() {
-        // #455: the stale-approve clear in record_ocr_verdict
+        // The stale-approve clear in record_ocr_verdict
         // folds case — a stored "Approve" is cleared by a NO-GO
         // just like a stored "approve", so a re-approve after a
         // fresh clean GO counts instead of reading as a replay.
@@ -9919,7 +9917,7 @@ mod tests {
 
     #[test]
     fn testing_approve_with_nits_does_not_bump_streak() {
-        // Q4: a GO with nits does not count — it waits for the fix
+        // A GO with nits does not count — it waits for the fix
         // loop. The streak stays put, it does not reset either.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -9969,7 +9967,7 @@ mod tests {
 
     #[test]
     fn graduation_streak_transitions_live_on_the_entry() {
-        // R2-L9: the streak transitions are entry methods — a
+        // The streak transitions are entry methods — a
         // decline or NO-GO resets through reset_graduation_streak
         // and a clean-GO approve bumps through
         // bump_graduation_streak — so the decide path and the
@@ -9989,7 +9987,7 @@ mod tests {
 
     #[test]
     fn testing_refused_decision_leaves_graduation_streak() {
-        // The streak/tail composition (rebase onto #434): the tail's
+        // The streak/tail composition: the tail's
         // dry-run gate refuses the record, so the streak must not
         // move — a refused approve bumps nothing, a refused decline
         // resets nothing. The streak inputs are read before the
@@ -10055,7 +10053,7 @@ mod tests {
 
     #[test]
     fn graduation_eligibility_follows_threshold() {
-        // The predicate, pinned directly: the Q4 default is one
+        // The predicate, pinned directly: the default is one
         // clean GO; a configured count needs that many; an already
         // graduated package is never eligible again.
         let mut entry = QueueEntry::new(
@@ -10127,7 +10125,7 @@ mod tests {
 
     #[test]
     fn record_graduation_decision_accepts_case_variants() {
-        // #455: record_graduation_decision folds case like
+        // Case folds in record_graduation_decision like
         // testing_review_approved — "Approve", "APPROVE", and any
         // other casing of `approve` graduate too. Only the exact
         // word (case-insensitively) graduates — "approved" is
@@ -10398,9 +10396,9 @@ mod tests {
 
     #[test]
     fn graduation_fields_default_on_old_queue_files() {
-        // Queue files written before this leaf load with a zero
-        // streak and ungraduated, like every other serde-default
-        // field.
+        // Queue files written before these fields existed load with
+        // a zero streak and ungraduated, like every other
+        // serde-default field.
         let legacy = tmp_path();
         fs::write(
             &legacy,
@@ -10662,7 +10660,7 @@ mod tests {
 
     #[test]
     fn hotfix_entries_take_no_decision_on_either_path() {
-        // R2-M7: the entry-existence + Hotfix prelude is shared —
+        // The entry-existence + Hotfix prelude is shared —
         // both decide functions refuse a Hotfix entry in the same
         // shape, naming the decision kind.
         let path = tmp_path();
@@ -10712,7 +10710,7 @@ mod tests {
 
     #[test]
     fn escalated_mismatch_names_the_package() {
-        // R2-M7: the fingerprint-mismatch constructor is shared —
+        // The fingerprint-mismatch constructor is shared —
         // the escalated arm refuses in the same shape as the
         // testing and graduation arms, naming the package.
         let path = tmp_path();
@@ -10742,7 +10740,7 @@ mod tests {
 
     #[test]
     fn graduation_decision_dry_run_changes_nothing() {
-        // R2-M2: the graduation path records through the shared
+        // The graduation path records through the shared
         // tail, so the dry-run gate refuses there exactly as on
         // the handoff arms — a valid decision logs the would-do
         // and changes nothing.
@@ -11490,12 +11488,12 @@ mod tests {
 
     #[test]
     fn reset_stale_in_progress_keeps_the_parked_handoff() {
-        // Leaf 9b (#549): the handoff an earlier stop left must
-        // survive the reclaim reset — the re-spawn after the crash
-        // delivers it, so the crash path does not lose the context.
-        // Regression guard for the reset half only: it passes
-        // without the 9b delivery, so the thread-through itself is
-        // pinned by `crash_reclaim_then_redispatch_delivers_the_parked_handoff`
+        // The handoff an earlier stop left must survive the reclaim
+        // reset — the re-spawn after the crash delivers it, so the
+        // crash path does not lose the context. Regression guard for
+        // the reset half only: it passes without the re-spawn
+        // delivery, so the thread-through itself is pinned by
+        // `crash_reclaim_then_redispatch_delivers_the_parked_handoff`
         // in worker.rs.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -11517,7 +11515,7 @@ mod tests {
     #[test]
     fn reset_stale_in_progress_skips_entries_with_a_live_spawn() {
         // A parked live-executor run keeps its lock and its spawn
-        // until the collect step finishes it (opencode leaf 6):
+        // until the collect step finishes it:
         // the dispatch-start reset must not un-park it.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -11572,7 +11570,7 @@ mod tests {
 
     #[test]
     fn reset_stale_in_progress_skips_entries_with_a_muse_spawn() {
-        // M6: a parked Muse run keeps its lock and its spawn
+        // A parked Muse run keeps its lock and its spawn
         // until collect finishes it — the dispatch-start reset
         // must not un-park it, same as the opencode spawn above.
         let path = tmp_path();
@@ -12144,7 +12142,7 @@ mod tests {
 
     #[test]
     fn drop_gate_stamp_clears_ocr_verdict() {
-        // Testing-operation leaf 6, tree-move clearing rule: a red
+        // Tree-move clearing rule: a red
         // run deletes the stamp, and the verdict judged that
         // stamp's tree — it goes with the stamp instead of
         // surviving beside a tree nothing stamps.
@@ -12185,7 +12183,7 @@ mod tests {
 
     #[test]
     fn ocr_verdict_without_grader_is_refused_at_construction() {
-        // R-M1: a verdict that cannot name its grader cannot gate
+        // A verdict that cannot name its grader cannot gate
         // a filing — `go` refuses it at construction, and so does
         // deserialization, so no graderless verdict can be built
         // to smuggle into the gate. `record_ocr_verdict` still
@@ -12381,7 +12379,7 @@ mod tests {
 
     #[test]
     fn load_migrates_lock_carried_action_intent_onto_the_entry() {
-        // Pre-H8 files carry the intent on the lock; loading one
+        // Older files carry the intent on the lock; loading one
         // moves it onto the entry, so a crashed mid-filing entry
         // keeps its duplicate-filing guard across the upgrade —
         // and the lock no longer carries it.
@@ -12579,7 +12577,7 @@ mod tests {
 
     #[test]
     fn spawn_record_leaf1_shape_loads_as_opencode() {
-        // A record written by leaf 1 (plain container strings, no
+        // An old record (plain container strings, no
         // backend, no handover path) loads with the Muse fields at
         // their defaults — old queue files keep loading.
         let old: SpawnRecord = serde_json::from_str(
@@ -12684,7 +12682,7 @@ mod tests {
     fn record_spawn_for_refusal_names_the_instance() {
         // The refusal names the (package, instance) pair like
         // `no_entry_error`: a bare package is ambiguous when two
-        // instances of one package are queued (issue #496).
+        // instances of one package are queued.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let mut entry = QueueEntry::new(
@@ -12794,8 +12792,8 @@ mod tests {
 
     #[test]
     fn lock_content_report_with_handover_step_lands() {
-        // The Muse live-executor handover step is a known step
-        // (issue #496): the executor reports the branch project
+        // The Muse live-executor handover step is a known step:
+        // the executor reports the branch project
         // through it, and the report must land instead of being
         // discarded as a bare heartbeat.
         let mut lock = ItemLock::new("worker-1", 1000);
@@ -13275,7 +13273,7 @@ mod tests {
 
     #[test]
     fn heartbeat_guarded_save_keeps_a_dispatchers_mutation() {
-        // Leaf 4: a heartbeat during dispatch does not lose the dispatcher's
+        // A heartbeat during dispatch does not lose the dispatcher's
         // mutation. The daemon holds the queue open for its whole run (and
         // its flock with it), so the heartbeat loads read-only and saves
         // guarded: the file ends up with both the dispatcher's lock and the
@@ -13392,7 +13390,7 @@ mod tests {
 
     #[test]
     fn daemon_save_keeps_a_mid_cycle_heartbeat() {
-        // Blocker 1 (plusky CR on #493): the daemon reloads once at
+        // The daemon reloads once at
         // cycle start and its saves are blind renames, so a heartbeat
         // landing after the reload and before the cycle-end save was
         // silently discarded. The daemon side now merges the
@@ -13638,7 +13636,7 @@ mod tests {
 
     #[test]
     fn daemon_merge_keeps_a_newer_in_memory_updated_at() {
-        // OCR nit on #493: the merge adopted the disk `updated_at`
+        // The merge adopted the disk `updated_at`
         // unconditionally, rewinding an entry the daemon had moved
         // on after the disk copy was written. The merge keeps the
         // newer of the two stamps — the heartbeat fields still move,
@@ -13778,7 +13776,7 @@ mod tests {
 
     #[test]
     fn load_records_stamps_only_after_a_successful_parse() {
-        // Blocker 2 (plusky CR on #493): stamps recorded before the
+        // Stamps recorded before the
         // parse named bytes the store never adopted when the file was
         // corrupt. The stamps now move only once the parse has
         // succeeded, so a failed load leaves the previous stamps.
@@ -13973,7 +13971,7 @@ mod tests {
     fn reclaim_clears_the_spawn_and_names_its_handover_file() {
         // A stale parked entry re-queues without its spawn: the
         // lock is gone, so a lingering spawn record would refuse
-        // the next spawn (issue #496). The reclaimed handover
+        // the next spawn. The reclaimed handover
         // path rides the report so the caller can remove the
         // orphaned file.
         let path = tmp_path();
@@ -14132,7 +14130,7 @@ mod tests {
 
     #[test]
     fn crash_between_post_and_save_parks_instead_of_refiling() {
-        // The crash window leaf 6 closes: the submitter recorded
+        // The crash window: the submitter recorded
         // the intent and persisted it, the POST landed, and the
         // run died before `mark_filed` saved. The next run reloads
         // the durable intent and parks the entry instead of

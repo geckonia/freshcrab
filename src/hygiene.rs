@@ -1,4 +1,4 @@
-//! Project hygiene sweeps (issue #22): report-only detection of
+//! Project hygiene sweeps: report-only detection of
 //! obsolete platforms and long-broken never-integrated packages in
 //! OBS devel and home projects.
 //!
@@ -8,7 +8,7 @@
 //! only once detection is trusted, and only for entries the maintainer
 //! was notified about that stayed qualifying through the grace period.
 //!
-//! Policy (decided 2026-11-27, documented on issue #22):
+//! Policy:
 //! - Duration threshold: 90 days.
 //! - Broken means not building anywhere: the package fails in every
 //!   repository that counts for it. For a package in Factory, that
@@ -63,8 +63,8 @@ pub const MAINTAINED_PROJECTS_LOOKUP_FAILED: &str = "cannot list maintained proj
 
 /// How many job-history entries to read per repository when dating
 /// the last success. The entries arrive newest-first — geectl's
-/// `job_history` sorts by endtime descending (geectl #489, fixed in
-/// #490), entries without an endtime last — so the sustained check
+/// `job_history` sorts by endtime descending, with entries
+/// without an endtime last — so the sustained check
 /// reads the latest success as the first success in the list, dated
 /// by its endtime, and the window's reach as the earliest endtime in
 /// the window. A window that reaches back past the threshold with no
@@ -272,8 +272,8 @@ pub fn request_integrated_package(req: &Request, project: &str, package: &str) -
 /// before `now_unix`: the latest success (when there is one) predates
 /// the threshold, or the window reaches back past the threshold with
 /// no success at all. The entries arrive newest-first — geectl's
-/// `job_history` sorts by endtime descending (geectl #489, fixed in
-/// #490), entries without an endtime last — so the latest success is
+/// `job_history` sorts by endtime descending, with entries
+/// without an endtime last — so the latest success is
 /// the first success in the list, dated by its endtime, and the
 /// window's reach is the earliest endtime in the window. An empty
 /// history, or a window that does not reach back past the threshold,
@@ -285,9 +285,8 @@ pub fn sustained_broken(entries: &[JobHistoryEntry], now_unix: u64) -> bool {
     // Fail-closed: a success without an endtime cannot be dated, so
     // any endtime-less success vetoes — including one sorted after a
     // dated success (undated entries sort last whatever their
-    // starttime is). Only endtime dates an entry: it is the sort key
-    // (geectl #489), and a job's starttime and readytime never exceed
-    // its endtime.
+    // starttime is). Only endtime dates an entry: it is the sort key,
+    // and a job's starttime and readytime never exceed its endtime.
     if entries
         .iter()
         .filter(|e| is_success_code(&e.code))
@@ -772,7 +771,7 @@ pub fn run_hygiene(
 }
 
 /// List the OBS projects where `login` is a project-level
-/// maintainer, through geectl's membership list (issue #119): the
+/// maintainer, through geectl's membership list: the
 /// role filter keeps maintainer rows and the kind filter keeps
 /// projects, so package-level maintainership never qualifies a
 /// project. Group-held roles resolve inside the list. A search or
@@ -818,7 +817,7 @@ fn skipped_maintained_project_line(skipped: &SkippedMembership) -> String {
     )
 }
 
-/// Resolve the projects a hygiene run sweeps (issue #119): the
+/// Resolve the projects a hygiene run sweeps: the
 /// `--project` flags first, then the authenticated user's
 /// project-level maintainerships from OBS, minus the
 /// `hygiene_projects` exclusion list from the config. Duplicates
@@ -842,8 +841,8 @@ pub fn resolve_hygiene_projects(
     if !cli_projects.is_empty() {
         // CLI values are user input like the config entries: validate
         // each one here, so `--project ..` fails fast with a clear
-        // error instead of failing deep in the run at the first OBS
-        // call (see issue #60).
+        // error instead of failing deep in the run at the first
+        // OBS call.
         for project in cli_projects {
             if !geectl::obs_name::valid_obs_name(project) {
                 return Err(format!(
@@ -1158,7 +1157,7 @@ mod tests {
     fn sustained_broken_trusts_newest_first() {
         let now = 1_800_000_000u64;
         let cutoff = now - BROKEN_DURATION_SECS;
-        // Entries arrive newest-first (geectl #489, fixed in #490):
+        // Entries arrive newest-first:
         // the first success is the latest success, dated by its
         // endtime, and the window's reach is the earliest endtime.
         // The order is the contract, not a tolerance — an

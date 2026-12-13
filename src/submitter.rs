@@ -3,7 +3,7 @@
 //!
 //! Two halves, one queue store:
 //!
-//! * Pending direct filings (issue #42): the worker records a
+//! * Pending direct filings: the worker records a
 //!   `PendingFiling` on an entry when its executor completed; the
 //!   submitter files it only while the exact-tree gate stamp still
 //!   proves the filing's tree — a GREEN build and a PASS review for
@@ -17,7 +17,7 @@
 //!   bounds the run; a filed SR is marked and saved immediately so
 //!   a crash after filing cannot lose the id and file the same change
 //!   twice next cycle.
-//! * Forward evaluation (issue #43): each own-change review record
+//! * Forward evaluation: each own-change review record
 //!   is re-evaluated against live OBS state with the forward rules
 //!   and the autoforward gate, re-discovered every cycle; DUE files
 //!   a forward to Factory, the declined variants ask, and the rest
@@ -71,21 +71,21 @@ use std::collections::BTreeMap;
 const RETRY_DELAY_SECS: u64 = 3600;
 
 /// Consecutive validator refusals before the submitter escalates
-/// instead of retrying (#563 item 4): the first refusal plus two
+/// instead of retrying: the first refusal plus two
 /// hourly retries — about three hours for the packager (or the
 /// LLM) to unblock the filing on its own. A deterministic refusal
 /// never self-heals, so past this point a human owns it.
 const VALIDATOR_REFUSAL_ESCALATE_AFTER: u32 = 3;
 
-/// The re-spawn cap for the OCR fix loop (R-M2, testing-design
-/// Q7): two re-spawns per verdict fingerprint, then a human owns
-/// it. The loop's own cap, not the dispatcher's
+/// The re-spawn cap for the OCR fix loop: two re-spawns
+/// per verdict fingerprint, then a human owns it. The
+/// loop's own cap, not the dispatcher's
 /// `handoff_max_respawns` (whose default is 1): a GO-with-nits
 /// verdict needs its two fix attempts before it escalates.
 const OCR_REVIEW_MAX_RESPAWNS: u32 = 2;
 
 /// The lock owner the submitter files under: the filing lock it
-/// takes before recording the filing intent (gap 8 leaf 6).
+/// takes before recording the filing intent.
 const SUBMITTER_LOCK_OWNER: &str = "submitter";
 
 /// Persist a mutated review view back into the queue store.
@@ -129,8 +129,8 @@ pub struct SubmitterReport {
     pub forwards_filed: usize,
     pub forwards_planned: usize,
     pub forwards_skipped: usize,
-    /// Per-forge skipped counts, keyed `"{forge}/{instance}"`
-    /// (gap 10, leaf 3): the same events the `direct_skipped` /
+    /// Per-forge skipped counts, keyed `"{forge}/{instance}"`:
+    /// the same events the `direct_skipped` /
     /// `forwards_skipped` totals count, broken down by the (forge,
     /// instance) pair. The pipeline fold merges this into the
     /// dispatch report's per-forge map, so the folded map sums
@@ -142,8 +142,8 @@ pub struct SubmitterReport {
     /// carries this into the dispatch report's `cap_stopped`
     /// (see `count_direct_cap_stopped`).
     pub direct_cap_stopped: usize,
-    /// Per-forge cap-stop counts, keyed `"{forge}/{instance}"`
-    /// (gap 10, leaf 3): the same events the `direct_cap_stopped`
+    /// Per-forge cap-stop counts, keyed `"{forge}/{instance}"`:
+    /// the same events the `direct_cap_stopped`
     /// / `forwards_cap_stopped` totals count, broken down by the
     /// (forge, instance) pair. The pipeline fold merges this into
     /// the dispatch report's per-forge map, so the folded map sums
@@ -190,7 +190,7 @@ pub struct SubmitterEntryOutcome {
     /// The instance this outcome's work belongs to (the entry's
     /// instance for a direct filing, the candidate's instance for
     /// a forward): the (forge, instance) pair is the key the
-    /// per-forge counts aggregate on (gap 10, leaf 3).
+    /// per-forge counts aggregate on.
     pub instance: String,
     /// `filed`, `planned`, `skipped`, `escalated`, or `held`.
     pub outcome: String,
@@ -304,7 +304,7 @@ enum FileOutcome {
     /// check, intent persist) preserves the streak.
     Retryable { reason: String, reached_post: bool },
     /// The recorded verdict is GO with nits: the filing waits for
-    /// the OCR fix loop (R-M2) — the submitter routes a handoff to
+    /// the OCR fix loop — the submitter routes a handoff to
     /// re-spawn the worker with the nit findings, bounded by
     /// `OCR_REVIEW_MAX_RESPAWNS`, instead of deferring it an hour
     /// like a transient failure.
@@ -408,13 +408,13 @@ fn run_direct_filings(
         // `file_pending_filing` re-checks the stamp — a moved tree
         // goes Stale and the worker rebuilds it. Any other decision
         // (or none) holds, like an unreviewed filing.
-        // A graduated package files live in a testing run
-        // (testing-operation leaf 5): the human confirmed
-        // graduation, so the hold does not apply to it — every
-        // other package is still held. But graduation never
-        // overrides an explicit NO on the current tree: a decline
-        // recorded for this filing's tree holds the filing even
-        // for a graduated package (a declined tree that files
+        // A graduated package files live in a testing run: the
+        // human confirmed graduation, so the hold does not
+        // apply to it — every other package is still held.
+        // But graduation never overrides an explicit NO on
+        // the current tree: a decline recorded for this
+        // filing's tree holds the filing even for a graduated
+        // package (a declined tree that files
         // anyway was never reviewed). The stamp re-check is not a
         // substitute: a clean-GO declined tree passes it.
         if dry_run.live() && entry.testing_hold_applies(testing) {
@@ -672,7 +672,7 @@ fn run_direct_filings(
             }
             FileOutcome::WaitNits { reason } => {
                 // A GO with nits waits for the fix loop, bounded
-                // by budget (R-M2): route an ocr-review handoff
+                // by budget: route an ocr-review handoff
                 // with the nit findings as context. The handoff
                 // builds from the entry as it stands now — the
                 // proof run unlocked and unspent it — so the
@@ -823,10 +823,10 @@ fn malformed_filing_reason(entry: &QueueEntry, filing: &PendingFiling) -> Option
     None
 }
 
-/// The durable intent the submitter records before a filing POST
-/// (gap 8 leaf 6): what may have landed if the run crashes after
-/// the POST. The filed id does not exist yet, so the intent names
-/// the filing kind and the package; the landed id is recorded by
+/// The durable intent the submitter records before a filing POST:
+/// what may have landed if the run crashes after the POST. The
+/// filed id does not exist yet, so the intent names the filing
+/// kind and the package; the landed id is recorded by
 /// `mark_filed` on success.
 fn filing_intent(package: &str, filing: &PendingFiling) -> String {
     // A submit files the filing's first source package: for a
@@ -855,7 +855,7 @@ fn filing_intent(package: &str, filing: &PendingFiling) -> String {
 }
 
 /// Record the filing intent and persist it, immediately before
-/// the filing POST (gap 8 leaf 6): a crash after the POST leaves
+/// the filing POST: a crash after the POST leaves
 /// a parked entry the next run escalates instead of re-filing
 /// (see `Queue::reclaim_stale`). The filing never goes out
 /// without the intent.
@@ -972,7 +972,7 @@ fn file_pending_filing(
     // the filing's tree, and carries a GREEN build + PASS review —
     // and the branch tree as it stands now still hashes to the
     // filing's tree, and the recorded OCR verdict is a clean GO for
-    // this tree (issue #238).
+    // this tree.
     match stamp_proves_tree(gateway, entry, filing) {
         Ok(StampProof::Proved) => {}
         Ok(StampProof::Unproved(reason)) => {
@@ -1125,7 +1125,7 @@ enum StampProof {
 /// The exact-tree check for a pending filing: the stored legs
 /// (`QueueEntry::stored_stamp_proves_tree`) plus the branch tree
 /// as it stands now still hashing to the filing's tree, and the
-/// recorded OCR verdict is a clean GO for this tree (issue #238).
+/// recorded OCR verdict is a clean GO for this tree.
 ///
 /// A stale stamp returns `Unproved` (drop the filing); a failed
 /// branch listing returns `Err` — the caller reads NotFound (a
@@ -1176,13 +1176,13 @@ fn stamp_proves_tree(
     if QueueEntry::gate_tree_key(&files) != filing.tree {
         return Ok(unproved());
     }
-    // The verdict leg (issue #238): the filing files only on a
+    // The verdict leg: the filing files only on a
     // recorded verdict for this tree. A verdict on another tree
     // never binds this filing — the worker rebuilds it next cycle.
     Ok(match entry.ocr_verdict_proof(filing) {
         VerdictProof::CleanGo => StampProof::Proved,
         VerdictProof::GoWithNits => {
-            // A waived GO-with-nits proves the tree (R-M2): a
+            // A waived GO-with-nits proves the tree: a
             // human approved the exact nits on this tree, so the
             // filing files instead of waiting for the fix loop.
             if entry.ocr_nits_waived(filing) {
@@ -1721,7 +1721,7 @@ fn is_open_gitea_pr_duplicate(err: &GeectlError) -> bool {
     err.kind() == ErrorKind::AlreadyExists && err.to_string().contains("already exists")
 }
 
-// --- Forward evaluation (issue #43) ---
+// --- Forward evaluation ---
 
 /// The review-record fields the forward evaluation needs, copied
 /// out before the evaluation mutates the queue.
@@ -1946,7 +1946,7 @@ fn stranded_or_landed(
 }
 
 /// Whether the testing hold releases this forward on the
-/// package's graduation (R2-M3): the forward half of the direct
+/// package's graduation: the forward half of the direct
 /// leg's graduation exemption — a graduated package files live
 /// in a testing run — with the same declined-tree carve-out: a
 /// decline recorded for this forward holds it even for a
@@ -1992,14 +1992,14 @@ fn run_forward_evaluations(
     let mut candidates = forward_candidates(queue, instance, now);
     // Testing mode holds the forwards too: a testing run files
     // nothing, and a forward is a filing. The hold is recorded
-    // on the record (R-H2) — sticky across runs, so a later live
-    // run skips the held forward until a human approves the exact
+    // on the record — sticky across runs, so a later live run
+    // skips the held forward until a human approves the exact
     // forward or it is filed. Each held candidate is counted and
     // reported per record instead of vanishing into a silent
     // return. Dry-run plans, never holds: in dry-run nothing
     // files, so the hold has nothing to withhold.
     if dry_run.live() && testing {
-        // Graduation releases the hold (R2-M3), like the direct
+        // Graduation releases the hold, like the direct
         // leg: a graduated package files live in a testing run,
         // unless this forward was declined for its own tree. The
         // release is decided from the pre-hold state, before any
@@ -2016,11 +2016,11 @@ fn run_forward_evaluations(
         // `record_testing_held` refuses a record with no forward
         // fingerprint — the hold would be unreleasable, no decision
         // could approve it — so the candidate is escalated, naming
-        // the missing fingerprint, instead of counted held (R2-M1).
+        // the missing fingerprint, instead of counted held.
         // The refusal is recorded on the record below, so the
         // forward stays withheld; a forward merely reported held,
         // with nothing recorded, would file unreviewed on the next
-        // live run, the R-H2 shape for the fingerprint-less
+        // live run, the shape for the fingerprint-less
         // record class.
         let held: Vec<bool> = {
             let mut reviews = ReviewQueue::new(queue);
@@ -2034,8 +2034,8 @@ fn run_forward_evaluations(
                     reviews.record_testing_held(&candidate.instance, &candidate.reference, dry_run)
                 })
                 .collect();
-            // A refused hold is durable, not just a report row
-            // (R3-M1): the candidate was escalated for a missing
+            // A refused hold is durable, not just a report row:
+            // the candidate was escalated for a missing
             // fingerprint, so the refusal is recorded on the record
             // — the next live run withholds it instead of filing
             // it unreviewed on gate ELIGIBLE alone.
@@ -2101,12 +2101,12 @@ fn run_forward_evaluations(
     }
     for candidate in candidates {
         // A testing-held forward — or one whose hold was refused
-        // for a missing fingerprint (R3-M1) — stays held on a later
-        // live run until a human approves the exact forward (R-H2):
+        // for a missing fingerprint — stays held on a later
+        // live run until a human approves the exact forward:
         // the hold is sticky, and a live run must not file it
         // unreviewed. An approved hold releases for this run;
         // filing clears the mark (see `record_self_filed`).
-        // Graduation releases the hold too (R2-M3), like the
+        // Graduation releases the hold too, like the
         // direct leg: a graduated package files live, unless this
         // forward was declined for its own tree.
         let held = queue
@@ -2429,10 +2429,10 @@ fn build_forward_input(
     // The OBS project maintainers: the project-level maintainer
     // persons of the devel project and its ancestors. The owner
     // search walks the ancestry, so an ancestor project's
-    // maintainers maintain this project too (issue #274: the
+    // maintainers maintain this project too: the
     // ancestor-inclusive definition is canonical, matching
     // geectl's `ObsClient::project_maintainers` and discovery's
-    // `ProjectMetaRead::project_maintainers`).
+    // `ProjectMetaRead::project_maintainers`.
     let mut project_maintainers: Vec<String> = owners
         .iter()
         .filter(|owner| owner.package.is_none())
@@ -2874,10 +2874,10 @@ fn file_forward(
             save_reviews(&mut reviews, dry_run)?;
             // A filed forward counts toward the daily SR cap like a
             // direct filing: the count reads the durable mark
-            // `record_self_filed` just wrote on the review record
-            // (R-H1), so a flooded decision ledger cannot drain it
-            // out of the count. The `filed` decision below stays as
-            // the audit trail of what landed where. The save
+            // `record_self_filed` just wrote on the review record,
+            // so a flooded decision ledger cannot drain it out of
+            // the count. The `filed` decision below stays as the
+            // audit trail of what landed where. The save
             // propagates: a lost save loses the filed decision,
             // the `srs_filed_today` count, and the cooldown, so
             // the same forward would refile next cycle.
@@ -3446,7 +3446,7 @@ mod tests {
 
     fn add_stamped_entry(queue: &mut Queue) -> String {
         // A stamped entry carries the clean GO verdict the
-        // dispatcher records beside a filing (issue #238): the
+        // dispatcher records beside a filing: the
         // submitter's verdict leg passes, so tests that file a
         // stamped filing exercise the filing, not the verdict.
         // Tests that pin the verdict leg itself build the entry
@@ -4091,7 +4091,7 @@ mod tests {
 
     #[test]
     fn pending_filing_pre_failure_arms_restore_the_attempt() {
-        // R5b-L1: the three pre-failure arms in `file_pending_filing`
+        // The three pre-failure arms in `file_pending_filing`
         // — GO-with-nits, branch-tree re-read error, stranded/landed
         // re-check error — read the shared restore, like the
         // post-validation arms: a fresh lock's spent attempt comes
@@ -4209,8 +4209,8 @@ mod tests {
 
     #[test]
     fn validator_refusal_maps_to_retryable_submit() {
-        // #563(1): a validator error finding refuses the filing
-        // inside geectl as InvalidInput; the submit arm maps every
+        // A validator error finding refuses the filing inside
+        // geectl as InvalidInput; the submit arm maps every
         // filing error to Retryable, so the filing is deferred an
         // hour instead of failing the cycle.
         let dry = live();
@@ -4238,8 +4238,8 @@ mod tests {
 
     #[test]
     fn validator_refusal_maps_to_skipped_forward_with_hourly_retry() {
-        // #563(1): the forward arm maps a filing error to Skipped
-        // and records an hourly retry on the review record, so the
+        // The forward arm maps a filing error to Skipped and
+        // records an hourly retry on the review record, so the
         // next cycle skips it until then.
         let dry = live();
         let mut queue = test_queue();
@@ -6032,7 +6032,7 @@ mod tests {
 
     #[test]
     fn direct_wait_nits_parks_a_fix_loop_handoff() {
-        // R-M2: a GO-with-nits filing parks with an ocr-review
+        // A GO-with-nits filing parks with an ocr-review
         // handoff for re-spawn — attempt 1, the nit findings as
         // evidence — instead of deferring an hour like a transient
         // failure. No backoff is recorded: the filing is dropped
@@ -6074,7 +6074,7 @@ mod tests {
 
     #[test]
     fn direct_wait_nits_escalates_past_the_respawn_cap() {
-        // R-M2: two fix rounds already ran for this tree, so the
+        // Two fix rounds already ran for this tree, so the
         // next WaitNits escalates with the handoff instead of
         // parking a third re-spawn.
         let dry = live();
@@ -6122,7 +6122,7 @@ mod tests {
 
     #[test]
     fn direct_stamp_proves_tree_waived_nits_prove_the_tree() {
-        // R-M2: a human approval for the exact ocr-review
+        // A human approval for the exact ocr-review
         // fingerprint waives the GO-with-nits verdict — the filing
         // proves its tree. Any other decision value waives
         // nothing.
@@ -7021,7 +7021,7 @@ mod tests {
         record.forward_verdict = Some("DUE".to_string());
         // The hold needs a forward fingerprint: give the record a
         // snapshot, or the hold is refused and the candidate is
-        // escalated instead (R2-M1).
+        // escalated instead.
         record.signal_snapshot = Some(serde_json::json!({}));
         queue.reviews_mut().push(record);
         let mut gateway = forward_gateway();
@@ -7070,7 +7070,7 @@ mod tests {
 
     #[test]
     fn testing_run_escalates_forward_without_a_fingerprint() {
-        // R2-M1: a refused testing hold is not a held forward — a
+        // A refused testing hold is not a held forward — a
         // record with no forward fingerprint takes no hold, so the
         // candidate is escalated, naming the missing fingerprint,
         // instead of counted held and then filed unreviewed on the
@@ -7111,7 +7111,7 @@ mod tests {
             .find(|record| record.reference == "obs:1001")
             .expect("record");
         assert!(!record.testing_held);
-        // R3-M1: the refusal is recorded on the record, so the
+        // The refusal is recorded on the record, so the
         // next live run withholds the forward — see the test below.
         assert!(record.testing_hold_refused);
         assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
@@ -7119,7 +7119,7 @@ mod tests {
 
     #[test]
     fn escalated_fingerprintless_forward_stays_held_on_the_next_live_run() {
-        // R3-M1: the escalation is durable — the testing run
+        // The escalation is durable — the testing run
         // records the refusal on the record, so the next live run
         // withholds the fingerprint-less forward instead of filing
         // it unreviewed on gate ELIGIBLE alone.
@@ -7170,7 +7170,7 @@ mod tests {
 
     #[test]
     fn testing_graduated_forward_files_in_testing_mode() {
-        // R2-M3: the graduation exemption releases the forward
+        // The graduation exemption releases the forward
         // hold like the direct hold — a graduated package's
         // forward is evaluated, not held, in a testing run.
         let dry = live();
@@ -7204,7 +7204,7 @@ mod tests {
 
     #[test]
     fn testing_graduated_forward_with_declined_forward_stays_held() {
-        // R2-M3: graduation never overrides an explicit NO on the
+        // Graduation never overrides an explicit NO on the
         // current forward — a declined forward stays held even
         // for a graduated package, the same carve-out as the
         // direct leg.
@@ -7250,7 +7250,7 @@ mod tests {
 
     #[test]
     fn testing_graduated_forward_with_capitalized_approve_is_not_declined() {
-        // R2-M3: the forward declined mirror folds case like the
+        // The forward declined mirror folds case like the
         // direct leg — a capitalized "Approve" is an approval
         // attempt, not a refusal, so graduation releases the
         // forward instead of holding it over a decline.
@@ -7295,7 +7295,7 @@ mod tests {
 
     #[test]
     fn testing_graduated_held_forward_files_in_a_live_run() {
-        // R2-M3: a forward held in an earlier testing run is
+        // A forward held in an earlier testing run is
         // released by graduation on a later live run — the sticky
         // skip consults the package entry, like the direct hold.
         let dry = live();
@@ -8491,9 +8491,9 @@ mod tests {
 
     #[test]
     fn forward_eligible_on_ancestor_project_maintainership() {
-        // The project-maintainer definition is ancestor-inclusive
-        // (issue #274): the owner search walks the devel ancestry,
-        // so a maintainer of the ancestor project maintains this
+        // The project-maintainer definition is ancestor-inclusive:
+        // the owner search walks the devel ancestry, so a
+        // maintainer of the ancestor project maintains this
         // project too. The package has no maintainer of its own, so
         // the second eligibility leg turns on the caller holding
         // project maintainership — through the ancestor entry.

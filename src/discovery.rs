@@ -1,4 +1,4 @@
-//! Observer discovery, coverage, and the dispatch gate (issue #40).
+//! Observer discovery, coverage, and the dispatch gate.
 //!
 //! A Rust reimplementation of the packaging skill's discovery
 //! behaviour (`incoming-requests.py`, `outdated.py`,
@@ -448,8 +448,8 @@ impl ProjectMetaRead for ObsClient<'_> {
     fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError> {
         // The owners arrive split into persons and groups, so a
         // person sharing a group id keeps their own grant while the
-        // group still expands to its member logins (issue #274):
-        // the flattened leaf cannot tell the two apart, and its
+        // group still expands to its member logins: the
+        // flattened leaf cannot tell the two apart, and its
         // read dropped the person grant. No group-directory read:
         // the split is already in the owners. Each group reads its
         // members once.
@@ -514,7 +514,7 @@ impl ProjectMetaRead for ObsClient<'_> {
 /// the flattened list proves is a person: the owner search
 /// enriches persons with their whois email and realname while
 /// groups carry neither, so an entry carrying either keeps its own
-/// grant alongside the group expansion (issue #274). A name with
+/// grant alongside the group expansion. A name with
 /// neither stays group-only: the flattened list cannot prove a
 /// person grant there, so the helper drops it — it does not fail
 /// closed on it. Callers that answer a yes/no read from the
@@ -638,7 +638,7 @@ pub fn reviewer_discovery_split(
         ..ReviewerDiscovery::default()
     };
     // The group directory, read once on first need and shared by
-    // every package-maintainer check in the run (issue #274).
+    // every package-maintainer check in the run.
     let mut directory = GroupDirectory::new(obs_source);
     // The team memberships, read once per team per run and shared
     // by every Gitea team ask in the run.
@@ -969,7 +969,7 @@ fn detail<T>(
 
 /// The OBS group directory for one discovery run, read once on
 /// first need and shared by every package-maintainer check in the
-/// run (issue #274): the per-call read behind
+/// run: the per-call read behind
 /// `user_maintains_package` cost one `GET /group` per package ask.
 /// The first check that needs it reads it; later checks reuse the
 /// outcome, including a failure — a failed directory read still
@@ -1063,7 +1063,7 @@ impl TeamMembershipCache {
 /// group id and carries neither whois email nor realname is
 /// unprovable — the flattened list cannot tell the person grant
 /// from the group grant — so the read errs instead of answering
-/// No (issue #349).
+/// No.
 /// The group directory comes from the run's shared read
 /// (`GroupDirectory`): the first check that needs it reads it,
 /// later checks reuse it.
@@ -1086,8 +1086,8 @@ fn user_maintains_package(
                 .filter(|role| role.role == "maintainer")
                 .collect();
             // A proven direct Yes short-circuits before expanding
-            // unrelated groups (issue #274): an entry carrying
-            // whois email or realname is proven a person — groups
+            // unrelated groups: an entry carrying whois email or
+            // realname is proven a person — groups
             // never carry either — so it needs no directory read
             // at all, and a name outside the group directory is a
             // person by elimination. A failing or unrelated group
@@ -1108,9 +1108,9 @@ fn user_maintains_package(
             {
                 return Ok(true);
             }
-            // A colliding entry for `user` itself is unprovable
-            // (issue #349): the name is a group id and the entry
-            // carries neither whois email nor realname, so the
+            // A colliding entry for `user` itself is unprovable:
+            // the name is a group id and the entry carries
+            // neither whois email nor realname, so the
             // flattened list cannot tell whether the grant belongs
             // to the person `user` or to the group. The expansion
             // below answers Yes under the group reading only when
@@ -2734,7 +2734,7 @@ pub struct GateInput {
     /// Devel and target already at the same version.
     pub landed: bool,
     /// A stranded devel update (a forward is due). Forward-state
-    /// evaluation lands with #43 (submitter forward rules): until
+    /// evaluation follows the submitter forward rules: until
     /// then the gate never returns FORWARD.
     pub stranded_forward: bool,
     /// Whether the devel project has `<scmsync>`. `None` means
@@ -3078,7 +3078,7 @@ mod tests {
     fn project_maintainers_keeps_a_colliding_person_grant() {
         // A person and a group share the id `team`: the person
         // grant is kept alongside the group expansion instead of
-        // being dropped (issue #274). No group directory stub: the
+        // being dropped. No group directory stub: the
         // split-owners read must not consult it at all, so any
         // directory read errors on the unstubbed URL.
         let http = FakeHttpClient::new()
@@ -3247,7 +3247,7 @@ mod tests {
         // A person and a group share the id `team`: the person
         // entry carries its whois email, so the person grant is
         // kept alongside the group expansion instead of being
-        // dropped (issue #274).
+        // dropped.
         let roles = vec![
             NamedRole {
                 name: "team".to_string(),
@@ -3428,7 +3428,7 @@ mod tests {
     #[test]
     fn user_maintains_package_direct_yes_skips_unrelated_groups() {
         // A proven direct Yes short-circuits before expanding
-        // unrelated groups (issue #274): the group member read
+        // unrelated groups: the group member read
         // fails, but the direct grant already proves the answer,
         // so the expansion never runs and the answer stays Yes.
         let mut source = FakeSource::new(vec![]);
@@ -3471,7 +3471,7 @@ mod tests {
     fn user_maintains_package_colliding_person_grant_is_unknown() {
         // A maintainer entry for `user` itself that collides with
         // a group id and carries neither whois email nor realname
-        // is unprovable (issue #349): the flattened list cannot
+        // is unprovable: the flattened list cannot
         // tell the person grant from the group grant, so the read
         // errs — UNKNOWN — instead of answering No. A group member
         // still reads Yes through the group grant, and an unrelated
@@ -3526,9 +3526,9 @@ mod tests {
     #[test]
     fn reviewer_colliding_person_grant_reads_unknown() {
         // The package maintainer entry for the user collides with
-        // a group id and carries neither whois email nor realname
-        // (issue #349): the read is unprovable, so the item reads
-        // UNKNOWN instead of dropping out of bucket A silently.
+        // a group id and carries neither whois email nor realname:
+        // the read is unprovable, so the item reads UNKNOWN
+        // instead of dropping out of bucket A silently.
         let mut source = FakeSource::new(vec![]);
         let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
         source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs_a.clone()]));
@@ -3586,8 +3586,8 @@ mod tests {
     #[test]
     fn reviewer_discovery_reads_the_group_directory_once_per_run() {
         // The group directory is read once per run, on first need,
-        // and shared by every package-maintainer check (issue
-        // #274): two items for the same package cost one directory
+        // and shared by every package-maintainer check:
+        // two items for the same package cost one directory
         // read, not one per item.
         let mut source = FakeSource::new(vec![]);
         let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
@@ -3626,7 +3626,7 @@ mod tests {
     #[test]
     fn reviewer_discovery_skips_the_group_directory_on_a_proven_direct_yes() {
         // A whois-proven direct grant needs no directory read at
-        // all (issue #274): the short-circuit answers before the
+        // all: the short-circuit answers before the
         // directory is ever consulted.
         let mut source = FakeSource::new(vec![]);
         let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);

@@ -153,11 +153,11 @@ pub enum Execution {
     /// Live: the update steps were performed and the SR may be filed.
     /// The steps the executor attests it performed, and the OCR verdict
     /// it reported for the exact final diff. The verdict is mandatory
-    /// in Completed (#279): an executor that ran no grader reports no
+    /// in Completed: an executor that ran no grader reports no
     /// Completed, it errors instead — so a filing built from a Completed
-    /// always carries a verdict. A verdict-less filing persisted before
-    /// #379 still reaches the submitter and drops as Stale for want of
-    /// a verdict. The gate
+    /// always carries a verdict. A verdict-less filing persisted from
+    /// before verdicts became mandatory still reaches the submitter
+    /// and drops as Stale for want of a verdict. The gate
     /// stamps a check Pass only for an attested step, and reads every
     /// other executor-bound check Unknown — a bare Completed with no
     /// attested steps proves nothing, so the run stays NOT-PROVEN.
@@ -288,7 +288,7 @@ impl OcrVerdict {
         Ok(verdict)
     }
 
-    /// A GO verdict for `tree` carrying only nits: the Q4/Q6
+    /// A GO verdict for `tree` carrying only nits — the
     /// GO-with-nits shape — a GO carries zero lows, so a finding
     /// graded Low is refused.
     pub fn go_with_nits(
@@ -340,10 +340,10 @@ impl OcrVerdict {
     /// (nits may ride along). A verdict with no grader is refused
     /// at the same point: the grader identity is what the
     /// independence rule compares, so a verdict that cannot name
-    /// its grader cannot gate a filing (R-M1). The grader-vs-fixer
+    /// its grader cannot gate a filing. The grader-vs-fixer
     /// comparison itself waits on the live executor supplying the
-    /// fixer identity through the executor return (testing-operation
-    /// Q9b); until then the gate enforces the identity is present.
+    /// fixer identity through the executor return; until then
+    /// the gate enforces the identity is present.
     /// The single enforcement point — every constructor,
     /// deserialization, and `record_ocr_verdict` route through it;
     /// `go`'s findings invariant is vacuous by construction (zero
@@ -418,12 +418,11 @@ impl OcrVerdict {
 /// the collect reader fail-closed, so the shape is pinned by the
 /// schema test below, not by convention — a Muse completion
 /// carrying `tokens_input` parses, one carrying the old
-/// `tokens_in` name fails the read. Collect (opencode leaf 7 /
-/// Muse M5) reads this shape; M3 pins it here so the contract is
-/// fixed before collect is built.
+/// `tokens_in` name fails the read. Collect reads this shape;
+/// the schema test below pins the contract.
 pub type MuseCompletion = CompletionFile;
 
-/// Why a Muse completion is not proven (Muse backend, M4): the
+/// Why a Muse completion is not proven: the
 /// one proof-failure taxonomy `muse_completion_proven` and
 /// `merge_muse_verdict` both read — the four gate conditions,
 /// kind judgment excluded. A NO-GO sidecar on the matching tree
@@ -471,15 +470,15 @@ pub fn muse_completion_proof_failure(
     None
 }
 
-/// Validate the Muse deltas of a completion (Muse backend, M5 /
-/// #565 item 4): the shared shape first, then the two Muse
-/// deltas. The shared `CompletionFile::validate_for` pins the
-/// run id, the package, the timestamps, and the log-tail cap —
-/// the same checks it runs for opencode. The Muse deltas are
+/// Validate the Muse deltas of a completion: the shared shape
+/// first, then the two Muse deltas. The shared
+/// `CompletionFile::validate_for` pins the run id, the
+/// package, the timestamps, and the log-tail cap — the same
+/// checks it runs for opencode. The Muse deltas are
 /// value-level, not shape-level: the gate-stamp tree and the
 /// branch project must have their shapes, not merely be
-/// non-empty (#565 item 2: both flow into the re-spawn prompt
-/// and the delegate's shell commands), and the metered tokens
+/// non-empty (both flow into the re-spawn prompt and the
+/// delegate's shell commands), and the metered tokens
 /// and model must be null (a Muse worker cannot meter its own
 /// Hatch usage, so any reported tokens are fabricated and the
 /// observer's estimate stands). A worker-written verdict is NOT
@@ -516,13 +515,13 @@ pub(crate) fn validate_muse_completion(
     Ok(())
 }
 
-/// Whether a string is a valid OBS branch-project name
-/// (Muse backend, #565 item 2): the shape the daemon checks
-/// before the value flows into the re-spawn prompt or the
-/// delegate's shell commands. OBS project names carry letters,
-/// digits, `_`, `:`, `.`, `-`, `+` — no slash, no whitespace,
-/// no shell metacharacter — and start with an alphanumeric, so
-/// a crafted completion cannot smuggle a path or a command
+/// Whether a string is a valid OBS branch-project name:
+/// the shape the daemon checks before the value flows
+/// into the re-spawn prompt or the delegate's shell
+/// commands. OBS project names carry letters, digits, `_`,
+/// `:`, `.`, `-`, `+` — no slash, no whitespace, no shell
+/// metacharacter — and start with an alphanumeric, so a
+/// crafted completion cannot smuggle a path or a command
 /// into either use. The 200-char cap is generous: real project
 /// names are far shorter.
 pub(crate) fn valid_branch_project(name: &str) -> bool {
@@ -537,12 +536,11 @@ pub(crate) fn valid_branch_project(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-' | '+'))
 }
 
-/// Whether a string is a gate-stamp tree key (Muse backend,
-/// #565 item 2): gate.sh `key()` is sha256 over the
-/// `<md5>  <name>` lines, so a real key is exactly 64
-/// lowercase hex chars. A tree of any other shape never came
-/// from the gate, so collect refuses it before the value
-/// reaches the prompt or the shell.
+/// Whether a string is a gate-stamp tree key: gate.sh `key()`
+/// is sha256 over the `<md5>  <name>` lines, so a real key is
+/// exactly 64 lowercase hex chars. A tree of any other
+/// shape never came from the gate, so collect refuses it
+/// before the value reaches the prompt or the shell.
 pub(crate) fn valid_gate_stamp_tree(tree: &str) -> bool {
     tree.len() == 64
         && tree
@@ -551,12 +549,12 @@ pub(crate) fn valid_gate_stamp_tree(tree: &str) -> bool {
 }
 
 /// The grader identity the OCR delegate writes for one Muse
-/// run (Muse backend, #565 item 1): the delegate brief
-/// template renders exactly this string, so collect binds the
-/// verdict sidecar to the delegate the watcher spawned for
-/// this run id. A verdict copied from another run, or a
-/// worker-forged verdict with a free-form grader, fails the
-/// binding and escalates instead of filing.
+/// run: the delegate brief template renders exactly this
+/// string, so collect binds the verdict sidecar to the
+/// delegate the watcher spawned for this run id. A verdict
+/// copied from another run, or a worker-forged verdict
+/// with a free-form grader, fails the binding and
+/// escalates instead of filing.
 pub(crate) fn muse_delegate_grader(run_id: &str) -> String {
     format!("muse-ocr-delegate:{run_id}")
 }
@@ -600,7 +598,7 @@ pub fn tree_mismatch_reason(verdict: &OcrVerdict, gate_stamp_tree: &str) -> Stri
 }
 
 /// Read the verdict sidecar (`verdict.json`) from a Muse
-/// workdir, when present (Muse backend, M4): the file the OCR
+/// workdir, when present: the file the OCR
 /// delegate writes in `OcrVerdictShape` form. Absent is not an
 /// error — the run stays parked until the delegate grades it.
 /// A present but malformed or contradictory sidecar fails the
@@ -626,7 +624,7 @@ pub fn read_verdict_sidecar(workdir: &Path) -> Result<Option<OcrVerdict>, String
     // The inner read's NotFound maps back to absent, like
     // the probe above: a sidecar vanishing between the probe
     // and the read parks the run instead of erroring on the
-    // race (Muse backend, #565 item 5).
+    // race.
     let text = match read_workdir_file(workdir, VERDICT_FILE, "verdict file") {
         Ok(text) => text,
         Err(WorkdirReadError::NotFound(_)) => return Ok(None),
@@ -637,7 +635,7 @@ pub fn read_verdict_sidecar(workdir: &Path) -> Result<Option<OcrVerdict>, String
 }
 
 /// What collect may do with a Muse completion and its verdict
-/// sidecar (Muse backend, M4): the merge M5's collect calls.
+/// sidecar: the merge function collect calls.
 /// A missing sidecar parks the run — the watcher spawns the
 /// delegate — never a pass. A GO on the completion's exact tree
 /// files; a NO-GO escalates with the verdict attached, so
@@ -663,7 +661,7 @@ pub enum MuseVerdictMerge {
 }
 
 /// Merge a Muse completion with its verdict sidecar into the
-/// collect decision (Muse backend, M4). The verdict KIND is
+/// collect decision. The verdict KIND is
 /// judged here, unlike [`muse_completion_proven`]: a NO-GO
 /// sidecar with a matching tree is a proven completion whose
 /// verdict refuses the filing, so it escalates with the verdict
@@ -731,12 +729,12 @@ pub fn merge_muse_verdict(
     }
 }
 
-/// The stable escalation class for a merge-Escalated reason (Muse
-/// backend, M5 / #574 CR): the handoff fingerprint is step +
-/// reason, so a reason embedding worker-controlled values is a
-/// fresh fingerprint every cycle and the per-fingerprint respawn
-/// cap never trips. The grader binding and the tree mismatch
-/// both embed the worker's values — the grader string, the
+/// The stable escalation class for a merge-Escalated reason:
+/// the handoff fingerprint is step + reason, so a reason
+/// embedding worker-controlled values is a fresh fingerprint
+/// every cycle and the per-fingerprint respawn cap never
+/// trips. The grader binding and the tree mismatch both
+/// embed the worker's values — the grader string, the
 /// graded tree — so they map to fixed classes; the other merge
 /// reasons are fixed phrases already and pass through. The full
 /// reason is logged by the caller before escalating (like the
@@ -784,13 +782,13 @@ impl TryFrom<OcrVerdictShape> for OcrVerdict {
     }
 }
 
-/// The handoff record a NO-GO verdict escalates with (live
-/// executor, leaf 9): the `ocr-review` step with the verdict's
-/// tree as the question, carrying the full verdict as evidence,
-/// so the re-spawned agent receives it as context. The
-/// fingerprint is `ocr-review:<tree>`. Shared by the opencode
-/// collect below and the Muse merge (Muse backend, M4), so the
-/// two backends escalate a NO-GO the same way.
+/// The handoff record a NO-GO verdict escalates with: the
+/// `ocr-review` step with the verdict's tree as the question,
+/// carrying the full verdict as evidence, so the re-spawned
+/// agent receives it as context. The fingerprint is
+/// `ocr-review:<tree>`. Shared by the opencode collect below
+/// and the Muse merge, so the two backends escalate a NO-GO
+/// the same way.
 pub fn ocr_no_go_handoff(
     entry: &QueueEntry,
     verdict: &OcrVerdict,
@@ -808,7 +806,7 @@ pub fn ocr_no_go_handoff(
 }
 
 /// Render a NO-GO verdict as the handoff evidence for the OCR
-/// fix loop (live executor, leaf 9): the grader identity plus
+/// fix loop: the grader identity plus
 /// every finding, lows and nits, so the re-spawned agent receives
 /// the full verdict as context. Text, not JSON: the record caps
 /// the field at `HANDOFF_TEXT_CAP`, and a text rendering degrades
@@ -840,7 +838,7 @@ fn ocr_no_go_evidence(verdict: &OcrVerdict) -> String {
 /// the executor reports [`Execution::Completed`], with the steps it
 /// performed and the OCR verdict it reported for the exact final diff
 /// (see [`CompletedSteps`], [`OcrVerdict`]): the verdict is mandatory
-/// in Completed (#279) — an executor that ran no grader reports no
+/// in Completed — an executor that ran no grader reports no
 /// Completed, it errors instead. The gate stamps a check Pass only for
 /// an attested step. A plan alone files nothing.
 pub trait UpdateExecutor {
@@ -848,7 +846,7 @@ pub trait UpdateExecutor {
     /// in dry-run (steps logged, nothing executed) or
     /// [`Execution::Completed`] with the steps it performed in live mode
     /// when the update is really done, and the OCR verdict it reported
-    /// for the exact final diff — mandatory in Completed (#279); an
+    /// for the exact final diff — mandatory in Completed; an
     /// executor that ran no grader errors instead of completing.
     /// Err when the update cannot be performed (with the reason).
     ///
@@ -910,10 +908,10 @@ pub trait UpdateExecutor {
     ) -> Result<Execution, String>;
 
     /// Stop the worker container for a spawn that never landed
-    /// (issue #516; the live executor implements it, the default
-    /// is a no-op for executors that spawn nothing). Best-effort:
-    /// a missing container is already gone, failures are logged
-    /// by the implementor and never propagated.
+    /// (the live executor implements it; the default is a no-op
+    /// for executors that spawn nothing). Best-effort: a missing
+    /// container is already gone, failures are logged by the
+    /// implementor and never propagated.
     fn stop_spawn(&self, _spawn: &SpawnRecord) {}
 }
 
@@ -1169,7 +1167,7 @@ pub enum WorkerOutcome {
     /// dispatcher records the filing as pending and the submitter
     /// files it after re-checking the stamp for the exact tree.
     /// `ocr_verdict` is the OCR verdict the executor reported for
-    /// the exact tree (mandatory, #279). Boxed: the verdict is a
+    /// the exact tree (mandatory). Boxed: the verdict is a
     /// heap record, and inline it makes this variant trip
     /// `clippy::large_enum_variant` — the filing is boxed for the
     /// same reason.
@@ -1250,9 +1248,9 @@ impl<'a> Worker<'a> {
         }
     }
 
-    /// Stop the worker container for a spawn that never landed
-    /// (issue #516): delegates to the executor, which owns the
-    /// container seam. Best-effort, never propagates.
+    /// Stop the worker container for a spawn that never landed:
+    /// delegates to the executor, which owns the container seam.
+    /// Best-effort, never propagates.
     pub(crate) fn stop_spawn(&self, spawn: &SpawnRecord) {
         self.executor.stop_spawn(spawn);
     }
@@ -1376,7 +1374,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Finish one parked live-executor run from its completion
-    /// file (live executor, leaf 7): the collect step. The
+    /// file: the collect step. The
     /// completion is the agent's attestation that step 7
     /// finished; the daemon re-derives the plan and the gate
     /// from the server and files only what it can prove — a
@@ -1389,8 +1387,7 @@ impl<'a> Worker<'a> {
     /// branch the plan resolves, and the rebuilt filing equal to
     /// the completion's, field for field. A NO-GO verdict
     /// escalates instead of filing, with the verdict as the
-    /// handoff unknown (fingerprint `ocr-review:<tree>`, live
-    /// executor leaf 9).
+    /// handoff unknown (fingerprint `ocr-review:<tree>`).
     pub fn collect(
         &self,
         entry: &QueueEntry,
@@ -1438,12 +1435,11 @@ impl<'a> Worker<'a> {
         }
         // A NO-GO is not a filing: record the verdict on the
         // entry first — a NO-GO resets the graduation streak
-        // (testing-operation leaf 5) and clears a stale approve
-        // for the tree — then escalate with the verdict as the
-        // handoff unknown: the `ocr-review` step with the tree
-        // as the question, so the fingerprint is
-        // `ocr-review:<tree>` and the re-spawned agent receives
-        // the verdict as context (live executor leaf 9, §1d).
+        // and clears a stale approve for the tree — then
+        // escalate with the verdict as the handoff unknown: the
+        // `ocr-review` step with the tree as the question, so
+        // the fingerprint is `ocr-review:<tree>` and the
+        // re-spawned agent receives the verdict as context.
         // The per-fingerprint cap counts re-spawns on this tree:
         // a NO-GO on a new tree is a new unknown with a fresh
         // budget. The reason keeps the low findings in plain
@@ -2000,7 +1996,7 @@ impl<'a> Worker<'a> {
                 );
             }
         }
-        // Exact-tree pool gate (#42): a Leap pool PR opens only
+        // Exact-tree pool gate: a Leap pool PR opens only
         // with a GREEN build + PASS review for HEAD's exact tree
         // and base. The gate binds to the filed PR base: the pool
         // branch the target resolves (slfo-1.2 for a leap-16.0
@@ -2277,8 +2273,8 @@ impl<'a> Worker<'a> {
     /// the forge explicitly in the target; there is no silent
     /// fallback between forges.
     ///
-    /// Instance matching (OBS vs IBS — the flow plusky was asked to
-    /// define, #7): freshcrab files to OBS (`api.opensuse.org`)
+    /// Instance matching (OBS vs IBS): freshcrab files to OBS
+    /// (`api.opensuse.org`)
     /// only. The geectl client is pointed at one base URL, and IBS
     /// (`build.suse.com`) is a separate instance with separate
     /// credentials and is not targeted here; an IBS maintenance flow
@@ -2524,7 +2520,7 @@ impl<'a> Worker<'a> {
     }
 
     /// Record the gate run for a completed plan and return the
-    /// stamped tree: the pre-submit gates (#42) as a verdict over
+    /// stamped tree: the pre-submit gates as a verdict over
     /// the evidence the worker has, bound to the branch tree the
     /// executor committed. The tree comes from the branch listing
     /// on OBS — the tree the filing files and the OBS build built.
@@ -3095,7 +3091,7 @@ fn maintenance_incident_payload_from_plan(
 
 /// The first field where a completion's pending filing differs
 /// from the filing the daemon rebuilt from the plan, or `None`
-/// when they agree field for field (live executor, leaf 7).
+/// when they agree field for field.
 /// `retry_after` is compared too: a worker-set retry has no
 /// business in a completion filing.
 fn pending_filing_mismatch(
@@ -6307,7 +6303,7 @@ mod tests {
             other => panic!("expected Escalated, got {other:?}"),
         }
         // The verdict is recorded on the entry, and the NO-GO
-        // breaks the graduation streak (testing-operation leaf 5).
+        // breaks the graduation streak.
         let stored = queue.find("foo").unwrap();
         assert_eq!(
             stored.ocr_verdict.as_ref().unwrap().kind(),
@@ -6748,9 +6744,9 @@ mod tests {
         }
         // Proven GO, but the grader is not the delegate for
         // this run: the merge escalates without a verdict — the
-        // binding is the second half of the attestation boundary
-        // (#565 item 1), so a worker forging a GO with a
-        // free-form grader cannot file on it.
+        // binding is the second half of the attestation boundary,
+        // so a worker forging a GO with a free-form grader
+        // cannot file on it.
         let unbound = OcrVerdict::go(
             "abc123".to_string(),
             "ocr-run-1".to_string(),
@@ -6880,7 +6876,7 @@ mod tests {
 
     #[test]
     fn muse_completion_old_tokens_in_name_fails_the_read() {
-        // The rename is the drift R5-M1 reconciles: the old Muse
+        // The old Muse
         // field name is now an unknown field, so a completion
         // carrying it fails the read instead of silently dropping
         // the metered input tokens.
@@ -7558,7 +7554,7 @@ mod tests {
 
     #[test]
     fn ocr_verdict_empty_grader_is_rejected() {
-        // R-M1: a verdict that cannot name its grader cannot gate
+        // A verdict that cannot name its grader cannot gate
         // a filing — the grader identity is what the independence
         // rule compares.
         assert!(OcrVerdict::go_with_nits(
@@ -7673,7 +7669,7 @@ mod tests {
 
     #[test]
     fn executor_return_carries_verdict_with_completed_steps() {
-        // The Q9 shape: the executor reports the OCR verdict with
+        // The executor reports the OCR verdict with
         // its CompletedSteps through the executor return. A fake
         // executor returning a GO verdict surfaces it intact.
         struct VerdictExecutor {
@@ -7805,10 +7801,10 @@ mod tests {
 
     #[test]
     fn run_threads_the_entry_handoff_to_the_executor() {
-        // Leaf 9b (#549): a re-dispatched entry carries its
-        // parked handoff record (and the decision answering it)
-        // into the executor, so the re-spawned agent resumes from
-        // the unknown instead of starting cold. The NO-GO case:
+        // A re-dispatched entry carries its parked handoff
+        // record (and the decision answering it) into the
+        // executor, so the re-spawned agent resumes from the
+        // unknown instead of starting cold. The NO-GO case:
         // the record's unknown is the OCR verdict, fingerprint
         // `ocr-review:<tree>`.
         struct CapturingExecutor {
@@ -7859,11 +7855,11 @@ mod tests {
 
     #[test]
     fn crash_reclaim_then_redispatch_delivers_the_parked_handoff() {
-        // Leaf 9b (#549): the crash path end to end — the handoff
-        // an earlier stop parked survives the reclaim reset AND
-        // reaches the executor on re-dispatch, so the re-spawned
-        // agent resumes from the unknown. The queue-side test only
-        // pins the reset half (it passes without the 9b delivery);
+        // The crash path end to end — the handoff an earlier
+        // stop parked survives the reclaim reset AND reaches the
+        // executor on re-dispatch, so the re-spawned agent
+        // resumes from the unknown. The queue-side test only
+        // pins the reset half (it passes without the delivery);
         // this test pins the thread-through, and fails if either
         // half drops the record.
         struct CapturingExecutor {

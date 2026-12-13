@@ -1,13 +1,13 @@
-//! The opencode live executor (live executor, leaf 5).
+//! The opencode live executor.
 //!
 //! The daemon-side half of the live executor: renders the brief +
 //! context into the per-run workdir, spawns the detached worker
 //! container, writes the spawn record (via the `Started`
 //! return), and returns [`Execution::Started`]. Dry-run logs
 //! `Planned`; live without agent config refuses, like
-//! [`DryRunExecutor`] does today. The collect step (leaf 7)
-//! finishes the parked entry; the dispatcher swap (leaf 10)
-//! constructs this executor when agent config is present.
+//! [`DryRunExecutor`] does today. The collect step finishes
+//! the parked entry; the dispatcher constructs this executor
+//! when agent config is present.
 //!
 //! The agent runs as `opencode run` inside the worker container,
 //! reading the brief the spawner rendered. Secrets never land in
@@ -40,11 +40,11 @@ const WORKER_BRIEF_MD: &str = include_str!("../worker/brief.md");
 /// file all live here, on both sides of the mount.
 pub const WORK_MOUNT: &str = "/work";
 
-/// The worker container's pids limit (issue #509): generous for
+/// The worker container's pids limit: generous for
 /// an agent run — cargo-scale process trees stay well under it —
 /// bounded against a fork bomb.
 pub const CONTAINER_PIDS_LIMIT: u32 = 1024;
-/// The worker container's memory limit (issue #509): generous for
+/// The worker container's memory limit: generous for
 /// an agent run that never compiles a package in-container,
 /// bounded against a runaway.
 pub const CONTAINER_MEMORY: &str = "8g";
@@ -60,8 +60,8 @@ pub const VERDICT_FILE: &str = "verdict.json";
 /// The agent log file name inside the per-run workdir.
 pub const LOG_FILE: &str = "agent-log.txt";
 
-/// The largest completion file the daemon reads (live executor,
-/// leaf 7): a completion is small JSON — a filing, a verdict, and
+/// The largest completion file the daemon reads:
+/// a completion is small JSON — a filing, a verdict, and
 /// at most 100 log lines — so 1 MiB is generous headroom over a
 /// real file and bounds what an agent-written file can make the
 /// daemon allocate. A larger file fails the read instead of
@@ -82,7 +82,7 @@ pub const MAX_LOG_TAIL_BYTES: usize = 524_288;
 /// agent resumes from the unknown instead of starting cold.
 /// Field names are the schema; a missing or mistyped
 /// field fails the collect reader fail-closed. The paths are
-/// in-container paths (issue #509): the workdir is mounted at
+/// in-container paths: the workdir is mounted at
 /// `/work` inside the container, so the agent follows them
 /// literally — host-absolute paths would point where the host
 /// never looks. A host-side reader uses the spawn record's
@@ -106,8 +106,8 @@ pub struct WorkerContext {
 
 /// The completion file the work agent writes into the per-run
 /// workdir when step 7 finishes (worker/brief.md, "Completion
-/// file"): the contract the collect step (live executor, leaf 7)
-/// reads. The one completion shape for both backends: the Muse
+/// file"): the contract the collect step reads.
+/// The one completion shape for both backends: the Muse
 /// completion is the same struct (see the `MuseCompletion` alias
 /// in `worker`), so the field names and the strictness live once
 /// instead of once per backend. Every field is required unless
@@ -215,7 +215,7 @@ fn workdir_read_io_error(what: &str, path: &Path, e: std::io::Error) -> WorkdirR
 
 /// Read one agent-written file from a per-run workdir, bounded
 /// and symlink-safe: the read `CompletionFile::read_from` uses,
-/// shared (Muse backend, M4) so the Muse completion and
+/// shared so the Muse completion and
 /// verdict-sidecar readers do not re-derive it. A missing file,
 /// a non-regular file, or a file over the cap fails here; the
 /// caller parses the returned text. `what` names the file in
@@ -311,8 +311,8 @@ impl CompletionFile {
             .map_err(|e| format!("cannot parse completion file {}: {e}", path.display()))
     }
 
-    /// Read and parse the completion file, when present (Muse
-    /// backend, M5 / #565 item 5): a missing file is `Ok(None)`,
+    /// Read and parse the completion file, when present:
+    /// a missing file is `Ok(None)`,
     /// not an error — the run has not finished yet, so collect
     /// parks it instead of escalating a run that is still
     /// working. A present but unparsable, over-cap, or
@@ -348,8 +348,8 @@ impl CompletionFile {
             .map(Some)
     }
 
-    /// Convert a Muse completion into the filing shape (Muse
-    /// backend, M5 / #574 CR): the verdict rides along, and the
+    /// Convert a Muse completion into the filing shape:
+    /// the verdict rides along, and the
     /// metered tokens and model are forced null — the Muse
     /// invariant. The wired path validates first, so a converted
     /// completion already carries nulls; the converter enforces
@@ -458,7 +458,7 @@ impl CompletionFile {
 }
 
 /// The state of a worker container, as `podman inspect` reports
-/// it (live executor, leaf 7).
+/// it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContainerState {
     /// The container is still running.
@@ -503,7 +503,7 @@ pub fn parse_inspect_format(output: &str) -> Result<ContainerState, String> {
     }
 }
 
-/// The container-inspection seam (live executor, leaf 7): podman
+/// The container-inspection seam: podman
 /// in production, a fake in tests.
 pub trait ContainerInspector {
     /// Inspect the container: its state, or an error when podman
@@ -664,7 +664,7 @@ fn per_host_token_names(env_names: &[String]) -> Vec<String> {
 /// before the `/` in the `provider/model` form. `None` when the
 /// model names no provider — a model without a `/` names none
 /// (`split('/').next()` is never `None`, so the separator is
-/// required here, issue #509) — the spawn then carries no
+/// required here) — the spawn then carries no
 /// provider key and the agent fails loudly at its first LLM call,
 /// instead of running on a guessed credential. A provider whose
 /// key name breaks the convention carries the key under the
@@ -695,7 +695,7 @@ pub fn provider_api_key_env(model: &str) -> Option<String> {
 
 /// Whether an env name is passed through to the worker container:
 /// present in the daemon's environment with a non-blank value
-/// (issue #509, mirroring `obs_credentials_from_env` in main.rs).
+/// (mirroring `obs_credentials_from_env` in main.rs).
 /// An empty-valued name must not be passed: `podman run -e NAME`
 /// with an empty value sets it empty in the container, shadowing
 /// whatever the image carries. A non-UTF-8 value is passed when
@@ -753,7 +753,7 @@ pub struct ContainerSpec {
     /// The per-run workdir on the host, mounted read-write at
     /// [`WORK_MOUNT`] inside the container.
     pub workdir_host: PathBuf,
-    /// The user the container runs as (`uid:gid`, issue #509):
+    /// The user the container runs as (`uid:gid`):
     /// the owner of the per-run workdir, so files the container
     /// writes stay readable by the daemon (the collect step reads
     /// them) instead of landing root-owned on the host.
@@ -773,17 +773,17 @@ pub trait ContainerSpawner {
     /// the container cannot be started (with the reason) — the
     /// caller escalates the item, never the run.
     fn spawn_detached(&self, spec: &ContainerSpec) -> Result<String, String>;
-    /// Kill the container by id (issue #516; the design's reclaim
-    /// step, leaf 8, kills the recorded container the same way
-    /// before reclaiming). Err when podman cannot kill it — the
-    /// caller treats a missing container as already gone and
-    /// logs any other failure, never failing the run on it.
+    /// Kill the container by id (the reclaim step kills the
+    /// recorded container the same way before reclaiming). Err
+    /// when podman cannot kill it — the caller treats a missing
+    /// container as already gone and logs any other failure,
+    /// never failing the run on it.
     fn kill_container(&self, container_id: &str) -> Result<(), String>;
 }
 
 /// The `podman run` argv for a spec, as a pure function so the
 /// shape is pinned by a unit test: detached, removed on exit,
-/// named, confined (issue #509), one read-write workdir mount,
+/// named, confined, one read-write workdir mount,
 /// env passthrough by name only, then the image and the agent
 /// command.
 pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
@@ -793,7 +793,7 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         "--rm".to_string(),
         "--name".to_string(),
         spec.container_name.clone(),
-        // Confined (issue #509): the worker runs as the workdir
+        // Confined: the worker runs as the workdir
         // owner, with no capabilities, no new privileges, and
         // bounded pids and memory. The image carries no podman,
         // so the agent cannot run nested containers and needs
@@ -821,9 +821,9 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
 }
 
 /// The `podman kill` argv for a container id, as a pure function
-/// so the shape is pinned by a unit test (issue #516): kill by id,
-/// the design's reclaim verb (leaf 8). The container was started
-/// with `--rm`, so killing it removes it once it exits.
+/// so the shape is pinned by a unit test: kill by id, the
+/// reclaim verb. The container was started with `--rm`, so
+/// killing it removes it once it exits.
 pub fn podman_kill_argv(container_id: &str) -> Vec<String> {
     vec!["kill".to_string(), container_id.to_string()]
 }
@@ -854,11 +854,11 @@ impl ContainerSpawner for PodmanSpawner {
         Ok(id)
     }
 
-    /// Kill the container by id: `podman kill` (the design's
-    /// reclaim verb, leaf 8). The container was started with
-    /// `--rm`, so killing it removes it once it exits. A missing
-    /// container fails here with podman's "no such container" —
-    /// the caller treats that as already gone.
+    /// Kill the container by id: `podman kill` (the reclaim
+    /// verb). The container was started with `--rm`, so killing
+    /// it removes it once it exits. A missing container fails
+    /// here with podman's "no such container" — the caller
+    /// treats that as already gone.
     fn kill_container(&self, container_id: &str) -> Result<(), String> {
         let output = std::process::Command::new("podman")
             .args(podman_kill_argv(container_id))
@@ -875,7 +875,7 @@ impl ContainerSpawner for PodmanSpawner {
     }
 }
 
-/// The opencode live executor (live executor, leaf 5): renders
+/// The opencode live executor: renders
 /// the brief + context into the per-run workdir, spawns the
 /// detached worker container, and returns `Started`; dry-run
 /// logs `Planned`; live without agent config refuses.
@@ -945,7 +945,7 @@ impl LiveExecutor {
             .into_iter()
             .filter(|name| env_present_and_nonblank(name))
             .collect();
-        // The container runs as the workdir owner (issue #509):
+        // The container runs as the workdir owner:
         // the daemon just created the workdir, so its owner is
         // the daemon user.
         let run_as = {
@@ -1009,7 +1009,7 @@ impl UpdateExecutor for LiveExecutor {
             );
         };
         // Gate the live path on the backend and the required
-        // fields (issue #509): a Muse (or auto) backend handed to
+        // fields: a Muse (or auto) backend handed to
         // the opencode spawner, or a blank command/model/image/
         // workdir, must fail fast here with a clear error instead
         // of proceeding to report plus mkdir and failing
@@ -1035,10 +1035,10 @@ impl UpdateExecutor for LiveExecutor {
                 ));
             }
         }
-        // The workdir root feeds the `podman run -v` spec verbatim
-        // (issue #509): a relative root becomes a named volume and
-        // a `:` splits the spec, stranding the run silently —
-        // refuse both before anything is written.
+        // The workdir root feeds the `podman run -v` spec verbatim:
+        // a relative root becomes a named volume and a `:` splits
+        // the spec, stranding the run silently — refuse both
+        // before anything is written.
         if !Path::new(&agent.workdir_root).is_absolute() {
             return Err(format!(
                 "agent workdir_root must be absolute, got {:?} — a relative root becomes a named volume in the -v spec",
@@ -1076,7 +1076,7 @@ impl UpdateExecutor for LiveExecutor {
             plan: plan.clone(),
             handoff: handoff.cloned(),
             handoff_decision: handoff_decision.cloned(),
-            // In-container paths (issue #509): the agent reads
+            // In-container paths: the agent reads
             // this file inside the container, where the workdir
             // is mounted at /work.
             workdir: WORK_MOUNT.to_string(),
@@ -1089,9 +1089,9 @@ impl UpdateExecutor for LiveExecutor {
             .map_err(|e| format!("cannot serialize worker context for {run_id}: {e}"))?;
         atomic_write(&workdir.join(CONTEXT_FILE), &text)?;
         let spec = self.build_spec(agent, &run_id, &workdir)?;
-        // Name the run and the workdir in a spawn failure (issue
-        // #509): the bare podman error omits both, while the
-        // neighboring wrappers name theirs.
+        // Name the run and the workdir in a spawn failure: the
+        // bare podman error omits both, while the neighboring
+        // wrappers name theirs.
         let container_id = self.spawner.spawn_detached(&spec).map_err(|e| {
             format!(
                 "cannot spawn worker container for run {run_id} (workdir {}): {e}",
@@ -1108,9 +1108,9 @@ impl UpdateExecutor for LiveExecutor {
         })
     }
 
-    /// Stop the worker container for a spawn that never landed
-    /// (issue #516): with no parked entry tracking it, the
-    /// detached container would run to completion uncollected.
+    /// Stop the worker container for a spawn that never landed:
+    /// with no parked entry tracking it, the detached container
+    /// would run to completion uncollected.
     /// Best-effort — a missing container is already gone, any
     /// other failure is logged and never propagated: the caller
     /// is already on an error path. A Muse spawn carries no
@@ -1286,7 +1286,7 @@ mod tests {
             Some("DEEPSEEK_AI_API_KEY".to_string())
         );
         assert_eq!(provider_api_key_env(""), None);
-        // A slash-less model names no provider (issue #509):
+        // A slash-less model names no provider:
         // `split('/').next()` is never `None`.
         assert_eq!(provider_api_key_env("gpt-4"), None);
         assert_eq!(provider_api_key_env("anthropic"), None);
@@ -1396,7 +1396,7 @@ mod tests {
     #[test]
     fn empty_valued_env_names_are_not_passed_through() {
         // An empty (or blank) value is filtered like
-        // `obs_credentials_from_env` does (issue #509): passing
+        // `obs_credentials_from_env` does: passing
         // the name would set it empty in the container. The
         // probe name is unique to this test, so no parallel
         // test reads it.
@@ -1513,7 +1513,7 @@ mod tests {
     #[test]
     fn execute_live_refuses_a_non_opencode_backend() {
         // A Muse (or auto) backend handed to the opencode
-        // spawner fails fast (issue #509) instead of proceeding
+        // spawner fails fast instead of proceeding
         // to report plus mkdir and failing obscurely.
         for backend in [AgentBackend::Muse, AgentBackend::Auto] {
             let dir = tempfile::TempDir::new().unwrap();
@@ -1535,8 +1535,8 @@ mod tests {
 
     #[test]
     fn execute_live_refuses_blank_required_fields() {
-        // A blank command, model, image, or workdir fails fast
-        // (issue #509). Each case mutates one field of an
+        // A blank command, model, image, or workdir fails fast.
+        // Each case mutates one field of an
         // otherwise valid agent.
         for field in ["command", "model", "container_image", "workdir_root"] {
             let dir = tempfile::TempDir::new().unwrap();
@@ -1566,8 +1566,8 @@ mod tests {
 
     #[test]
     fn execute_live_refuses_a_relative_workdir_root() {
-        // A relative root becomes a named volume in the -v spec
-        // (issue #509): refuse before anything is written.
+        // A relative root becomes a named volume in the -v spec:
+        // refuse before anything is written.
         let dir = tempfile::TempDir::new().unwrap();
         let mut agent = opencode_agent(dir.path());
         agent.workdir_root = "relative/runs".to_string();
@@ -1586,8 +1586,8 @@ mod tests {
 
     #[test]
     fn execute_live_refuses_a_workdir_root_with_a_colon() {
-        // A `:` splits the -v spec (issue #509): refuse before
-        // anything is written.
+        // A `:` splits the -v spec: refuse before anything is
+        // written.
         let dir = tempfile::TempDir::new().unwrap();
         let mut agent = opencode_agent(dir.path());
         agent.workdir_root = "/srv/runs:extra".to_string();
@@ -1645,7 +1645,7 @@ mod tests {
         assert_eq!(context.handoff, None);
         assert_eq!(context.handoff_decision, None);
         assert_eq!(context.max_run_secs, 21600);
-        // In-container paths (issue #509): the agent reads this
+        // In-container paths: the agent reads this
         // file inside the container, where the workdir is mounted
         // at /work.
         assert_eq!(context.workdir, "/work");
@@ -1660,7 +1660,7 @@ mod tests {
         assert_eq!(spec.image, "localhost/freshcrab-worker:latest");
         assert_eq!(spec.container_name, spawn.container_name.unwrap());
         assert_eq!(spec.workdir_host, workdir);
-        // The container runs as the workdir owner (issue #509).
+        // The container runs as the workdir owner.
         {
             use std::os::unix::fs::MetadataExt;
             let meta = std::fs::metadata(workdir).unwrap();
@@ -1695,11 +1695,11 @@ mod tests {
 
     #[test]
     fn execute_live_carries_the_handoff_into_the_context() {
-        // Leaf 9b (#549): a re-spawned run carries the parked
-        // handoff record (and the decision answering it) into the
-        // context file the agent reads — the record was parked on
-        // the entry by the crash path or a Stuck stop, and the
-        // next spawn delivers it instead of writing nulls.
+        // A re-spawned run carries the parked handoff record
+        // (and the decision answering it) into the context file
+        // the agent reads — the record was parked on the entry
+        // by the crash path or a Stuck stop, and the next spawn
+        // delivers it instead of writing nulls.
         let dir = tempfile::TempDir::new().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
@@ -1782,7 +1782,7 @@ mod tests {
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("no such image"), "{err}");
-        // The failure names the run and the workdir (issue #509).
+        // The failure names the run and the workdir.
         assert!(
             err.contains("cannot spawn worker container for run"),
             "{err}"
@@ -2313,11 +2313,11 @@ mod tests {
 
     #[test]
     fn stop_spawn_missing_container_is_silent() {
-        // The silence half of the #535 pin: a kill failure naming
-        // a missing container is already gone, so stop_spawn logs
-        // nothing. The kill must still be attempted - the
-        // visibility half runs this test in a child process and
-        // asserts its stderr carries no stop-failure line.
+        // A kill failure naming a missing container is already
+        // gone, so stop_spawn logs nothing. The kill must still
+        // be attempted: the companion test runs in a child
+        // process and asserts its stderr carries no
+        // stop-failure line.
         let dir = tempfile::TempDir::new().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, killed) =
@@ -2365,10 +2365,10 @@ mod tests {
 
     #[test]
     fn stop_spawn_other_kill_failure_is_logged() {
-        // The log half of the #535 pin: a kill failure that does
-        // not name a missing container is surfaced, not swallowed.
-        // The visibility half runs this test in a child process and
-        // asserts its stderr carries the stop-failure line.
+        // A kill failure that does not name a missing container
+        // is surfaced, not swallowed. The visibility half runs
+        // this test in a child process and asserts its stderr
+        // carries the stop-failure line.
         let dir = tempfile::TempDir::new().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, killed) =

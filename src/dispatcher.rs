@@ -18,8 +18,7 @@
 //! 2. takes at most `concurrency` slots of entries per run (the
 //!    per-run batch; the batch is processed sequentially, and the
 //!    limit bounds how much one run does) — an entry counts 2 slots
-//!    when a reviewer stage is enabled in the config, else 1
-//!    (issue #40, component 7),
+//!    when a reviewer stage is enabled in the config, else 1,
 //! 3. stops when the daily SR cap is reached (SRs filed today, counted
 //!    from filed queue entries and `filed` decisions; dry-run filings
 //!    do not exist, so dry-run never consumes the cap),
@@ -106,8 +105,8 @@ use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::BuildResults;
 use serde::{Deserialize, Serialize};
 
-/// The forge reads the dispatch gate needs (issue #40, component
-/// 5) and the bounded wait needs (component 6): the gate inputs
+/// The forge reads the dispatch gate needs and the bounded wait
+/// needs: the gate inputs
 /// for one queued package, built from the store's review records
 /// plus live OBS reads, and the devel-package build-results matrix
 /// for the wait judge. The production implementation lives in
@@ -139,8 +138,8 @@ pub trait GateSource {
 /// stub returning a canned outcome.
 pub trait WorkerRunner {
     fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome;
-    /// Stop the worker container for a spawn that never landed
-    /// (issue #516). Best-effort, never propagates; the default
+    /// Stop the worker container for a spawn that never landed.
+    /// Best-effort, never propagates; the default
     /// is a no-op for runners that spawn nothing.
     fn stop_spawn(&self, _spawn: &SpawnRecord) {}
 }
@@ -156,8 +155,8 @@ impl WorkerRunner for Worker<'_> {
 }
 
 /// Per-forge dispatch counts for one (forge, instance) pair:
-/// how many entries reached the worker and how many skipped
-/// (gap 10, leaf 3). Keyed by `"{forge}/{instance}"` (see
+/// how many entries reached the worker and how many skipped.
+/// Keyed by `"{forge}/{instance}"` (see
 /// `forge_dispatch_key`); updater dispatch counts OBS work under
 /// `ForgeKind::Obs`, so the forge is "obs" for every row today
 /// and the instance is the entry's instance.
@@ -230,7 +229,7 @@ pub struct DispatchEntryOutcome {
     /// The instance this outcome's work belongs to (the entry's
     /// instance, or the matched down-set instance for a down-forge
     /// skip): the (forge, instance) pair is the key the per-forge
-    /// counts aggregate on (gap 10, leaf 3).
+    /// counts aggregate on.
     pub instance: String,
     /// `filed`, `planned`, `skipped`, `escalated`, `stuck`, `gated`, `waiting`,
     /// or `pending-filing` (handed to the submitter, not yet filed).
@@ -272,10 +271,9 @@ pub struct DispatchReport {
     /// Entries parked with a handoff record for re-spawn with
     /// context (the LLM-side takeover).
     pub stuck: usize,
-    /// Entries handed to a live-executor backend and parked
-    /// with their lock held (Muse M1 / opencode leaf 6): the
-    /// agent runs the steps asynchronously and the collect step
-    /// finishes them.
+    /// Entries handed to a live-executor backend and parked with
+    /// their lock held: the agent runs the steps asynchronously
+    /// and the collect step finishes them.
     pub parked: usize,
     /// Entries whose filing the submitter held in testing mode.
     pub held: usize,
@@ -283,7 +281,7 @@ pub struct DispatchReport {
     /// cap is unlimited.
     pub cap_remaining: Option<u32>,
     /// Per-forge dispatched/skipped counts, keyed
-    /// `"{forge}/{instance}"` (gap 10, leaf 3): the same events
+    /// `"{forge}/{instance}"`: the same events
     /// the `dispatched`/`skipped` totals count, broken down by
     /// the (forge, instance) pair. The map sums equal the totals.
     pub dispatch_by_forge: std::collections::BTreeMap<String, ForgeDispatchCounts>,
@@ -386,18 +384,18 @@ pub struct Dispatcher<'a> {
     /// snapshot — it never changes under a running dispatcher.
     testing: bool,
     gate_source: &'a dyn GateSource,
-    /// The forges down this cycle (gap 10, leaf 1): entries on a
+    /// The forges down this cycle: entries on a
     /// down (forge, instance) skip before the gate read — no live
     /// read, no save, recorded in the report only. Empty when the
     /// poll saw every forge answer.
     down_set: DownSet,
-    /// The maintenance Gitea instance's alias (#264): Gitea-routed
+    /// The maintenance Gitea instance's alias: Gitea-routed
     /// entries skip when this instance is down — their worker reads
     /// the Gitea pool through the maintenance client. None when no
     /// maintenance Gitea client is configured; then no entry skips
     /// on Gitea.
     maintenance_gitea_alias: Option<String>,
-    /// The filing instance's alias (#264): unstamped entries run
+    /// The filing instance's alias: unstamped entries run
     /// their OBS work on it, so their down lookup uses it. None
     /// when the pipeline could not name a filing instance; then
     /// an unstamped entry matches nothing and runs (fail-safe).
@@ -417,7 +415,7 @@ struct Skip<'a> {
 }
 
 /// Record one outcome in the decision ledger and save the queue
-/// immediately (issue #40, component 7): the ledger is the
+/// immediately: the ledger is the
 /// record of what the dispatcher decided, so it is written per
 /// entry — like a filing, which is saved immediately — never
 /// only at the end of the batch. A batch that aborts mid-way
@@ -567,7 +565,7 @@ fn stamp_and_route_handoff(
     // ran and judged, so the backend is demonstrably up — counting
     // verdict refusals would pause dispatch on healthy backends
     // once enough packages NO-GO, and the fix loop the NO-GO feeds
-    // would never run (live executor leaf 9).
+    // would never run.
     let outage_evidence = outage_evidence && handoff.step != OCR_REVIEW_STEP;
     if outage_evidence && handoff.kind == HandoffKind::Llm {
         outage_packages.insert(package.to_string());
@@ -593,7 +591,7 @@ pub(crate) enum ReadyToFileRoute {
     TreeMismatchEscalated,
 }
 
-/// Route a `ReadyToFile` outcome (live executor, leaf 7): the
+/// Route a `ReadyToFile` outcome: the
 /// shared leg the dispatcher's `ReadyToFile` arm and the collect
 /// router both run — the verdict must grade the filing's tree,
 /// the filing records as pending for the submitter, and the
@@ -613,9 +611,9 @@ fn route_ready_to_file(
     slot_reserved: &mut bool,
 ) -> Result<ReadyToFileRoute, QueueError> {
     // The worker planned and gated the filing; the submitter
-    // queue files it (issues #42/#43). Record the pending filing
+    // queue files it. Record the pending filing
     // now, so a crash after the worker returns cannot lose it.
-    // The verdict binds to the filing's tree (issue #238): the
+    // The verdict binds to the filing's tree: the
     // worker judged this exact tree, so a verdict on another tree
     // never records beside this filing — the entry escalates
     // instead, and no cap is spent and no filing is recorded.
@@ -718,8 +716,8 @@ fn route_ready_to_file(
     Ok(ReadyToFileRoute::Filed)
 }
 
-/// Routes collected live-executor outcomes (live executor, leaf
-/// 7): the same per-outcome routing the dispatcher applies to
+/// Routes collected live-executor outcomes: the same per-outcome
+/// routing the dispatcher applies to
 /// worker outcomes, without a worker run in between. The collect
 /// step already ran the worker's work; this router only records
 /// what the outcome means for the queue and the report.
@@ -956,7 +954,7 @@ impl<'a> Dispatcher<'a> {
         }
     }
 
-    /// Set the down-forges for this run (gap 10, leaf 1): the
+    /// Set the down-forges for this run: the
     /// poll's down set, threaded from `cycle()` through the
     /// pipeline. The dispatcher is built fresh every pipeline
     /// run, so the set is the snapshot for this run.
@@ -965,15 +963,15 @@ impl<'a> Dispatcher<'a> {
         self
     }
 
-    /// Set the maintenance Gitea instance's alias for this run
-    /// (#264): the pool host the maintenance Gitea arm files to.
+    /// Set the maintenance Gitea instance's alias for this run:
+    /// the pool host the maintenance Gitea arm files to.
     /// Gitea-routed entries match their down check against it.
     pub fn with_maintenance_gitea_alias(mut self, alias: Option<String>) -> Self {
         self.maintenance_gitea_alias = alias;
         self
     }
 
-    /// Set the filing instance's alias for this run (#264): the
+    /// Set the filing instance's alias for this run: the
     /// instance the pipeline files OBS work to. Unstamped entries
     /// match their OBS down check against it.
     pub fn with_filing_alias(mut self, alias: Option<String>) -> Self {
@@ -1101,7 +1099,7 @@ impl<'a> Dispatcher<'a> {
     }
 
     /// Record one outcome in the decision ledger and save the queue
-    /// immediately (issue #40, component 7): the ledger is the
+    /// immediately: the ledger is the
     /// record of what the dispatcher decided, so it is written per
     /// entry — like a filing, which is saved immediately — never
     /// only at the end of the batch. A batch that aborts mid-way
@@ -1213,7 +1211,7 @@ impl<'a> Dispatcher<'a> {
         // package wins over its kind rank — then retried entries
         // (attempts > 0) before fresh ones within a rank; entries
         // whose wait is not yet due are excluded.
-        // Concurrency ledger (issue #40, component 7): an entry
+        // Concurrency ledger: an entry
         // counts 2 concurrency slots when a reviewer stage is
         // enabled, halving the batch for stage-enabled runs. The
         // stages run before dispatch in the same pipeline run, on
@@ -1341,7 +1339,7 @@ impl<'a> Dispatcher<'a> {
             // recorded, and rotation moves on.
             let prev_cursor = queue.scan_cursor().map(str::to_string);
             queue.set_scan_cursor(Some(entry.package.clone()));
-            // Fix-work entries (gap 1, leaf 4): a Hotfix entry is
+            // Fix-work entries: a Hotfix entry is
             // LLM work, not a version bump — the deterministic
             // worker never runs it. The entry carries the handoff
             // record the fix-work router attached; rebuild it
@@ -1578,7 +1576,7 @@ impl<'a> Dispatcher<'a> {
                 self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
                 continue;
             }
-            // Down-forge skip (gap 10, leaf 1): the poll recorded
+            // Down-forge skip: the poll recorded
             // this entry's (forge, instance) as down or malformed
             // this cycle, so the entry skips without a gate read
             // and without a per-entry save — the gate would fail
@@ -1622,7 +1620,7 @@ impl<'a> Dispatcher<'a> {
                 )?;
                 continue;
             }
-            // Dispatch gate (issue #40, component 5): the
+            // Dispatch gate: the
             // preflight verdict for this package, before any budget
             // is reserved or lock taken — a gated entry spends
             // nothing. A non-Proceed verdict records a "gated"
@@ -1748,7 +1746,7 @@ impl<'a> Dispatcher<'a> {
                     strip_newlines(notice)
                 );
             }
-            // Bounded wait (issue #40, component 6): judge the
+            // Bounded wait: judge the
             // devel build before any budget is reserved or lock
             // taken — a waiting entry spends nothing. A non-green
             // build records a wait state and a "waiting" outcome
@@ -2036,17 +2034,17 @@ impl<'a> Dispatcher<'a> {
             // recording releases exactly the slot this entry holds.
             let mut sr_slot_reserved = false;
             // Whether this entry's outcome keeps the assignment
-            // lock: set by the Started arm only (Muse M1 /
-            // opencode leaf 6) — a parked live-executor run keeps
-            // its lock until the collect step finishes it.
+            // lock: set by the Started arm only — a parked
+            // live-executor run keeps its lock until the collect
+            // step finishes it.
             let mut keep_lock = false;
             // The handover file the Started arm's executor wrote:
             // set by that arm so the shared cleanup below can
-            // remove it when the spawn never landed (issue #496).
+            // remove it when the spawn never landed.
             let mut handover_path: Option<String> = None;
             // The spawn the Started arm's executor produced: set
             // by that arm so the shared cleanup below can stop it
-            // when the spawn never landed (issue #529) — an
+            // when the spawn never landed — an
             // opencode spawn is a detached container, and with no
             // parked entry tracking it, it would run to
             // completion uncollected.
@@ -2147,7 +2145,7 @@ impl<'a> Dispatcher<'a> {
                         // container). Record the spawn on the entry
                         // and keep the lock: the entry stays parked
                         // with its assignment until the collect step
-                        // finishes it (opencode leaf 6 / Muse M5).
+                        // finishes it.
                         // The shared cleanup below releases the lock
                         // on every other outcome — `keep_lock` is the
                         // one exception, set here.
@@ -2205,9 +2203,9 @@ impl<'a> Dispatcher<'a> {
                             // parked entry behind the handover file
                             // the executor already wrote — remove it,
                             // or the watcher spawns a worker for a
-                            // file with no parked entry (issue #509).
+                            // file with no parked entry.
                             // The in-memory spawn record goes with
-                            // it (issue #516): the cycle-end rescue
+                            // it: the cycle-end rescue
                             // save would otherwise persist a parked
                             // entry pointing at a deleted file, and
                             // the next dispatch would hit a
@@ -2386,7 +2384,7 @@ impl<'a> Dispatcher<'a> {
                 // already persisted the spawn record, so unlocking
                 // here would orphan it — the lock releases while
                 // the spawn persists, blocking the next Started
-                // and aborting the batch (issue #496). The parked
+                // and aborting the batch. The parked
                 // entry keeps lock and spawn together until the
                 // collect step finishes it.
                 if !keep_lock {
@@ -2406,7 +2404,7 @@ impl<'a> Dispatcher<'a> {
                     // worker for nothing — remove it, live only: a
                     // dry run writes nothing, so the file stays
                     // for inspection. The opencode container goes
-                    // too (issue #529): with no parked entry
+                    // too: with no parked entry
                     // tracking the detached container, it would
                     // run to completion uncollected. `stop_spawn`
                     // is a no-op for a Muse spawn, which carries
@@ -2445,7 +2443,7 @@ impl<'a> Dispatcher<'a> {
                         // reservation TTL expires instead.
                         // A parked Started run keeps its lock too: the
                         // spawn already landed, so unlocking here
-                        // would orphan it (issue #496) — the commit
+                        // would orphan it — the commit
                         // failure stops the batch, it does not
                         // release the parked run.
                         if !keep_lock {
@@ -2462,10 +2460,9 @@ impl<'a> Dispatcher<'a> {
             // Release the lock once the outcome is recorded: the
             // lock is the assignment marker while the worker runs,
             // not a status — a recorded outcome needs no lock.
-            // The one exception is a started live-executor run
-            // (Muse M1 / opencode leaf 6): the entry stays parked
-            // with its lock held until the collect step finishes
-            // it, so the lock is kept here.
+            // The one exception is a started live-executor run:
+            // the entry stays parked with its lock held until the
+            // collect step finishes it, so the lock is kept here.
             if !keep_lock {
                 queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
             }
@@ -2476,7 +2473,7 @@ impl<'a> Dispatcher<'a> {
             }
         }
         report.cap_remaining = queue.cap_remaining(self.config.daily_sr_cap);
-        // Decision ledger (issue #40, component 7): one record per
+        // Decision ledger: one record per
         // outcome, with the landed SR id when the decision filed
         // one. The ledger is the record of what the dispatcher
         // decided — and what landed where — so a later run can tell
@@ -2919,7 +2916,7 @@ mod tests {
             _handoff_decision: Option<&HandoffDecision>,
         ) -> Result<Execution, String> {
             // The verdict tree is the gate tree the worker stamps
-            // for this plan's branch listing (#279): the dispatcher
+            // for this plan's branch listing: the dispatcher
             // binds the verdict to the filing's tree, so a verdict
             // on any other tree escalates instead of filing.
             Ok(Execution::Completed(
@@ -3069,9 +3066,9 @@ mod tests {
 
     #[test]
     fn dispatch_skips_down_forge_entry_without_gate_read_or_save() {
-        // A down forge's entries skip before the gate read (gap 10,
-        // leaf 1): no live read, no save, recorded in the report
-        // only. The entry stays pending for the next cycle.
+        // A down forge's entries skip before the gate read: no
+        // live read, no save, recorded in the report only. The
+        // entry stays pending for the next cycle.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -3170,7 +3167,7 @@ mod tests {
             },
         }]);
         // The unstamped entry's OBS lookup resolves through the
-        // filing alias (#264): without it the entry matches no
+        // filing alias: without it the entry matches no
         // down instance and runs instead of skipping.
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate)
             .with_down_set(down)
@@ -3289,7 +3286,7 @@ mod tests {
     #[test]
     fn dispatch_unstamped_entry_runs_when_only_another_obs_instance_is_down() {
         // The empty-instance wildcard is narrowed to the filing
-        // instance (#264): an unstamped entry's OBS work runs on
+        // instance: an unstamped entry's OBS work runs on
         // the filing instance, so another instance down does not
         // skip it — its work runs on a healthy instance.
         let path = tmp_path();
@@ -3339,7 +3336,7 @@ mod tests {
     #[test]
     fn dispatch_stamped_entry_skips_when_the_filing_instance_is_down() {
         // A stamped entry checks its own instance first, then the
-        // filing one (#264): the gate's devel lookup always reads
+        // filing one: the gate's devel lookup always reads
         // the filing instance's client, so a down filing instance
         // skips the entry even when its own instance is up.
         let path = tmp_path();
@@ -3523,7 +3520,7 @@ mod tests {
     #[test]
     fn dispatch_skips_gitea_routed_entry_when_maintenance_gitea_is_down() {
         // A Gitea-routed entry skips when the maintenance Gitea
-        // instance is down (#264): its worker reads the Gitea pool
+        // instance is down: its worker reads the Gitea pool
         // through the maintenance client, so running it would fail
         // the pool read. The gate never runs.
         let path = tmp_path();
@@ -3578,7 +3575,7 @@ mod tests {
     #[test]
     fn dispatch_dispatches_gitea_routed_entry_when_another_gitea_is_down() {
         // Only the maintenance instance matters: another Gitea
-        // instance down does not skip the entry (#264).
+        // instance down does not skip the entry.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -3624,7 +3621,7 @@ mod tests {
     #[test]
     fn dispatch_dispatches_obs_routed_entry_when_gitea_is_down() {
         // The Gitea check applies to Gitea-routed entries only: an
-        // OBS-routed entry runs when Gitea is down (#264).
+        // OBS-routed entry runs when Gitea is down.
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
         let live = DryRun::new(false);
@@ -7496,7 +7493,7 @@ mod tests {
     /// returns Started with an opencode spawn record carrying a
     /// container id and no handover file. Records every
     /// `stop_spawn` call, so the test can pin the container kill
-    /// on the outcome-save-failure path (issue #516).
+    /// on the outcome-save-failure path.
     struct RecordingOpencodeStartedWorker {
         killed: std::rc::Rc<std::cell::RefCell<Vec<String>>>,
     }
@@ -7524,10 +7521,10 @@ mod tests {
     #[test]
     fn dispatch_outcome_save_failure_removes_the_orphan_handover_file() {
         // A failed outcome save after a landed spawn removes the
-        // handover file (issue #509): the spawn record lives only
+        // handover file: the spawn record lives only
         // in memory, so the next queue load has no parked entry
         // behind the file and the watcher would spawn a worker
-        // for nothing. The spawn-refused case is #508's; this is
+        // for nothing. The spawn-refused case is separate; this is
         // the save-failed-after-spawn case.
         let dir = observer_dir();
         queue_with_two(dir.path());
@@ -7557,9 +7554,9 @@ mod tests {
             !handover.exists(),
             "orphan handover file was not removed: {err}"
         );
-        // The in-memory spawn record is rolled back with the file
-        // (issue #516): a rescue save must not persist a parked
-        // entry pointing at a deleted file.
+        // The in-memory spawn record is rolled back with the file:
+        // a rescue save must not persist a parked entry pointing
+        // at a deleted file.
         assert!(
             queue.find("foo").unwrap().spawn_record.is_none(),
             "a failed outcome save rolls back the in-memory spawn record"
@@ -7569,7 +7566,7 @@ mod tests {
     #[test]
     fn dispatch_budget_commit_failure_keeps_a_parked_spawn() {
         // A failed budget commit after a landed spawn keeps lock
-        // and spawn together (issue #496): the commit failure
+        // and spawn together: the commit failure
         // stops the batch, it does not release the parked run.
         let dir = observer_dir();
         queue_with_two(dir.path());
@@ -7605,10 +7602,10 @@ mod tests {
     #[test]
     fn dispatch_started_outcome_parks_the_entry_in_progress() {
         // A Started outcome parks the entry in_progress with its
-        // lock held and its spawn recorded (opencode leaf 6): the
-        // agent runs the steps asynchronously and the collect step
-        // finishes it. The opencode record carries no handover
-        // file — the container is the spawn.
+        // lock held and its spawn recorded: the agent runs the
+        // steps asynchronously and the collect step finishes it.
+        // The opencode record carries no handover file — the
+        // container is the spawn.
         let dir = observer_dir();
         queue_with_two(dir.path());
         let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
@@ -7639,7 +7636,7 @@ mod tests {
 
     #[test]
     fn dispatch_does_not_redispatch_a_parked_started_entry() {
-        // Batch accounting (opencode leaf 6): a parked Started
+        // Batch accounting: a parked Started
         // entry stays in_progress, so the next cycle's
         // pending-only batch skips it — no second spawn, no
         // second dispatch, lock and spawn record untouched.
@@ -8234,7 +8231,7 @@ mod tests {
     /// A worker that hands back a filing ready to file: the seam
     /// the testing-mode cap/mark tests drive the dispatcher through.
     /// The verdict it carries is the filing's tree-bound OCR
-    /// verdict (issue #238, mandatory since #279).
+    /// verdict.
     struct ReadyWorker {
         verdict: OcrVerdict,
     }
@@ -8401,12 +8398,12 @@ mod tests {
     fn dispatch_failed_outcome_rolls_back_the_spawn_record() {
         // A failed outcome recording after a landed spawn rolls
         // the in-memory spawn record back alongside the handover
-        // file (issue #516): the outcome save failed, so the
+        // file: the outcome save failed, so the
         // spawn record lives only in memory, and the cycle-end
         // rescue save would otherwise persist a parked entry
         // pointing at a deleted file — the next dispatch would
         // hit a record_spawn_for refusal while the new spawn
-        // leaks. The lock stays held: issue #496's keep-together
+        // leaks. The lock stays held: the keep-together
         // rule is about never unlocking while a spawn persists,
         // and with the record rolled back there is no spawn to
         // orphan — the entry is stranded in_progress until the
@@ -8464,11 +8461,10 @@ mod tests {
         assert!(result.is_err(), "the outcome save must fail: {result:?}");
         // The spawn landed before the failed save, so the entry
         // stays parked in memory with its lock held — but the
-        // spawn record is rolled back with the handover file
-        // (issue #516): the outcome save failed, so the record
-        // lives only in memory, and keeping it would let the
-        // rescue save persist a parked entry pointing at a
-        // deleted file.
+        // spawn record is rolled back with the handover file:
+        // the outcome save failed, so the record lives only in
+        // memory, and keeping it would let the rescue save
+        // persist a parked entry pointing at a deleted file.
         let found = queue.find("foo").unwrap();
         assert!(found.lock.is_some());
         assert!(
@@ -8485,7 +8481,7 @@ mod tests {
     #[test]
     fn dispatch_failed_outcome_stops_the_orphan_container() {
         // A failed outcome save after a landed opencode spawn
-        // stops the container (issue #516): with the spawn record
+        // stops the container: with the spawn record
         // rolled back, no parked entry tracks the detached
         // container, so it would run to completion uncollected.
         // Mirrors dispatch_failed_outcome_rolls_back_the_spawn_record,
@@ -8554,7 +8550,7 @@ mod tests {
         // executor already wrote the handover file, so the shared
         // cleanup removes it — otherwise it would sit `requested`
         // with no parked entry and the watcher would spawn a
-        // worker for nothing (issue #496). The earlier spawn
+        // worker for nothing. The earlier spawn
         // record is untouched.
         let path = tmp_path();
         let handover_path = format!(
@@ -8611,7 +8607,7 @@ mod tests {
         // opencode executor already spawned the detached
         // container, so the shared cleanup stops it — otherwise
         // it would run to completion with no parked entry
-        // tracking it (issue #529). Mirrors
+        // tracking it. Mirrors
         // dispatch_refused_spawn_removes_the_orphan_handover_file,
         // with an opencode spawn (container id, no handover file)
         // instead of a Muse one.
@@ -8963,7 +8959,7 @@ mod tests {
 
     #[test]
     fn dispatch_testing_graduated_stops_past_spent_cap() {
-        // R2-L1: graduation falsifies "a testing filing is held,
+        // Graduation falsifies "a testing filing is held,
         // never filed" — a graduated filing files live in a
         // testing run, so the spent cap stops it like any other
         // filing instead of letting the worker hand it over.

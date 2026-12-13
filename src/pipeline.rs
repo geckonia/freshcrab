@@ -96,13 +96,13 @@ pub struct PipelineReport {
     /// Entries parked with a handoff record for re-spawn with
     /// context (the LLM-side takeover).
     pub stuck: usize,
-    /// Entries handed to a live-executor backend and parked
-    /// with their lock held (Muse M1 / opencode leaf 6).
+    /// Entries handed to a live-executor backend and parked with
+    /// their lock held.
     pub parked: usize,
     /// Entries whose filing the submitter held in testing mode.
     pub held: usize,
     /// Per-forge dispatched/skipped counts, keyed
-    /// `"{forge}/{instance}"` (gap 10, leaf 3): the same events
+    /// `"{forge}/{instance}"`: the same events
     /// the `dispatched`/`skipped` totals count, broken down by
     /// the (forge, instance) pair. The map sums equal the totals.
     pub dispatch_by_forge:
@@ -145,7 +145,7 @@ pub struct PipelineReport {
 /// `cap_stopped`. The submitter's per-forge skipped counts merge into
 /// the dispatch report's per-forge map, and a superseded skipped row's
 /// count leaves the map with the row, so the folded map sums equal the
-/// folded `skipped` total (gap 10, leaf 3).
+/// folded `skipped` total.
 fn fold_submitter_report(
     report: &mut crate::dispatcher::DispatchReport,
     submitter: &crate::submitter::SubmitterReport,
@@ -302,7 +302,7 @@ fn fold_submitter_report(
 /// determined it. The states land on every entry the sweep covers,
 /// whatever its status: the filing date lives in `filed_at`, which
 /// no store write touches, so recording states for a `done` entry
-/// cannot re-date its filing (H1). Failures to record one
+/// cannot re-date its filing. Failures to record one
 /// package's states warn and move on, never fail the run.
 fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: &DryRun) {
     for package_coverage in &coverage.packages {
@@ -338,8 +338,7 @@ fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: 
 /// it in `maintenance_gitea_host` instead of guessing. A named
 /// pool host whose client does not build is None the same way,
 /// with the name in the log. Returns the instance alias with the
-/// client: the down-skip matches Gitea-routed entries against it
-/// (#264).
+/// client: the down-skip matches Gitea-routed entries against it.
 fn select_maintenance_gitea_client<'a>(
     scan: &InstanceScan,
     geectl_http: &'a dyn geectl::http::HttpClient,
@@ -444,7 +443,7 @@ fn select_maintenance_gitea_client<'a>(
 /// instance scan the review queue uses (see
 /// [`select_maintenance_gitea_client`]), for the pool host named
 /// in config (`None` when it is unset). Returns the instance alias
-/// with the client, for the down-skip's Gitea match (#264). None
+/// with the client, for the down-skip's Gitea match. None
 /// when the scan fails — the gateway then stays OBS-only and the
 /// Gitea arm fails closed.
 fn maintenance_gitea_client<'a>(
@@ -462,8 +461,8 @@ fn maintenance_gitea_client<'a>(
 }
 
 /// Kill the containers of reclaimable live-executor spawns before
-/// the reclaim clears their records (live executor, leaf 8): a
-/// live agent must never survive its lock. Only live mode kills:
+/// the reclaim clears their records: a live agent must never
+/// survive its lock. Only live mode kills:
 /// dry-run reclaims nothing, so it kills nothing. A Muse spawn
 /// runs no container, and a spawn with no container id or name
 /// has nothing to kill. A container already gone or exited needs
@@ -546,13 +545,10 @@ fn defer_reclaim(queue: &mut Queue, package: &str, instance: &str, now: u64, dry
 
 /// Reclaim stale locks and escalate content-silence once per
 /// pipeline run, for both stores: the updater queue and the review
-/// records. The one reclaim pass (M1): the dispatcher and the
-/// four review arms used to run this prologue themselves — the
-/// arms re-ran it per instance per cycle, after the first arm
-/// had already reclaimed everything — so the pass runs here,
-/// before the acting stages and before the dispatcher's
-/// `in_progress` reset, and the arms consume it instead of
-/// re-running it. The per-store filter and exemption differences
+/// records. The single reclaim pass runs here, before the acting
+/// stages and before the dispatcher's `in_progress` reset, and
+/// the arms consume it instead of re-running it. The per-store
+/// filter and exemption differences
 /// stay in the two store methods (`Queue::reclaim_stale` filters
 /// `in_progress`/`pending` with the build-step exemption;
 /// `ReviewQueue::reclaim_stale_records` filters non-terminal
@@ -569,20 +565,20 @@ pub(crate) fn reclaim_for_cycle(
     dry_run: &DryRun,
     inspector: &dyn ContainerInspector,
 ) -> Result<ReclaimSummary, String> {
-    // Live executor, leaf 8: kill the recorded containers before
-    // the reclaim clears their records — a live agent must never
-    // survive its lock (see `kill_reclaimable_spawns`).
+    // Kill the recorded containers before the reclaim clears
+    // their records — a live agent must never survive its lock
+    // (see `kill_reclaimable_spawns`).
     kill_reclaimable_spawns(queue, now, dry_run, inspector);
     let queue_report = queue
         .reclaim_stale(now, dry_run)
         .map_err(|e| format!("reclaim failed: {e}"))?;
     // A reclaimed Muse spawn leaves its handover file behind: the
-    // watcher closes the worker on a revoked file (M6), so write
+    // watcher closes the worker on a revoked file, so write
     // `revoked` into it instead of deleting it — deleting would
     // leave the worker mutating with no signal until its next
     // heartbeat. A file still `requested` was never claimed, so
     // no worker exists to close: the revoke removes it, like the
-    // orphan cleanup before it (issue #496). Best-effort — a
+    // orphan cleanup before it. Best-effort — a
     // missing file is already gone, any other failure is logged,
     // never fatal. In dry-run the report carries none.
     for (path, reason) in &queue_report.cleared_handover_paths {
@@ -720,7 +716,7 @@ fn park_with_heartbeat(
     }
 }
 
-/// Collect finished live-executor runs (live executor, leaf 7):
+/// Collect finished live-executor runs:
 /// entries with a spawn record whose container finished, crashed,
 /// or went stale are finished here, before `reclaim_for_cycle`
 /// reclaims stale locks — a collected entry's lock clears with
@@ -730,7 +726,7 @@ fn park_with_heartbeat(
 ///
 /// The state machine, per spawned entry:
 /// - Muse: no container to inspect — the state machine is the
-///   handover state plus heartbeat freshness (M5): a `failed`
+///   handover state plus heartbeat freshness: a `failed`
 ///   handover takes the crash path; `revoked`/`collected` stay
 ///   parked; a completion present validates (a sidecar is only
 ///   trusted once the watcher marked the pair `completed`);
@@ -995,7 +991,7 @@ pub(crate) fn collect_finished_runs(
     Ok(report)
 }
 
-/// Collect one Muse-backend run (Muse backend, M5): no container
+/// Collect one Muse-backend run: no container
 /// to inspect, so the state machine is the handover state plus
 /// heartbeat freshness. Returns `Ok(true)` when the spawn was
 /// cleared (routed or crash-pathed) and `Ok(false)` when the
@@ -1031,10 +1027,10 @@ fn collect_muse_entry(
         }
         return Ok(false);
     };
-    // The handover is read at its live path (M5 / #574 CR): the
-    // watcher claims by renaming, so the recorded path is gone
-    // after claim and reading it directly strands every claimed
-    // run parked. Absence of both variants parks with a
+    // The handover is read at its live path: the watcher claims
+    // by renaming, so the recorded path is gone after claim and
+    // reading it directly strands every claimed run parked.
+    // Absence of both variants parks with a
     // heartbeat — the run has no state to prove — but any other
     // read failure is corruption, not absence, and takes the
     // crash path like an unreadable completion.
@@ -1100,8 +1096,8 @@ fn collect_muse_entry(
         )?;
         return Ok(true);
     }
-    // Revoked is reclaim's (M6) and collected is the daemon's own
-    // mark: neither is collected twice. The park carries no
+    // Revoked is reclaim's mark and collected is the daemon's
+    // own mark: neither is collected twice. The park carries no
     // heartbeat: the entry is terminal and will never progress,
     // so a heartbeat would defer reclaim forever instead of
     // letting it clear the spawn and requeue a fresh run.
@@ -1112,7 +1108,7 @@ fn collect_muse_entry(
     // finished run's lock goes stale — the worker stops
     // heartbeating when it exits — so a stale lock with a
     // completion present is a finished run, not a dead one. A
-    // missing completion is not an error (#565 item 5): the run
+    // missing completion is not an error: the run
     // has not finished yet, so it parks.
     let workdir = std::path::Path::new(&spawn.workdir);
     let completion = match MuseCompletion::read_from_opt(workdir) {
@@ -1340,9 +1336,9 @@ fn collect_muse_entry(
 
 /// Route one collected outcome: the cap pre-check, the
 /// spawn-clearing route, and the metered-spend commit, shared by
-/// the opencode and Muse collectors (Muse backend, M5) — the two
-/// backends differ only in how the outcome was produced, never in
-/// what routing does with it. Returns `Ok(true)` when the spawn
+/// the opencode and Muse collectors — the two backends differ
+/// only in how the outcome was produced, never in what routing
+/// does with it. Returns `Ok(true)` when the spawn
 /// was cleared (routed) and `Ok(false)` when the entry stays
 /// parked with its spawn (cap-stopped). `completion` is the
 /// opencode completion, or the converted Muse one; `None` when
@@ -1679,13 +1675,13 @@ fn fold_collect_report(
     report.outcomes.extend(collect.outcomes);
 }
 
-/// The claim window for a Muse handover (Muse backend, M7):
+/// The claim window for a Muse handover:
 /// 2 watcher cycles at the 10-minute watcher cadence (design
 /// §1e/§6). A handover still `requested` past it means the
 /// watcher never claimed it — the Muse backend is down.
 const MUSE_CLAIM_WINDOW_SECS: u64 = 20 * 60;
 
-/// Whether the Muse backend is down for this run (M7): a live
+/// Whether the Muse backend is down for this run: a live
 /// Muse spawn whose handover file is still `requested` past the
 /// claim window — the watcher never claimed it. Only live spawns
 /// count (an entry parked `in_progress`/`pending` with a Muse
@@ -1747,9 +1743,9 @@ fn muse_backend_down(queue: &Queue, now: u64) -> bool {
     false
 }
 
-/// The executor the dispatcher drives (live executor, leaf 10;
-/// backend selection, Muse M7): the `agent:` section's backend
-/// picks it, with fallback on backend-down (design §1e/§8).
+/// The executor the dispatcher drives: the `agent:` section's
+/// backend picks it, with fallback on backend-down (design
+/// §1e/§8).
 /// `opencode` (the default) runs the worker container, as
 /// before; a declared LLM outage never reroutes it — the
 /// dispatcher's probe mode is the established outage path.
@@ -1821,9 +1817,9 @@ fn executor_for_dispatch(
     }
 }
 
-/// The opencode executor for a resolved backend (M7): the
-/// opencode spawner serves `backend: opencode` alone (issue
-/// #509), so it is handed the resolved backend, not the
+/// The opencode executor for a resolved backend: the opencode
+/// spawner serves `backend: opencode` alone, so it is handed
+/// the resolved backend, not the
 /// configured one — `auto` (or a `muse` fallback) resolves to
 /// opencode here, and the clone carries Opencode. For a
 /// configured `opencode` the clone is identical.
@@ -1978,7 +1974,7 @@ pub fn run_pipeline_once(
         return Err(e.to_string());
     }
 
-    // Updater discovery (issue #40, component 2): apply the
+    // Updater discovery: apply the
     // sweep's per-source states to the store. A partial sweep
     // degrades with warnings and the verdict, never a silent exit 0.
     record_coverage_states(queue, &coverage, dry_run);
@@ -2059,7 +2055,7 @@ pub fn run_pipeline_once(
     // One action budget for this run, shared by the comment and
     // request-changes stages: the per-run and per-day caps bound
     // both stages together, with pacing between posts. The caps
-    // come from config, not constants (gap 9 leaf 2).
+    // come from config, not constants.
     let action_budget = ActionBudget::from_config(config);
     match discover(
         config,
@@ -2103,7 +2099,7 @@ pub fn run_pipeline_once(
         }
     }
 
-    // Reviewer discovery (issue #40, component 1): the OBS and
+    // Reviewer discovery: the OBS and
     // Gitea legs over the same instances the review queue just
     // scanned, resolving the acting identity per instance. The
     // buckets are recorded in the store, so a partial read is
@@ -2203,7 +2199,7 @@ pub fn run_pipeline_once(
         }
     }
 
-    // Delta watch (issue #40, component 3): diff the review
+    // Delta watch: diff the review
     // records against the stored submission baseline and log NEW,
     // state-change and RESOLVE lines. A failure is logged loudly
     // and the run continues, like the review queue steps above.
@@ -2291,7 +2287,7 @@ pub fn run_pipeline_once(
         }
     }
 
-    // The daemon reviewer stage (gap 1, leaf 3): once per run,
+    // The daemon reviewer stage: once per run,
     // after classification, record the verdict grades staged on
     // review records (see `PendingGrade`). It runs after
     // classification, so the records it records on are current,
@@ -2320,7 +2316,7 @@ pub fn run_pipeline_once(
         }
     }
 
-    // The fix-work router (gap 1, leaf 4): a FIXABLE record's fix
+    // The fix-work router: a FIXABLE record's fix
     // is dispatched through the LLM handoff and queued as a
     // Hotfix update entry, so the dispatcher takes it before
     // Routine work in the same run. It runs after the verdict
@@ -2332,7 +2328,7 @@ pub fn run_pipeline_once(
         eprintln!("review queue fix-work routing failed: {e}");
     }
 
-    // The cooldown-expired notifications (issue #38): once per
+    // The cooldown-expired notifications: once per
     // run, after classification, notify for every self-owned
     // submission whose 24-hour cooldown has expired and that
     // has not been notified for this cooldown period yet. A
@@ -2355,7 +2351,7 @@ pub fn run_pipeline_once(
         }
     }
 
-    // The hotfix-arrival notifications (issue #38): once per
+    // The hotfix-arrival notifications: once per
     // run, after classification, notify for every hotfix
     // arrival not yet notified. A failure is logged loudly and
     // the run continues, like the other review stages.
@@ -2431,8 +2427,8 @@ pub fn run_pipeline_once(
     let collect_report = if dry_run.live() && !config.report_only {
         // The collect worker keeps the dry-run executor: collect
         // routes finished runs (`worker.collect`), it never
-        // executes update steps, so the swap (leaf 10) is the
-        // dispatch site only.
+        // executes update steps, so the executor selection is
+        // the dispatch site only.
         let collect_executor = DryRunExecutor;
         let mut collect_gateway = crate::obs_gateway::GeectlObsGateway::new(obs);
         if let Some(gitea) = gitea_client.as_ref() {
@@ -2771,7 +2767,7 @@ pub fn run_pipeline_once(
         }
     }
 
-    // The reconcile pass (gap 8, leaf 5): parked records whose
+    // The reconcile pass: parked records whose
     // follow-up intent is unreconciled get a server re-read before
     // dispatch, so a landed write records and clears instead of
     // waiting on a human, and a provably absent write requeues.
@@ -2842,7 +2838,7 @@ pub fn run_pipeline_once(
     // files submit requests to the devel projects. Dry-run (default
     // true) still applies: the worker logs the plan and the exact SR
     // payload and files nothing. The executor is the backend the
-    // `agent:` section selects (M7: `opencode` runs the worker
+    // `agent:` section selects (`opencode` runs the worker
     // container, `muse` hands over through a handover file, `auto`
     // prefers opencode with fallback on backend-down) — and in live
     // mode without an `agent:` section, or with both backends down,
@@ -2867,7 +2863,7 @@ pub fn run_pipeline_once(
         &config.home_project,
         dry_run,
     );
-    // The dispatch gate (issue #40, component 5) reads the
+    // The dispatch gate reads the
     // store's review records plus live OBS reads. The reviewer
     // record is this run's fresh one when discovery produced
     // one: a dry run never persists it, so the stored record
@@ -2915,7 +2911,7 @@ pub fn run_pipeline_once(
     if let Some(collect) = collect_report {
         fold_collect_report(&mut report, collect);
     }
-    // The submitter queue (issues #42/#43): file the pending direct
+    // The submitter queue: file the pending direct
     // filings the worker recorded, and evaluate the forward rules on
     // the review records. It runs after dispatch, and its counts fold
     // into the dispatch report before anything prints it.
@@ -2995,7 +2991,7 @@ pub fn run_pipeline_once(
 /// that arm has no credentials or its identity read failed.
 pub type InstanceIdentities = std::collections::HashMap<String, (Option<String>, Option<String>)>;
 
-/// Project-meta reads for an instance with no OBS arm (issue #40):
+/// Project-meta reads for an instance with no OBS arm:
 /// every read fails, so reviewer discovery's detail lookups read
 /// UNKNOWN instead of inventing a maintainer set. The OBS leg
 /// itself already reads UNKNOWN without its arm; this stub only
@@ -3102,7 +3098,7 @@ fn unknown_discovery_instance(alias: &str, reason: &str) -> ReviewerDiscoveryIns
     }
 }
 
-/// Run reviewer discovery (issue #40, component 1) over every
+/// Run reviewer discovery over every
 /// enumerated instance and record the outcome in the store. The
 /// legs are scoped to the queued packages (see
 /// [`queued_package_set`]): the scope decision is made in
@@ -4236,8 +4232,7 @@ fn baseline_maintenance(
 }
 
 /// Diff the review records against the stored submission baseline
-/// and log NEW, state-change and RESOLVE lines (issue #40,
-/// component 3, from `watch-submissions.sh`).
+/// and log NEW, state-change and RESOLVE lines.
 ///
 /// The legs are the stored record states, not the forge: the
 /// daemon diffs queue-item states in the store on its loop. A
@@ -4699,7 +4694,7 @@ fn run_delta_watch(
     save_failed
 }
 
-/// The production dispatch-gate source (issue #40, component 5):
+/// The production dispatch-gate source:
 /// gate inputs built from the store's review records plus live
 /// OBS reads, all through geectl. The reviewer-discovery record
 /// supplies the contributor buckets; the OBS user falls back to
@@ -7981,7 +7976,7 @@ mod discovery_tests {
     #[test]
     fn coverage_states_record_for_every_covered_entry() {
         let _clock = crate::observer::PinnedToday::pin();
-        // H1: the filing date lives in `filed_at`, which no store
+        // The filing date lives in `filed_at`, which no store
         // write touches, so the sweep records states for every
         // entry it covers — including a `done` one — without
         // re-dating its filing. The caller-side status guard that
@@ -9253,7 +9248,7 @@ mod gate_tests {
 
     #[test]
     fn fold_submitter_report_counts_waiting_nits_as_stuck() {
-        // R-M2: a GO-with-nits filing parked for the fix loop
+        // A GO-with-nits filing parked for the fix loop
         // replaces the dispatcher's pending-filing outcome for the
         // same package and counts once, in stuck.
         let mut report = crate::dispatcher::DispatchReport {
@@ -12080,7 +12075,7 @@ mod tests {
 
     /// A queue with one live Muse spawn whose handover file is
     /// still `requested`, `age_secs` old: the Muse backend's
-    /// claim-window signal (M7). Returns the temp dir, the queue,
+    /// claim-window signal. Returns the temp dir, the queue,
     /// and the `now` the file's age is measured against.
     fn stale_muse_setup(tag: &str, age_secs: u64) -> (std::path::PathBuf, Queue, u64) {
         let dir = test_dir(tag);
@@ -12185,7 +12180,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A valid `backend: muse` section (M1): blank model, image
+    /// A valid `backend: muse` section: blank model, image
     /// and workdir by design — the Muse backend runs no container
     /// and prices nothing.
     fn muse_agent() -> AgentSettings {
@@ -13173,9 +13168,9 @@ mod tests {
 
     #[test]
     fn collect_muse_still_running_fresh_leaves_parked() {
-        // No completion file yet (#565 item 5: the absent read
-        // parks, it does not escalate) and a fresh lock: the run
-        // is still working.
+        // No completion file yet (the absent read parks, it does
+        // not escalate) and a fresh lock: the run is still
+        // working.
         let (dir, mut queue, dry, _workdir, _completion, _verdict) =
             muse_valid_setup("muse-fresh", "working", false);
         let report = muse_collect(&mut queue, &dry, &mut None);
@@ -13208,7 +13203,7 @@ mod tests {
     fn collect_muse_unattested_sidecar_parks() {
         // Both files present, but the watcher has not marked the
         // pair complete: the sidecar is not trusted for filing
-        // yet (#565 item 1) — it parks until the watcher attests.
+        // yet — it parks until the watcher attests.
         let (dir, mut queue, dry, workdir, completion, verdict) =
             muse_valid_setup("muse-unattested", "working", false);
         write_muse_completion(&workdir, &completion);
@@ -14276,8 +14271,8 @@ mod tests {
     #[test]
     fn reclaim_removes_unclaimed_muse_handover() {
         // Preservation pin, not a revoke discriminator: the
-        // unclaimed case removes the file under both old and new
-        // code (issue #496); only the claimed case revokes.
+        // unclaimed case removes the file; only the claimed case
+        // revokes.
         let (dir, mut queue, dry, handover_path) = muse_spawn_setup("reclaim-muse-remove", 1000);
         let inspector = FakeInspector::new();
         let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();

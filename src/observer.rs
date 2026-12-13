@@ -1448,9 +1448,9 @@ impl Observer {
     }
 
     /// Commit the metered actuals a finished live-executor run
-    /// reported (live executor, leaf 7): the dispatch-time
-    /// estimate already stands in the ledger for this unit, so
-    /// only the overshoot over the estimate is recorded — the
+    /// reported: the dispatch-time estimate already stands in
+    /// the ledger for this unit, so only the overshoot over the
+    /// estimate is recorded — the
     /// ledger never understates spend, and a run under its
     /// estimate costs nothing extra. Tokens the backend did not
     /// report carry no overshoot (the estimate covers them). The

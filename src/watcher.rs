@@ -104,7 +104,7 @@ impl QueueEntry {
 /// comparison, and there is no CVE validator. The target, policy, and
 /// validator are settable via `with_target` / `with_policy` /
 /// `with_cve_validator`.
-/// The outcome of checking one package (issue #40): the queue
+/// The outcome of checking one package: the queue
 /// entry, if the package needs an update, plus the per-source
 /// read outcomes — so the sweep's coverage names lost sources and
 /// undetermined packages even when no entry is produced (a
@@ -125,8 +125,8 @@ pub struct PackageCheck {
     pub confirm_error: Option<String>,
 }
 
-/// The updater-discovery coverage of one watcher sweep (issue
-/// #40): the per-package per-source states for the daemon core to
+/// The updater-discovery coverage of one watcher sweep:
+/// the per-package per-source states for the daemon core to
 /// apply to the store, the deduped loud warnings, and the sweep
 /// verdict. `checked` counts packages actually probed: a package
 /// whose check errored before probing (Leap refusal, Factory spec
@@ -267,7 +267,7 @@ impl<'a> Watcher<'a> {
             .policy
             .needs_update(&factory_version, &upstream_version)
         {
-            // Date confirmation (issue #76): a higher version string can
+            // Date confirmation: a higher version string can
             // be an older release — upstream renumbering (the skill's
             // flowgrind case: packaged 0.8.2 from 2021, tags 0.11/0.12
             // from 2009). When the upstream checker can date both
@@ -1105,7 +1105,7 @@ mod tests {
 
     #[test]
     fn lost_source_reads_partial_not_silent() {
-        // The silent loss #40 closes: Anitya fails (no canned
+        // A lost source read: Anitya fails (no canned
         // response — the retry-then-swallow path in the skill), but
         // Repology determines the package, so the entry is still
         // queued — and the sweep reads Partial with the lost source

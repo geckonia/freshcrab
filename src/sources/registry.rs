@@ -331,9 +331,9 @@ pub struct PollReport {
 
 /// The forges down this cycle: (forge, instance) pairs the poll
 /// recorded as down or malformed, so dispatch skips their items
-/// without a gate read. One set, one shape (gap 10, leaf 1): the
-/// poll produces it, `cycle()` carries it, the pipeline and
-/// dispatcher consume it. A forge that polled — or was
+/// without a gate read. One set, one shape: the poll produces
+/// it, `cycle()` carries it, the pipeline and dispatcher
+/// consume it. A forge that polled — or was
 /// unconfigured — is never in the set; a down forge's items wait
 /// until it returns, re-evaluated next cycle.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -368,7 +368,7 @@ impl DownSet {
     }
 
     /// Map the set's instance labels to the aliases entries are
-    /// keyed by (#264): the poll records config labels (the URL
+    /// keyed by: the poll records config labels (the URL
     /// host, the geectl alias, or the forge name for the default
     /// instance) while `QueueEntry::instance` carries the alias, so
     /// an exact match across the two spellings would miss a down
@@ -397,7 +397,7 @@ impl DownSet {
     /// The down entry matching (forge, instance), if any: an exact
     /// match only. An entry with no instance ("") matches nothing
     /// here — the dispatcher resolves it to the filing instance
-    /// first (#264): an unstamped entry's OBS work runs on the
+    /// first: an unstamped entry's OBS work runs on the
     /// filing instance, so matching any down entry for the forge
     /// would skip work a healthy instance could do.
     pub fn matching(&self, forge: ForgeKind, instance: &str) -> Option<(ForgeKind, String)> {
@@ -411,7 +411,7 @@ impl DownSet {
     /// instance) is down, and the skip reason naming it. Every
     /// entry checks OBS (the gate reads it first); a Gitea-routed
     /// entry also checks the maintenance Gitea instance, whose
-    /// pool its worker reads (#264). An unstamped entry's OBS
+    /// pool its worker reads. An unstamped entry's OBS
     /// work runs on the filing instance, so its lookup uses the
     /// filing alias; a stamped entry checks its own instance
     /// first, then the filing one, since the gate's devel lookup
@@ -1051,8 +1051,8 @@ mod tests {
         assert_eq!(down.matching(ForgeKind::Obs, "default"), None);
         assert_eq!(down.matching(ForgeKind::Gitea, "other"), None);
         // An entry with no instance matches nothing here — the
-        // dispatcher resolves it to the filing instance first
-        // (#264); the set itself never wildcards.
+        // dispatcher resolves it to the filing instance first;
+        // the set itself never wildcards.
         assert_eq!(down.matching(ForgeKind::Obs, ""), None);
         assert_eq!(down.matching(ForgeKind::Gitea, ""), None);
         assert_eq!(down.matching(ForgeKind::GitHub, ""), None);
@@ -1152,7 +1152,7 @@ mod tests {
     #[test]
     fn down_set_normalize_maps_poll_labels_to_aliases() {
         // Poll labels are config labels; entries are keyed by
-        // alias (#264): a down instance labeled by its host or
+        // alias: a down instance labeled by its host or
         // forge name must match an entry stamped with its alias.
         let outcomes = vec![
             ForgePoll {
@@ -1218,8 +1218,8 @@ mod tests {
 
     #[test]
     fn down_set_normalize_keeps_shared_host_aliases_per_forge() {
-        // One host can serve two forges under different aliases
-        // (#389, #398): the same poll label must resolve to each
+        // One host can serve two forges under different aliases.
+        // The same poll label must resolve to each
         // forge's own alias, not to one shared alias. A
         // forge-agnostic label map would collapse both entries
         // onto one alias and fail this test.

@@ -9,7 +9,7 @@
 //! endpoint (`GET /rest/api/3/search`) returns 410 Gone on Cloud,
 //! so the poll never calls it.
 //!
-//! Selection (gap 4): an issue becomes a queue item when it
+//! Selection: an issue becomes a queue item when it
 //! matches the operator's base JQL fragment (`jira_search`) and
 //! the three invariant clauses the source appends — `project IN`
 //! the configured projects, `statusCategory != Done`, `assignee IN`
@@ -473,7 +473,7 @@ impl ForgeSource for JiraSource<'_> {
                 if !scope.admits(&fields.project.key) {
                     continue;
                 }
-                // Assignee-only (gap 4): only issues assigned to
+                // Assignee-only: only issues assigned to
                 // a configured accountId enter the queue.
                 // Unassigned issues carry a null `assignee` and
                 // never match; the match is exact — a Jira
@@ -489,7 +489,7 @@ impl ForgeSource for JiraSource<'_> {
                 if !assigned {
                     continue;
                 }
-                // Status backstop (gap 4): only issues whose
+                // Status backstop: only issues whose
                 // status category key names an open issue enter
                 // the queue, by the shared predicate
                 // `is_open_category_key` — the same rule the

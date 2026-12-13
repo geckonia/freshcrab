@@ -6,8 +6,8 @@
 //! that layer: it decides when a cleanup runs, validates the stale
 //! candidates, and reports what the store is using. It does not
 //! sweep and it does not remove anything itself: the actual sweep
-//! work is the existing hygiene sweeps (`src/hygiene.rs`, issue
-//! #22), invoked through [`run_sweeps`], and any removal goes
+//! work is the existing hygiene sweeps (`src/hygiene.rs`),
+//! invoked through [`run_sweeps`], and any removal goes
 //! through the queue store by the daemon core, gated there by the
 //! dry-run guard (`DryRun::allow`). Nothing in this module mutates.
 //!
@@ -20,7 +20,7 @@
 //!   `cleanup_usage_bytes_threshold` bytes; 0 disables that leg);
 //! - manual: always due — a human asked for it.
 //!
-//! Staleness validation reuses the #22 rules: a package is stale
+//! Staleness validation reuses the hygiene-sweep rules: a package is stale
 //! only when it is long-broken (failing in every repository that
 //! counts for it, with no success in the last 90 days) and
 //! never-integrated (no accepted submit request ever), in scope

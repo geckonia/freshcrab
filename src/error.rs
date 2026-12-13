@@ -316,7 +316,7 @@ mod tests {
 
     #[test]
     fn map_keyed_error_routes_auth_rejection_to_auth_rejected() {
-        // The H5 distinction: an auth rejection is never a skip.
+        // An auth rejection is never a skip.
         assert!(matches!(
             map_keyed_error(
                 HttpError::AuthRejected("http status: 401".to_string()),

@@ -196,31 +196,30 @@ impl Default for PlannerSettings {
     }
 }
 
-/// The default agent command (live executor, leaf 1): `opencode`.
+/// The default agent command: `opencode`.
 pub const DEFAULT_AGENT_COMMAND: &str = "opencode";
 
-/// The absolute backstop for one agent run, in seconds (live
-/// executor, leaf 1): 6 hours. The collect step kills a run past
-/// it. One home for the number: the `require_agent` absent-key
+/// The absolute backstop for one agent run, in seconds: 6 hours.
+/// The collect step kills a run past it. One home for the number:
+/// the `require_agent` absent-key
 /// default below reads this.
 pub const DEFAULT_AGENT_MAX_RUN_SECS: u64 = 6 * 60 * 60;
 
-/// The live-executor backend an `agent:` section selects (Muse
-/// backend, M1): which agent runs a dispatched item. `opencode`
-/// (the default) spawns the worker container (opencode leaf 5);
-/// `muse` hands the item to the Muse backend through a handover
-/// file (M1) and no container is involved; `auto` prefers the
-/// configured primary with fallback on backend-down (M7 selects
-/// it).
+/// The live-executor backend an `agent:` section selects: which
+/// agent runs a dispatched item. `opencode` (the default) spawns
+/// the worker container; `muse` hands the item to the Muse
+/// backend through a handover file and no container is involved;
+/// `auto` prefers the configured primary with fallback on
+/// backend-down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentBackend {
     /// The opencode worker container (default).
     #[default]
     Opencode,
-    /// The Muse backend: handover file + watcher (M1).
+    /// The Muse backend: handover file + watcher.
     Muse,
-    /// Configured primary with fallback on backend-down (M7).
+    /// Configured primary with fallback on backend-down.
     Auto,
 }
 
@@ -236,11 +235,11 @@ impl AgentBackend {
 }
 
 /// The live-executor agent settings (the `agent:` section of
-/// config.yaml, live executor leaf 1): how the daemon spawns one
+/// config.yaml): how the daemon spawns one
 /// agent per dispatched item. The section is optional — absent
 /// means the live executor is not configured and live mode keeps
 /// refusing, like today (`DryRunExecutor`). The command is config,
-/// not code: the spawner (leaf 5) drives whatever `command`
+/// not code: the spawner drives whatever `command`
 /// names. `model` is the provider/model form (e.g.
 /// `anthropic/claude-opus-4-1`) and must have a price entry in
 /// `observer:` prices, or the spend cannot be accounted.
@@ -255,8 +254,8 @@ pub struct AgentSettings {
     /// The model the agent runs on, provider/model form. Required
     /// when the section is present.
     pub model: String,
-    /// The worker container image the agent runs in (leaf 2 builds
-    /// it). Required when the section is present.
+    /// The worker container image the agent runs in. Required when
+    /// the section is present.
     pub container_image: String,
     /// The root the spawner creates per-run workdirs under.
     /// Required when the section is present.
@@ -264,8 +263,8 @@ pub struct AgentSettings {
     /// The absolute backstop for one agent run, in seconds.
     /// Default 6 hours; must be >= 1.
     pub max_run_secs: u64,
-    /// The backend the dispatcher hands a dispatched item to
-    /// (Muse backend, M1). Default `opencode`.
+    /// The backend the dispatcher hands a dispatched item to.
+    /// Default `opencode`.
     pub backend: AgentBackend,
     /// The opencode agent the worker runs as (`agent.agent`,
     /// design §3): passed as `--agent` on the agent command.
@@ -275,7 +274,7 @@ pub struct AgentSettings {
 }
 
 impl AgentSettings {
-    /// Whether the opencode path can run from this section (M7):
+    /// Whether the opencode path can run from this section:
     /// a model, a container image, and a workdir root all present.
     /// `backend: muse` leaves them blank by design, so a
     /// Muse-configured section usually answers false — the
@@ -341,7 +340,7 @@ pub struct ObserverSettings {
     pub action_unit_estimate_output_tokens: u64,
 }
 
-/// The default review-action caps (gap 9): the totals, the
+/// The default review-action caps: the totals, the
 /// per-kind caps, and the canary size, as the budget used them
 /// before config carried them. One home for the numbers: the
 /// `Config::default` values and the `require_capped_u32` defaults
@@ -358,7 +357,7 @@ pub const DEFAULT_MAX_ACCEPT_ACTIONS_PER_RUN: u32 = 15;
 pub const DEFAULT_MAX_ACCEPT_ACTIONS_PER_DAY: u32 = 60;
 pub const DEFAULT_REVIEW_CANARY_SIZE: u32 = 3;
 
-/// The web UI bind address and port (issue #39, leaf 1): the
+/// The web UI bind address and port: the
 /// dashboard listens on loopback by default; the lab maps the port
 /// at the podman level. One home for the numbers: the
 /// `Config::default` values and the `require_int` absent-key
@@ -381,7 +380,7 @@ pub struct Config {
     /// 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub daily_sr_cap: Option<u32>,
     /// The most review actions one run may post, across both
-    /// stages (gap 9): the total bound the per-kind caps sit
+    /// stages: the total bound the per-kind caps sit
     /// inside. Default: 25; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_review_actions_per_run: Option<u32>,
     /// The most review actions one day may post, across all runs.
@@ -409,7 +408,7 @@ pub struct Config {
     /// The most accept-trivial accepts one day may post, across
     /// all runs. Default: 60; 0 means unlimited (`None`); `Some(0)` must not be constructed — it denies all actions.
     pub max_accept_actions_per_day: Option<u32>,
-    /// The canary size (gap 9): the first that many actions of a
+    /// The canary size: the first that many actions of a
     /// kind per UTC day are the canary, verified before the kind
     /// continues to its cap. Default: 3.
     pub review_canary_size: u32,
@@ -441,10 +440,10 @@ pub struct Config {
     /// `--testing` / `--no-testing` and by the `FRESHCRAB_TESTING`
     /// env var.
     pub testing: bool,
-    /// Per-package graduation threshold (testing-operation leaf
-    /// 5): the count of consecutive clean-GO testing runs that
+    /// Per-package graduation threshold: the count of
+    /// consecutive clean-GO testing runs that
     /// makes a package eligible for graduation. Unset means the
-    /// Q4 default of one clean GO; 0 counts as unset. Reaching
+    /// default of one clean GO; 0 counts as unset. Reaching
     /// the threshold never graduates the package — a human still
     /// confirms with a graduation decision.
     pub testing_graduate_after: Option<u32>,
@@ -465,7 +464,7 @@ pub struct Config {
     pub review_request_changes_stage: bool,
     pub review_accept_stage: bool,
     pub review_follow_up_stage: bool,
-    /// The OBS projects the hygiene sweeps skip (issue #119): an
+    /// The OBS projects the hygiene sweeps skip: an
     /// explicit exclusion list for exceptions. The swept projects
     /// come from the authenticated user's project-level
     /// maintainerships instead; empty (the default) excludes
@@ -482,8 +481,8 @@ pub struct Config {
     /// The live-executor agent settings (the `agent:` section):
     /// `None` when the section is absent — the live executor is
     /// not configured and live mode keeps refusing. `Some` when
-    /// the section is present; the dispatcher swap (leaf 10)
-    /// constructs the live executor from it.
+    /// the section is present; the dispatcher constructs the live
+    /// executor from it.
     pub agent: Option<AgentSettings>,
     /// The forges the daemon polls each cycle (`src/sources/`):
     /// any of `obs`, `gitea`, `bugwarden`, `github`, `gitlab`,
@@ -514,15 +513,15 @@ pub struct Config {
     /// Empty (the default) leaves the bugwarden source
     /// unconfigured: it reports NotConfigured and polls nothing.
     pub bugzilla_search: String,
-    /// The assignee emails the bugwarden source polls for
-    /// (issue #74): the poll selects bugs assigned to one of
-    /// these emails (Bugzilla `assigned_to`), and every matching
+    /// The assignee emails the bugwarden source polls for: the
+    /// poll selects bugs assigned to one of these emails
+    /// (Bugzilla `assigned_to`), and every matching
     /// bug enters the queue for overview and triage.
     /// Assignee-only: unassigned bugs do not enter, and an empty
     /// list (the default) leaves the source unconfigured with
     /// the search, so a search without assignees polls nothing.
     pub bugzilla_assignees: Vec<String>,
-    /// The base JQL fragment the Jira source polls with (gap 4):
+    /// The base JQL fragment the Jira source polls with:
     /// the operator's issue selection, e.g. an issuetype
     /// narrowing (`issuetype = Bug`). The source parenthesises
     /// it and appends the invariant clauses (`project IN`,
@@ -531,7 +530,7 @@ pub struct Config {
     /// leaves the Jira source unconfigured: it reports
     /// NotConfigured and polls nothing.
     pub jira_search: String,
-    /// The Jira accountIds the Jira source polls for (gap 4):
+    /// The Jira accountIds the Jira source polls for:
     /// the poll selects issues assigned to one of these
     /// accountIds (JQL `assignee IN`). Assignee-only: unassigned
     /// issues do not enter, and an empty list (the default)
@@ -539,18 +538,17 @@ pub struct Config {
     /// search without assignees polls nothing. An email address
     /// can never match a JQL assignee, so it fails at load.
     pub jira_assignees: Vec<String>,
-    /// The Jira project keys the Jira source polls (gap 4):
+    /// The Jira project keys the Jira source polls:
     /// the poll selects issues in one of these projects (JQL
     /// `project IN`). Empty (the default) leaves the source
     /// unconfigured: a Jira entry with no projects polls
     /// nothing, instead of polling every project the
     /// credential can see.
     pub jira_projects: Vec<String>,
-    /// The Jira Cloud instance base URL (gap 4), e.g.
+    /// The Jira Cloud instance base URL, e.g.
     /// `https://<site>.atlassian.net`, validated at load as
     /// an `https` URL. Empty (the default) leaves the
-    /// instance unnamed; when gap 6 lifts the Jira instance
-    /// ban, this becomes the default instance's URL.
+    /// instance unnamed.
     pub jira_base_url: String,
     /// The GitHub repos the GitHub source polls (`owner/repo`
     /// spellings). Empty (the default) leaves the GitHub source
@@ -579,7 +577,7 @@ pub struct Config {
     /// list): one entry per overridden item, in file order. Empty
     /// (the default) means no item is overridden.
     pub priority_overrides: Vec<PriorityOverride>,
-    /// The web UI bind address (issue #39, leaf 1): the dashboard
+    /// The web UI bind address: the dashboard
     /// listens on this address. Default `127.0.0.1` (loopback); the
     /// lab maps the port at the podman level. Read at startup —
     /// changing it needs a restart, since the listener is bound
@@ -590,13 +588,13 @@ pub struct Config {
     /// state unauthenticated — bind loopback unless the network
     /// is trusted.
     pub ui_bind: String,
-    /// The web UI port (issue #39, leaf 1). Default `8080`. Read at
+    /// The web UI port. Default `8080`. Read at
     /// startup — changing it needs a restart, since the listener is
     /// bound once.
     pub ui_port: u16,
-    /// The base URL the notification link line points at (issue #39,
-    /// leaf 4). Unset means no UI line in notifications. Reloaded per
-    /// cycle like other config — it only affects notification
+    /// The base URL the notification link line points at. Unset
+    /// means no UI line in notifications. Reloaded per cycle like
+    /// other config — it only affects notification
     /// rendering. Trailing slashes are stripped at load.
     pub ui_base_url: Option<String>,
 }
@@ -803,9 +801,8 @@ impl Config {
     }
 
     /// True when the `agent:` section is present: the live
-    /// executor is configured. The dispatcher swap (leaf 10)
-    /// constructs the live executor from it; absent, live mode
-    /// keeps refusing.
+    /// executor is configured. The dispatcher constructs the
+    /// live executor from it; absent, live mode keeps refusing.
     pub fn agent_configured(&self) -> bool {
         self.agent.is_some()
     }
@@ -814,8 +811,8 @@ impl Config {
     /// the `agent:` section (command, model, container image,
     /// workdir root, `max_run_secs`) or there is nothing to
     /// spawn. Dry-run and testing runs pass: nothing spawns
-    /// there. The dispatcher swap (leaf 10) calls this before
-    /// constructing the executor.
+    /// there. The dispatcher calls this before constructing the
+    /// executor.
     pub fn require_agent_for_live(&self, live: bool) -> Result<(), ConfigError> {
         if live && self.agent.is_none() {
             return Err(ConfigError(
@@ -1630,7 +1627,7 @@ fn validate_ui_bind(value: String) -> Result<String, ConfigError> {
     Ok(value)
 }
 
-/// Validate the `ui_base_url` value at config load (issue #39, leaf 4):
+/// Validate the `ui_base_url` value at config load:
 /// empty means no UI link line in notifications; otherwise an
 /// `http(s)://` base URL — the scheme check is case-insensitive
 /// (RFC 3986), like `is_http_base` — with a non-empty authority,
@@ -1663,7 +1660,7 @@ fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
     }
     // No userinfo: `https://user@host` names a host the authority
     // only pretends to — `is_http_base` rejects it, so the config
-    // check must too (issue #505 OCR nit).
+    // check must too.
     if authority.contains('@') {
         return Err(ConfigError(format!(
             "ui_base_url: expected a host with no userinfo, got {raw:?}"
@@ -1967,7 +1964,7 @@ pub(crate) fn valid_package_entry(entry: &str) -> bool {
 /// Validate the `hygiene_projects` value at config load: every
 /// entry must be a valid OBS project name (colons allowed:
 /// `devel:languages:python`). The list is the exclusion list for
-/// the auto-populated sweep (issue #119); an empty list excludes
+/// the auto-populated sweep; an empty list excludes
 /// nothing.
 pub(crate) fn validate_hygiene_projects(projects: Vec<String>) -> Result<Vec<String>, ConfigError> {
     for project in &projects {
@@ -2208,13 +2205,13 @@ const AGENT_KEYS: &[&str] = &[
     "agent",
 ];
 
-/// Validate the `agent:` section into `AgentSettings` (live
-/// executor, leaf 1). Absent (or an empty section) means the live
-/// executor is not configured: `None`, and live mode keeps
-/// refusing. A present section requires a model, a container
-/// image, and a workdir root — unless `backend` is `muse`
-/// (Muse backend, M1), which runs no container and prices
-/// nothing, so those three are optional and ignored there;
+/// Validate the `agent:` section into `AgentSettings`. Absent
+/// (or an empty section) means the live executor is not
+/// configured: `None`, and live mode keeps refusing. A present
+/// section requires a model, a container image, and a workdir
+/// root — unless `backend` is `muse`, which runs no container
+/// and prices nothing, so those three are optional and ignored
+/// there;
 /// `auto` requires them like `opencode` does (it needs the
 /// opencode path available as a fallback). The model must have
 /// a price entry in `observer:` prices, or the spend cannot be
@@ -2346,8 +2343,8 @@ pub struct ForgeEntry {
 }
 
 /// Validate the `bugzilla_assignees` value at config load: every
-/// entry is an assignee email the bugwarden poll selects for
-/// (issue #74). An entry that is not an email address can never
+/// entry is an assignee email the bugwarden poll selects for.
+/// An entry that is not an email address can never
 /// match a Bugzilla `assigned_to`, so it fails here, not as a
 /// poll that silently selects nothing. Entries are trimmed — a
 /// padded address never matches either — and a bare `@`, an
@@ -2428,8 +2425,8 @@ fn jql_quote(value: &str) -> String {
 /// `()` and `IN ()` are not valid JQL. Assignees render as quoted
 /// JQL string literals (`jql_quote`), so a value can never split
 /// the `IN` list. This is the single definition of the built
-/// shape: the load-time length bound checks this string, and leaf
-/// 2's poll executes it.
+/// shape: the load-time length bound checks this string, and the
+/// poll executes it.
 pub(crate) fn build_jira_jql(base: &str, projects: &[String], assignees: &[String]) -> String {
     let mut clauses = Vec::new();
     if !base.is_empty() {
@@ -2513,7 +2510,7 @@ fn validate_jira_search(raw: String) -> Result<String, ConfigError> {
 }
 
 /// Validate the `jira_assignees` value at config load: every entry
-/// is a Jira accountId the Jira poll selects for (gap 4). An entry
+/// is a Jira accountId the Jira poll selects for. An entry
 /// that is not an accountId — empty, whitespace, an email address,
 /// or carrying a JQL metacharacter — can never match a JQL assignee,
 /// so it fails here, not as a poll that silently selects nothing.
@@ -2542,7 +2539,7 @@ pub(crate) fn validate_jira_assignees(assignees: Vec<String>) -> Result<Vec<Stri
 }
 
 /// Validate the `jira_projects` value at config load: every entry
-/// is a Jira project key the Jira poll selects for (gap 4). A key
+/// is a Jira project key the Jira poll selects for. A key
 /// is at least two characters, starts with an uppercase letter,
 /// and contains only uppercase letters and digits
 /// (`[A-Z][A-Z0-9]+`) — the Jira Cloud key shape; a shorter,
@@ -2567,8 +2564,8 @@ pub(crate) fn validate_jira_projects(projects: Vec<String>) -> Result<Vec<String
 /// Cloud instance base URL, or empty (unset). A non-empty value
 /// must be an `https` URL with a bare host — no path, query,
 /// fragment, userinfo, port, backslash, %-encoding, or whitespace
-/// — so the stored value is
-/// always join-ready for the search path leaf 2 appends. The scheme
+/// — so the stored value is always join-ready for the
+/// search path appended to it. The scheme
 /// check is case-insensitive (RFC 3986); `http://` is rejected
 /// explicitly with its own message, like the `forges` check — the
 /// loader never upgrades it to https. A trailing slash is stripped.
@@ -3088,7 +3085,7 @@ mod tests {
     fn review_action_caps_default_to_current_constants() {
         // The totals, per-kind caps and canary size default to
         // the constants the budget used before config carried
-        // them (gap 9 leaf 2).
+        // them.
         let cfg = load_config_text("").unwrap();
         assert_eq!(cfg.max_review_actions_per_run, Some(25));
         assert_eq!(cfg.max_review_actions_per_day, Some(100));
@@ -3256,7 +3253,7 @@ mod tests {
             cfg.ui_base_url.as_deref(),
             Some("https://freshcrab.lab.example")
         );
-        // A repeated trailing slash strips too (#476 follow-up):
+        // A repeated trailing slash strips too:
         // one strip_suffix left "https://host/", which rendered
         // the link with a double slash.
         let cfg = load_config_text("ui_base_url: https://freshcrab.lab.example//\n").unwrap();
@@ -3266,7 +3263,7 @@ mod tests {
         );
         let cfg = load_config_text("ui_base_url: http://host:8080\n").unwrap();
         assert_eq!(cfg.ui_base_url.as_deref(), Some("http://host:8080"));
-        // The scheme check is case-insensitive (issue #479): an
+        // The scheme check is case-insensitive: an
         // uppercase scheme is a usable base, stored as written.
         let cfg = load_config_text("ui_base_url: HTTPS://freshcrab.lab.example\n").unwrap();
         assert_eq!(
@@ -3283,7 +3280,7 @@ mod tests {
         assert!(load_config_text("ui_base_url: ftp://host.example\n").is_err());
         assert!(load_config_text("ui_base_url: host.example\n").is_err());
         assert!(load_config_text("ui_base_url: https://\n").is_err());
-        // An empty authority is no host at all (issue #479):
+        // An empty authority is no host at all:
         // `https:///evil` would link a path, not a host.
         assert!(load_config_text("ui_base_url: https:///evil\n").is_err());
         assert!(load_config_text("ui_base_url: http:///evil\n").is_err());
@@ -3292,7 +3289,7 @@ mod tests {
         assert!(load_config_text("ui_base_url: 'https://host.example/?x=1'\n").is_err());
         assert!(load_config_text("ui_base_url: 'https://host.example/#frag'\n").is_err());
         // Userinfo and quote/angle characters are rejected to match
-        // `is_http_base` (issue #505 OCR nit): a `user@` authority
+        // `is_http_base`: a `user@` authority
         // names a host it only pretends to, and `"<`>` would break
         // (or inject lines into) the link line.
         assert!(load_config_text("ui_base_url: https://user@host.example\n").is_err());
@@ -3304,7 +3301,7 @@ mod tests {
     #[test]
     fn ui_base_url_accepts_at_in_path() {
         // The `@` check is scoped to the authority only: a path
-        // segment may carry `@` (issue #514 OCR nit). A future
+        // segment may carry `@`. A future
         // over-broadening to `base.contains('@')` must fail here.
         let cfg = load_config_text("ui_base_url: https://host.example/@user\n").unwrap();
         assert_eq!(
@@ -3537,7 +3534,7 @@ mod tests {
         assert_eq!(cfg.targets, vec![Target::Factory]);
         assert!(cfg.report_only);
         assert!(!cfg.kill_switch);
-        // Gap 3 leaf 5: the shipped example carries the confirmed
+        // The shipped example carries the confirmed
         // initial search; the assignees stay empty — addresses are
         // deployment config, seeded with the operator account only.
         assert_eq!(cfg.bugzilla_search, "product:openSUSE Tumbleweed");
@@ -3796,7 +3793,7 @@ mod tests {
         assert!(load_config_text("jira_base_url: https://\n").is_err());
         assert!(load_config_text("jira_base_url: 'https://example.atlassian.net/a b'\n").is_err());
         // A path, query, or fragment after the host is not a bare
-        // host: leaf 2 joins the search path onto the stored value.
+        // host: the search path is joined onto the stored value.
         assert!(load_config_text("jira_base_url: https://example.atlassian.net/jira\n").is_err());
         assert!(load_config_text("jira_base_url: 'https://example.atlassian.net?x=1'\n").is_err());
         // Userinfo, a port, a backslash, and %-encoding are not a bare host.
@@ -4082,7 +4079,7 @@ mod tests {
 
     #[test]
     fn hygiene_projects_rejects_dot_segments() {
-        // A dot segment fails at config load (see issue #60):
+        // A dot segment fails at config load:
         // `hygiene_projects: [".."]` used to load and fail deep in
         // the run at the first OBS call.
         assert!(load_config_text("hygiene_projects:\n  - ..\n").is_err());
@@ -4362,9 +4359,9 @@ mod tests {
 
     #[test]
     fn agent_backend_auto_requires_opencode_fields() {
-        // `auto` needs the opencode path available as a fallback
-        // (M7): a bare `backend: auto` section is rejected at
-        // load, like a bare opencode section.
+        // `auto` needs the opencode path available as a fallback:
+        // a bare `backend: auto` section is rejected at load,
+        // like a bare opencode section.
         let err = load_config_text("agent:\n  backend: auto\n").unwrap_err();
         assert!(err.to_string().contains("agent model"), "{err}");
         let cfg = load_config_text(
@@ -5059,7 +5056,7 @@ mod tests {
         assert!(load_config_text("concurrency: +0x10\n").is_err());
     }
 
-    /// #114: a bare `targets:` parses as Null and must get the
+    /// A bare `targets:` parses as Null and must get the
     /// precise must-list error, not the generic expected-a-list.
     #[test]
     fn targets_bare_null_gets_must_list_error() {
@@ -5071,7 +5068,7 @@ mod tests {
         );
     }
 
-    /// #116: the empty-sequence arm of `require_targets` is
+    /// The empty-sequence arm of `require_targets` is
     /// unreachable via `load_config_text` — the pre-pass refuses the
     /// flow brackets — so pin the refusal instead of the arm.
     #[test]
@@ -5080,12 +5077,12 @@ mod tests {
         assert!(err.to_string().contains("line 1"), "got: {err}");
     }
 
-    /// #116: a `key:value` shape inside a list item fails fast for
+    /// A `key:value` shape inside a list item fails fast for
     /// lists whose entries cannot contain a colon, while lists whose
     /// entries legitimately contain one are untouched.
     #[test]
     fn subset_list_item_colon_fails_fast_for_colon_free_lists() {
-        // The issue's example: a package name with a colon.
+        // Example: a package name with a colon.
         let err = load_config_text("packages:\n  - foo:bar\n").unwrap_err();
         assert!(err.to_string().contains("line 2"), "got: {err}");
         let err = load_config_text("targets:\n  - foo:bar\n").unwrap_err();
