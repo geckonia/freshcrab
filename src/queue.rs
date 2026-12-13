@@ -1351,6 +1351,19 @@ pub struct PendingFiling {
     /// means no backoff: the submitter tries it every cycle.
     #[serde(default)]
     pub retry_after: Option<String>,
+    /// The validator rule refusing this filing, and how many cycles
+    /// in a row it has refused it (#563 item 4): a validator
+    /// refusal is deterministic — the same filing refuses
+    /// identically every hour until the package content changes —
+    /// so after the third consecutive refusal the submitter
+    /// escalates instead of retrying. Both default to no streak; a
+    /// fresh filing carries none, and `record_pending_filing_for`
+    /// preserves a live streak across the worker's rebuild (same
+    /// tree only).
+    #[serde(default)]
+    pub validator_refusal_rule: Option<String>,
+    #[serde(default)]
+    pub validator_refusal_count: u32,
 }
 
 /// The pre-submit stamp (gate.sh) for one queued update: the exact
@@ -3696,6 +3709,24 @@ impl Queue {
                             );
                         }
                         filing.retry_after = Some(until.clone());
+                    }
+                }
+            }
+        }
+        // A live validator-refusal streak survives a fresh handoff
+        // the same way: the worker rebuilt the filing, so the
+        // incoming one carries no streak — but the refusal was
+        // about this tree, and the streak counts consecutive
+        // refusals of the same content. A moved tree resets it:
+        // new content, new refusal. A streak the incoming filing
+        // already carries wins (the submitter recording its own
+        // retry).
+        if filing.validator_refusal_rule.is_none() {
+            if let Some(existing) = &entry.pending_filing {
+                if existing.tree == filing.tree {
+                    if let Some(rule) = &existing.validator_refusal_rule {
+                        filing.validator_refusal_rule = Some(rule.clone());
+                        filing.validator_refusal_count = existing.validator_refusal_count;
                     }
                 }
             }
@@ -7005,6 +7036,8 @@ mod tests {
             gitea_base: None,
             gitea_title: None,
             retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         }
     }
 

@@ -12761,7 +12761,7 @@ mod tests {
         )
         .unwrap();
         let completion = collect_completion(
-            filing.clone(),
+            (*filing).clone(),
             verdict,
             filing.tree.clone(),
             filing.source_project.clone(),
@@ -14442,6 +14442,8 @@ mod tests {
                 gitea_base: None,
                 gitea_title: None,
                 retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
             }),
             verdict: Some(verdict2),
             tokens_input: None,
@@ -14598,7 +14600,7 @@ mod tests {
         )
         .unwrap();
         let mut completion = collect_completion(
-            filing.clone(),
+            (*filing).clone(),
             verdict,
             filing.tree.clone(),
             filing.source_project.clone(),

@@ -913,7 +913,7 @@ impl<'a> CollectRouter<'a> {
                     self.testing,
                     entry,
                     plan,
-                    filing,
+                    *filing,
                     *ocr_verdict,
                     report,
                     &mut slot_reserved,
@@ -2348,7 +2348,7 @@ impl<'a> Dispatcher<'a> {
                             self.testing,
                             &entry,
                             plan,
-                            filing,
+                            *filing,
                             *ocr_verdict,
                             &mut report,
                             &mut sr_slot_reserved,
@@ -4323,6 +4323,8 @@ mod tests {
             gitea_base: None,
             gitea_title: None,
             retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         }
     }
 
@@ -8256,7 +8258,7 @@ mod tests {
                     cves: Vec::new(),
                     cve_regression_test: None,
                 },
-                filing: PendingFiling {
+                filing: Box::new(PendingFiling {
                     kind: "submit".to_string(),
                     source_project: "home:alice:branches:devel:languages:python".to_string(),
                     source_packages: vec![entry.package.clone()],
@@ -8272,7 +8274,9 @@ mod tests {
                     gitea_base: None,
                     gitea_title: None,
                     retry_after: None,
-                },
+                    validator_refusal_rule: None,
+                    validator_refusal_count: 0,
+                }),
                 ocr_verdict: Box::new(self.verdict.clone()),
             }
         }
@@ -9756,6 +9760,8 @@ mod tests {
             gitea_base: None,
             gitea_title: None,
             retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         }
     }
 
@@ -9841,7 +9847,7 @@ mod tests {
                 &entry("foo", UpdateKind::Routine),
                 WorkerOutcome::ReadyToFile {
                     plan: collect_plan(),
-                    filing: collect_filing("tree-abc"),
+                    filing: Box::new(collect_filing("tree-abc")),
                     ocr_verdict: Box::new(collect_verdict("tree-abc")),
                 },
                 &mut report,
@@ -9865,7 +9871,7 @@ mod tests {
                 &entry("foo", UpdateKind::Routine),
                 WorkerOutcome::ReadyToFile {
                     plan: collect_plan(),
-                    filing: collect_filing("tree-abc"),
+                    filing: Box::new(collect_filing("tree-abc")),
                     ocr_verdict: Box::new(collect_verdict("tree-other")),
                 },
                 &mut report,

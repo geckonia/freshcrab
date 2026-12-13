@@ -1173,10 +1173,11 @@ pub enum WorkerOutcome {
     /// `ocr_verdict` is the OCR verdict the executor reported for
     /// the exact tree (mandatory, #279). Boxed: the verdict is a
     /// heap record, and inline it makes this variant trip
-    /// `clippy::large_enum_variant`.
+    /// `clippy::large_enum_variant` — the filing is boxed for the
+    /// same reason.
     ReadyToFile {
         plan: UpdatePlan,
-        filing: PendingFiling,
+        filing: Box<PendingFiling>,
         ocr_verdict: Box<OcrVerdict>,
     },
     /// Live: the update was handed to an agent backend (Muse
@@ -1879,7 +1880,7 @@ impl<'a> Worker<'a> {
         }
         WorkerOutcome::ReadyToFile {
             plan,
-            filing,
+            filing: Box::new(filing),
             ocr_verdict: Box::new(verdict),
         }
     }
@@ -2154,7 +2155,7 @@ impl<'a> Worker<'a> {
         }
         WorkerOutcome::ReadyToFile {
             plan,
-            filing,
+            filing: Box::new(filing),
             ocr_verdict: Box::new(verdict),
         }
     }
@@ -3184,6 +3185,8 @@ fn filing_for_submit(
         gitea_base: None,
         gitea_title: None,
         retry_after: None,
+        validator_refusal_rule: None,
+        validator_refusal_count: 0,
     }
 }
 
@@ -3214,6 +3217,8 @@ fn filing_for_maintenance_obs(
         gitea_base: None,
         gitea_title: None,
         retry_after: None,
+        validator_refusal_rule: None,
+        validator_refusal_count: 0,
     }
 }
 
@@ -3243,6 +3248,8 @@ fn filing_for_maintenance_gitea(
         gitea_base: Some(options.base.clone()),
         gitea_title: Some(options.title.clone()),
         retry_after: None,
+        validator_refusal_rule: None,
+        validator_refusal_count: 0,
     }
 }
 
@@ -6034,6 +6041,8 @@ mod tests {
                 gitea_base: None,
                 gitea_title: None,
                 retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
             },
             test_verdict(),
             "tree-abc".to_string(),
@@ -6081,6 +6090,8 @@ mod tests {
                 gitea_base: None,
                 gitea_title: None,
                 retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
             },
             test_verdict(),
             "tree-abc".to_string(),
@@ -6121,6 +6132,8 @@ mod tests {
                 gitea_base: None,
                 gitea_title: None,
                 retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
             },
             test_verdict(),
             "tree-abc".to_string(),
@@ -6161,6 +6174,8 @@ mod tests {
                 gitea_base: None,
                 gitea_title: None,
                 retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
             },
             // test_verdict grades tree "abc123", not the
             // completion's "tree-abc".
@@ -6213,6 +6228,8 @@ mod tests {
                 gitea_base: None,
                 gitea_title: None,
                 retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
             },
             verdict,
             "tree-abc".to_string(),
@@ -6366,7 +6383,7 @@ mod tests {
         )
         .unwrap();
         let completion = collect_completion(
-            filing.clone(),
+            (*filing).clone(),
             verdict,
             filing.tree.clone(),
             filing.source_project.clone(),
@@ -6374,7 +6391,7 @@ mod tests {
         match worker.collect(&entry, &mut queue, &completion) {
             WorkerOutcome::ReadyToFile {
                 filing: collected, ..
-            } => assert_eq!(collected, filing),
+            } => assert_eq!(*collected, *filing),
             other => panic!("expected ReadyToFile, got {other:?}"),
         }
     }
@@ -6440,7 +6457,7 @@ mod tests {
         )
         .unwrap();
         let completion = collect_completion(
-            filing.clone(),
+            (*filing).clone(),
             verdict,
             filing.tree.clone(),
             filing.source_project.clone(),
@@ -6448,7 +6465,7 @@ mod tests {
         match worker.collect(&entry, &mut queue, &completion) {
             WorkerOutcome::ReadyToFile {
                 filing: collected, ..
-            } => assert_eq!(collected, filing),
+            } => assert_eq!(*collected, *filing),
             other => panic!("expected ReadyToFile, got {other:?}"),
         }
     }
@@ -6519,7 +6536,7 @@ mod tests {
         )
         .unwrap();
         let completion = collect_completion(
-            filing.clone(),
+            (*filing).clone(),
             verdict,
             filing.tree.clone(),
             filing.source_project.clone(),
@@ -6530,7 +6547,7 @@ mod tests {
                 ocr_verdict,
                 ..
             } => {
-                assert_eq!(collected, filing);
+                assert_eq!(*collected, *filing);
                 assert_eq!(ocr_verdict.kind(), OcrVerdictKind::Go);
                 assert_eq!(ocr_verdict.findings().len(), 1);
                 assert_eq!(ocr_verdict.findings()[0].grade, OcrGrade::Nit);
@@ -6574,7 +6591,7 @@ mod tests {
         let mut tampered = filing.clone();
         tampered.description = "a different description".to_string();
         let completion = collect_completion(
-            tampered,
+            *tampered,
             verdict,
             filing.tree.clone(),
             filing.source_project.clone(),
@@ -7943,6 +7960,8 @@ mod tests {
             gitea_base: None,
             gitea_title: None,
             retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         }
     }
 
