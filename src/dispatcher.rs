@@ -2061,6 +2061,13 @@ impl<'a> Dispatcher<'a> {
             // set by that arm so the shared cleanup below can
             // remove it when the spawn never landed (issue #496).
             let mut handover_path: Option<String> = None;
+            // The spawn the Started arm's executor produced: set
+            // by that arm so the shared cleanup below can stop it
+            // when the spawn never landed (issue #529) — an
+            // opencode spawn is a detached container, and with no
+            // parked entry tracking it, it would run to
+            // completion uncollected.
+            let mut refused_spawn: Option<SpawnRecord> = None;
             let outcome_result: Result<(), QueueError> = (|| {
                 match self.worker.run(&entry, queue) {
                     WorkerOutcome::Skipped { reason } => {
@@ -2167,6 +2174,7 @@ impl<'a> Dispatcher<'a> {
                         // error path below removes it when the spawn
                         // never lands.
                         handover_path = spawn.handover_path.clone();
+                        refused_spawn = Some(spawn.clone());
                         queue.record_spawn_for(
                             &entry.package,
                             &entry.instance,
@@ -2416,7 +2424,15 @@ impl<'a> Dispatcher<'a> {
                     // behind it and the watcher would spawn a
                     // worker for nothing — remove it, live only: a
                     // dry run writes nothing, so the file stays
-                    // for inspection.
+                    // for inspection. The opencode container goes
+                    // too (issue #529): with no parked entry
+                    // tracking the detached container, it would
+                    // run to completion uncollected. `stop_spawn`
+                    // is a no-op for a Muse spawn, which carries
+                    // no container id.
+                    if let Some(spawn) = &refused_spawn {
+                        self.worker.stop_spawn(spawn);
+                    }
                     if let Some(path) = &handover_path {
                         remove_orphan_handover_file(path, self.dry_run, &e);
                     }
@@ -8592,6 +8608,57 @@ mod tests {
             !std::path::Path::new(&handover_path).exists(),
             "orphan handover file must be removed"
         );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_refused_spawn_stops_the_orphan_container() {
+        // record_spawn_for refuses a second live spawn: the
+        // opencode executor already spawned the detached
+        // container, so the shared cleanup stops it — otherwise
+        // it would run to completion with no parked entry
+        // tracking it (issue #529). Mirrors
+        // dispatch_refused_spawn_removes_the_orphan_handover_file,
+        // with an opencode spawn (container id, no handover file)
+        // instead of a Muse one.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new_muse("run-0", "/srv/handover/run-0.json", "/srv/work/run-0"),
+                &live,
+            )
+            .unwrap();
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let killed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let worker = RecordingOpencodeStartedWorker {
+            killed: killed.clone(),
+        };
+        let cfg = config(4, None);
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
+        let result = dispatcher.dispatch(&mut queue, None);
+        assert!(result.is_err(), "the refused spawn must fail: {result:?}");
+        // The lock released, the earlier spawn stands, and the
+        // refused container is stopped.
+        let found = queue.find("foo").unwrap();
+        assert!(found.lock.is_none());
+        assert_eq!(found.spawn_record.as_ref().unwrap().run_id, "run-0");
+        assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
