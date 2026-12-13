@@ -2655,11 +2655,11 @@ fn build_forward_input_with_role(
         }
     }
     // The declined forwards, newest first: a declined own forward
-    // is MINE-DECLINED (its second filing case stays human —
-    // decline-fixed detection needs the declined revision, which
-    // no geectl leaf exposes), a declined foreign one is
-    // FOREIGN-DECLINED either way (both ask). A truncated page
-    // leaves the state undecidable: the caller defers the
+    // is MINE-DECLINED, unless its revision no longer carries the
+    // current tree — the package changed since the decline, so the
+    // decision folds the fixed decline into DUE. A declined foreign
+    // one is FOREIGN-DECLINED either way (both ask). A truncated
+    // page leaves the state undecidable: the caller defers the
     // candidate instead of stamping UNKNOWN.
     let (declined, declined_truncated) = search_requests(
         gateway,
@@ -2672,11 +2672,16 @@ fn build_forward_input_with_role(
     }
     let mut declined_own = false;
     let mut declined_foreign = false;
+    let mut declined_own_source_rev: Option<Option<String>> = None;
     for request in &declined {
         if !is_forward_to_factory(request, &candidate.devel_project) {
             continue;
         }
         if request.creator == acting_login {
+            if declined_own_source_rev.is_none() {
+                declined_own_source_rev =
+                    Some(forward_submit_source_rev(request, &candidate.devel_project));
+            }
             declined_own = true;
         } else {
             declined_foreign = true;
@@ -2701,12 +2706,22 @@ fn build_forward_input_with_role(
     } else {
         Some(accepted_forward)
     };
+    let declined_fixed = if declined_own && !accepted_forward && !open_own {
+        match declined_own_source_rev.as_deref() {
+            Some(Some(rev)) => declined_own_fixed(gateway, candidate, Some(rev)),
+            _ => false,
+        }
+    } else {
+        false
+    };
     let forward = if accepted_forward {
         ForwardState::Forwarded
     } else if open_own {
         ForwardState::OpenOwn
     } else if declined_own {
-        ForwardState::DeclinedOwn { fixed: false }
+        ForwardState::DeclinedOwn {
+            fixed: declined_fixed,
+        }
     } else if declined_foreign {
         ForwardState::DeclinedForeign
     } else {
@@ -2722,11 +2737,15 @@ fn build_forward_input_with_role(
         package_exists: devel_exists,
         in_factory,
         factory_files_older,
-        // No source-history leaf in geectl exposes whether the
-        // first Factory revision came from an accepted request of
-        // yours: new-to-Factory forwards read UNKNOWN until one
-        // exists, and are never filed on a guess.
-        first_revision_by_own_accepted: None,
+        // The first Factory revision's source history, for
+        // new-to-Factory forwards: an unreadable history reads
+        // UNKNOWN, never a guess.
+        first_revision_by_own_accepted: first_revision_by_own_accepted(
+            gateway,
+            &candidate.package,
+            in_factory,
+            acting_login,
+        ),
         factory_ever_held,
         forward,
         devel_declined,
@@ -2736,6 +2755,71 @@ fn build_forward_input_with_role(
         fixable_hold: candidate.hold,
     };
     Ok(Some(ForwardRead { input, original }))
+}
+
+/// The source revision a forward's Submit action pins, if any:
+/// the revision the decline judged. A forward with no pinned
+/// revision carries none, and the decline never reads fixed.
+fn forward_submit_source_rev(request: &Request, devel_project: &str) -> Option<String> {
+    request.actions.iter().find_map(|action| match action {
+        RequestAction::Submit {
+            source_project,
+            source_rev,
+            target_project: Some(target),
+            ..
+        } if target == FACTORY_PROJECT && is_branch_of(source_project, devel_project) => {
+            source_rev.clone()
+        }
+        _ => None,
+    })
+}
+
+/// Whether the newest declined own forward's revision still
+/// carries the current tree: a revision that no longer carries
+/// means the package changed since the decline, so the decline
+/// is fixed. A missing revision, a read failure, or a revision
+/// that still carries all read unfixed (fail-closed).
+fn declined_own_fixed(
+    gateway: &dyn ObsGateway,
+    candidate: &ForwardCandidate,
+    declined_own_source_rev: Option<&str>,
+) -> bool {
+    match declined_own_source_rev {
+        Some(rev) => matches!(
+            gateway.source_revision_carries_current(
+                &candidate.devel_project,
+                &candidate.package,
+                Some(rev),
+            ),
+            Ok(false)
+        ),
+        None => false,
+    }
+}
+
+/// Whether the first Factory revision of a package came from an
+/// accepted request of yours: the package log's oldest entry names
+/// the request that filed it, and the request's state and creator
+/// settle it. Only for packages Factory does not hold yet. A
+/// failed log or show read fails closed to None (UNKNOWN), never
+/// to a guess; no request id, or a request that is not accepted
+/// or not yours, is Some(false).
+fn first_revision_by_own_accepted(
+    gateway: &dyn ObsGateway,
+    package: &str,
+    in_factory: bool,
+    acting_login: &str,
+) -> Option<bool> {
+    if in_factory {
+        return None;
+    }
+    let log = gateway.package_log(FACTORY_PROJECT, package).ok()?;
+    let first = log.last()?;
+    let Some(request_id) = first.request_id.as_deref() else {
+        return Some(false);
+    };
+    let request = gateway.show_request(request_id).ok()?;
+    Some(request.state.name == RequestState::Accepted && request.creator == acting_login)
 }
 
 /// The forward state of one request: a submit action targeting
@@ -4521,6 +4605,117 @@ mod tests {
             .pending_filing
             .clone()
             .expect("pending filing")
+    }
+
+    #[test]
+    fn forward_submit_source_rev_reads_the_pinned_revision() {
+        let request = parse_request(declined_request_xml()).expect("parse request");
+        assert_eq!(
+            forward_submit_source_rev(&request, "devel:languages:python").as_deref(),
+            Some("abc123")
+        );
+        // A submit to the devel project is not a forward.
+        let accepted = parse_request(accepted_request_xml()).expect("parse request");
+        assert_eq!(
+            forward_submit_source_rev(&accepted, "devel:languages:python"),
+            None
+        );
+        // A forward with no pinned revision carries none.
+        let unpinned = parse_request(&declined_request_xml().replace(" rev=\"abc123\"", ""))
+            .expect("parse request");
+        assert_eq!(
+            forward_submit_source_rev(&unpinned, "devel:languages:python"),
+            None
+        );
+    }
+
+    #[test]
+    fn declined_own_fixed_reads_the_carries_answer() {
+        let candidate = ForwardCandidate {
+            instance: "default".to_string(),
+            reference: "obs:1001".to_string(),
+            package: "foo".to_string(),
+            devel_project: "devel:languages:python".to_string(),
+            binding_head: None,
+            fingerprint: "test".to_string(),
+            hold: false,
+            approver: None,
+            review_id: None,
+            snapshot: None,
+            head: None,
+        };
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_revision_carries_current = Ok(false);
+        assert!(declined_own_fixed(&gateway, &candidate, Some("abc123")));
+        // The tree is unchanged: the decline is not fixed.
+        gateway.source_revision_carries_current = Ok(true);
+        assert!(!declined_own_fixed(&gateway, &candidate, Some("abc123")));
+        // A failed carries read fails closed to unfixed.
+        gateway.source_revision_carries_current =
+            Err(GeectlError::new(ErrorKind::ServerError, "boom"));
+        assert!(!declined_own_fixed(&gateway, &candidate, Some("abc123")));
+        // No pinned revision: unfixed without asking.
+        assert!(!declined_own_fixed(&gateway, &candidate, None));
+    }
+
+    #[test]
+    fn first_revision_by_own_accepted_reads_the_oldest_log_entry() {
+        fn history_entry(request_id: Option<&str>) -> geectl::obs::HistoryEntry {
+            geectl::obs::HistoryEntry {
+                rev: 1,
+                vrev: 1,
+                srcmd5: Some("abc".to_string()),
+                version: Some("2.0".to_string()),
+                time: Some(1_700_000_000),
+                user: Some("alice".to_string()),
+                comment: Some("Update".to_string()),
+                request_id: request_id.map(str::to_string),
+            }
+        }
+        let mut gateway = FakeObsGateway::new();
+        // Newest first: the oldest entry is the first revision.
+        gateway.package_log = Ok(vec![
+            history_entry(Some("1002")),
+            history_entry(Some("1001")),
+        ]);
+        gateway.show_request = Ok(parse_request(accepted_request_xml()).expect("parse request"));
+        assert_eq!(
+            first_revision_by_own_accepted(&gateway, "foo", false, "alice"),
+            Some(true)
+        );
+        // A package Factory already holds never reads the log.
+        assert_eq!(
+            first_revision_by_own_accepted(&gateway, "foo", true, "alice"),
+            None
+        );
+        // A failed log read fails closed to UNKNOWN.
+        gateway.package_log = Err(GeectlError::new(ErrorKind::NotFound, "gone"));
+        assert_eq!(
+            first_revision_by_own_accepted(&gateway, "foo", false, "alice"),
+            None
+        );
+        // No request id on the first entry: not yours.
+        gateway.package_log = Ok(vec![history_entry(None)]);
+        assert_eq!(
+            first_revision_by_own_accepted(&gateway, "foo", false, "alice"),
+            Some(false)
+        );
+        // A first revision filed by someone else: not yours.
+        gateway.package_log = Ok(vec![history_entry(Some("1001"))]);
+        let foreign =
+            parse_request(&accepted_request_xml().replace("creator=\"alice\"", "creator=\"bob\""))
+                .expect("parse request");
+        gateway.show_request = Ok(foreign);
+        assert_eq!(
+            first_revision_by_own_accepted(&gateway, "foo", false, "alice"),
+            Some(false)
+        );
+        // A first revision that was declined, not accepted: not yours.
+        gateway.show_request = Ok(parse_request(declined_request_xml()).expect("parse request"));
+        assert_eq!(
+            first_revision_by_own_accepted(&gateway, "foo", false, "alice"),
+            Some(false)
+        );
     }
 
     /// A gateway whose submit always refuses with the geectl
@@ -8001,6 +8196,17 @@ mod tests {
     <target project="devel:languages:python" package="foo" />
   </action>
   <state name="accepted" who="alice" when="2026-12-01T00:00:00" />
+  <description>Update foo to 2.0</description>
+</request>"#
+    }
+
+    fn declined_request_xml() -> &'static str {
+        r#"<request id="1002" creator="alice">
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="foo" rev="abc123" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="declined" who="bob" when="2026-12-01T00:00:00" />
   <description>Update foo to 2.0</description>
 </request>"#
     }

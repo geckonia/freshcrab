@@ -224,12 +224,11 @@ flowchart TD
   for the package) files nothing. FOREIGN-DECLINED means ask, never
   supersede. The MINE-DECLINED second case stays human-triggered:
   the decision folds a fixed decline into DUE only when the package
-  is otherwise DUE, and what proves the decline is fixed needs the
-  declined source_rev against the current rev, which no geectl leaf
-  exposes — so the submitter never detects a fixed decline on its
-  own. New-to-Factory reads UNKNOWN: no geectl leaf exposes the
-  first revision's source history, so the first-revision check is
-  always absent and the decision fails closed.
+  is otherwise DUE, and what proves the decline is fixed is the
+  declined source_rev no longer carrying the current tree. New-to-
+  Factory reads UNKNOWN unless the first Factory revision came from
+  an accepted request of yours: the package log's oldest entry
+  names the request that filed it.
 - The forward verdict is evaluated by `forward::evaluate_forward`
   (verdict + filing disposition, with the DUE proof rule) and
   recorded on the review record (`ReviewRecord::forward_verdict`);

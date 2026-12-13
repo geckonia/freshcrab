@@ -17,9 +17,9 @@ use geectl::gitea::{
 };
 use geectl::maintainership::Maintainership;
 use geectl::obs::{
-    ChangeDevelPayload, DeletePayload, FiledRequest, MaintainedInstance, MaintenanceBranchOptions,
-    MaintenanceBranchResult, NamedRole, ObsClient, Owner, Request, RequestSearch, RevisionSpec,
-    SrFiling, SrPayload,
+    ChangeDevelPayload, DeletePayload, FiledRequest, HistoryEntry, MaintainedInstance,
+    MaintenanceBranchOptions, MaintenanceBranchResult, NamedRole, ObsClient, Owner, Request,
+    RequestSearch, RevisionSpec, SrFiling, SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, PullRequestClient, Submitted};
 use std::collections::BTreeMap;
@@ -266,6 +266,24 @@ pub trait ObsGateway {
     /// Requests matching a search (declined/accepted history for
     /// the forward evaluation).
     fn search_requests(&self, search: &RequestSearch) -> Result<Vec<Request>, GeectlError>;
+    /// Whether the source revision of a declined forward still
+    /// carries the package's current tree: true when the revision
+    /// is the current srcmd5 or expands to the current files, so
+    /// the package has not changed since the decline. A declined
+    /// revision that no longer carries the tree means the decline
+    /// is fixed. A missing revision or an unreadable package does
+    /// not carry.
+    fn source_revision_carries_current(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+    ) -> Result<bool, GeectlError>;
+    /// The package's history, newest first: the first revision's
+    /// request id names the request that filed the package. The
+    /// forward evaluation reads it for new-to-Factory packages
+    /// only.
+    fn package_log(&self, project: &str, package: &str) -> Result<Vec<HistoryEntry>, GeectlError>;
     /// One source file's content, at a revision when given
     /// (`None` reads the current files). The submitter reads the
     /// latest `.changes` entry from the reviewed revision.
@@ -921,6 +939,20 @@ impl ObsGateway for GeectlObsGateway<'_> {
 
     fn search_requests(&self, search: &RequestSearch) -> Result<Vec<Request>, GeectlError> {
         self.obs.search_requests(search)
+    }
+
+    fn source_revision_carries_current(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+    ) -> Result<bool, GeectlError> {
+        self.obs
+            .source_revision_carries_current(project, package, rev)
+    }
+
+    fn package_log(&self, project: &str, package: &str) -> Result<Vec<HistoryEntry>, GeectlError> {
+        self.obs.package_log(project, package, None, None)
     }
 
     fn source_file(

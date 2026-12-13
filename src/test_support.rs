@@ -123,6 +123,14 @@ pub struct FakeObsGateway {
     pub show_request: Result<Request, GeectlError>,
     pub open_requests_for_package: Result<Vec<String>, GeectlError>,
     pub search_requests: Result<Vec<Request>, GeectlError>,
+    /// Whether a canned declined revision still carries the
+    /// current tree. Defaults to carrying: a test that does not
+    /// set it reads the decline as unfixed, like production
+    /// before the carries check existed.
+    pub source_revision_carries_current: Result<bool, GeectlError>,
+    /// The canned package log, newest first. Defaults to empty:
+    /// a test that does not set it reads no first revision.
+    pub package_log: Result<Vec<geectl::obs::HistoryEntry>, GeectlError>,
     pub source_file: Result<String, GeectlError>,
     /// Leading transient failures to inject on `source_file`
     /// reads: each read consumes one and fails with a transient
@@ -261,6 +269,8 @@ impl FakeObsGateway {
             show_request: Err(GeectlError::new(ErrorKind::NotFound, "no request canned")),
             open_requests_for_package: Ok(Vec::new()),
             search_requests: Ok(Vec::new()),
+            source_revision_carries_current: Ok(true),
+            package_log: Ok(Vec::new()),
             source_file: Err(GeectlError::new(ErrorKind::NotFound, "no file canned")),
             source_file_failures: std::cell::RefCell::new(0),
             source_file_by_key: BTreeMap::new(),
@@ -738,6 +748,23 @@ impl ObsGateway for FakeObsGateway {
         _dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, crate::obs_gateway::FilingError> {
         Self::canned_filed(&self.file_forward, self.file_forward_refusal_rule.clone())
+    }
+
+    fn source_revision_carries_current(
+        &self,
+        _project: &str,
+        _package: &str,
+        _rev: Option<&str>,
+    ) -> Result<bool, GeectlError> {
+        self.source_revision_carries_current.clone()
+    }
+
+    fn package_log(
+        &self,
+        _project: &str,
+        _package: &str,
+    ) -> Result<Vec<geectl::obs::HistoryEntry>, GeectlError> {
+        self.package_log.clone()
     }
 
     fn file_maintenance_update(
