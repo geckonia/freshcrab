@@ -2804,7 +2804,7 @@ mod tests {
     /// fix.
     fn changelog_branch_changes(cve: Option<&str>) -> String {
         let (detail, cve_suffix) = match cve {
-            Some(cve) => (format!("- Fix {cve}."), format!(" ({cve})")),
+            Some(cve) => (format!("  * Fix {cve}."), format!(" ({cve})")),
             None => ("  * No user-visible changes.".to_string(), String::new()),
         };
         format!(
@@ -7229,6 +7229,8 @@ mod tests {
             reference: PullRequestRef::Obs(1400002),
             superseded: Vec::new(),
             warnings: Vec::new(),
+            validator_findings: Vec::new(),
+            validator_skipped: Vec::new(),
             provenance: None,
             freshness: None,
         }));

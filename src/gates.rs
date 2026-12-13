@@ -1308,8 +1308,7 @@ mod tests {
             "-------------------------------------------------------------------\n\
              Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\
              \n\
-             - Update to 1.1.\n\
-             - {patch_line}\n\
+             - Update to 1.1.\n  * {patch_line}\n\
              \n\
              -------------------------------------------------------------------\n\
              Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\

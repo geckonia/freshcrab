@@ -518,7 +518,11 @@ impl ObsGateway for GeectlObsGateway<'_> {
         dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, GeectlError> {
         let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let filing = SrFiling::new(self.obs, &geectl_dry);
+        let filing = SrFiling::new(
+            self.obs,
+            &geectl_dry,
+            geectl::validators::ValidatorRegistry::new(),
+        );
         let result = filing.file(payload);
         dry_run.merge_plan(&geectl_dry.plan());
         result
@@ -534,7 +538,11 @@ impl ObsGateway for GeectlObsGateway<'_> {
         // open forward for the same hop is refused live, naming
         // the open request. The dry-run handling is the same.
         let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let filing = SrFiling::new(self.obs, &geectl_dry);
+        let filing = SrFiling::new(
+            self.obs,
+            &geectl_dry,
+            geectl::validators::ValidatorRegistry::new(),
+        );
         let result = filing.file_forward(payload);
         dry_run.merge_plan(&geectl_dry.plan());
         result
@@ -645,7 +653,11 @@ impl ObsGateway for GeectlObsGateway<'_> {
         dry_run: &DryRun,
     ) -> Result<Option<String>, GeectlError> {
         let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let filing = SrFiling::new(self.obs, &geectl_dry);
+        let filing = SrFiling::new(
+            self.obs,
+            &geectl_dry,
+            geectl::validators::ValidatorRegistry::new(),
+        );
         let result = filing.file_change_devel(payload);
         dry_run.merge_plan(&geectl_dry.plan());
         result
@@ -657,7 +669,11 @@ impl ObsGateway for GeectlObsGateway<'_> {
         dry_run: &DryRun,
     ) -> Result<Option<String>, GeectlError> {
         let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
-        let filing = SrFiling::new(self.obs, &geectl_dry);
+        let filing = SrFiling::new(
+            self.obs,
+            &geectl_dry,
+            geectl::validators::ValidatorRegistry::new(),
+        );
         let result = filing.file_delete_request(payload);
         dry_run.merge_plan(&geectl_dry.plan());
         result
