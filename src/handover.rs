@@ -825,10 +825,10 @@ pub enum HandoverReadError {
 
 /// The live file for a handover path: the claimed variant when
 /// it exists, else the recorded path. The probe form, for the
-/// writers (`revoke`, `mark`, the completion probe) — the
-/// readers that must tell absence from corruption use
-/// `HandoverFile::read_live` instead, which reads rather than
-/// probing.
+/// collect mark only — it resolves the path, then reads it. The
+/// readers that must tell absence from corruption (`revoke`, the
+/// completion probe) use `read_live_handover` instead, which
+/// reads rather than probing.
 fn live_handover_path(path: &Path) -> PathBuf {
     let claimed = claimed_handover_path(path);
     if claimed.exists() {
