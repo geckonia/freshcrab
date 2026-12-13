@@ -284,7 +284,7 @@ incomplete instead of reporting nothing pending.
   exact reviewed target. Fail-closed rule: a multi-action OBS
   request escalates whole to the human tier for auto-act purposes.
   Auto-acts on OBS resume only once geectl exposes the per-action
-  target revision and per-action diff. Gitea pull requests are
+  target revision and per-action diff (https://github.com/geckonia/geectl/issues/527). Gitea pull requests are
   single-action by construction, so the rule does not gate Gitea acts.
 
 ## Confidence signals
