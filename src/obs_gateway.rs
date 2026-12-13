@@ -73,6 +73,15 @@ pub(crate) fn retry_transient<T>(
 /// gateway files it through geectl's unified maintenance submission;
 /// there is no silent fallback between forges.
 pub trait ObsGateway {
+    /// The gateway view for one instance alias: filings and
+    /// reads for work tagged with that instance go through its
+    /// own client. An empty label resolves to the default
+    /// instance's view. A gateway built for a single client
+    /// returns itself for every label. An alias with no client
+    /// is an error, never a fallback to the default client: a
+    /// filing routed through another instance's credentials
+    /// would land on the wrong build service.
+    fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError>;
     fn devel_project(
         &self,
         project: &str,
@@ -307,11 +316,60 @@ pub trait ObsGateway {
 pub struct GeectlObsGateway<'a> {
     obs: &'a ObsClient<'a>,
     gitea: Option<&'a GiteaClient<'a>>,
+    /// One gateway view per scannable instance, keyed by instance
+    /// alias: each view files and reads through that instance's
+    /// own client. Empty on a gateway built for a single client,
+    /// which routes every call through itself.
+    by_instance: BTreeMap<String, GeectlObsGateway<'a>>,
+    /// The alias an empty instance label resolves to: entries
+    /// written before the queue carried an instance tag have no
+    /// label and file through the default instance's client.
+    /// None when the pipeline could not determine a filing
+    /// instance, so an unlabeled entry escalates instead of
+    /// filing through an arbitrary client.
+    default_alias: Option<String>,
 }
 
 impl<'a> GeectlObsGateway<'a> {
     pub fn new(obs: &'a ObsClient<'a>) -> Self {
-        GeectlObsGateway { obs, gitea: None }
+        GeectlObsGateway {
+            obs,
+            gitea: None,
+            by_instance: BTreeMap::new(),
+            default_alias: None,
+        }
+    }
+
+    /// A gateway routing filings by instance alias: one view per
+    /// scannable instance, each holding that instance's own
+    /// client, plus the default client for the gateway itself.
+    /// The Gitea client attaches to the gateway itself and to
+    /// the default alias's view only: another instance's work
+    /// needing a Gitea-side action fails closed the way an
+    /// unconfigured Gitea arm does, instead of filing to the
+    /// wrong forge.
+    pub fn from_instance_clients(
+        default_obs: &'a ObsClient<'a>,
+        clients: impl IntoIterator<Item = (String, &'a ObsClient<'a>)>,
+        default_alias: Option<String>,
+        gitea: Option<&'a GiteaClient<'a>>,
+    ) -> Self {
+        let mut by_instance = BTreeMap::new();
+        for (alias, client) in clients {
+            let mut view = GeectlObsGateway::new(client);
+            if Some(alias.as_str()) == default_alias.as_deref() {
+                if let Some(gitea) = gitea {
+                    view = view.with_gitea(gitea);
+                }
+            }
+            by_instance.insert(alias, view);
+        }
+        GeectlObsGateway {
+            obs: default_obs,
+            gitea,
+            by_instance,
+            default_alias,
+        }
     }
 
     /// Attach the Gitea client the maintenance Gitea arm files and
@@ -428,6 +486,33 @@ fn surface_filing_warnings(
 }
 
 impl ObsGateway for GeectlObsGateway<'_> {
+    fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
+        if self.by_instance.is_empty() {
+            return Ok(self);
+        }
+        let alias = if instance.is_empty() {
+            match &self.default_alias {
+                Some(alias) => alias.as_str(),
+                None => {
+                    return Err(GeectlError::new(
+                        ErrorKind::ConfigError,
+                        "no default instance configured: a filing with no instance label has no client to file through",
+                    ));
+                }
+            }
+        } else {
+            instance
+        };
+        match self.by_instance.get(alias) {
+            Some(view) => Ok(view),
+            None => Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "no OBS client for instance {alias:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
+                ),
+            )),
+        }
+    }
     fn devel_project(
         &self,
         project: &str,
@@ -768,6 +853,110 @@ mod tests {
     use crate::http::FakeHttpClient;
     use geectl::gitea::PrCreateOptions;
     use geectl::obs::{MaintenanceIncidentPayload, ObsClient};
+
+    #[test]
+    fn for_instance_routes_reads_through_the_instance_client() {
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "default spec",
+            )
+            .with(
+                "https://api.suse.example/public/source/SUSE:SLE-15-SP6/foo/foo.spec",
+                "suse spec",
+            );
+        let default_obs = ObsClient::new(&http);
+        let mut clients = std::collections::HashMap::new();
+        clients.insert("default".to_string(), ObsClient::new(&http));
+        clients.insert(
+            "suse".to_string(),
+            ObsClient::with_base_and_credentials(
+                &http,
+                "https://api.suse.example",
+                geectl::auth::Credentials::None,
+            )
+            .unwrap(),
+        );
+        let gateway = GeectlObsGateway::from_instance_clients(
+            &default_obs,
+            clients
+                .iter()
+                .map(|(alias, client)| (alias.clone(), client)),
+            Some("default".to_string()),
+            None,
+        );
+        assert_eq!(
+            gateway
+                .for_instance("suse")
+                .unwrap()
+                .source_file("SUSE:SLE-15-SP6", "foo", "foo.spec", None)
+                .unwrap(),
+            "suse spec"
+        );
+        assert_eq!(
+            gateway
+                .for_instance("default")
+                .unwrap()
+                .source_file("openSUSE:Factory", "foo", "foo.spec", None)
+                .unwrap(),
+            "default spec"
+        );
+        // An unlabeled entry files through the default instance's client.
+        assert_eq!(
+            gateway
+                .for_instance("")
+                .unwrap()
+                .source_file("openSUSE:Factory", "foo", "foo.spec", None)
+                .unwrap(),
+            "default spec"
+        );
+    }
+
+    #[test]
+    fn for_instance_refuses_an_alias_with_no_client() {
+        let http = FakeHttpClient::new();
+        let default_obs = ObsClient::new(&http);
+        let mut clients = std::collections::HashMap::new();
+        clients.insert("default".to_string(), ObsClient::new(&http));
+        let gateway = GeectlObsGateway::from_instance_clients(
+            &default_obs,
+            clients
+                .iter()
+                .map(|(alias, client)| (alias.clone(), client)),
+            Some("default".to_string()),
+            None,
+        );
+        let err = match gateway.for_instance("missing") {
+            Ok(_) => panic!("for_instance routed an alias with no client"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string()
+                .contains("no OBS client for instance \"missing\""),
+            "wrong refusal: {err}"
+        );
+    }
+
+    #[test]
+    fn for_instance_on_a_single_client_gateway_routes_everything_to_itself() {
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "default spec",
+        );
+        let obs = ObsClient::new(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        // No instance map: every label, known or not, reads
+        // through the one client, as before.
+        assert_eq!(
+            gateway
+                .for_instance("suse")
+                .unwrap()
+                .source_file("openSUSE:Factory", "foo", "foo.spec", None)
+                .unwrap(),
+            "default spec"
+        );
+    }
 
     #[test]
     fn transient_error_classification() {
