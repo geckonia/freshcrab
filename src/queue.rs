@@ -11335,6 +11335,10 @@ mod tests {
         // Leaf 9b (#549): the handoff an earlier stop left must
         // survive the reclaim reset — the re-spawn after the crash
         // delivers it, so the crash path does not lose the context.
+        // Regression guard for the reset half only: it passes
+        // without the 9b delivery, so the thread-through itself is
+        // pinned by `crash_reclaim_then_redispatch_delivers_the_parked_handoff`
+        // in worker.rs.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);

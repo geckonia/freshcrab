@@ -7132,6 +7132,67 @@ mod tests {
     }
 
     #[test]
+    fn crash_reclaim_then_redispatch_delivers_the_parked_handoff() {
+        // Leaf 9b (#549): the crash path end to end — the handoff
+        // an earlier stop parked survives the reclaim reset AND
+        // reaches the executor on re-dispatch, so the re-spawned
+        // agent resumes from the unknown. The queue-side test only
+        // pins the reset half (it passes without the 9b delivery);
+        // this test pins the thread-through, and fails if either
+        // half drops the record.
+        struct CapturingExecutor {
+            seen: std::rc::Rc<
+                std::cell::RefCell<(Option<HandoffRecord>, Option<crate::queue::HandoffDecision>)>,
+            >,
+        }
+        impl UpdateExecutor for CapturingExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                handoff: Option<&HandoffRecord>,
+                handoff_decision: Option<&crate::queue::HandoffDecision>,
+            ) -> Result<Execution, String> {
+                *self.seen.borrow_mut() = (handoff.cloned(), handoff_decision.cloned());
+                Ok(Execution::Planned)
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut q = test_queue();
+        q.add(entry("foo"), DedupChecks::none(), &dry).unwrap();
+        let record = HandoffRecord::new(
+            HandoffKind::Llm,
+            "build",
+            HandoffProgress::default(),
+            vec!["ran the OBS build".to_string()],
+            "is this build failure mechanical?",
+            "build log line 42",
+            1,
+            "dispatcher",
+            Some(3000),
+        );
+        q.record_stuck_handoff("foo", record.clone(), &dry).unwrap();
+        // Simulate a crash mid-dispatch: the entry was marked
+        // in_progress and the run never saved its outcome.
+        q.set_status("foo", "in_progress", &dry).unwrap();
+        assert_eq!(q.reset_stale_in_progress(&dry).unwrap(), 1);
+        let reclaimed = q.find("foo").unwrap().clone();
+        assert_eq!(reclaimed.status, "pending");
+        assert_eq!(reclaimed.handoff, Some(record.clone()));
+        // Re-dispatch the reclaimed entry: the executor must
+        // receive the parked record, with no decision parked.
+        let seen = std::rc::Rc::new(std::cell::RefCell::new((None, None)));
+        let executor = CapturingExecutor { seen: seen.clone() };
+        let gateway = gateway_for_foo("1.9", false);
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let _outcome = worker.run(&reclaimed, &mut q);
+        assert_eq!(seen.borrow().0, Some(record));
+        assert_eq!(seen.borrow().1, None);
+    }
+
+    #[test]
     fn run_dry_run_reports_progress_per_step() {
         // The worker wires the executor's reports to the entry's
         // lock: in dry-run the store calls log the would-do, one
