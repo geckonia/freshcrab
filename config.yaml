@@ -68,9 +68,9 @@ dry_run: true
 
 # The OBS home project the worker branches into (e.g.
 # home:<username>). Empty means: derive it from the OBS username
-# (home:{OSC_USERNAME}). The worker needs a branch project to build an
+# (home:{GEECTL_OBS_USERNAME}). The worker needs a branch project to build an
 # SR payload; without one, live filing escalates and dry-run planning
-# notes the gap. Set this (or OSC_USERNAME) before running with
+# notes the gap. Set this (or GEECTL_OBS_USERNAME) before running with
 # report_only: false.
 home_project: ""
 

@@ -98,7 +98,7 @@ ui_port: 8080
 ui_base_url: ""
 
 # The OBS home project the worker branches into (empty = derive it
-# from the OBS username, home:{OSC_USERNAME}).
+# from the OBS username, home:{GEECTL_OBS_USERNAME}).
 home_project: ""
 ```
 
@@ -488,7 +488,7 @@ entry stays `pending`. In live mode the worker files the SR
 request id — once the live executor exists. The live executor is the
 remaining work: live mode refuses to file (the update steps were not
 performed) and the entry escalates instead. Set `home_project` in `config.yaml` (or
-`OSC_USERNAME` in the environment) so the worker can resolve the
+`GEECTL_OBS_USERNAME` in the environment) so the worker can resolve the
 branch project; without it, live filing escalates and dry-run planning
 notes the gap.
 
@@ -567,7 +567,7 @@ through geectl's membership list, minus the `hygiene_projects`
 exclusion list in `config.yaml` (empty by default: nothing is
 excluded). On a lookup failure nothing is swept that run.
 The sweeps need OBS credentials
-(`OSC_USERNAME` / `OSC_PASSWORD`): the build results and the request
+(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`): the build results and the request
 search are authenticated reads, and without them the run fails closed.
 The package list comes from geectl's public read, so a project that
 is not publicly visible cannot be swept — the run fails instead of
@@ -719,8 +719,7 @@ Secrets stay outside the image. OBS credentials and the GitHub
 and GitLab tokens are injected at run time:
 
 - **In the container:** pass environment variables,
-  e.g. `podman run --rm -e OSC_USERNAME -e OSC_PASSWORD -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD
-  freshcrab ...`.
+  e.g. `podman run --rm -e GEECTL_OBS_USERNAME=<username> -e GEECTL_OBS_PASSWORD=<redacted> freshcrab ...`.
 - **In CI:** GitHub Actions secrets.
 
 The watcher and queue mostly need no credentials in report-only mode:
@@ -729,18 +728,16 @@ the Factory and devel-project reads use the OBS public API
 OBS search API, which has no public equivalent and returns 401 without
 credentials — without OBS credentials the check fails and the package
 is skipped (fail-closed) instead of being queued on an unchecked
-dedup. Filing a submit request needs credentials too. Freshcrab reads
-`OSC_USERNAME` / `OSC_PASSWORD` for its own OBS calls (the dedup
-search, filing); the geectl inside the container — the CLI and the
-library resolver — reads `GEECTL_OBS_USERNAME` /
-`GEECTL_OBS_PASSWORD` (or `GEECTL_OBS_APIKEY[_FILE]` /
-`GEECTL_OBS_PASSWORD_FILE` on the host; the `_FILE` variants are host
-paths and are not passed into the container). Geectl never reads an
-oscrc file, so no credential file is mounted. Pass both pairs to the
+dedup. Filing a submit request needs credentials too. The credentials
+are read from the `GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD` environment
+variables (the OBS API accepts HTTP Basic auth; `GEECTL_OBS_APIKEY[_FILE]` /
+`GEECTL_OBS_PASSWORD_FILE` are also accepted on the host, and the `_FILE`
+variants are host paths and are not passed into the container). Geectl never
+reads an oscrc file, so no credential file is mounted. Pass them to the
 container with `-e`:
 
 ```sh
-podman run --rm -e OSC_USERNAME=<username> -e OSC_PASSWORD=... -e GEECTL_OBS_USERNAME=<username> -e GEECTL_OBS_PASSWORD=... \
+podman run --rm -e GEECTL_OBS_USERNAME=<username> -e GEECTL_OBS_PASSWORD=<redacted> \
   -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo
 ```
 
