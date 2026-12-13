@@ -1006,10 +1006,12 @@ container). The Factory and devel-project reads use the OBS public API and need 
 credentials; the open-submit-request dedup check uses the OBS search
 API, which has no public equivalent — without credentials it fails and
 the package is skipped (fail-closed) instead of being queued on an
-unchecked dedup. The credentials are read from the `OSC_USERNAME` /
-`OSC_PASSWORD` environment variables; the search uses them (HTTP Basic
-auth) when present, and filing a submit request requires them (the OBS
-API accepts HTTP Basic auth). The GitHub and
+unchecked dedup. Freshcrab's own OBS calls read `OSC_USERNAME` /
+`OSC_PASSWORD` (the search uses them, HTTP Basic auth, when present,
+and filing a submit request requires them); the geectl it calls — the
+CLI and the library resolver — reads `GEECTL_OBS_USERNAME` /
+`GEECTL_OBS_PASSWORD` (or `GEECTL_OBS_APIKEY[_FILE]`), never an oscrc
+file. The GitHub and
 GitLab tokens come from `GITHUB_TOKEN` and `GITLAB_TOKEN` for the
 default host, and `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` per
 host; empty or unset reads that host unconfigured, and the tokens are never stored

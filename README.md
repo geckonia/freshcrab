@@ -79,9 +79,11 @@ devel-project reads use the OBS public API and need no credentials. The
 open-submit-request dedup check uses the OBS search API, which has no
 public equivalent — without OBS credentials the check fails and the
 package is skipped (fail-closed) instead of being queued on an
-unchecked dedup. The credentials are read from the `OSC_USERNAME` /
-`OSC_PASSWORD` environment variables; filing a submit request needs
-them too (the OBS API accepts HTTP Basic auth).
+unchecked dedup. Freshcrab's own OBS calls read `OSC_USERNAME` /
+`OSC_PASSWORD`; filing a submit request needs them too (the OBS API
+accepts HTTP Basic auth). The geectl in the container reads
+`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD` instead (see
+`docs/runbook.md`).
 
 ## Tools in the container
 
