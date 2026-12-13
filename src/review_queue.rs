@@ -1697,7 +1697,7 @@ fn capture_obs_stamp_inputs(
     // without a project parses to `linkinfo: None`), so a broken
     // link defers on the error too — its files are the link's own,
     // not the expanded tree the key covers.
-    if listing_link_broken(&source_listing) {
+    if listing_link_broken(source_listing) {
         return None;
     }
     let source_srcmd5 = source_listing.srcmd5.clone()?;
