@@ -95,7 +95,11 @@ COPY --from=builder /src/target/release/freshcrab /usr/local/bin/freshcrab
 # Tool inventory (live executor): every tool the agent brief names
 # must be present in the worker image with a working --version
 # (smoke tests only — no tool is pinned to a version). Otherwise
-# the build fails.
+# the build fails. The --version output alone lands in the build log
+# but is not an explicit record, so the resolved opencode and ocr
+# versions are also written to
+# /usr/share/doc/freshcrab/worker-tool-versions.txt in the image —
+# a later regression is traceable without rebuilding to inspect.
 RUN set -euo pipefail; \
     for tool in rpmcrab spec-cleaner osc bugwarden ocr opencode freshcrab; do \
         command -v "${tool}" >/dev/null || { echo "worker image: ${tool} missing" >&2; exit 1; }; \
@@ -104,7 +108,11 @@ RUN set -euo pipefail; \
     ocr --version || { echo "worker image: ocr --version failed" >&2; exit 1; }; \
     freshcrab --version || { echo "worker image: freshcrab --version failed" >&2; exit 1; }; \
     rpmcrab --version || { echo "worker image: rpmcrab --version failed" >&2; exit 1; }; \
-    spec-cleaner --version || { echo "worker image: spec-cleaner --version failed" >&2; exit 1; }
+    spec-cleaner --version || { echo "worker image: spec-cleaner --version failed" >&2; exit 1; }; \
+    mkdir -p /usr/share/doc/freshcrab && \
+    { echo "opencode: $(opencode --version | head -n 1)"; echo "ocr: $(ocr --version | head -n 1)"; } \
+        | tee /usr/share/doc/freshcrab/worker-tool-versions.txt; \
+    test -s /usr/share/doc/freshcrab/worker-tool-versions.txt || { echo "worker image: worker-tool-versions.txt empty" >&2; exit 1; }
 
 # The opensuse-packaging-skill docs (fetched at build time, see the skill stage).
 COPY --from=skill /skill /usr/share/doc/freshcrab/opensuse-packaging-skill

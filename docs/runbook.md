@@ -693,6 +693,10 @@ the inventory: each of the seven tools must be present with a working
 `--version` (smoke tests only), or the build fails. No tool is pinned
 to a version: the image installs whatever Tumbleweed currently carries,
 because a pinned version that leaves Tumbleweed fails the build.
+The resolved `opencode` and `ocr` versions are recorded in the image
+at `/usr/share/doc/freshcrab/worker-tool-versions.txt` (written by
+the build's smoke-test step), so a later regression is traceable
+without rebuilding to inspect.
 
 `opencode` and `ocr` are distro packages, like the rest of the worker
 tooling; only the packaging-skill docs are fetched from outside the
@@ -705,7 +709,7 @@ injected at run time via environment, like the OBS credentials
 To re-check the inventory of a built image without rebuilding:
 
 ```sh
-podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner osc bugwarden ocr opencode freshcrab; do command -v "$tool" >/dev/null || { echo "$tool missing" >&2; exit 1; }; done; opencode --version || { echo "opencode --version failed" >&2; exit 1; }; ocr --version || { echo "ocr --version failed" >&2; exit 1; }; freshcrab --version || { echo "freshcrab --version failed" >&2; exit 1; }'
+podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner osc bugwarden ocr opencode freshcrab; do command -v "$tool" >/dev/null || { echo "$tool missing" >&2; exit 1; }; done; opencode --version || { echo "opencode --version failed" >&2; exit 1; }; ocr --version || { echo "ocr --version failed" >&2; exit 1; }; freshcrab --version || { echo "freshcrab --version failed" >&2; exit 1; }; cat /usr/share/doc/freshcrab/worker-tool-versions.txt'
 ```
 
 ## Credentials
