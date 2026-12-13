@@ -3232,6 +3232,30 @@ mod tests {
     }
 
     #[test]
+    fn handover_round_trips_plan_cves_through_cve_id() {
+        // The handover file carries the plan's CVEs as geectl
+        // CveIds: the write serializes them and the read
+        // deserializes them back to the same ids.
+        let mut plan = factory_plan();
+        plan.cves = vec![
+            crate::cve::CveId::parse("CVE-2026-12345").unwrap(),
+            crate::cve::CveId::parse("cve-2024-1234").unwrap(),
+        ];
+        let mut file = spawn_fixture();
+        file.plan = plan;
+        let text = serde_json::to_string_pretty(&file).unwrap();
+        let back: HandoverFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            back.plan
+                .cves
+                .iter()
+                .map(|c| c.as_str())
+                .collect::<Vec<_>>(),
+            vec!["CVE-2026-12345", "CVE-2024-1234"]
+        );
+    }
+
+    #[test]
     fn handover_read_from_round_trips_the_written_file() {
         // The collect path reads the handover the daemon wrote:
         // the read must return the same run id and state.

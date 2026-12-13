@@ -14,7 +14,10 @@
 //! landed: the changelog names the fix, while the version number stays put.
 
 use geectl::error::{ErrorKind, GeectlError};
-use geectl::obs::CveId;
+/// The CVE identifier, from geectl: the one CVE type, re-exported
+/// so callers (and the integration tests) name it here instead of
+/// reaching into geectl's `obs` module.
+pub use geectl::obs::CveId;
 
 /// The outcome of validating one CVE against one package version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

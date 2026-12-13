@@ -3768,7 +3768,6 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
              (a Leap plan carries a maintenance incident payload, not an SR payload)",
         )
     })?;
-    let cves: Vec<CveId> = plan.cves.clone();
     // The SR files the devel package under its own name: a renamed
     // devel package's branch and devel entry both carry the devel
     // name, not the Factory name.
@@ -5873,6 +5872,33 @@ mod tests {
             }
             other => panic!("expected AuthRejected, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn build_plan_parses_entry_cves_through_cve_id() {
+        // Queue entries carry CVE ids as strings; the plan carries
+        // them as geectl CveIds, parsed here — a mistyped id fails
+        // the plan instead of flowing into the payload raw.
+        let dry = DryRun::new(true);
+        let gateway = FakeObsGateway::new();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "", &dry);
+        let good = entry("foo").with_cves(vec![
+            "cve-2026-12345".to_string(),
+            "CVE-2024-1234".to_string(),
+        ]);
+        let plan = worker
+            .build_plan(&good, Some("devel:languages:python"), None, None)
+            .unwrap();
+        assert_eq!(
+            plan.cves.iter().map(|c| c.as_str()).collect::<Vec<_>>(),
+            vec!["CVE-2026-12345", "CVE-2024-1234"]
+        );
+        // A mistyped CVE fails the plan, never the payload.
+        let bad = entry("foo").with_cves(vec!["not-a-cve".to_string()]);
+        assert!(worker
+            .build_plan(&bad, Some("devel:languages:python"), None, None)
+            .is_err());
     }
 
     #[test]
