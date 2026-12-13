@@ -2885,8 +2885,16 @@ fn file_forward(
                 save_reviews(&mut reviews, dry_run)?;
                 return Ok(ForwardOutcome::Escalated(reason));
             }
+            // One save for the streak and the retry: the view
+            // carries both, so a failure between two saves cannot
+            // persist the streak without its backoff.
+            eprintln!(
+                "submitter: deferring the forward for {}: {reason}",
+                candidate.package
+            );
+            let until = (now_unix() + RETRY_DELAY_SECS).to_string();
+            reviews.set_submitter_retry_after(&candidate.instance, &candidate.reference, &until);
             save_reviews(&mut reviews, dry_run)?;
-            set_submitter_retry(queue, candidate, &reason, dry_run)?;
             Ok(ForwardOutcome::Skipped(reason))
         }
     }
@@ -4168,6 +4176,13 @@ mod tests {
             until <= before + RETRY_DELAY_SECS + 5,
             "retry is hourly, not unbounded"
         );
+        // The streak lands in the same save as the retry: one
+        // forward refusal records both together.
+        assert_eq!(
+            record.validator_refusal_rule.as_deref(),
+            Some("version-downgrade")
+        );
+        assert_eq!(record.validator_refusal_count, 1);
     }
 
     #[test]
@@ -4237,13 +4252,22 @@ mod tests {
             .to_string()
     }
 
-    /// Expire the filing's retry backoff by re-recording it with a
-    /// past `retry_after` — the next cycle after the hour, with the
-    /// worker's rebuild (a fresh filing for the same tree) in
-    /// between. The streak must survive the rebuild.
+    /// Expire the filing's retry backoff — the next cycle after the
+    /// hour, with the worker's rebuild (a fresh filing for the same
+    /// tree) in between. The streak must survive the rebuild.
     fn expire_filing_backoff(queue: &mut Queue, tree: &str, dry: &DryRun) {
-        let mut filing = submit_filing(tree.to_string());
+        // Time passes first: the stored backoff expires. Re-record
+        // the stored filing as it stands (streak included), so only
+        // the backoff moves — a fresh filing here would let the
+        // streak gate read the wrong signal.
+        let mut filing = pending_filing(queue, "foo");
         filing.retry_after = Some(past_timestamp());
+        queue
+            .record_pending_filing("foo", filing, dry)
+            .expect("expire backoff");
+        // Then the worker rebuilds the filing for the same tree: no
+        // streak, no backoff — the live streak must survive it.
+        let filing = submit_filing(tree.to_string());
         queue
             .record_pending_filing("foo", filing, dry)
             .expect("re-record filing");
@@ -4432,6 +4456,95 @@ mod tests {
             assert_eq!(filing.validator_refusal_count, 0);
             expire_filing_backoff(&mut queue, &tree, &dry);
         }
+    }
+
+    #[test]
+    fn transient_submit_failure_between_refusals_resets_the_streak() {
+        // #563 item 4 (plusky round-1 review): a transient failure
+        // between two same-rule refusals resets the streak — the
+        // submitter's reset must stick across the worker's rebuild,
+        // so the later same-rule refusal counts from 1, not 2.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        let gateway = refusing_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        let filing = pending_filing(&queue, "foo");
+        assert_eq!(
+            filing.validator_refusal_rule.as_deref(),
+            Some("version-downgrade")
+        );
+        assert_eq!(filing.validator_refusal_count, 1);
+        // An hour later, the worker's rebuild kept the streak.
+        expire_filing_backoff(&mut queue, &tree, &dry);
+        assert_eq!(
+            pending_filing(&queue, "foo").validator_refusal_count,
+            1,
+            "the streak survives the worker's rebuild"
+        );
+        // A transient failure now: the shape changed, so the streak
+        // resets.
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "cannot reach OBS: connection refused",
+        ));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        let filing = pending_filing(&queue, "foo");
+        assert_eq!(filing.validator_refusal_rule, None);
+        assert_eq!(filing.validator_refusal_count, 0);
+        // An hour later, the worker's rebuild must not resurrect it.
+        expire_filing_backoff(&mut queue, &tree, &dry);
+        let filing = pending_filing(&queue, "foo");
+        assert_eq!(
+            filing.validator_refusal_rule, None,
+            "the submitter's reset sticks across the worker's rebuild"
+        );
+        assert_eq!(filing.validator_refusal_count, 0);
+        // The next same-rule refusal counts from 1 — no early
+        // escalation.
+        let gateway = refusing_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        let filing = pending_filing(&queue, "foo");
+        assert_eq!(
+            filing.validator_refusal_rule.as_deref(),
+            Some("version-downgrade")
+        );
+        assert_eq!(filing.validator_refusal_count, 1);
     }
 
     #[test]

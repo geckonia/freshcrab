@@ -3692,6 +3692,13 @@ impl Queue {
         // wait. A backoff the incoming filing already carries wins
         // (the submitter recording its own retry).
         let mut filing = filing;
+        // Whether the incoming filing is a fresh worker filing: it
+        // carries no backoff. The submitter's own retry carries the
+        // new backoff — and its streak decision (carried or cleared)
+        // must stand, so the streak survives only a fresh filing.
+        // Capture before the backoff block below, which may fill in
+        // a live backoff for a fresh filing.
+        let fresh_filing = filing.retry_after.is_none();
         if filing.retry_after.is_none() {
             if let Some(existing) = &entry.pending_filing {
                 if let Some(until) = &existing.retry_after {
@@ -3720,8 +3727,11 @@ impl Queue {
         // refusals of the same content. A moved tree resets it:
         // new content, new refusal. A streak the incoming filing
         // already carries wins (the submitter recording its own
-        // retry).
-        if filing.validator_refusal_rule.is_none() {
+        // retry). The gate is the incoming backoff, not the rule
+        // alone: a submitter-recorded retry carries the new
+        // backoff, so a reset (rule cleared, fresh backoff) must
+        // stick instead of being undone by preservation.
+        if filing.validator_refusal_rule.is_none() && fresh_filing {
             if let Some(existing) = &entry.pending_filing {
                 if existing.tree == filing.tree {
                     if let Some(rule) = &existing.validator_refusal_rule {
@@ -7318,6 +7328,59 @@ mod tests {
                 .is_none(),
             "an expired backoff is replaced"
         );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_pending_filing_for_gates_streak_on_fresh_filing() {
+        // #563 item 4 (plusky round-1 review): a live streak
+        // survives a fresh worker filing (no backoff) but a
+        // submitter-recorded retry — which carries the new
+        // backoff — keeps its own streak decision, so a reset
+        // sticks instead of being undone by preservation.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        // A standing streak: same tree, count 2.
+        let mut filing = pending_filing();
+        filing.validator_refusal_rule = Some("version-downgrade".to_string());
+        filing.validator_refusal_count = 2;
+        q.record_pending_filing("foo", filing, &live()).unwrap();
+        // A fresh worker filing (no streak, no backoff) keeps it.
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        let (rule, count) = {
+            let stored = q
+                .find("foo")
+                .unwrap()
+                .pending_filing
+                .as_ref()
+                .expect("filing");
+            (
+                stored.validator_refusal_rule.clone(),
+                stored.validator_refusal_count,
+            )
+        };
+        assert_eq!(rule.as_deref(), Some("version-downgrade"));
+        assert_eq!(count, 2);
+        // A submitter reset (no streak, fresh backoff) clears it.
+        let mut filing = pending_filing();
+        filing.retry_after = Some((now_unix() + 3600).to_string());
+        q.record_pending_filing("foo", filing, &live()).unwrap();
+        let (rule, count) = {
+            let stored = q
+                .find("foo")
+                .unwrap()
+                .pending_filing
+                .as_ref()
+                .expect("filing");
+            (
+                stored.validator_refusal_rule.clone(),
+                stored.validator_refusal_count,
+            )
+        };
+        assert_eq!(rule, None);
+        assert_eq!(count, 0);
         let _ = fs::remove_file(&path);
     }
 
