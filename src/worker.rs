@@ -563,8 +563,10 @@ pub trait UpdateExecutor {
     /// the entry carries one, `None` on a first run. The executor
     /// writes it into the context file the agent reads
     /// (`WorkerContext`, the Muse handover file) — a re-spawned
-    /// agent resumes from the unknown instead of starting cold —
-    /// and never drops a `Some` record silently.
+    /// agent resumes from the unknown instead of starting cold.
+    /// A spawning executor never drops a `Some` record silently;
+    /// `DryRunExecutor` performs nothing, so the parked record
+    /// stays on the entry for the next live run.
     /// `handoff_decision` is the human decision answering that
     /// unknown, if one was recorded. The crash path parks its own
     /// record (`route_crash_handoff`), so a re-spawn after a crash

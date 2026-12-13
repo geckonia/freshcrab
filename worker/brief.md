@@ -27,7 +27,9 @@ openSUSE repos. Invoke them by name; do not build them from source.
 ## Input
 
 You receive: the package name, the Factory version, the upstream version,
-and the devel project. Nothing else is assumed.
+and the devel project. Nothing else is assumed. When `context.json`
+carries a `handoff`, this run is a re-spawn: resume from the unknown
+step in that record, with its decision applied, instead of starting cold.
 
 ## Steps (in order)
 
