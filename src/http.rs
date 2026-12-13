@@ -1296,37 +1296,6 @@ mod tests {
     }
 
     #[test]
-    fn obs_credentials_error_names_osc_vars() {
-        use crate::error::map_obs_credentials_error;
-        use geectl::error::{ErrorKind, GeectlError};
-        let err = GeectlError::new(
-            ErrorKind::ConfigError,
-            "checking for open submit requests requires OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
-        );
-        let mapped = map_obs_credentials_error(&err);
-        assert_eq!(mapped.kind(), ErrorKind::ConfigError);
-        assert_eq!(
-            mapped.context,
-            "checking for open submit requests requires OBS credentials (OSC_USERNAME + OSC_PASSWORD)"
-        );
-        // The 0.2.2 wording offers an API-key alternative; freshcrab drops it.
-        let api_key = GeectlError::new(
-            ErrorKind::ConfigError,
-            "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-        );
-        assert_eq!(
-            map_obs_credentials_error(&api_key).context,
-            "checking for open submit requests requires OBS credentials (OSC_USERNAME + OSC_PASSWORD)"
-        );
-        // An error that names no GEECTL_OBS_* variable passes through.
-        let other = GeectlError::new(ErrorKind::ConfigError, "some other config problem");
-        assert_eq!(
-            map_obs_credentials_error(&other).context,
-            "some other config problem"
-        );
-    }
-
-    #[test]
     fn geectl_impl_maps_errors_to_geectl_kinds() {
         // The geectl HttpClient impl over the fake: a 401 on a
         // credentialed call is an auth failure, a 404 is a not-found

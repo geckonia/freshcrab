@@ -31,7 +31,6 @@ use crate::dispatcher::{
     record_dispatch_outcome, CollectRouter, DispatchEntryOutcome, DispatchReport, Dispatcher,
 };
 use crate::dry_run::DryRun;
-use crate::error::map_obs_credentials_error;
 use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardVerdict;
@@ -1928,27 +1927,15 @@ pub fn run_pipeline_once(
         // The open-SR check is fail-closed for a non-auth failure:
         // `Queue::add` skips the package instead of queueing it on an
         // unchecked dedup. Without OBS credentials geectl refuses the
-        // check before any request (a ConfigError, mapped at the seam
-        // below to name the `OSC_*` variables freshcrab users set),
-        // so without them an error here is the normal no-credentials
-        // case, and skipping is the safe answer until credentials are
+        // check before any request (a ConfigError naming the
+        // `GEECTL_OBS_*` variables), so without them an error here is
+        // the normal no-credentials case, and skipping is the safe
+        // answer until credentials are
         // provided. An auth failure (rotated or expired credentials)
         // is different: it would strike every candidate, so
         // `Queue::add` returns it as an error and the run fails
         // loudly below instead of exiting 0 with an empty batch.
-        // Map geectl's no-credentials ConfigError at the seam: geectl
-        // names its own `GEECTL_OBS_*` variables, but freshcrab users
-        // set `OSC_*`. Auth failures and every other error pass
-        // through untouched.
-        let has_open_sr = |pkg: &str| -> Result<bool, GeectlError> {
-            obs.has_open_sr(pkg).map_err(|e| {
-                if e.kind() == ErrorKind::ConfigError {
-                    map_obs_credentials_error(&e)
-                } else {
-                    e
-                }
-            })
-        };
+        let has_open_sr = |pkg: &str| -> Result<bool, GeectlError> { obs.has_open_sr(pkg) };
         // The devel-package lookup names the renamed target for the
         // open-SR check: the submit request targets the devel
         // project under the devel name, so the Factory name misses
@@ -1983,7 +1970,7 @@ pub fn run_pipeline_once(
             // `Queue::add` only propagates auth rejections (every other
             // check failure is a fail-closed skip inside `add`).
             return Err(format!(
-                "OBS authentication rejected ({e}); stopping — check OSC_USERNAME/OSC_PASSWORD"
+                "OBS authentication rejected ({e}); stopping — check GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD"
             ));
         }
     }
@@ -2030,10 +2017,10 @@ pub fn run_pipeline_once(
     // plus the filing id, so the same number on another instance
     // is never treated as freshcrab's own. The review queue reads
     // through geectl's pull-request surface with geectl's own
-    // credentials (GEECTL_*), not the update pipeline's OSC_*
-    // pair. A discovery failure is logged loudly and the run
-    // continues: the review records live in the same store as the
-    // update queue, so a corrupt store fails the run at open, but
+    // credentials (GEECTL_*). A discovery failure is logged loudly
+    // and the run continues: the review records live in the same
+    // store as the update queue, so a corrupt store fails the run
+    // at open, but
     // a discovery failure or a malformed geectl config must not
     // break the update pipeline or its stdout JSON.
     // The Gitea client for the maintenance Gitea arm is built here,

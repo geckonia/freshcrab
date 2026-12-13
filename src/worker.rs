@@ -52,7 +52,6 @@
 
 use crate::cve::{changelog_names_cve, CveId};
 use crate::dry_run::DryRun;
-use crate::error::map_obs_credentials_error;
 use crate::gates::{
     evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
 };
@@ -1081,7 +1080,7 @@ impl UpdateExecutor for DryRunExecutor {
 }
 
 /// Which forge an auth failure names. The dispatcher renders the
-/// remediation from it: OBS failures name `OSC_*`, Gitea failures
+/// remediation from it: OBS failures name `GEECTL_OBS_*`, Gitea failures
 /// name the Gitea token — a Gitea failure must never render as an
 /// OBS credential failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1098,14 +1097,13 @@ pub enum AuthForge {
 /// carries the right remediation. The variant is preserved: an auth
 /// failure at filing time stays distinguishable so the dispatcher
 /// fails the run loudly instead of escalating the package. Geectl's
-/// no-credentials error names its own `GEECTL_OBS_*` variables; the
-/// error is mapped first so the reason names freshcrab's `OSC_*`
-/// variables instead (see [`map_obs_credentials_error`]). The kind is
-/// preserved, so the auth/escalate decision is unaffected.
+/// no-credentials error names its own `GEECTL_OBS_*` variables, which
+/// are the variables freshcrab reads too, so the reason carries them
+/// through unchanged. The kind is preserved, so the auth/escalate
+/// decision is unaffected.
 fn map_failure_to_outcome(e: &GeectlError, what: &str, forge: AuthForge) -> WorkerOutcome {
-    let mapped = map_obs_credentials_error(e);
-    let reason = format!("{what}: {mapped}");
-    if mapped.kind() == ErrorKind::AuthFailed {
+    let reason = format!("{what}: {e}");
+    if e.kind() == ErrorKind::AuthFailed {
         WorkerOutcome::AuthRejected { reason, forge }
     } else {
         WorkerOutcome::Escalated {
@@ -1161,7 +1159,7 @@ pub enum WorkerOutcome {
     /// credentials: the dispatcher stops the batch and fails the run
     /// loudly. The entry stays pending for the next run. `forge`
     /// names the forge whose credentials failed, so the dispatcher
-    /// renders that forge's remediation (OBS: `OSC_*`; Gitea: the
+    /// renders that forge's remediation (OBS: `GEECTL_OBS_*`; Gitea: the
     /// Gitea token) instead of always naming OBS.
     AuthRejected { reason: String, forge: AuthForge },
     /// Live: the update is done and the gate run is recorded, so
@@ -3015,7 +3013,7 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
         GeectlError::new(
             ErrorKind::InvalidInput,
             "cannot build an SR payload: the branch project is unresolved \
-             (set home_project in config.yaml or OSC_USERNAME/OSC_PASSWORD)",
+             (set home_project in config.yaml or GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD)",
         )
     })?;
     let devel_project = plan.devel_project.clone().ok_or_else(|| {
@@ -4697,22 +4695,23 @@ mod tests {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("open-SR check failed"), "{reason}");
                 // The geectl no-credentials error names GEECTL_OBS_*;
-                // the worker reason must name freshcrab's OSC_*
-                // variables instead.
-                assert!(reason.contains("OSC_USERNAME"), "{reason}");
-                assert!(reason.contains("OSC_PASSWORD"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                // the worker reason carries those names through
+                // unchanged.
+                assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_PASSWORD"), "{reason}");
+                assert!(!reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
     }
 
     #[test]
-    fn map_failure_to_outcome_maps_geectl_credential_names_and_preserves_kind() {
+    fn map_failure_to_outcome_preserves_geectl_credential_names_and_kind() {
         // A fake geectl error naming GEECTL_OBS_* variables: the
-        // outcome reason names freshcrab's OSC_* variables instead,
+        // outcome reason carries those names through unchanged,
         // and the kind still decides auth-reject vs escalate. One
-        // mapping serves both the OBS-check and the filing paths;
+        // path serves both the OBS-check and the filing paths;
         // only `what` differs.
         let err = GeectlError::new(
             ErrorKind::ConfigError,
@@ -4721,16 +4720,24 @@ mod tests {
         match map_failure_to_outcome(&err, "open-SR check failed for foo", AuthForge::Obs) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("open-SR check failed for foo"), "{reason}");
-                assert!(reason.contains("(OSC_USERNAME + OSC_PASSWORD)"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                assert!(
+                    reason.contains("GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]"),
+                    "{reason}"
+                );
+                assert!(!reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
         match map_failure_to_outcome(&err, "SR filing failed", AuthForge::Obs) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("SR filing failed"), "{reason}");
-                assert!(reason.contains("(OSC_USERNAME + OSC_PASSWORD)"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                assert!(
+                    reason.contains("GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE]"),
+                    "{reason}"
+                );
+                assert!(!reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
@@ -4741,18 +4748,20 @@ mod tests {
         match map_failure_to_outcome(&auth_err, "open-SR check failed for foo", AuthForge::Obs) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Obs);
-                assert!(reason.contains("OSC_USERNAME"), "{reason}");
-                assert!(reason.contains("OSC_PASSWORD"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_PASSWORD"), "{reason}");
+                assert!(!reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
             other => panic!("expected AuthRejected, got {other:?}"),
         }
         match map_failure_to_outcome(&auth_err, "SR filing failed", AuthForge::Obs) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Obs);
-                assert!(reason.contains("OSC_USERNAME"), "{reason}");
-                assert!(reason.contains("OSC_PASSWORD"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_PASSWORD"), "{reason}");
+                assert!(!reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
             other => panic!("expected AuthRejected, got {other:?}"),
         }
@@ -4820,8 +4829,9 @@ mod tests {
         ) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Obs);
-                assert!(reason.contains("OSC_USERNAME"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
+                assert!(!reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
             other => panic!("expected AuthRejected, got {other:?}"),
         }
@@ -5918,9 +5928,10 @@ mod tests {
                     reason.contains("maintained-instances lookup failed for foo"),
                     "{reason}"
                 );
-                assert!(reason.contains("OSC_USERNAME"), "{reason}");
-                assert!(reason.contains("OSC_PASSWORD"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_PASSWORD"), "{reason}");
+                assert!(!reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
             other => panic!("expected Escalated, got {other:?}"),
         }

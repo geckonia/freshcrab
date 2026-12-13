@@ -450,7 +450,7 @@ pub struct Config {
     pub testing_graduate_after: Option<u32>,
     /// The OBS home project the worker branches into (e.g.
     /// `home:<username>`). Empty (the default) means "derive it from
-    /// the OBS username" (`home:{OSC_USERNAME}`). The worker needs a
+    /// the OBS username" (`home:{GEECTL_OBS_USERNAME}`). The worker needs a
     /// branch project to build an SR payload; without it, live filing
     /// escalates and dry-run planning notes the gap.
     pub home_project: String,
@@ -1907,7 +1907,7 @@ pub(crate) fn validate_home_project(raw: String) -> Result<String, ConfigError> 
     };
     let Some(name) = trimmed.strip_prefix("home:") else {
         return Err(ConfigError(format!(
-            "invalid home_project {raw:?}: expected \"home:<username>\" (or empty to derive it from OSC_USERNAME)"
+            "invalid home_project {raw:?}: expected \"home:<username>\" (or empty to derive it from GEECTL_OBS_USERNAME)"
         )));
     };
     if name.is_empty() || name.contains(':') || !valid_obs_name(name) {

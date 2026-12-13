@@ -893,7 +893,7 @@ impl<'a> CollectRouter<'a> {
                 // credentials are fixed.
                 return Err(QueueError(match forge {
                     AuthForge::Obs => format!(
-                        "OBS authentication rejected ({reason}); stopping collect — check OSC_USERNAME/OSC_PASSWORD"
+                        "OBS authentication rejected ({reason}); stopping collect — check GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD"
                     ),
                     AuthForge::Gitea => format!(
                         "Gitea authentication rejected ({reason}); stopping collect — check GEECTL_GITEA_TOKEN"
@@ -1659,7 +1659,7 @@ impl<'a> Dispatcher<'a> {
                     queue.set_scan_cursor(prev_cursor.clone());
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
-                        "OBS authentication rejected ({}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD",
+                        "OBS authentication rejected ({}); stopping dispatch — check GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD",
                         strip_newlines(&e.to_string())
                     )));
                 }
@@ -1800,7 +1800,7 @@ impl<'a> Dispatcher<'a> {
                     queue.set_scan_cursor(prev_cursor.clone());
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
-                        "OBS authentication rejected ({}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD",
+                        "OBS authentication rejected ({}); stopping dispatch — check GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD",
                         strip_newlines(&e.to_string())
                     )));
                 }
@@ -2329,7 +2329,7 @@ impl<'a> Dispatcher<'a> {
                         self.flush_on_abort(queue);
                         return Err(QueueError(match forge {
                             AuthForge::Obs => format!(
-                                "OBS authentication rejected ({reason}); stopping dispatch — check OSC_USERNAME/OSC_PASSWORD"
+                                "OBS authentication rejected ({reason}); stopping dispatch — check GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD"
                             ),
                             AuthForge::Gitea => format!(
                                 "Gitea authentication rejected ({reason}); stopping dispatch — check GEECTL_GITEA_TOKEN"

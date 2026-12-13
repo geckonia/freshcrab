@@ -246,10 +246,9 @@
 //!
 //! Credentials for the review queue come from geectl's own model
 //! (`GEECTL_OBS_*` / `GEECTL_GITEA_TOKEN*` variables, resolved
-//! per instance from the geectl config), not from freshcrab's
-//! `OSC_*` variables: the instances themselves are defined in
-//! geectl's config, so the credentials that address them are
-//! geectl's. The update pipeline keeps its own `OSC_*` credentials.
+//! per instance from the geectl config): the instances themselves
+//! are defined in geectl's config, so the credentials that address
+//! them are geectl's.
 //!
 //! Fail-closed: a search or show that fails is never read as green
 //! and never drops a record. A record the search did not return is

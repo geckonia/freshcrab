@@ -33,7 +33,6 @@
 //! instead of reporting an unchecked result. A private home project
 //! is not swept until geectl grows an authenticated listing.
 
-use crate::error::map_obs_credentials_error;
 use crate::factory::FACTORY_PROJECT;
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
@@ -227,7 +226,7 @@ fn repo_is_tumbleweed_resolved(
                 Err(e) if e.kind() == ErrorKind::NotFound => {
                     cache.insert(path_project.clone(), None);
                 }
-                Err(e) => return Err(map_credentials_error(e)),
+                Err(e) => return Err(e),
             }
         }
         let Some(target_meta) = &cache[&path_project] else {
@@ -400,19 +399,8 @@ fn require_credentials(obs: &ObsClient) -> Result<(), GeectlError> {
         Credentials::Basic { .. } | Credentials::Bearer { .. } => Ok(()),
         _ => Err(GeectlError::new(
             ErrorKind::ConfigError,
-            "project hygiene needs OBS credentials (OSC_USERNAME + OSC_PASSWORD)",
+            "project hygiene needs OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD)",
         )),
-    }
-}
-
-/// Map a geectl credentials error at the seam, so it names the
-/// `OSC_*` variables freshcrab users set instead of geectl's
-/// `GEECTL_OBS_*` ones. Other errors pass through untouched.
-fn map_credentials_error(e: GeectlError) -> GeectlError {
-    if e.kind() == ErrorKind::ConfigError {
-        map_obs_credentials_error(&e)
-    } else {
-        e
     }
 }
 
@@ -435,9 +423,7 @@ pub fn sweep_obsolete_repositories(
     project: &str,
 ) -> Result<Vec<ObsoleteRepository>, GeectlError> {
     require_credentials(obs)?;
-    let meta = obs
-        .project_meta_authenticated(project)
-        .map_err(map_credentials_error)?;
+    let meta = obs.project_meta_authenticated(project)?;
     sweep_obsolete_repositories_with_meta(obs, project, &meta)
 }
 
@@ -464,7 +450,7 @@ fn sweep_obsolete_repositories_with_meta(
                     Err(e) if e.kind() == ErrorKind::NotFound => {
                         target_metas.insert(path_project.clone(), None);
                     }
-                    Err(e) => return Err(map_credentials_error(e)),
+                    Err(e) => return Err(e),
                 }
             }
             match &target_metas[path_project] {
@@ -525,9 +511,7 @@ fn ever_integrated(obs: &ObsClient, project: &str, package: &str) -> Result<bool
         .source_packages(vec![package.to_string()])
         .states(vec![RequestState::Accepted])
         .types(vec!["submit".to_string()]);
-    let requests = obs
-        .search_requests(&search)
-        .map_err(map_credentials_error)?;
+    let requests = obs.search_requests(&search)?;
     Ok(requests
         .iter()
         .any(|req| request_integrated_package(req, project, package)))
@@ -555,9 +539,7 @@ pub fn sweep_long_broken(
     now_unix: u64,
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
     require_credentials(obs)?;
-    let meta = obs
-        .project_meta_authenticated(project)
-        .map_err(map_credentials_error)?;
+    let meta = obs.project_meta_authenticated(project)?;
     sweep_long_broken_with_meta(obs, project, factory_packages, now_unix, &meta)
 }
 
@@ -571,7 +553,7 @@ fn sweep_long_broken_with_meta(
     now_unix: u64,
     meta: &ProjectMeta,
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
-    let packages = obs.list_packages(project).map_err(map_credentials_error)?;
+    let packages = obs.list_packages(project)?;
     // Multibuild flavors are separate entries in the listing
     // (`pkg:flavor`), but the matrix below is keyed by base package:
     // normalize to distinct base packages first, so a flavor entry
@@ -595,16 +577,14 @@ fn sweep_long_broken_with_meta(
     // Multibuild flavors are expanded into their own statuses, so
     // a flavor's failure is visible per flavor (`pkg:flavor`) and
     // its history can be checked like the base package's.
-    let results = obs
-        .results(
-            project,
-            &ResultsQuery {
-                multibuild: true,
-                locallink: true,
-                ..Default::default()
-            },
-        )
-        .map_err(map_credentials_error)?;
+    let results = obs.results(
+        project,
+        &ResultsQuery {
+            multibuild: true,
+            locallink: true,
+            ..Default::default()
+        },
+    )?;
 
     // Each repository's Tumbleweed status, resolved once: the check
     // follows the first path transitively through the project's own
@@ -702,17 +682,14 @@ fn sweep_long_broken_with_meta(
                 .unwrap_or_default();
             let mut last_success: Option<u64> = None;
             for (arch, flavor_package) in failing {
-                let history = match obs.job_history(
+                let history = obs.job_history(
                     project,
                     &failure.repository,
                     &arch,
                     Some(&flavor_package),
                     Some(JOB_HISTORY_LIMIT),
                     None,
-                ) {
-                    Ok(history) => history,
-                    Err(e) => return Err(map_credentials_error(e)),
-                };
+                )?;
                 last_success = last_success.max(
                     history
                         .iter()
@@ -753,9 +730,7 @@ pub fn sweep_project(
     now_unix: u64,
 ) -> Result<ProjectHygiene, GeectlError> {
     require_credentials(obs)?;
-    let meta = obs
-        .project_meta_authenticated(project)
-        .map_err(map_credentials_error)?;
+    let meta = obs.project_meta_authenticated(project)?;
     Ok(ProjectHygiene {
         project: project.to_string(),
         obsolete_repositories: sweep_obsolete_repositories_with_meta(obs, project, &meta)?,
@@ -778,11 +753,8 @@ pub fn run_hygiene(
     now_unix: u64,
 ) -> Result<HygieneReport, GeectlError> {
     require_credentials(obs)?;
-    let factory_packages: HashSet<String> = obs
-        .list_packages(FACTORY_PROJECT)
-        .map_err(map_credentials_error)?
-        .into_iter()
-        .collect();
+    let factory_packages: HashSet<String> =
+        obs.list_packages(FACTORY_PROJECT)?.into_iter().collect();
     let mut seen: HashSet<&str> = HashSet::new();
     let mut report = HygieneReport {
         generated_unix: now_unix,
@@ -885,13 +857,13 @@ pub fn resolve_hygiene_projects(
         return Err("missing OBS credentials".to_string());
     };
     let login = login.trim();
-    // The login is a credential: validate it like the old
-    // OSC_USERNAME path did, so a value that breaks the project
+    // The login is a credential: validate it like the credential
+    // path did, so a value that breaks the project
     // name fails here instead of reaching a URL. The value never
     // goes into the error: it is a credential, and the error is
     // logged — a static message keeps the login out of every log.
     if login.contains(':') || !geectl::obs_name::valid_obs_name(login) {
-        return Err("invalid OSC_USERNAME: expected a valid OBS username".to_string());
+        return Err("invalid GEECTL_OBS_USERNAME: expected a valid OBS username".to_string());
     }
     let maintained = maintained_projects(login)?;
     Ok(maintained
@@ -1386,7 +1358,10 @@ mod tests {
         // names the variable, never the login.
         for bad in ["foo/bar", "foo:bar"] {
             let err = resolve_hygiene_projects(&cfg, &[], Some(bad), &never_called).unwrap_err();
-            assert_eq!(err, "invalid OSC_USERNAME: expected a valid OBS username");
+            assert_eq!(
+                err,
+                "invalid GEECTL_OBS_USERNAME: expected a valid OBS username"
+            );
             assert!(!err.contains(bad), "error leaks the invalid login");
         }
     }
