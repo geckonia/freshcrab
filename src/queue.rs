@@ -3534,13 +3534,15 @@ impl Queue {
     /// handover dir lives under it. A bare queue filename has no
     /// parent (`Path::parent` yields empty), so the empty parent
     /// maps to the absolute current directory instead of rendering
-    /// empty in the brief.
+    /// empty in the brief. A `current_dir()` failure fails closed
+    /// instead of falling back to the empty path: with no working
+    /// directory there is no handover dir to hand out.
     pub fn data_dir(&self) -> std::path::PathBuf {
         let parent = Path::new(&self.path)
             .parent()
             .unwrap_or_else(|| Path::new(""));
         if parent.as_os_str().is_empty() {
-            std::env::current_dir().unwrap_or_default()
+            std::env::current_dir().expect("process has a working directory")
         } else {
             parent.to_path_buf()
         }
