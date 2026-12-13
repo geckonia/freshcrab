@@ -1922,6 +1922,15 @@ fn parse_decimal_micros(raw: &str) -> Result<u64, ConfigError> {
     Ok(micros)
 }
 
+/// Whether `name` is a usable model name: no whitespace, `:`, or
+/// `=`. The one character rule the three model-name checks read —
+/// `parse_model_price`, the observer `action_unit_model`, and the
+/// agent `model`. Empty is the caller's decision: the price entry
+/// and the agent model reject it, the observer model allows it.
+fn valid_model_name(name: &str) -> bool {
+    !name.contains(char::is_whitespace) && !name.contains(':') && !name.contains('=')
+}
+
 /// Parse one `model=input:output` price entry: decimal USD per
 /// 1M tokens, input then output, into micro-dollars.
 fn parse_model_price(raw: &str) -> Result<(String, ModelPrice), ConfigError> {
@@ -1930,11 +1939,7 @@ fn parse_model_price(raw: &str) -> Result<(String, ModelPrice), ConfigError> {
             "invalid observer price {raw:?}: expected \"model=input:output\""
         ))
     })?;
-    if model.is_empty()
-        || model.contains(char::is_whitespace)
-        || model.contains(':')
-        || model.contains('=')
-    {
+    if model.is_empty() || !valid_model_name(model) {
         return Err(ConfigError(format!(
             "invalid observer price model {model:?}"
         )));
@@ -2036,11 +2041,7 @@ fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSettings, Confi
             ));
         }
     };
-    if !action_unit_model.is_empty()
-        && (action_unit_model.contains(char::is_whitespace)
-            || action_unit_model.contains(':')
-            || action_unit_model.contains('='))
-    {
+    if !action_unit_model.is_empty() && !valid_model_name(&action_unit_model) {
         return Err(ConfigError(format!(
             "observer action_unit_model: invalid model {action_unit_model:?}"
         )));
@@ -2257,7 +2258,7 @@ fn require_agent(
                 "agent model: required when the agent: section is present".to_string(),
             ));
         }
-        if model.contains(char::is_whitespace) || model.contains(':') || model.contains('=') {
+        if !valid_model_name(&model) {
             return Err(ConfigError(format!("agent model: invalid model {model:?}")));
         }
         if !model_prices.contains_key(&model) {
@@ -2780,6 +2781,57 @@ pub fn load_config_text(text: &str) -> Result<Config, ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn valid_model_name_rejects_the_forbidden_characters() {
+        // The one character rule: whitespace, `:` and `=` are
+        // out; everything else — including the empty name, whose
+        // rejection is the caller's decision — passes.
+        assert!(valid_model_name("claude-opus-4-5"));
+        assert!(valid_model_name("gpt-5.1"));
+        assert!(valid_model_name(""));
+        for bad in [
+            "has space",
+            "has\ttab",
+            "has:colon",
+            "has=equals",
+            "a b:c=d",
+        ] {
+            assert!(!valid_model_name(bad), "{bad:?} must be invalid");
+        }
+    }
+
+    #[test]
+    fn all_three_model_name_checks_reject_the_same_bad_name() {
+        // The one character rule, read at all three sites: the
+        // same bad name is rejected at the price entry, the
+        // observer model, and the agent model alike. A site that
+        // re-spelled the rule (or forgot one of the three
+        // characters) lets its bad name through here.
+        // A `=` in the name cannot reach the price site's model
+        // check: the entry splits on the first `=`, so it lands in
+        // the price part and fails as a decimal first. The `=`
+        // character is covered at the other two sites and by the
+        // predicate test.
+        for bad in ["has space", "has:colon"] {
+            let err = load_config_text(&format!("observer:\n  prices:\n    - \"{bad}=1:2\"\n"))
+                .unwrap_err();
+            assert!(
+                err.0.contains("invalid observer price model"),
+                "unexpected error: {err}"
+            );
+        }
+        for bad in ["has space", "has:colon", "has=equals"] {
+            let err = load_config_text(&format!("observer:\n  action_unit_model: \"{bad}\"\n"))
+                .unwrap_err();
+            assert!(err.0.contains("invalid model"), "unexpected error: {err}");
+            let err = load_config_text(&format!("agent:\n  model: \"{bad}\"\n")).unwrap_err();
+            assert!(
+                err.0.contains("agent model: invalid model"),
+                "unexpected error: {err}"
+            );
+        }
+    }
 
     #[test]
     fn empty_config_uses_defaults() {
