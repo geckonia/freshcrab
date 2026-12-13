@@ -1743,6 +1743,15 @@ fn muse_backend_down(queue: &Queue, now: u64) -> bool {
     false
 }
 
+/// Resolve the queue data dir for a Muse dispatch: a `current_dir()`
+/// failure refuses the dispatch instead of the daemon unwinding out
+/// of it (see `Queue::data_dir`).
+fn muse_data_dir(queue: &Queue) -> Result<std::path::PathBuf, String> {
+    queue
+        .data_dir()
+        .map_err(|e| format!("cannot resolve queue data dir for Muse dispatch: {e}"))
+}
+
 /// The executor the dispatcher drives: the `agent:` section's
 /// backend picks it, with fallback on backend-down (design
 /// §1e/§8).
@@ -1792,10 +1801,10 @@ fn executor_for_dispatch(
         AgentBackend::Opencode => Ok(opencode_executor(agent)),
         AgentBackend::Muse => {
             if !muse_down() {
-                let data_dir = queue
-                    .data_dir()
-                    .map_err(|e| format!("cannot resolve queue data dir for Muse dispatch: {e}"))?;
-                Ok(Box::new(MuseExecutor::new(data_dir, Some(agent.clone()))))
+                Ok(Box::new(MuseExecutor::new(
+                    muse_data_dir(queue)?,
+                    Some(agent.clone()),
+                )))
             } else if agent.opencode_configured() && !opencode_down {
                 Ok(opencode_executor(agent))
             } else {
@@ -1806,10 +1815,10 @@ fn executor_for_dispatch(
             if !opencode_down {
                 Ok(opencode_executor(agent))
             } else if !muse_down() {
-                let data_dir = queue
-                    .data_dir()
-                    .map_err(|e| format!("cannot resolve queue data dir for Muse dispatch: {e}"))?;
-                Ok(Box::new(MuseExecutor::new(data_dir, Some(agent.clone()))))
+                Ok(Box::new(MuseExecutor::new(
+                    muse_data_dir(queue)?,
+                    Some(agent.clone()),
+                )))
             } else {
                 Ok(Box::new(DryRunExecutor))
             }
