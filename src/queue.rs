@@ -11409,7 +11409,7 @@ mod tests {
     }
 
     #[test]
-    fn reset_stale_in_progress_skips_entries_with_a_live_muse_spawn() {
+    fn reset_stale_in_progress_skips_entries_with_a_muse_spawn() {
         // M6: a parked Muse run keeps its lock and its spawn
         // until collect finishes it — the dispatch-start reset
         // must not un-park it, same as the opencode spawn above.
