@@ -1,5 +1,5 @@
 {
-  "version": "4",
+  "version": "5",
   "rules": [
     {
       "name": "failed-read",
@@ -147,18 +147,6 @@
       "question": "The new version carries a leading v — is that the upstream versioning, or a packaging slip?"
     },
     {
-      "name": "review-asked-pending",
-      "when": [
-        {
-          "op": "eq",
-          "path": "review.state",
-          "value": "asked_pending"
-        }
-      ],
-      "action": "hold",
-      "message": "A review was asked and is still pending; parked until it lands."
-    },
-    {
       "name": "failed-build-submit",
       "when": [
         {
@@ -175,6 +163,42 @@
       "action": "escalate-human",
       "message": "The submission's build fails while the target project does not fail the same way.",
       "question": "The submission's build fails while the target project builds — is the failure the submitter's to fix?"
+    },
+    {
+      "name": "validator-errors",
+      "when": [
+        {
+          "op": "eq",
+          "path": "validator.status",
+          "value": "errors"
+        }
+      ],
+      "action": "request-changes",
+      "message": "The validator registry reports errors for this submission; changes are requested."
+    },
+    {
+      "name": "validator-warnings",
+      "when": [
+        {
+          "op": "eq",
+          "path": "validator.status",
+          "value": "warnings"
+        }
+      ],
+      "action": "comment",
+      "message": "The validator registry reports warnings for this submission; a triage comment is posted. Human accept stays eligible."
+    },
+    {
+      "name": "review-asked-pending",
+      "when": [
+        {
+          "op": "eq",
+          "path": "review.state",
+          "value": "asked_pending"
+        }
+      ],
+      "action": "hold",
+      "message": "A review was asked and is still pending; parked until it lands."
     },
     {
       "name": "failed-build-target",
@@ -216,30 +240,6 @@
       ],
       "action": "hold",
       "message": "No build evidence (a Gitea pull request, or no signal repository); parked until build evidence appears."
-    },
-    {
-      "name": "validator-errors",
-      "when": [
-        {
-          "op": "eq",
-          "path": "validator.status",
-          "value": "errors"
-        }
-      ],
-      "action": "request-changes",
-      "message": "The validator registry reports errors for this submission; changes are requested."
-    },
-    {
-      "name": "validator-warnings",
-      "when": [
-        {
-          "op": "eq",
-          "path": "validator.status",
-          "value": "warnings"
-        }
-      ],
-      "action": "comment",
-      "message": "The validator registry reports warnings for this submission; a triage comment is posted. Human accept stays eligible."
     },
     {
       "name": "clean-bump",
