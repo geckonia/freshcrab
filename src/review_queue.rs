@@ -30298,7 +30298,8 @@ mod tests {
     /// A ruleset whose one rule matches the clean bump snapshot
     /// and yields `request-changes`: the driver acts on the
     /// decided action, and the rule exists only so the tests can
-    /// drive it — no shipped rule yields `request-changes` yet.
+    /// drive it — the shipped ruleset has its own
+    /// `request-changes` rule now, so this one stays synthetic.
     fn test_reject_ruleset() -> Ruleset {
         Ruleset::load_text(
             r#"{"version": "9", "rules": [{"name": "test-reject", "when": [{"path": "diff.files", "op": "contains", "value": "foo.spec"}], "action": "request-changes", "message": "The test rule matches.", "question": "Why does the test rule match?"}]}"#,
