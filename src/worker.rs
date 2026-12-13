@@ -1316,6 +1316,24 @@ impl<'a> Worker<'a> {
     /// pointer. An auth failure stays run-level (`AuthRejected`,
     /// no record) — the batch stops instead of escalating one
     /// package.
+    /// The gateway view for this entry's instance: filings and
+    /// reads for the entry go through its own instance's client.
+    /// A missing client escalates the entry instead of routing
+    /// its work through another instance's credentials.
+    #[allow(clippy::result_large_err)]
+    fn gateway_for(&self, entry: &QueueEntry) -> Result<&dyn ObsGateway, WorkerOutcome> {
+        self.gateway.for_instance(&entry.instance).map_err(|e| {
+            self.escalate_failure(
+                entry,
+                &e,
+                &format!("instance client resolution failed for {}", entry.package),
+                AuthForge::Obs,
+                "instance",
+                None,
+            )
+        })
+    }
+
     fn escalate_failure(
         &self,
         entry: &QueueEntry,
@@ -1527,28 +1545,27 @@ impl<'a> Worker<'a> {
     fn resolve_factory_plan(&self, entry: &QueueEntry) -> Result<FactoryPlan, WorkerOutcome> {
         // 1. Resolve the devel project (public API read) against
         // Factory, the target the lookup reads.
-        let (devel_project, devel_package) = match self
-            .gateway
-            .devel_project(geectl::obs::FACTORY_PROJECT, &entry.package)
-        {
-            Ok(Some((project, package))) => (project, package),
-            Ok(None) => return Err(WorkerOutcome::NoDevelProject),
-            Err(e) => {
-                return Err(self.escalate_failure(
-                    entry,
-                    &e,
-                    &format!("devel project lookup failed for {}", entry.package),
-                    AuthForge::Obs,
-                    "devel",
-                    None,
-                ));
-            }
-        };
+        let gateway = self.gateway_for(entry)?;
+        let (devel_project, devel_package) =
+            match gateway.devel_project(geectl::obs::FACTORY_PROJECT, &entry.package) {
+                Ok(Some((project, package))) => (project, package),
+                Ok(None) => return Err(WorkerOutcome::NoDevelProject),
+                Err(e) => {
+                    return Err(self.escalate_failure(
+                        entry,
+                        &e,
+                        &format!("devel project lookup failed for {}", entry.package),
+                        AuthForge::Obs,
+                        "devel",
+                        None,
+                    ));
+                }
+            };
         // 2. Dedup re-check: the devel project may already have the new
         // version (the queue entry may be stale). A failed check
         // escalates (fail-closed): filing on an unchecked dedup would
         // file a duplicate.
-        match self.gateway.devel_version(&entry.package) {
+        match gateway.devel_version(&entry.package) {
             Ok(Some(current)) => {
                 if !is_newer(&entry.upstream_version, &current) {
                     return Err(WorkerOutcome::Skipped {
@@ -1572,7 +1589,7 @@ impl<'a> Worker<'a> {
         // The check names the devel package: the SR targets the devel
         // project under the devel name, so the Factory name misses an
         // open SR for a renamed target.
-        match self.gateway.has_open_sr(&devel_package) {
+        match gateway.has_open_sr(&devel_package) {
             Ok(true) => {
                 return Err(WorkerOutcome::Skipped {
                     reason: "open submit request already targets it".to_string(),
@@ -1637,10 +1654,10 @@ impl<'a> Worker<'a> {
         // further work; the Gitea pool/login reads run in step 4,
         // after the plan is built, and a failure there escalates
         // with the plan discarded.
+        let gateway = self.gateway_for(entry)?;
         let (maintained_project, instances) = match entry.target.maintenance_route() {
             MaintenanceRoute::Obs { update_project } => {
-                let instances = match self
-                    .gateway
+                let instances = match gateway
                     .maintained_instances(&entry.package, &MaintenanceBranchOptions::new())
                 {
                     Ok(instances) => instances,
@@ -1785,6 +1802,10 @@ impl<'a> Worker<'a> {
                 None,
             );
         };
+        let gateway = match self.gateway_for(entry) {
+            Ok(gateway) => gateway,
+            Err(outcome) => return outcome,
+        };
         // The changelog target comes from the server now:
         // geectl's resolve_changelog_target_server resolves the
         // branch package's maintenance link origin, else the devel
@@ -1792,7 +1813,7 @@ impl<'a> Worker<'a> {
         // never the plan target as `explicit`. A failed read
         // escalates: an unresolvable target is UNKNOWN, never
         // targetless-green.
-        let resolved_target = match self.gateway.resolve_changelog_target_server(
+        let resolved_target = match gateway.resolve_changelog_target_server(
             geectl::obs::FACTORY_PROJECT,
             &entry.package,
             Some((devel_project.as_str(), devel_package.as_str())),
@@ -1906,6 +1927,10 @@ impl<'a> Worker<'a> {
         // instance pair; the Gitea arm has no OBS target snapshot.
         // A missing branch project reads as no target - UNKNOWN,
         // never targetless-green.
+        let gateway = match self.gateway_for(entry) {
+            Ok(gateway) => gateway,
+            Err(outcome) => return outcome,
+        };
         let resolved_target: Option<(String, String)> = match &target {
             MaintenanceTarget::Obs(payload) => {
                 let branch_package = match payload.source_packages().first() {
@@ -1924,7 +1949,7 @@ impl<'a> Worker<'a> {
                 };
                 match plan.branch_project.as_deref() {
                     Some(branch_project) => {
-                        match self.gateway.resolve_changelog_target_server(
+                        match gateway.resolve_changelog_target_server(
                             branch_project,
                             branch_package,
                             None,
@@ -2193,10 +2218,14 @@ impl<'a> Worker<'a> {
             }
         };
         // 7. Execute the update steps.
+        let gateway = match self.gateway_for(entry) {
+            Ok(gateway) => gateway,
+            Err(outcome) => return outcome,
+        };
         let mut report = self.progress_reporter(entry, queue);
         let execution = self.executor.execute(
             &plan,
-            self.gateway,
+            gateway,
             self.dry_run,
             &mut report,
             entry.handoff.as_ref(),
@@ -2548,6 +2577,10 @@ impl<'a> Worker<'a> {
         changelog_target: Option<(&str, &str)>,
         maintenance_target: Option<&MaintenanceTarget>,
     ) -> Result<String, GeectlError> {
+        // The gate tree and changelog reads go through the plan's
+        // instance client; the Gitea arm reads through the same
+        // view and fails closed when it carries no Gitea client.
+        let gateway = self.gateway.for_instance(&plan.instance)?;
         // The branch source: an OBS branch project for the Factory
         // and OBS-maintenance arms; the fork's fix branch for the
         // Gitea arm, which has no OBS branch to read. The tree and
@@ -2630,8 +2663,7 @@ impl<'a> Worker<'a> {
                         ),
                     )
                 })?;
-                let files = self
-                    .gateway
+                let files = gateway
                     .source_files(branch_project, branch_package)
                     .map_err(|e| {
                         GeectlError::new(
@@ -2641,6 +2673,7 @@ impl<'a> Worker<'a> {
                     })?;
                 let (changelog, local_snapshot) = self.changelog_outcome(
                     plan,
+                    gateway,
                     branch_project,
                     branch_package,
                     local_stem,
@@ -2786,12 +2819,18 @@ impl<'a> Worker<'a> {
     fn changelog_outcome(
         &self,
         plan: &UpdatePlan,
+        gateway: &dyn ObsGateway,
         branch_project: &str,
         branch_package: &str,
         file_stem: &str,
         target: Option<(&str, &str)>,
     ) -> Result<(CheckOutcome, Option<PackageSnapshot>), GeectlError> {
-        let local = match self.read_changelog_snapshot(branch_project, branch_package, file_stem)? {
+        let local = match self.read_changelog_snapshot(
+            gateway,
+            branch_project,
+            branch_package,
+            file_stem,
+        )? {
             Some(snapshot) => snapshot,
             None => {
                 return Ok((
@@ -2804,7 +2843,9 @@ impl<'a> Worker<'a> {
         };
         let target_snapshot = match target {
             None => None,
-            Some((project, package)) => self.read_changelog_snapshot(project, package, package)?,
+            Some((project, package)) => {
+                self.read_changelog_snapshot(gateway, project, package, package)?
+            }
         };
         Ok((
             validate_changelog_snapshots(
@@ -2827,13 +2868,14 @@ impl<'a> Worker<'a> {
     /// dotted name) but the files keep the source package's names.
     fn read_changelog_snapshot(
         &self,
+        gateway: &dyn ObsGateway,
         project: &str,
         package: &str,
         file_stem: &str,
     ) -> Result<Option<PackageSnapshot>, GeectlError> {
         let mut files: BTreeMap<String, String> = BTreeMap::new();
         for name in [format!("{file_stem}.spec"), format!("{file_stem}.changes")] {
-            match self.gateway.source_file(project, package, &name, None) {
+            match gateway.source_file(project, package, &name, None) {
                 Ok(text) => {
                     files.insert(name, text);
                 }
@@ -3685,6 +3727,24 @@ mod tests {
             worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::Skipped { .. }
         ));
+    }
+
+    #[test]
+    fn run_escalates_when_the_entry_instance_has_no_client() {
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway
+            .by_instance
+            .insert("default".to_string(), gateway_for_foo("1.9", false));
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let mut entry = entry("foo");
+        entry.instance = "missing".to_string();
+        let outcome = worker.run(&entry, &mut test_queue());
+        assert!(
+            matches!(outcome, WorkerOutcome::Escalated { .. }),
+            "unexpected outcome: {outcome:?}"
+        );
     }
 
     #[test]
