@@ -326,7 +326,7 @@ Write `completion.json` in the per-run workdir — the directory holding this br
 - `branch_project` — the branch project the package lives in.
 - `pending_filing` — the filing for the submitter agent run, as in the container brief; or `null` when no filing is pending (the run escalated before step 7).
 - `verdict` — always `null`. Never write a verdict: the OCR delegate grades the final diff and writes the verdict sidecar (`verdict.json`). A completion carrying a verdict is contradictory and fails the collection fail-closed.
-- `tokens_in`, `tokens_cache_read`, `tokens_cache_write`, `tokens_out` — always `null`. A Muse worker cannot meter its own Hatch usage; the daemon commits the observer's estimate instead. Never invent numbers.
+- `tokens_input`, `tokens_cache_read`, `tokens_cache_write`, `tokens_out` — always `null`. A Muse worker cannot meter its own Hatch usage; the daemon commits the observer's estimate instead. Never invent numbers.
 - `started_at`, `finished_at` — when this run started and finished, as epoch seconds, for duration accounting.
 - `model` — always `null`. The Muse worker's model is not metered or priced.
 - `log_tail` — the last 100 lines of your log, as an array of strings.
