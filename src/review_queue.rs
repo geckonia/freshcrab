@@ -1758,10 +1758,10 @@ fn capture_obs_stamp_inputs(
 /// filing check — every other file is present by name only.
 /// Whether any of the named files is a `.spec` file: the
 /// case-insensitive suffix test geectl's
-/// `EffectivePackage::has_spec` applies, so a side this
-/// returns false for is exactly the side the registry run
-/// skips downstream — no content read on such a side can
-/// ever be graded.
+/// `EffectivePackage::has_spec` applies. The registry run
+/// skips a spec-less source side downstream on this test;
+/// a spec-less target side is still read — its `.changes`
+/// contents feed the diff validators.
 fn names_have_spec<'a>(mut names: impl Iterator<Item = &'a str>) -> bool {
     names.any(|name| name.to_ascii_lowercase().ends_with(".spec"))
 }
