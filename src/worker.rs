@@ -63,7 +63,6 @@ use crate::queue::{
 };
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
-use geectl::auth::Credentials;
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, PrCreateOptions};
@@ -1224,7 +1223,6 @@ impl std::error::Error for WorkerError {}
 pub struct Worker<'a> {
     gateway: &'a dyn ObsGateway,
     executor: &'a dyn UpdateExecutor,
-    credentials: Option<&'a Credentials>,
     /// The OBS home project from config (empty = unset; see
     /// `resolve_branch_project`).
     home_project: String,
@@ -1235,14 +1233,12 @@ impl<'a> Worker<'a> {
     pub fn new(
         gateway: &'a dyn ObsGateway,
         executor: &'a dyn UpdateExecutor,
-        credentials: Option<&'a Credentials>,
         home_project: &str,
         dry_run: &'a DryRun,
     ) -> Self {
         Worker {
             gateway,
             executor,
-            credentials,
             home_project: home_project.to_string(),
             dry_run,
         }
@@ -1608,7 +1604,7 @@ impl<'a> Worker<'a> {
             }
         }
         // 4. Resolve the branch project (may be None; see the field docs).
-        let branch_project = self.resolve_branch_project();
+        let branch_project = self.resolve_branch_project(gateway);
         // 5. Build the plan (validates the CVE changelog rule for
         // security entries).
         let plan = match self.build_plan(
@@ -2936,15 +2932,15 @@ impl<'a> Worker<'a> {
 
     /// Resolve the branch project (the OBS home project the branch lives
     /// in): config `home_project` first, else `home:{OBS username}`
-    /// from the credentials. None when neither is available.
-    pub fn resolve_branch_project(&self) -> Option<String> {
+    /// from the entry's instance gateway view. None when neither is
+    /// available. The view is the one the caller already resolved
+    /// for the entry, so a missing client escalates before this
+    /// runs and never falls through to the default's login here.
+    pub fn resolve_branch_project(&self, gateway: &dyn ObsGateway) -> Option<String> {
         if !self.home_project.trim().is_empty() {
             return Some(self.home_project.trim().to_string());
         }
-        match self.credentials {
-            Some(Credentials::Basic { username, .. }) => Some(format!("home:{username}")),
-            _ => None,
-        }
+        gateway.acting_login().map(|login| format!("home:{login}"))
     }
 
     /// Build the update plan for `entry`. Enforces the changelog rules:
@@ -3462,7 +3458,6 @@ mod tests {
         gateway_for_foo, gateway_for_leap_16_foo, gateway_for_leap_foo, leap_15_5_instance,
         leap_15_6_instance,
     };
-    use geectl::auth::Credentials;
 
     fn entry(package: &str) -> QueueEntry {
         QueueEntry::new(
@@ -3576,7 +3571,7 @@ mod tests {
             changelog_branch_changes_under_author("Someone Else <someone@example.com>"),
         );
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let plan = worker
             .build_plan(
                 &leap_16_entry("foo"),
@@ -3615,7 +3610,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let plan = worker
             .build_plan(
                 &entry("foo"),
@@ -3645,7 +3640,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut e = entry("foo");
         e.kind = UpdateKind::Security;
         e.cves = vec!["CVE-2026-12345".to_string()];
@@ -3668,7 +3663,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut e = entry("foo");
         e.kind = UpdateKind::Security;
         let err = worker
@@ -3685,24 +3680,46 @@ mod tests {
     #[test]
     fn resolve_branch_project_prefers_config() {
         let dry = DryRun::new(true);
-        let gateway = FakeObsGateway::new();
+        let mut gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let creds = Credentials::Basic {
-            username: "someone".to_string(),
-            password: "secret".to_string(),
-        };
-        let worker = Worker::new(&gateway, &executor, Some(&creds), "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         assert_eq!(
-            worker.resolve_branch_project().as_deref(),
+            worker.resolve_branch_project(&gateway).as_deref(),
             Some("home:scarabeus_iv")
         );
-        let worker2 = Worker::new(&gateway, &executor, Some(&creds), "", &dry);
+        // No config: the branch project comes from the entry's
+        // instance gateway view, never the pipeline's default
+        // credentials.
+        gateway.acting_login = Some("someone".to_string());
+        let worker2 = Worker::new(&gateway, &executor, "", &dry);
         assert_eq!(
-            worker2.resolve_branch_project().as_deref(),
+            worker2.resolve_branch_project(&gateway).as_deref(),
             Some("home:someone")
         );
-        let worker3 = Worker::new(&gateway, &executor, None, "", &dry);
-        assert_eq!(worker3.resolve_branch_project(), None);
+        gateway.acting_login = None;
+        let worker3 = Worker::new(&gateway, &executor, "", &dry);
+        assert_eq!(worker3.resolve_branch_project(&gateway), None);
+    }
+
+    #[test]
+    fn gateway_for_missing_instance_escalates_instead_of_routing_to_default() {
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        gateway
+            .by_instance
+            .insert("default".to_string(), FakeObsGateway::new());
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "", &dry);
+        let mut entry = leap_16_entry("foo");
+        entry.instance = "missing".to_string();
+        let outcome = match worker.gateway_for(&entry) {
+            Ok(_) => panic!("gateway_for routed a tagged entry with no client"),
+            Err(outcome) => outcome,
+        };
+        assert!(
+            matches!(outcome, WorkerOutcome::Escalated { .. }),
+            "a tagged entry with no client must escalate, got {outcome:?}"
+        );
     }
 
     #[test]
@@ -3710,7 +3727,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("2.0", false);
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         assert!(matches!(
             worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::Skipped { .. }
@@ -3722,7 +3739,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", true);
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         assert!(matches!(
             worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::Skipped { .. }
@@ -3737,7 +3754,7 @@ mod tests {
             .by_instance
             .insert("default".to_string(), gateway_for_foo("1.9", false));
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut entry = entry("foo");
         entry.instance = "missing".to_string();
         let outcome = worker.run(&entry, &mut test_queue());
@@ -3759,7 +3776,7 @@ mod tests {
             "foo-renamed".to_string(),
         )));
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         assert!(matches!(
             worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::Skipped { .. }
@@ -3776,7 +3793,7 @@ mod tests {
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.has_open_sr = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         assert!(matches!(
             worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::AuthRejected { .. }
@@ -3791,7 +3808,7 @@ mod tests {
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.has_open_sr = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         assert!(matches!(
             worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::Escalated { .. }
@@ -3822,7 +3839,7 @@ mod tests {
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.source_file = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Obs);
@@ -3854,7 +3871,7 @@ mod tests {
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.source_file = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("gate run failed"), "{reason}");
@@ -4048,7 +4065,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         assert!(matches!(
             worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::NoDevelProject
@@ -4060,7 +4077,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { plan, payload } => {
                 assert_eq!(plan.package, "foo");
@@ -4108,7 +4125,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { plan, payload } => {
                 assert_eq!(plan.package, "foo");
@@ -4123,7 +4140,7 @@ mod tests {
         let dry = DryRun::new(false);
         let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         assert!(matches!(
             worker.run(&entry("foo"), &mut test_queue()),
             WorkerOutcome::Escalated { .. }
@@ -4276,7 +4293,7 @@ mod tests {
             changelog_target_changes(),
         );
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         // The gate run stamps the queue entry, like the dispatcher
         // dispatches entries that are in the queue: seat it first.
         let entry = entry("foo");
@@ -4365,7 +4382,7 @@ mod tests {
             changelog_target_changes(),
         );
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = entry("foo");
         let mut queue = test_queue();
         queue
@@ -4424,7 +4441,7 @@ mod tests {
         gateway.resolve_changelog_target_server =
             Err(GeectlError::new(ErrorKind::InternalError, "boom"));
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = entry("foo");
         let mut queue = test_queue();
         queue
@@ -4516,7 +4533,7 @@ mod tests {
             changelog_target_changes(),
         );
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
@@ -4603,7 +4620,7 @@ mod tests {
             changelog_target_changes(),
         );
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
@@ -4628,7 +4645,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let plan = worker
             .build_plan(
                 &entry("foo"),
@@ -4652,7 +4669,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let plan = worker
             .build_plan(
                 &entry("foo"),
@@ -4680,7 +4697,7 @@ mod tests {
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated {
                 reason, handoff, ..
@@ -4710,7 +4727,7 @@ mod tests {
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.has_open_sr = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("open-SR check failed"));
@@ -4746,7 +4763,7 @@ mod tests {
             "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
         ));
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("open-SR check failed"), "{reason}");
@@ -4852,7 +4869,7 @@ mod tests {
         let dry = DryRun::new(false);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = entry("foo");
         let err = GeectlError::new(ErrorKind::NetworkError, "transport error");
         match worker.escalate_failure(
@@ -4898,7 +4915,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "", &dry);
+        let worker = Worker::new(&gateway, &executor, "", &dry);
         let plan = worker
             .build_plan(&entry("foo"), Some("devel:languages:python"), None, None)
             .unwrap();
@@ -4993,7 +5010,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let plan = worker
             .build_plan(
                 &leap_entry("foo"),
@@ -5028,7 +5045,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_leap_foo();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { plan, payload } => {
                 assert_eq!(plan.package, "foo");
@@ -5142,7 +5159,7 @@ mod tests {
             changelog_target_changes(),
         );
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = leap_entry("foo");
         let mut queue = test_queue();
         queue
@@ -5228,7 +5245,7 @@ mod tests {
             changelog_target_changes(),
         );
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = leap_entry("foo");
         let mut queue = test_queue();
         queue
@@ -5328,7 +5345,7 @@ mod tests {
         let executor = VerdictExecutor {
             verdict: test_verdict(),
         };
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         // A plain Leap entry: the plan backport line is 62 chars, so
         // it fits the .changes 67-char wrap the branch entry must
         // satisfy verbatim.
@@ -5370,7 +5387,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_leap_16_foo();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { plan, payload } => {
                 assert_eq!(plan.package, "foo");
@@ -5454,7 +5471,7 @@ mod tests {
             changelog_branch_changes(Some("CVE-2026-12345")),
         );
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = stamped_leap_16_entry("foo");
         let tree = entry
             .gate_stamp
@@ -5532,7 +5549,7 @@ mod tests {
             changelog_branch_changes(Some("CVE-2026-12345")),
         );
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = stamped_leap_16_entry("foo");
         let mut queue = test_queue();
         queue
@@ -5577,7 +5594,7 @@ mod tests {
         let mut gateway = gateway_for_leap_16_foo();
         gateway.gitea_file = Err(GeectlError::new(ErrorKind::AuthFailed, "unauthorized"));
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Gitea);
@@ -5610,7 +5627,7 @@ mod tests {
         let dry = DryRun::new(false);
         let gateway = gateway_for_leap_16_foo();
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
@@ -5632,7 +5649,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { payload, .. } => {
                 assert!(payload.is_none(), "{payload:?}");
@@ -5676,7 +5693,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::NotMaintained { reason } => {
                 assert!(
@@ -5696,7 +5713,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.maintained_instances = Ok(vec![leap_15_5_instance()]);
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         assert!(matches!(
             worker.run(&leap_entry("foo"), &mut test_queue()),
             WorkerOutcome::NotMaintained { .. }
@@ -5715,7 +5732,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut e = leap_entry("foo");
         e.target = Target::Leap {
             version: "16.0".to_string(),
@@ -5755,7 +5772,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_leap_foo();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut e = leap_entry("foo");
         e.target = Target::Leap {
             version: "16.0".to_string(),
@@ -5780,7 +5797,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_leap_foo();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut e = leap_entry("foo");
         e.target = Target::Leap {
             version: "15.5".to_string(),
@@ -5803,7 +5820,7 @@ mod tests {
         // pins the executor's own guard.
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
-        let worker = Worker::new(&gateway, &DryRunExecutor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
         let mut e = leap_entry("foo");
         e.target = Target::Leap {
             version: "15.5".to_string(),
@@ -5837,7 +5854,7 @@ mod tests {
         ));
         gateway.gitea_login = Ok("scarabeus_iv".to_string());
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
@@ -5861,7 +5878,7 @@ mod tests {
             "Gitea authentication failed: check GEECTL_GITEA_TOKEN",
         ));
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Gitea);
@@ -5882,7 +5899,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.maintained_instances = Ok(vec![instance_15_6, leap_15_5_instance()]);
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { payload, .. } => {
                 let payload = payload.expect("payload built in dry-run");
@@ -5935,7 +5952,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_leap_foo();
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { payload, .. } => {
                 assert!(matches!(payload, Some(FilingPayload::Maintenance(_))));
@@ -5953,7 +5970,7 @@ mod tests {
         gateway.maintained_instances =
             Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
@@ -5977,7 +5994,7 @@ mod tests {
             "listing maintained instances requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
         ));
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(
@@ -6096,7 +6113,7 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut completion = collect_completion(
             PendingFiling {
                 kind: "submit".to_string(),
@@ -6145,7 +6162,7 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut completion = collect_completion(
             PendingFiling {
                 kind: "submit".to_string(),
@@ -6187,7 +6204,7 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut completion = collect_completion(
             PendingFiling {
                 kind: "submit".to_string(),
@@ -6229,7 +6246,7 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let completion = collect_completion(
             PendingFiling {
                 kind: "submit".to_string(),
@@ -6315,7 +6332,7 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut entry = entry("foo");
         entry.testing_graduation_streak = 2;
         let mut queue = test_queue();
@@ -6377,7 +6394,7 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = entry("foo");
         let mut queue = test_queue();
         queue
@@ -6419,7 +6436,7 @@ mod tests {
         can_leap_branch_files(&mut gateway);
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         // A Leap 15.6 entry: the maintenance arm's plan entry is a
         // backport line, not an update line, so the changelog
         // validator passes it. The Factory arm is covered by
@@ -6507,7 +6524,7 @@ mod tests {
         );
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         // A Factory entry: the plan entry carries the version move
         // as its detail line, so the branch entry (the plan entry
         // verbatim) passes EntryNeedsDetail AND matches the plan
@@ -6581,7 +6598,7 @@ mod tests {
         );
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = entry("foo");
         let mut queue = test_queue();
         queue
@@ -6635,7 +6652,7 @@ mod tests {
         can_leap_branch_files(&mut gateway);
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = QueueEntry::new(
             "foo",
             "1.9",
@@ -6730,7 +6747,7 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let entry = entry("foo");
         let completion = muse_completion();
         assert!(worker
@@ -7890,7 +7907,7 @@ mod tests {
         let executor = CapturingExecutor { seen: seen.clone() };
         let dry = DryRun::new(false);
         let gateway = gateway_for_foo("1.9", false);
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let mut e = entry("foo");
         let record = HandoffRecord::new(
             HandoffKind::Llm,
@@ -7968,7 +7985,7 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::RefCell::new((None, None)));
         let executor = CapturingExecutor { seen: seen.clone() };
         let gateway = gateway_for_foo("1.9", false);
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let _outcome = worker.run(&reclaimed, &mut q);
         assert_eq!(seen.borrow().0, Some(record));
         assert_eq!(seen.borrow().1, None);
@@ -7982,7 +7999,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { .. } => {}
             other => panic!("expected Planned, got {other:?}"),
@@ -8003,7 +8020,7 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_leap_16_foo();
         let executor = DryRunExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         match worker.run(&leap_16_entry("foo"), &mut test_queue()) {
             WorkerOutcome::Planned { .. } => {}
             other => panic!("expected Planned, got {other:?}"),

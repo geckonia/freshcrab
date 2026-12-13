@@ -5686,17 +5686,24 @@ pub fn own_filings(entries: &[QueueEntry], filing_url: &str, gitea_url: &str) ->
 }
 
 /// The OBS URL the update pipeline files submit requests to.
-/// That is always the production API base: the pipeline builds
-/// its `ObsClient` with no base override (`ObsClient::new` /
-/// `with_credentials` hardcode `OBS_API_BASE`), so a custom
-/// `obs_url` in the geectl config is NOT where the pipeline
-/// files — keying filings, or the filing alias, by the configured
-/// URL points them at the wrong instance while the SRs land on
-/// production, and the gate then scopes to the wrong alias.
+/// That is the configured effective `obs_url` (the production
+/// API base when none is configured): the pipeline builds its
+/// `ObsClient` for that URL (`with_base_and_credentials`), so a
+/// custom `obs_url` IS where the pipeline files — keying filings,
+/// or the filing alias, by the production base points them at
+/// the wrong instance while the SRs land on the custom default,
+/// and the gate then scopes to the wrong alias.
 /// Used to key freshcrab's own filings by filing instance (see
 /// `own_filings`).
 pub fn effective_obs_url() -> Result<String, GeectlError> {
-    Ok(OBS_API_BASE.to_string())
+    let file_config = geectl_config::load_config()?;
+    let effective = geectl_config::effective_config(&file_config)?;
+    Ok(effective
+        .config
+        .obs_url
+        .as_deref()
+        .unwrap_or(OBS_API_BASE)
+        .to_string())
 }
 
 /// One scannable instance: a geectl config instance (alias + URL)

@@ -197,11 +197,19 @@ pub struct FakeObsGateway {
     /// (owner, repo) pairs `workflow_reviewers` was called for, in
     /// call order (same pin as `maintainership_calls`).
     pub workflow_reviewers_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// The acting login this fake authenticates as: the Basic
+    /// username its client would carry. None when the fake
+    /// carries no Basic credentials.
+    pub acting_login: Option<String>,
     /// Per-instance fakes keyed by instance alias: a test that
     /// needs filings to reach different clients per instance
     /// pins one fake per alias here. Empty in every other test,
     /// where the gateway routes every label to itself.
     pub by_instance: BTreeMap<String, FakeObsGateway>,
+    /// The alias an empty instance label resolves to, mirroring
+    /// the real gateway's `default_alias`: None in most tests,
+    /// where an empty label takes the literal "default" view.
+    pub default_alias: Option<String>,
 }
 
 impl FakeObsGateway {
@@ -256,7 +264,9 @@ impl FakeObsGateway {
             maintenance_branch_gitea_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_pool_calls: std::cell::RefCell::new(Vec::new()),
             file_maintenance_update_calls: std::cell::RefCell::new(Vec::new()),
+            acting_login: None,
             by_instance: BTreeMap::new(),
+            default_alias: None,
         }
     }
 }
@@ -339,26 +349,53 @@ impl Default for FakeObsGateway {
 
 impl ObsGateway for FakeObsGateway {
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
+        // Mirrors the real gateway: one fake only routes an empty
+        // label to itself; a populated map routes an empty label
+        // through the configured default alias when one is set,
+        // else to the "default" view when one exists, else to
+        // itself; a named alias without a view is an error.
         if self.by_instance.is_empty() {
+            // One fake only: the default label names it, like an
+            // empty label; any other named alias has no client
+            // here, so it errors instead of silently routing
+            // through the default.
+            if instance.is_empty()
+                || instance == "default"
+                || Some(instance) == self.default_alias.as_deref()
+            {
+                return Ok(self);
+            }
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "no OBS client for instance {instance:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
+                ),
+            ));
+        }
+        if instance.is_empty() {
+            if let Some(alias) = &self.default_alias {
+                if let Some(view) = self.by_instance.get(alias) {
+                    return Ok(view);
+                }
+            }
+            if let Some(view) = self.by_instance.get("default") {
+                return Ok(view);
+            }
             return Ok(self);
         }
-        // The queue's default alias: an unlabeled entry files
-        // through the default instance's fake, like the real
-        // gateway routes an empty label to its default view.
-        let alias = if instance.is_empty() {
-            "default"
-        } else {
-            instance
-        };
-        match self.by_instance.get(alias) {
+        match self.by_instance.get(instance) {
             Some(view) => Ok(view),
+            None if Some(instance) == self.default_alias.as_deref() => Ok(self),
             None => Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!(
-                    "no OBS client for instance {alias:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
+                    "no OBS client for instance {instance:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
                 ),
             )),
         }
+    }
+    fn acting_login(&self) -> Option<String> {
+        self.acting_login.clone()
     }
     fn devel_project(
         &self,
@@ -1700,5 +1737,42 @@ mod tests {
         // failing read must be canned explicitly.
         let source = FakeSource::new(vec![]);
         assert!(!source.is_team_member(7, "someone").unwrap());
+    }
+
+    #[test]
+    fn fake_for_instance_keys_empty_labels_off_default_alias() {
+        // The fake mirrors the real gateway: an empty label
+        // resolves through the configured default alias, not
+        // the literal "default" key.
+        let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("root-user".to_string());
+        let mut suse = FakeObsGateway::new();
+        suse.acting_login = Some("suse-user".to_string());
+        let mut default = FakeObsGateway::new();
+        default.acting_login = Some("default-user".to_string());
+        gateway.by_instance.insert("suse".to_string(), suse);
+        gateway.by_instance.insert("default".to_string(), default);
+        gateway.default_alias = Some("suse".to_string());
+        assert_eq!(
+            gateway.for_instance("").unwrap().acting_login().as_deref(),
+            Some("suse-user")
+        );
+        assert_eq!(
+            gateway
+                .for_instance("suse")
+                .unwrap()
+                .acting_login()
+                .as_deref(),
+            Some("suse-user")
+        );
+        assert_eq!(
+            gateway
+                .for_instance("default")
+                .unwrap()
+                .acting_login()
+                .as_deref(),
+            Some("default-user")
+        );
+        assert!(gateway.for_instance("missing").is_err());
     }
 }

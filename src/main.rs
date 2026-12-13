@@ -1151,7 +1151,7 @@ fn main() -> ExitCode {
     // kill-switch check above: a construction failure must not break
     // the paused pipeline's empty report, or the human-decision
     // return above it.
-    let credentials = match obs_credentials_for_default() {
+    let (obs_url, credentials) = match obs_credentials_for_default() {
         Ok(credentials) => credentials,
         Err(e) => {
             eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
@@ -1165,7 +1165,7 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let obs = match obs_client(&geectl_http, &credentials) {
+    let obs = match obs_client(&geectl_http, &obs_url, &credentials) {
         Ok(obs) => obs,
         Err(e) => {
             eprintln!("cannot build the OBS client: {e}");
@@ -1183,7 +1183,6 @@ fn main() -> ExitCode {
         return freshcrab::daemon::run_daemon(
             &geectl_http,
             &http,
-            &credentials,
             &obs,
             &factory,
             &watcher,
@@ -1213,7 +1212,6 @@ fn main() -> ExitCode {
     match freshcrab::pipeline::run_pipeline_once(
         &geectl_http,
         &http,
-        &credentials,
         &obs,
         &factory,
         &watcher,
@@ -1381,7 +1379,7 @@ fn check_packages(packages: &Option<Vec<String>>) -> Result<(), String> {
 /// only sets it keeps authenticating. Nothing configured anywhere
 /// reads as no credentials. An API key resolves to bearer
 /// credentials, not only the username/password pair.
-fn obs_credentials_for_default() -> Result<Option<Credentials>, GeectlError> {
+fn obs_credentials_for_default() -> Result<(String, Option<Credentials>), GeectlError> {
     let file_config = geectl::config::load_config()?;
     let effective = geectl::config::effective_config(&file_config)?;
     let obs_default = effective
@@ -1394,8 +1392,8 @@ fn obs_credentials_for_default() -> Result<Option<Credentials>, GeectlError> {
         obs_default,
         &file_config.instances,
     )? {
-        Credentials::None => osc_credentials_from_env(),
-        creds => Ok(Some(creds)),
+        Credentials::None => Ok((obs_default.to_string(), osc_credentials_from_env()?)),
+        creds => Ok((obs_default.to_string(), Some(creds))),
     }
 }
 
@@ -1421,16 +1419,21 @@ fn osc_credentials_from_env() -> Result<Option<Credentials>, GeectlError> {
     }
 }
 
-/// Build the OBS client on the given HTTP client: authenticated
-/// when credentials are present, anonymous otherwise. One
-/// construction path for the pipeline and the hygiene subcommand.
+/// Build the OBS client on the given HTTP client, for the given
+/// API URL: authenticated when credentials are present, anonymous
+/// otherwise. The client and the credentials resolve for the same
+/// URL: `with_credentials` would pin the client to the production
+/// API while the credentials came from a custom default, pairing
+/// one instance's credentials with production. One construction
+/// path for the pipeline and the hygiene subcommand.
 fn obs_client<'a>(
-    http: &'a geectl::http::UreqClient,
+    http: &'a dyn geectl::http::HttpClient,
+    url: &str,
     credentials: &Option<Credentials>,
 ) -> Result<geectl::obs::ObsClient<'a>, GeectlError> {
     match credentials {
-        Some(creds) => geectl::obs::ObsClient::with_credentials(http, creds.clone()),
-        None => Ok(geectl::obs::ObsClient::new(http)),
+        Some(creds) => geectl::obs::ObsClient::with_base_and_credentials(http, url, creds.clone()),
+        None => geectl::obs::ObsClient::with_base(http, url),
     }
 }
 
@@ -1694,14 +1697,14 @@ fn run_hygiene_enforce_cli(
             return ExitCode::from(1);
         }
     };
-    let credentials = match obs_credentials_for_default() {
+    let (obs_url, credentials) = match obs_credentials_for_default() {
         Ok(credentials) => credentials,
         Err(e) => {
             eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
             return ExitCode::from(1);
         }
     };
-    let obs = match obs_client(&geectl_http, &credentials) {
+    let obs = match obs_client(&geectl_http, &obs_url, &credentials) {
         Ok(obs) => obs,
         Err(e) => {
             eprintln!("cannot build the OBS client: {e}");
@@ -1832,14 +1835,14 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let credentials = match obs_credentials_for_default() {
+    let (obs_url, credentials) = match obs_credentials_for_default() {
         Ok(credentials) => credentials,
         Err(e) => {
             eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
             return ExitCode::from(1);
         }
     };
-    let obs = match obs_client(&geectl_http, &credentials) {
+    let obs = match obs_client(&geectl_http, &obs_url, &credentials) {
         Ok(obs) => obs,
         Err(e) => {
             eprintln!("cannot build the OBS client: {e}");
@@ -1902,6 +1905,34 @@ mod tests {
         assert_eq!(rest.len(), 2);
         assert_eq!(rest[0].to_str(), Some("foo"));
         assert_eq!(rest[1].to_str(), Some("security"));
+    }
+
+    #[test]
+    fn obs_client_binds_credentials_to_the_configured_url() {
+        let http = freshcrab::http::FakeHttpClient::new().with(
+            "https://api.suse.example/public/source/openSUSE:Factory/foo/foo.spec",
+            "suse spec",
+        );
+        let creds = Some(geectl::auth::Credentials::Basic {
+            username: "suse-user".to_string(),
+            password: "secret".to_string(),
+        });
+        let obs = obs_client(&http, "https://api.suse.example", &creds).expect("client builds");
+        // The read reaches the custom base, not production: the
+        // FakeHttp only cans the custom URL, so a client pinned to
+        // the production API would fail it.
+        assert_eq!(
+            obs.cat("openSUSE:Factory", "foo", "foo.spec", None)
+                .expect("read succeeds"),
+            "suse spec"
+        );
+        assert!(
+            http.gets().contains(
+                &"https://api.suse.example/public/source/openSUSE:Factory/foo/foo.spec".to_string()
+            ),
+            "expected the read on the custom base, got {:?}",
+            http.gets()
+        );
     }
 
     #[test]

@@ -2296,6 +2296,13 @@ fn evaluate_forward_for_record(
     acting_login: &str,
     dry_run: &DryRun,
 ) -> Result<ForwardOutcome, GeectlError> {
+    // The acting login for the self-check is the candidate's own
+    // gateway view first: the check proves the forward landed on
+    // the instance it was filed on, as that instance's user. The
+    // filing instance's login is only the fallback for a view
+    // that carries no Basic credentials.
+    let view_login = gateway.acting_login();
+    let acting_login = view_login.as_deref().unwrap_or(acting_login);
     // The live decision: the same fresh evaluation the direct
     // filings' stranded re-check judges, so both halves read the
     // same state in the same run.
