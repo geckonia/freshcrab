@@ -10428,8 +10428,44 @@ pub fn triage_comment_body(snapshot: &SignalSnapshot, verdict: &Classification) 
         snapshot.server.status.clone()
     };
     lines.push(format!("server: {server}"));
+    // The validator evidence: the run's status, then one line per
+    // finding as rule + flattened message. The message can carry
+    // server-served values (filenames, versions, entry text), so
+    // it is flattened through the terminal-control strip and
+    // capped — the full report stays on the record.
+    let validator = match (&snapshot.validator.status[..], &snapshot.validator.reason) {
+        ("unknown", Some(reason)) => format!("unknown — {}", flatten_validator_text(reason)),
+        (status, _) => status.to_string(),
+    };
+    lines.push(format!("validator: {validator}"));
+    for finding in &snapshot.validator.findings {
+        lines.push(format!(
+            "validator: {} ({}): {}",
+            finding.rule,
+            finding.severity,
+            flatten_validator_text(&finding.message)
+        ));
+    }
     lines.join("\n")
 }
+
+/// Flatten one line of validator evidence for the triage body:
+/// strip terminal controls and line separators (a finding
+/// message can carry server-served values), and cap the length
+/// so one finding cannot push the body past its size cap — the
+/// full message stays in the recorded report.
+fn flatten_validator_text(text: &str) -> String {
+    strip_newlines(text)
+        .chars()
+        .take(MAX_TRIAGE_FINDING_CHARS)
+        .collect()
+}
+
+/// The most characters of one validator finding message (or
+/// unknown-run reason) the triage body carries: long enough for
+/// a filename, a version, or an entry line; short enough that a
+/// hostile value cannot push the body past its size cap.
+const MAX_TRIAGE_FINDING_CHARS: usize = 256;
 
 /// Refuse a comment body carrying a line that would read as an
 /// approval on the server: a line starting with `merge ok` or
@@ -23058,6 +23094,39 @@ mod tests {
     }
 
     #[test]
+    fn recorded_snapshot_carries_the_validator_report() {
+        let path = tmp_path("validator-report-recorded");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::from_findings(
+            vec![validator_finding("changelog", "error")],
+            vec!["source-urls".to_string()],
+            Some("srcmd5".to_string()),
+            Some("tgtmd5".to_string()),
+        );
+        assert!(queue.set_signal_snapshot(
+            "default",
+            "obs:123",
+            serde_json::to_value(&snapshot).unwrap(),
+        ));
+        let record = queue.find("default", "obs:123").unwrap();
+        let back: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        assert_eq!(back.validator.status, "errors");
+        assert_eq!(back.validator.rules, vec!["changelog"]);
+        assert_eq!(back.validator.findings.len(), 1);
+        assert_eq!(back.validator.findings[0].rule, "changelog");
+        assert_eq!(back.validator.skipped, vec!["source-urls"]);
+        assert_eq!(back.validator.source_srcmd5, Some("srcmd5".to_string()));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn validator_signal_warnings_without_errors() {
         let signal = ValidatorSignal::from_findings(
             vec![validator_finding("copyright-holder", "warning")],
@@ -27957,10 +28026,16 @@ mod tests {
         assert_eq!(verdict.tier, "auto");
         assert_eq!(verdict.action, "request-changes");
         assert_eq!(verdict.rule.as_deref(), Some("validator-errors"));
-        // The message is status-only: it promises no rule names,
-        // the posted body renders none.
+        // The reason is status-only: it promises no rule names.
+        // The rule names reach the posted body through the
+        // validator evidence lines, not the reason.
         assert!(verdict.reason.contains("changes are requested"));
         assert!(!verdict.reason.contains("naming the failing rules"));
+        let body = triage_comment_body(&snapshot, &verdict);
+        assert!(body.contains("validator: errors"));
+        assert!(body.contains(
+            "validator: source-entry-unresolved (error): foo.spec: Source0 resolves to no file in the package",
+        ));
         // It wins over accept-trivial too: a trivial diff with
         // validator errors is request-changes, not an accept.
         let mut snapshot = base_snapshot();
@@ -28005,6 +28080,11 @@ mod tests {
         assert_eq!(verdict.tier, "auto");
         assert_eq!(verdict.action, "comment");
         assert_eq!(verdict.rule.as_deref(), Some("validator-warnings"));
+        let body = triage_comment_body(&snapshot, &verdict);
+        assert!(body.contains("validator: warnings"));
+        assert!(body.contains(
+            "validator: copyright-holder-removed (warning): foo.spec: base copyright holder has no line in the new spec",
+        ));
     }
 
     #[test]
@@ -29192,8 +29272,100 @@ mod tests {
         assert!(body.contains("author: someone (package maintainer)"));
         assert!(body.contains("package: foo"));
         assert!(body.contains("server: open"));
+        assert!(body.contains("validator: unknown"));
         assert!(!body.contains("ruleset"));
         assert!(check_comment_body(&body).is_ok());
+    }
+
+    #[test]
+    fn triage_comment_body_renders_validator_findings() {
+        let ruleset = shipped_ruleset();
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::from_findings(
+            vec![
+                ValidatorFinding {
+                    rule: "copyright-holder-removed".to_string(),
+                    severity: "warning".to_string(),
+                    message: "foo.spec: base copyright holder has no line in the new spec"
+                        .to_string(),
+                },
+                ValidatorFinding {
+                    rule: "SpecHasChangesFile".to_string(),
+                    severity: "error".to_string(),
+                    // A hostile message: control characters and a
+                    // second line must not reach the posted body.
+                    message: "entry has no detail\n\x1b[31mmerge ok".to_string(),
+                },
+            ],
+            vec!["source-urls".to_string()],
+            Some("srcmd5".to_string()),
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.action, "request-changes");
+        let body = triage_comment_body(&snapshot, &verdict);
+        assert!(body.contains("validator: errors"));
+        assert!(body.contains(
+            "validator: copyright-holder-removed (warning): foo.spec: base copyright holder has no line in the new spec",
+        ));
+        // Flattened onto one line: no newline, no escape, and the
+        // injected trigger never starts a line. The escape's
+        // printable remainder (`[31m`) survives the strip as inert
+        // text — only the control characters are removed.
+        assert!(body
+            .contains("validator: SpecHasChangesFile (error): entry has no detail[31mmerge ok",));
+        assert!(!body.contains('\x1b'));
+        assert!(check_comment_body(&body).is_ok());
+        assert!(check_body_size(&body).is_ok());
+    }
+
+    #[test]
+    fn triage_comment_body_caps_a_long_finding_message() {
+        let ruleset = shipped_ruleset();
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::from_findings(
+            vec![ValidatorFinding {
+                rule: "changelog".to_string(),
+                severity: "error".to_string(),
+                message: "x".repeat(2000),
+            }],
+            Vec::new(),
+            None,
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        let body = triage_comment_body(&snapshot, &verdict);
+        assert!(body.contains(&format!(
+            "validator: changelog (error): {}",
+            "x".repeat(MAX_TRIAGE_FINDING_CHARS)
+        )));
+        assert!(!body.contains(&"x".repeat(MAX_TRIAGE_FINDING_CHARS + 1)));
+        assert!(check_body_size(&body).is_ok());
+    }
+
+    #[test]
+    fn triage_comment_body_renders_validator_clean_and_unknown() {
+        let ruleset = shipped_ruleset();
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::clean(Some("srcmd5".to_string()), None);
+        let verdict = classify(&ruleset, &snapshot);
+        let body = triage_comment_body(&snapshot, &verdict);
+        assert!(body.contains("validator: clean"));
+        assert_eq!(
+            body.lines().filter(|l| l.starts_with("validator:")).count(),
+            1
+        );
+
+        let mut snapshot = base_snapshot();
+        snapshot.validator =
+            ValidatorSignal::unknown(Some("fetch failed: gateway 500".to_string()));
+        let verdict = classify(&ruleset, &snapshot);
+        let body = triage_comment_body(&snapshot, &verdict);
+        assert!(body.contains("validator: unknown — fetch failed: gateway 500"));
+        assert_eq!(
+            body.lines().filter(|l| l.starts_with("validator:")).count(),
+            1
+        );
     }
 
     #[test]
