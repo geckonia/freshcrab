@@ -155,6 +155,18 @@ forges:
 # otherwise.
 maintenance_gitea_host: ""
 
+# Filing to more than one OBS instance: the queue tags each entry
+# with its instance alias, and the filing path files through that
+# instance's own client. Instances come from the geectl config
+# file's `[instances]` table (alias to URL); credentials come from
+# the alias variables in the daemon environment
+# (`GEECTL_OBS_USERNAME_<ALIAS>` / `GEECTL_OBS_PASSWORD_<ALIAS>` /
+# `GEECTL_OBS_APIKEY_<ALIAS>`). An entry whose instance has no
+# client escalates instead of filing through another instance's
+# credentials. Worker containers receive the alias variables and
+# the config file, mounted read-only, so the worker's geectl
+# reads the same instances table.
+
 # The Bugzilla search the bugwarden source polls (quicksearch text,
 # e.g. a product/component query). Empty (the default) leaves the
 # bugwarden source unconfigured: it reports NotConfigured and polls
