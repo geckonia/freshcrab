@@ -1141,6 +1141,33 @@ impl<'a> Worker<'a> {
         }
     }
 
+    /// Check the completion's branch project against the plan's:
+    /// the one branch-project check the Leap and Factory collect
+    /// arms both read. A completion filed from another branch
+    /// project than the plan built escalates, with the plan value
+    /// as the escalate branch — `None` (no plan branch) reads as
+    /// the empty default, like the plans' own `unwrap_or_default`.
+    fn check_branch_project(
+        &self,
+        entry: &QueueEntry,
+        completion: &CompletionFile,
+        plan_branch_project: Option<&str>,
+    ) -> Option<WorkerOutcome> {
+        if completion.branch_project != plan_branch_project.unwrap_or_default() {
+            return Some(self.escalate(
+                entry,
+                "collect",
+                format!(
+                    "completion branch_project {} does not match the plan's {}",
+                    completion.branch_project,
+                    plan_branch_project.unwrap_or_default()
+                ),
+                plan_branch_project,
+            ));
+        }
+        None
+    }
+
     /// Map a geectl failure to the outcome, attaching the handoff
     /// record for the step that failed: a mechanical unknown for the
     /// LLM (kind `Llm`), with the failing read as the evidence
@@ -1307,17 +1334,10 @@ impl<'a> Worker<'a> {
                 Ok(maint) => maint,
                 Err(outcome) => return outcome,
             };
-            if completion.branch_project != maint.plan.branch_project.clone().unwrap_or_default() {
-                return self.escalate(
-                    entry,
-                    "collect",
-                    format!(
-                        "completion branch_project {} does not match the plan's {}",
-                        completion.branch_project,
-                        maint.plan.branch_project.clone().unwrap_or_default()
-                    ),
-                    maint.plan.branch_project.as_deref(),
-                );
+            if let Some(outcome) =
+                self.check_branch_project(entry, completion, maint.plan.branch_project.as_deref())
+            {
+                return outcome;
             }
             let Some(target) = maint.target else {
                 return self.escalate(
@@ -1342,17 +1362,10 @@ impl<'a> Worker<'a> {
             Ok(factory) => factory,
             Err(outcome) => return outcome,
         };
-        if completion.branch_project != factory.plan.branch_project.clone().unwrap_or_default() {
-            return self.escalate(
-                entry,
-                "collect",
-                format!(
-                    "completion branch_project {} does not match the plan's {}",
-                    completion.branch_project,
-                    factory.plan.branch_project.clone().unwrap_or_default()
-                ),
-                factory.plan.branch_project.as_deref(),
-            );
+        if let Some(outcome) =
+            self.check_branch_project(entry, completion, factory.plan.branch_project.as_deref())
+        {
+            return outcome;
         }
         self.finish_factory(
             entry,
@@ -6470,6 +6483,37 @@ mod tests {
             "model": null,
             "log_tail": ["done"]
         })
+    }
+
+    #[test]
+    fn check_branch_project_escalates_a_mismatch_and_passes_a_match() {
+        // The one branch-project check: a completion from another
+        // branch project than the plan escalates with the plan
+        // value in the reason, and a matching one passes. Both
+        // collect arms read this, so an arm that re-spelled the
+        // comparison breaks the shared behaviour here.
+        let gateway = gateway_for_foo("1.9", false);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let entry = entry("foo");
+        let completion = muse_completion();
+        assert!(worker
+            .check_branch_project(&entry, &completion, Some("home:scarabeus_iv"))
+            .is_none());
+        assert!(worker
+            .check_branch_project(&entry, &completion, None)
+            .is_some());
+        match worker.check_branch_project(&entry, &completion, Some("home:other:branches:foo")) {
+            Some(WorkerOutcome::Escalated { reason, handoff }) => {
+                assert_eq!(
+                    reason,
+                    "completion branch_project home:scarabeus_iv does not match the plan's home:other:branches:foo"
+                );
+                assert!(handoff.is_some());
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
     }
 
     #[test]
