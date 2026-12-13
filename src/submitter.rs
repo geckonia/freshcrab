@@ -4221,7 +4221,8 @@ mod tests {
         ));
         let dup = GeectlError::new(ErrorKind::AlreadyExists, "already exists");
         match map_filing_error(
-            post_error::post_once(|| Err::<(), _>(FilingError::from_error(dup.clone()))).unwrap_err(),
+            post_error::post_once(|| Err::<(), _>(FilingError::from_error(dup.clone())))
+                .unwrap_err(),
             "foo",
             "OBS",
             "filing the submit",
@@ -4688,32 +4689,53 @@ mod tests {
         ]);
         gateway.show_request = Ok(parse_request(accepted_request_xml()).expect("parse request"));
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", false, "alice"),
+            first_revision_by_own_accepted(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                false,
+                "alice"
+            ),
             Some(true)
         );
         assert_eq!(
             gateway.package_log_calls(),
-            vec![(
-                "devel:languages:python".to_string(),
-                "foo".to_string()
-            )],
+            vec![("devel:languages:python".to_string(), "foo".to_string())],
             "the first-revision read queries the devel log, never Factory's"
         );
         // A package Factory already holds never reads the log.
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", true, "alice"),
+            first_revision_by_own_accepted(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                true,
+                "alice"
+            ),
             None
         );
         // A failed log read fails closed to UNKNOWN.
         gateway.package_log = Err(GeectlError::new(ErrorKind::NotFound, "gone"));
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", false, "alice"),
+            first_revision_by_own_accepted(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                false,
+                "alice"
+            ),
             None
         );
         // No request id on the first entry: not yours.
         gateway.package_log = Ok(vec![history_entry(None)]);
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", false, "alice"),
+            first_revision_by_own_accepted(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                false,
+                "alice"
+            ),
             Some(false)
         );
         // A first revision filed by someone else: not yours.
@@ -4723,13 +4745,25 @@ mod tests {
                 .expect("parse request");
         gateway.show_request = Ok(foreign);
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", false, "alice"),
+            first_revision_by_own_accepted(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                false,
+                "alice"
+            ),
             Some(false)
         );
         // A first revision that was declined, not accepted: not yours.
         gateway.show_request = Ok(parse_request(declined_request_xml()).expect("parse request"));
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", false, "alice"),
+            first_revision_by_own_accepted(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                false,
+                "alice"
+            ),
             Some(false)
         );
     }
