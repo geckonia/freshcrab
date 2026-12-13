@@ -407,8 +407,10 @@ All signals are read through geectl:
   is re-read immediately before the write, and the write
   proceeds only on the same Open request with the same recorded
   binding (the source and target repositories and the source
-  commit — the target revision is a read-time pin, not request
-  identity) and a fresh non-self approval. A `.changes` file over
+  commit, plus the target revision when both sides carry one —
+  a Gitea base move is a different request, while an OBS search
+  summary carrying no pin is the same request as a show read
+  carrying one) and a fresh non-self approval. A `.changes` file over
   1 MiB is refused, and an approval timestamp must fall inside
   the freshness window around the running grace (300 s of clock
   skew either way), or the item waits for a fresh approval.

@@ -333,18 +333,24 @@ pub struct ReviewBinding {
 }
 
 impl PartialEq for ReviewBinding {
-    /// Binding identity is the request, not the read: the source
-    /// and target repositories and the source commit. The target
-    /// commit is a read-time pin — None from a search summary,
-    /// Some from a show read — and it advances as the target
-    /// advances, so comparing it would flag every OBS request as
-    /// changed: discovery stores the summary's None, the pre-act
-    /// re-check reads the show's Some, and the binding-change
-    /// reset would fire on every refresh.
+    /// Binding identity is the request, not the read — with one
+    /// exception for a missing pin. The source and target
+    /// repositories and the source commit are identity. The target
+    /// commit is identity only when both sides carry one: a Gitea
+    /// base SHA that moved is a different request, so a verdict
+    /// graded against the old base must not survive onto the new
+    /// one. A missing pin is not a change: an OBS search summary
+    /// carries none and a show read carries the target's current
+    /// revision, so discovery storing None and the pre-act
+    /// re-check reading Some name the same request — comparing
+    /// them would fire the binding-change reset on every refresh.
     fn eq(&self, other: &Self) -> bool {
         self.source_repository == other.source_repository
             && self.source_commit == other.source_commit
             && self.target_repository == other.target_repository
+            && (self.target_commit.is_none()
+                || other.target_commit.is_none()
+                || self.target_commit == other.target_commit)
     }
 }
 
@@ -10098,13 +10104,17 @@ fn hash_fingerprint(
     snapshot: &SignalSnapshot,
     binding: &Option<ReviewBinding>,
 ) -> String {
-    // The binding's target commit is a read-time pin, not request
-    // identity — None from a search summary, Some from a show read
-    // — so it is blanked before hashing, or a refresh that re-reads
-    // the binding flips the fingerprint and reposts every comment
-    // / restarts every grace (same class as the blanked snapshot
-    // fields above). The source commit stays: a moved head must
-    // still move the fingerprint.
+    // The binding's target commit is blanked before hashing: a
+    // refresh that re-reads the binding (None from a search
+    // summary, Some from a show read) must not flip the
+    // fingerprint, or every comment reposts and every grace
+    // restarts (same class as the blanked snapshot fields above).
+    // The fingerprint is the repost/restart guard, not the
+    // validity guard: a Gitea base move is caught by the
+    // binding-change reset (`PartialEq` above), which drops the
+    // verdict, grace, and stamp before any fingerprint
+    // comparison can authorize action on the new base. The source
+    // commit stays: a moved head must still move the fingerprint.
     let binding = binding.as_ref().map(|binding| ReviewBinding {
         target_commit: None,
         ..binding.clone()
@@ -19820,6 +19830,128 @@ mod tests {
         assert!(!record.hotfix);
         assert_eq!(record.tier, "");
         assert!(record.audit_log.iter().any(|e| e.contains("stamp dropped")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_obs_missing_pin_keeps_classification() {
+        // The OBS case: discovery stores the search summary's
+        // None, a show read carries Some — the two bindings name
+        // the same request, so the refresh must not reset the
+        // classification, verdict, or stamp.
+        let path = tmp_path("upsert-obs-pin");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                source_commit: Some("srcmd5".to_string()),
+                target_repository: "devel:foo/foo".to_string(),
+                target_commit: None,
+            }),
+        ));
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        assert!(queue.find("default", "obs:42").unwrap().hotfix);
+        queue.upsert(ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "home:alice/foo".to_string(),
+                source_commit: Some("srcmd5".to_string()),
+                target_repository: "devel:foo/foo".to_string(),
+                target_commit: Some("targetmd5".to_string()),
+            }),
+        ));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        assert!(record.stamp_key.is_some());
+        assert!(record.hotfix);
+        assert!(!record
+            .audit_log
+            .iter()
+            .any(|e| e.contains("binding changed")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_gitea_base_move_drops_classification() {
+        // The Gitea case: both sides carry the base SHA, so a
+        // moved base is a different request — the refresh must
+        // reset the classification, verdict, and stamp, or a
+        // verdict graded against the old base survives onto the
+        // new one.
+        let path = tmp_path("upsert-gitea-base");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "gitea:openSUSE/geectl#42",
+            "default",
+            "gitea",
+            "bump foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "alice/geectl".to_string(),
+                source_commit: Some("headsha".to_string()),
+                target_repository: "openSUSE/geectl".to_string(),
+                target_commit: Some("basesha1".to_string()),
+            }),
+        ));
+        assert!(queue
+            .record_verdict(
+                "default",
+                "gitea:openSUSE/geectl#42",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        assert!(
+            queue
+                .find("default", "gitea:openSUSE/geectl#42")
+                .unwrap()
+                .hotfix
+        );
+        queue.upsert(ReviewRecord::new(
+            "gitea:openSUSE/geectl#42",
+            "default",
+            "gitea",
+            "bump foo",
+            "someone",
+            Some(ReviewBinding {
+                source_repository: "alice/geectl".to_string(),
+                source_commit: Some("headsha".to_string()),
+                target_repository: "openSUSE/geectl".to_string(),
+                target_commit: Some("basesha2".to_string()),
+            }),
+        ));
+        let record = queue.find("default", "gitea:openSUSE/geectl#42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hotfix);
+        assert!(record
+            .audit_log
+            .iter()
+            .any(|e| e.contains("binding changed")));
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -30993,6 +31125,26 @@ mod tests {
         let mut moved = discovered.clone();
         moved.source_commit = Some("newsrcmd5".to_string());
         assert_ne!(discovered, moved);
+    }
+
+    #[test]
+    fn binding_identity_keeps_gitea_base() {
+        // The other side of the missing-pin rule: a Gitea base
+        // SHA that moved is a different request. Both sides carry
+        // a pin here (discovery and the pre-act re-check both read
+        // the PR), so a changed base must fail the comparison and
+        // invalidate the verdict graded against the old base.
+        let at_base = ReviewBinding {
+            source_repository: "alice/geectl".to_string(),
+            source_commit: Some("headsha".to_string()),
+            target_repository: "openSUSE/geectl".to_string(),
+            target_commit: Some("basesha1".to_string()),
+        };
+        let mut moved_base = at_base.clone();
+        moved_base.target_commit = Some("basesha2".to_string());
+        assert_ne!(at_base, moved_base);
+        // The same base still matches.
+        assert_eq!(at_base, at_base.clone());
     }
 
     #[test]
