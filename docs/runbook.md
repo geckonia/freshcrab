@@ -660,7 +660,7 @@ them by name:
 |---|---|---|
 | `rpmcrab` | the linter | `rpmcrab <rpm>` — target 0 errors / 0 warnings |
 | `spec-cleaner` | the spec cleaner | `spec-cleaner -i --remove-groups --suse-copyright <spec>` (full mode, final step) |
-| `geectl` | the OBS client | `geectl branch`, `geectl local-build build`, `geectl commit`, `geectl request file` |
+| `geectl` | the OBS client | `geectl branch branch-package`, `geectl local-build build`, `geectl commit`, `geectl request file` |
 | `bugwarden` | the Bugzilla helper | read bugs, post comments |
 | `opencode` | the agent runtime | the live executor spawns it as the agent command (`opencode run`, see the `agent:` config) |
 | `ocr` | the review grader (open-code-review) | the agent runs it over the final diff |
