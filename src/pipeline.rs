@@ -1313,10 +1313,12 @@ fn collect_muse_entry(
         // failure is bookkeeping, not a routing failure: the
         // filing already happened, so log it loudly and carry
         // on instead of failing the collect. A file the watcher
-        // moved out of `completed` between collect's read and
-        // this write is not clobbered: it keeps its terminal
-        // state for the watcher, and the routing already
-        // cleared the spawn, so the run is not collected twice.
+        // moved out of `completed` before collect's read is left
+        // in place, not clobbered: it keeps its terminal state
+        // for the watcher, and the routing already cleared the
+        // spawn, so the run is not collected twice. A move landing
+        // between the read and the write is still clobbered — the
+        // check and the write are not atomic.
         match mark_handover_collected(std::path::Path::new(handover_path)) {
             Ok(MarkCollectedOutcome::Marked) | Ok(MarkCollectedOutcome::Gone) => {}
             Ok(MarkCollectedOutcome::NotCompleted) => {

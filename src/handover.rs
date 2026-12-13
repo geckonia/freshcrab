@@ -919,7 +919,7 @@ pub enum MarkCollectedOutcome {
     NotCompleted,
 }
 
-/// Write `collected` into the handover file at `path` (M5): the
+/// Write `collected` into the handover file at `path`: the
 /// daemon's own collect mark (design §2), written once the
 /// outcome was routed, so the watcher archives the file and a
 /// later cycle never collects the run twice. The read goes
@@ -928,16 +928,17 @@ pub enum MarkCollectedOutcome {
 /// size (or a symlink out of the handover dir) into the daemon
 /// — and the write is atomic (the same `atomic_write` the
 /// writer uses) and preserves every other field. The transition
-/// runs out of `completed` only: a watcher failed/revoked
-/// transition landing between collect's read and this write is
-/// left in place, not clobbered to collected, so the terminal
-/// state stands for the watcher. A file already gone — or gone
-/// between the live-path pick and the read — is already gone:
-/// the inner NotFound maps to Gone, like `read_live` does,
-/// instead of erroring on a file that vanished in between.
-/// A malformed file errors: it stays for human triage,
-/// never silently deleted. Only the routed tail calls this:
-/// crash-pathed runs keep their terminal state, and a
+/// runs out of `completed` as read: a watcher failed/revoked
+/// transition that landed before the read is left in place, not
+/// clobbered to collected, so the terminal state stands for the
+/// watcher — but the check and the write are not atomic, so a
+/// transition landing between the read and the write is still
+/// clobbered. A file already gone — or gone between the live-path
+/// pick and the read — is already gone: the inner NotFound maps
+/// to Gone, like `read_live` does, instead of erroring on a file
+/// that vanished in between. A malformed file errors: it stays
+/// for human triage, never silently deleted. Only the routed tail
+/// calls this: crash-pathed runs keep their terminal state, and a
 /// cap-stopped run stays parked, unmarked.
 pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, String> {
     let live = live_handover_path(path);
