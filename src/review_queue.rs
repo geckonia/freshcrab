@@ -10375,8 +10375,13 @@ pub fn triage_comment_body(snapshot: &SignalSnapshot, verdict: &Classification) 
         .len()
         .saturating_sub(MAX_TRIAGE_FINDING_LINES);
     if remaining > 0 {
+        let findings = if remaining == 1 {
+            "finding"
+        } else {
+            "findings"
+        };
         lines.push(format!(
-            "validator: and {remaining} more findings — full report on the record"
+            "validator: and {remaining} more {findings} — full report on the record"
         ));
     }
     lines.join("\n")
@@ -10402,9 +10407,11 @@ const MAX_TRIAGE_FINDING_CHARS: usize = 256;
 
 /// The most finding lines the triage body renders: with the
 /// per-message cap, twenty worst-case lines plus the rest of
-/// the body stay under the body size cap, so a finding-heavy
-/// submission still gets its comment or request-changes posted
-/// instead of refused every run.
+/// the body stay under the body size cap for every plausible
+/// input, so a finding-heavy submission still gets its comment
+/// or request-changes posted instead of refused every run. The
+/// author and package lines are raw forge strings with no
+/// in-code cap; the size check still refuses an overlong body.
 const MAX_TRIAGE_FINDING_LINES: usize = 20;
 
 /// Refuse a comment body carrying a line that would read as an
@@ -29206,6 +29213,28 @@ mod tests {
         );
         assert!(body.contains("validator: and 5 more findings — full report on the record"));
         assert!(check_comment_body(&body).is_ok());
+        assert!(check_body_size(&body).is_ok());
+    }
+
+    #[test]
+    fn triage_comment_body_overflow_line_is_singular_for_one() {
+        let ruleset = shipped_ruleset();
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::from_findings(
+            (0..21)
+                .map(|i| ValidatorFinding {
+                    rule: format!("rule-{i}"),
+                    severity: "error".to_string(),
+                    message: "x".repeat(2000),
+                })
+                .collect(),
+            Vec::new(),
+            None,
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        let body = triage_comment_body(&snapshot, &verdict);
+        assert!(body.contains("validator: and 1 more finding — full report on the record"));
         assert!(check_body_size(&body).is_ok());
     }
 
