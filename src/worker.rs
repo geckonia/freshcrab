@@ -53,7 +53,7 @@
 //! never files inline. The submitter files it, after re-checking
 //! the gate stamp for the filing's exact tree.
 
-use crate::cve::{changelog_names_cve, CveId};
+use crate::cve::changelog_names_cve;
 use crate::dry_run::DryRun;
 use crate::gates::{
     evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
@@ -70,7 +70,7 @@ use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, PrCreateOptions};
 use geectl::obs::{
-    MaintainedInstance, MaintenanceBranchOptions, MaintenanceIncidentPayload, SrPayload,
+    CveId, MaintainedInstance, MaintenanceBranchOptions, MaintenanceIncidentPayload, SrPayload,
 };
 use geectl::pull_request::MaintenanceTarget;
 use serde::{Deserialize, Serialize};
@@ -3750,9 +3750,8 @@ fn branch_subproject_fallback_suffix(entry: &QueueEntry) -> String {
 /// branch project is an error, not a placeholder — a payload with a
 /// made-up source project would file to the wrong place. A Leap plan
 /// has no devel project, so this is never called for one (see
-/// `maintenance_incident_payload_from_plan`). The CVEs are converted
-/// to geectl's `CveId` (already validated by `build_plan`, so the
-/// conversion cannot fail in practice) and the payload enforces the
+/// `maintenance_incident_payload_from_plan`). The plan already carries
+/// geectl's `CveId` (validated by `build_plan`), and the payload enforces the
 /// changelog-CVE rule and the never-Factory target rule itself.
 fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
     let source_project = plan.branch_project.clone().ok_or_else(|| {
@@ -3769,11 +3768,7 @@ fn payload_from_plan(plan: &UpdatePlan) -> Result<SrPayload, GeectlError> {
              (a Leap plan carries a maintenance incident payload, not an SR payload)",
         )
     })?;
-    let cves: Vec<geectl::obs::CveId> = plan
-        .cves
-        .iter()
-        .map(|c| geectl::obs::CveId::parse(c.as_str()))
-        .collect::<Result<Vec<_>, _>>()?;
+    let cves: Vec<CveId> = plan.cves.clone();
     // The SR files the devel package under its own name: a renamed
     // devel package's branch and devel entry both carry the devel
     // name, not the Factory name.

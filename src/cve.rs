@@ -13,72 +13,8 @@
 //! the changelog check is the verification that a security fix actually
 //! landed: the changelog names the fix, while the version number stays put.
 
-use serde::{Deserialize, Serialize};
-use std::fmt;
-
-/// A CVE identifier, e.g. `CVE-2026-12345`. Stored in canonical
-/// uppercase form.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
-pub struct CveId(String);
-
-impl CveId {
-    /// Parse and validate a CVE id: `CVE-<year>-<number>`, year 1999 or
-    /// later, number at least 4 digits. Accepts lowercase input and
-    /// normalizes it to uppercase.
-    pub fn parse(s: &str) -> Result<Self, CveError> {
-        let upper = s.to_ascii_uppercase();
-        let parts: Vec<&str> = upper.split('-').collect();
-        if parts.len() != 3 || parts[0] != "CVE" {
-            return Err(CveError(format!("invalid CVE id: {s:?}")));
-        }
-        let year = parts[1];
-        let number = parts[2];
-        let year_ok = year.len() == 4
-            && year.chars().all(|c| c.is_ascii_digit())
-            && year.parse::<u32>().map(|y| y >= 1999).unwrap_or(false);
-        let number_ok = number.len() >= 4 && number.chars().all(|c| c.is_ascii_digit());
-        if !year_ok || !number_ok {
-            return Err(CveError(format!("invalid CVE id: {s:?}")));
-        }
-        Ok(CveId(upper))
-    }
-
-    pub fn as_str(&self) -> &str {
-        &self.0
-    }
-}
-
-/// Deserialize through `CveId::parse`: a derived impl would accept
-/// any string, bypassing the parse/uppercase normalization — a
-/// handover file (or queue file) carrying a mistyped CVE id must
-/// fail closed instead of storing it raw.
-impl<'de> Deserialize<'de> for CveId {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let s = String::deserialize(deserializer)?;
-        CveId::parse(&s).map_err(serde::de::Error::custom)
-    }
-}
-
-impl fmt::Display for CveId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.0)
-    }
-}
-
-/// Error from CVE validation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CveError(pub String);
-
-impl fmt::Display for CveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "cve error: {}", self.0)
-    }
-}
-
-impl std::error::Error for CveError {}
+use geectl::error::{ErrorKind, GeectlError};
+use geectl::obs::CveId;
 
 /// The outcome of validating one CVE against one package version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,7 +77,7 @@ pub trait CveValidator {
         package: &str,
         version: &str,
         cve: &CveId,
-    ) -> Result<CveValidation, CveError>;
+    ) -> Result<CveValidation, GeectlError>;
 
     /// True when the package version carries a `%check` regression test
     /// exercising this CVE — a test that fails on the unpatched code
@@ -152,7 +88,7 @@ pub trait CveValidator {
         package: &str,
         version: &str,
         cve: &CveId,
-    ) -> Result<bool, CveError>;
+    ) -> Result<bool, GeectlError>;
 }
 
 /// A validator that is explicitly unimplemented. It exists so the
@@ -166,9 +102,10 @@ impl CveValidator for NotImplementedValidator {
         _package: &str,
         _version: &str,
         _cve: &CveId,
-    ) -> Result<CveValidation, CveError> {
-        Err(CveError(
-            "CVE validation is not implemented yet (see docs/leap-and-cve.md)".to_string(),
+    ) -> Result<CveValidation, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "CVE validation is not implemented yet (see docs/leap-and-cve.md)",
         ))
     }
 
@@ -177,9 +114,10 @@ impl CveValidator for NotImplementedValidator {
         _package: &str,
         _version: &str,
         _cve: &CveId,
-    ) -> Result<bool, CveError> {
-        Err(CveError(
-            "CVE validation is not implemented yet (see docs/leap-and-cve.md)".to_string(),
+    ) -> Result<bool, GeectlError> {
+        Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "CVE validation is not implemented yet (see docs/leap-and-cve.md)",
         ))
     }
 }
@@ -187,43 +125,6 @@ impl CveValidator for NotImplementedValidator {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parse_valid() {
-        assert_eq!(
-            CveId::parse("CVE-2026-12345").unwrap().as_str(),
-            "CVE-2026-12345"
-        );
-        // Lowercase input normalizes to canonical uppercase.
-        assert_eq!(
-            CveId::parse("cve-2024-1234").unwrap().as_str(),
-            "CVE-2024-1234"
-        );
-    }
-
-    #[test]
-    fn parse_invalid() {
-        assert!(CveId::parse("").is_err());
-        assert!(CveId::parse("CVE-2026").is_err());
-        assert!(CveId::parse("CVE-2026-123").is_err());
-        assert!(CveId::parse("CVE-1998-1234").is_err());
-        assert!(CveId::parse("CVE-2026-12ab").is_err());
-        assert!(CveId::parse("BUG-2026-1234").is_err());
-        assert!(CveId::parse("CVE-2026-1234-extra").is_err());
-    }
-
-    #[test]
-    fn deserialize_normalizes_and_fails_closed() {
-        // Lowercase input normalizes to canonical uppercase.
-        let cve: CveId = serde_json::from_str("\"cve-2024-1234\"").unwrap();
-        assert_eq!(cve.as_str(), "CVE-2024-1234");
-        // A mistyped id fails the read instead of storing raw.
-        assert!(serde_json::from_str::<CveId>("\"CVE-2026-123\"").is_err());
-        assert!(serde_json::from_str::<CveId>("\"not-a-cve\"").is_err());
-        // And a round-trip keeps the canonical form.
-        let back: CveId = serde_json::from_str(&serde_json::to_string(&cve).unwrap()).unwrap();
-        assert_eq!(back, cve);
-    }
 
     #[test]
     fn changelog_names_cve_present() {
@@ -272,11 +173,11 @@ mod tests {
         let validator = NotImplementedValidator;
         let cve = CveId::parse("CVE-2026-12345").unwrap();
         let err = validator.validate("foo", "1.9", &cve).unwrap_err();
-        assert!(err.0.contains("not implemented"));
+        assert!(err.to_string().contains("not implemented"));
         // The regression-test hook fails loudly too.
         let err = validator
             .has_regression_test("foo", "1.9", &cve)
             .unwrap_err();
-        assert!(err.0.contains("not implemented"));
+        assert!(err.to_string().contains("not implemented"));
     }
 }
