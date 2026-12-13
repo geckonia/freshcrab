@@ -37,8 +37,9 @@ use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardVerdict;
 use crate::handover::{
     mark_handover_collected, revoke_handover_file, HandoverFile, HandoverReadError,
-    MarkCollectedOutcome, MuseExecutor, HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED,
-    HANDOVER_STATE_FAILED, HANDOVER_STATE_REQUESTED, HANDOVER_STATE_REVOKED,
+    MarkCollectedOutcome, MuseExecutor, RevokeOutcome, HANDOVER_STATE_COLLECTED,
+    HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED, HANDOVER_STATE_REQUESTED,
+    HANDOVER_STATE_REVOKED,
 };
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::live_executor::{
@@ -586,8 +587,14 @@ pub(crate) fn reclaim_for_cycle(
     // missing file is already gone, any other failure is logged,
     // never fatal. In dry-run the report carries none.
     for (path, reason) in &queue_report.cleared_handover_paths {
-        if let Err(e) = revoke_handover_file(std::path::Path::new(path), reason) {
-            eprintln!("reclaim: cannot revoke handover file {path}: {e}");
+        match revoke_handover_file(std::path::Path::new(path), reason) {
+            Ok(RevokeOutcome::Completed) => {
+                eprintln!("reclaim: handover file {path} already completed, left parked");
+            }
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("reclaim: cannot revoke handover file {path}: {e}");
+            }
         }
     }
     let queue_silence = queue
