@@ -131,6 +131,11 @@ pub struct FakeObsGateway {
     /// The canned package log, newest first. Defaults to empty:
     /// a test that does not set it reads no first revision.
     pub package_log: Result<Vec<geectl::obs::HistoryEntry>, GeectlError>,
+    /// (project, package) pairs `package_log` was called for, in
+    /// call order (test pin: the first-revision read must query
+    /// the devel package's log, never Factory's — a package
+    /// Factory does not hold has no Factory history to read).
+    pub package_log_calls: std::cell::RefCell<Vec<(String, String)>>,
     pub source_file: Result<String, GeectlError>,
     /// Leading transient failures to inject on `source_file`
     /// reads: each read consumes one and fails with a transient
@@ -271,6 +276,7 @@ impl FakeObsGateway {
             search_requests: Ok(Vec::new()),
             source_revision_carries_current: Ok(true),
             package_log: Ok(Vec::new()),
+            package_log_calls: std::cell::RefCell::new(Vec::new()),
             source_file: Err(GeectlError::new(ErrorKind::NotFound, "no file canned")),
             source_file_failures: std::cell::RefCell::new(0),
             source_file_by_key: BTreeMap::new(),
@@ -367,6 +373,10 @@ impl FakeObsGateway {
     /// Packages `maintained_instances` was called for, in call order.
     pub fn maintained_instances_calls(&self) -> Vec<String> {
         self.maintained_instances_calls.borrow().clone()
+    }
+
+    pub fn package_log_calls(&self) -> Vec<(String, String)> {
+        self.package_log_calls.borrow().clone()
     }
 
     /// Packages `maintenance_branch` was called for, in call order.
@@ -761,9 +771,12 @@ impl ObsGateway for FakeObsGateway {
 
     fn package_log(
         &self,
-        _project: &str,
-        _package: &str,
+        project: &str,
+        package: &str,
     ) -> Result<Vec<geectl::obs::HistoryEntry>, GeectlError> {
+        self.package_log_calls
+            .borrow_mut()
+            .push((project.to_string(), package.to_string()));
         self.package_log.clone()
     }
 
