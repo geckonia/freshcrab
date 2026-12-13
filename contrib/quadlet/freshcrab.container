@@ -33,13 +33,13 @@ NoNewPrivileges=true
 Pull=never
 # Forge credentials for the deterministic executor only, as
 # environment of the daemon process: the OBS login freshcrab reads
-# (OSC_USERNAME / OSC_PASSWORD), the Gitea token geectl reads
+# (GEECTL_OBS_USERNAME / GEECTL_OBS_PASSWORD), the Gitea token geectl reads
 # (GEECTL_GITEA_TOKEN), and the Bugzilla API key the bugwarden
 # source reads (BUGZILLA_API_KEY). No SSH key, no agent password,
 # no tea config: those were the interactive agent's, not the
 # daemon's.
-Secret=freshcrab-osc-username,type=env,target=OSC_USERNAME
-Secret=freshcrab-osc-password,type=env,target=OSC_PASSWORD
+Secret=freshcrab-geectl-obs-username,type=env,target=GEECTL_OBS_USERNAME
+Secret=freshcrab-geectl-obs-password,type=env,target=GEECTL_OBS_PASSWORD
 Secret=freshcrab-gitea-token,type=env,target=GEECTL_GITEA_TOKEN
 Secret=freshcrab-bugzilla-api-key,type=env,target=BUGZILLA_API_KEY
 Volume=freshcrab-state:/var/lib/freshcrab:U
