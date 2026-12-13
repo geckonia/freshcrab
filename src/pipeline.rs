@@ -2905,25 +2905,11 @@ pub fn run_pipeline_once(
             .map(|(alias, obs)| (alias.clone(), obs))
             .collect();
     // The submitter runs after dispatch, on the same run: it files
-    // on the filing instance as the OBS user, so both are cloned
-    // here before the gate source takes them. The acting login is
-    // the filing instance's own, resolved from the dispatch
-    // gateway — never the pipeline's default credentials for
-    // another instance's work.
+    // on the filing instance, so the alias is cloned here before
+    // the gate source takes it. Each filing and forward judges
+    // under its own instance view's login — the submitter takes
+    // no login argument, so no login can leak across instances.
     let submitter_filing_instance = filing_alias.clone();
-    let submitter_acting_login = match crate::obs_gateway::ObsGateway::for_instance(
-        &gateway,
-        submitter_filing_instance.as_deref().unwrap_or(""),
-    ) {
-        Ok(view) => view.acting_login(),
-        Err(err) => {
-            // The filing alias has no resolvable view: forwards
-            // go unevaluated while direct filings proceed, so say
-            // so loudly instead of silently dropping the login.
-            eprintln!("submitter: cannot resolve the acting login for the filing instance: {err}");
-            None
-        }
-    };
     let gate_source = PipelineGateSource::new(
         obs,
         identities,
@@ -2956,7 +2942,6 @@ pub fn run_pipeline_once(
         &mut *queue,
         &gateway,
         config,
-        submitter_acting_login.as_deref(),
         submitter_filing_instance.as_deref(),
         dry_run,
         testing.enabled(),
