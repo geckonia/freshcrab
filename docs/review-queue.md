@@ -118,9 +118,9 @@ call the matrix does not allow. It is not a convention.
 | withdraw / reopen | yes | yes | no — human-only |
 | labels | n/a | Gitea-only library operation, not queue surface | no |
 
-OBS comment and request-changes are auto only once the action count
-is known; until geectl exposes it, every OBS request escalates whole
-(see Discovery).
+OBS comment and request-changes are auto only on single-action
+requests; every multi-action OBS request escalates whole until geectl
+exposes the per-action target revision and diff (see Discovery).
 
 GitHub and GitLab have no column in the matrix: no act surface
 exists for either forge, so every action on their records is
@@ -277,15 +277,15 @@ incomplete instead of reporting nothing pending.
   multi-action request escalates whole to the human tier; the queue
   never acts on the first-action view. A real fix needs a geectl
   surface change (all actions' endpoints), not freshcrab-side
-  parsing. The action count is not exposed at all, so the queue
-  cannot tell a single-action request from a multi-action one.
-  Fail-closed rule: action count unknown means no OBS act — every
-  OBS request is treated as action-count-unknown and escalates whole
-  to the human tier for auto-act purposes. Auto-acts on OBS resume
-  only when a geectl release exposes the action count (tracked in
-  https://github.com/scarabeusiv/geectl/issues/527) and the freshcrab
-  pin is bumped. Gitea pull requests are single-action by
-  construction, so the rule does not gate Gitea acts.
+  parsing. The action count is exposed, and the queue refuses to
+  check multi-action requests; what still blocks auto-acts is the
+  per-action target revision and per-action diff — the target
+  endpoints carry no revision, so an act cannot be bound to the
+  exact reviewed target. Fail-closed rule: a multi-action OBS
+  request escalates whole to the human tier for auto-act purposes.
+  Auto-acts on OBS resume only once geectl exposes the per-action
+  target revision and per-action diff. Gitea pull requests are
+  single-action by construction, so the rule does not gate Gitea acts.
 
 ## Confidence signals
 
@@ -318,9 +318,10 @@ All signals are read through geectl:
 ## Tiers
 
 - Auto-actionable: every signal is green, a ruleset rule covers the
-  case, and the action count is known — OBS auto-acts are gated until
-  geectl exposes it (see Discovery). The auto actions are comment and
-  request-changes only.
+  case, and the request is single-action — OBS auto-acts on
+  multi-action requests stay gated until geectl exposes the
+  per-action target revision and diff (see Discovery). The auto
+  actions are comment and request-changes only.
   The queue never auto-accepts, and never auto-declines: OBS
   decline is human-only; in ruleset cases the queue comments, and
   a decline match escalates to a human with a comment, instead of
@@ -867,10 +868,10 @@ implementing PR requires plusky's review before landing.
 4. Human handoff: escalation record and run report. Stage 1.
 5. Comment action: post triage comments. Needs the geectl
    pull-request review-level act; the OBS arm also needs the
-   action-count exposure (see Discovery). Stage 2.
+   per-action target revision and diff (see Discovery). Stage 2.
 6. Request-changes action — reject. Needs the geectl
    pull-request review-level act; the OBS arm also needs the
-   action-count exposure (see Discovery). Stage 3.
+   per-action target revision and diff (see Discovery). Stage 3.
 7. Trivial-fix follow-up: after a human approval bound to the exact
    reviewed revision, the agent applies the trivial fix (Gitea push
    to the PR branch or follow-up PR; OBS direct commit to the
