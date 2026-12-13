@@ -363,6 +363,19 @@ pub(crate) fn is_missing_gitea_arm(err: &GeectlError) -> bool {
     err.kind() == ErrorKind::ConfigError && err.to_string().contains(MISSING_GITEA_ARM_MESSAGE)
 }
 
+/// The warning-severity findings of a filing, rendered one line
+/// each (`warning: rule: message`). Error-severity findings refuse
+/// the filing inside geectl, so a filed change carries only
+/// warnings — the operator's signal that the filed change is worth
+/// a look, surfaced on the filing log rather than dropped.
+fn validator_warnings(findings: &[geectl::validators::Finding]) -> Vec<String> {
+    findings
+        .iter()
+        .filter(|finding| matches!(finding.severity, geectl::validators::Severity::Warning))
+        .map(|finding| finding.render())
+        .collect()
+}
+
 impl ObsGateway for GeectlObsGateway<'_> {
     fn devel_project(
         &self,
@@ -524,6 +537,22 @@ impl ObsGateway for GeectlObsGateway<'_> {
             geectl::validators::ValidatorRegistry::new(),
         );
         let result = filing.file(payload);
+        // The filing went through (live, or planned in dry-run):
+        // surface its warning-severity findings, which nothing
+        // else reads — error findings refuse the filing inside
+        // geectl, so only warnings can reach here. A failed filing
+        // returns its error unchanged; the refusal is the signal.
+        if result.is_ok() {
+            for warning in validator_warnings(&filing.validator_report().findings) {
+                eprintln!(
+                    "validator warning filing {}:{} -> {}: {}",
+                    payload.source_project(),
+                    payload.source_package(),
+                    payload.target_project(),
+                    warning
+                );
+            }
+        }
         dry_run.merge_plan(&geectl_dry.plan());
         result
     }
@@ -768,6 +797,31 @@ mod tests {
         .expect_err("exhausted retries return");
         assert_eq!(err.kind(), ErrorKind::NetworkError);
         assert_eq!(*attempts.lock().unwrap(), 3);
+    }
+
+    /// Warning-severity findings render, error-severity findings
+    /// do not: `file_submit` surfaces only warnings (errors refuse
+    /// the filing inside geectl), so the filter is the whole
+    /// surfacing contract.
+    #[test]
+    fn validator_warnings_keep_warnings_only() {
+        use geectl::validators::Finding;
+        let findings = vec![
+            Finding::warning(
+                "source-url-unreachable",
+                "cannot reach https://example.invalid/x".to_string(),
+            ),
+            Finding::error("copyright-missing", "no copyright holder".to_string()),
+            Finding::warning("changelog-shape", "entry lacks a detail line".to_string()),
+        ];
+        assert_eq!(
+            validator_warnings(&findings),
+            vec![
+                "warning: source-url-unreachable: cannot reach https://example.invalid/x"
+                    .to_string(),
+                "warning: changelog-shape: entry lacks a detail line".to_string(),
+            ]
+        );
     }
 
     /// The gateway merges geectl's dry-run filing lines into
