@@ -905,9 +905,7 @@ fn file_pending_filing(
         }
         Ok(StampProof::WaitNits(reason)) => {
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-            if lock_fresh {
-                let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
-            }
+            restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::WaitNits { reason };
         }
         Ok(StampProof::NoGo(reason)) => {
@@ -936,9 +934,7 @@ fn file_pending_filing(
                 return FileOutcome::Stale(format!("the branch tree is gone: {err}"));
             }
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-            if lock_fresh {
-                let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
-            }
+            restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::Retryable {
                 reason: format!(
                     "cannot re-read the branch tree for {}: {err}",
@@ -968,9 +964,7 @@ fn file_pending_filing(
                 return FileOutcome::AuthFailed { forge: "OBS" };
             }
             let _ = queue.unlock_entry_for(&entry.package, &entry.instance, dry_run);
-            if lock_fresh {
-                let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
-            }
+            restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::Retryable {
                 reason: format!(
                     "cannot re-check the stranded/landed legs for {}: {err}",
@@ -3841,6 +3835,109 @@ mod tests {
             .expect("queue add");
         restore_attempt_on_pre_failure(&mut queue, &entry, false, &dry);
         assert_eq!(queue.find("foo").unwrap().attempts, 1);
+    }
+
+    #[test]
+    fn pending_filing_pre_failure_arms_restore_the_attempt() {
+        // R5b-L1: the three pre-failure arms in `file_pending_filing`
+        // — GO-with-nits, branch-tree re-read error, stranded/landed
+        // re-check error — read the shared restore, like the
+        // post-validation arms: a fresh lock's spent attempt comes
+        // back, the lock is released, and the outcome is the arm's
+        // own. The helper itself is pinned by
+        // `restore_attempt_on_pre_failure_gives_back_one_attempt_when_fresh`;
+        // this pins the three arms to it.
+        let dry = live();
+
+        // WaitNits: a GO with nits waits instead of filing.
+        let mut queue = test_queue();
+        let tree = add_unjudged_entry(&mut queue);
+        let verdict = OcrVerdict::go_with_nits(
+            tree.clone(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.changes".to_string(),
+                line: 3,
+                evidence: "trailing whitespace".to_string(),
+                grade: OcrGrade::Nit,
+            }],
+        )
+        .expect("nits-only GO builds");
+        record_verdict(&mut queue, "foo", verdict, &tree, &dry);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let entry = queue.find("foo").expect("entry").clone();
+        let filing = entry.pending_filing.clone().expect("filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
+        assert!(
+            matches!(outcome, FileOutcome::WaitNits { .. }),
+            "expected WaitNits for a GO with nits"
+        );
+        let entry = queue.find("foo").expect("entry");
+        assert_eq!(entry.attempts, 0, "the fresh lock's attempt comes back");
+        assert!(entry.lock.is_none(), "the lock is released");
+
+        // Branch-tree re-read error: the tree cannot be re-read.
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let entry = queue.find("foo").expect("entry").clone();
+        let filing = entry.pending_filing.clone().expect("filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Err(GeectlError::new(ErrorKind::InternalError, "boom"));
+        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
+        match outcome {
+            FileOutcome::Retryable { reason } => assert!(
+                reason.contains("cannot re-read the branch tree for foo"),
+                "the Retryable names the re-read failure: {reason}"
+            ),
+            _ => panic!("expected Retryable for a tree re-read error"),
+        }
+        let entry = queue.find("foo").expect("entry");
+        assert_eq!(entry.attempts, 0, "the fresh lock's attempt comes back");
+        assert!(entry.lock.is_none(), "the lock is released");
+
+        // Stranded/landed re-check error: the devel lookup fails.
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let entry = queue.find("foo").expect("entry").clone();
+        let filing = entry.pending_filing.clone().expect("filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
+        let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
+        match outcome {
+            FileOutcome::Retryable { reason } => assert!(
+                reason.contains("cannot re-check the stranded/landed legs for foo"),
+                "the Retryable names the re-check failure: {reason}"
+            ),
+            _ => panic!("expected Retryable for a stranded re-check error"),
+        }
+        let entry = queue.find("foo").expect("entry");
+        assert_eq!(entry.attempts, 0, "the fresh lock's attempt comes back");
+        assert!(entry.lock.is_none(), "the lock is released");
+
+        // The atom: the shared restore is the sole spelling of the
+        // inline restore in this file — the three arms above read
+        // it instead of spelling it. The needle is built from
+        // parts so this assertion does not count itself.
+        let source = include_str!("submitter.rs");
+        let inline = ["unspend", "_attempt_for"].concat();
+        assert_eq!(
+            source.matches(inline.as_str()).count(),
+            1,
+            "the shared restore is the only inline-restore spelling left"
+        );
     }
 
     #[test]
