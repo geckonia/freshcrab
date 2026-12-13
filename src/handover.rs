@@ -770,7 +770,11 @@ pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, 
 /// unfinished: reclaim proceeds as before, never parked on a
 /// file it cannot prove finished.
 pub fn handover_completion_present(path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else {
+    // The live file is the claimed variant when the watcher
+    // claimed it (Low 1): the recorded path is gone after any
+    // claim, so reading it directly always fails for a real run.
+    let live = live_handover_path(path);
+    let Ok(text) = std::fs::read_to_string(&live) else {
         return false;
     };
     let Ok(file) = serde_json::from_str::<HandoverFile>(&text) else {
@@ -783,7 +787,7 @@ pub fn handover_completion_present(path: &Path) -> bool {
     let completion = if completion.is_absolute() {
         completion.to_path_buf()
     } else {
-        match path.parent() {
+        match live.parent() {
             Some(parent) => parent.join(completion),
             None => completion.to_path_buf(),
         }
@@ -1379,16 +1383,15 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let claimed = dir.path().join("run-1.claimed.json");
-        std::fs::copy(&recorded, &claimed).unwrap();
+        // The watcher claims by rename, not copy: after the
+        // claim the recorded path is gone (nit 2).
+        std::fs::rename(&recorded, &claimed).unwrap();
         let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Revoked);
         let revoked = read_handover_file(&claimed);
         assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
         assert_eq!(revoked.state, HANDOVER_STATE_REVOKED);
-        // The recorded file is untouched: the watcher claimed it away.
-        let original = read_handover_file(&recorded);
-        assert_eq!(original.revoked, None);
-        assert_eq!(original.state, HANDOVER_STATE_REQUESTED);
+        assert!(!recorded.exists());
     }
 
     #[test]
@@ -1455,6 +1458,27 @@ mod tests {
         // even if the completion file moved.
         let dir = tempfile::TempDir::new().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        assert!(handover_completion_present(&recorded));
+    }
+
+    #[test]
+    fn completion_present_resolves_claimed_file() {
+        // The watcher claims by rename: after any claim the
+        // recorded path is gone, so the check must resolve the
+        // claimed variant (Low 1).
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let claimed = dir.path().join("run-1.claimed.json");
+        std::fs::rename(&recorded, &claimed).unwrap();
+        assert!(!handover_completion_present(&recorded));
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
         assert!(handover_completion_present(&recorded));
     }
 

@@ -12641,9 +12641,9 @@ mod tests {
     fn reclaim_revokes_claimed_muse_handover() {
         let (dir, mut queue, dry, handover_path) = muse_spawn_setup("reclaim-muse-revoke", 1000);
         // The watcher claimed the file: the live file is the
-        // claimed variant, the recorded path is stale.
+        // claimed variant, the recorded path is gone (rename).
         let claimed = dir.join("handover").join("run-1.claimed.json");
-        std::fs::copy(&handover_path, &claimed).unwrap();
+        std::fs::rename(&handover_path, &claimed).unwrap();
         let inspector = FakeInspector::new();
         let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
         assert_eq!(summary.queue_requeued, 1);
@@ -12654,15 +12654,15 @@ mod tests {
         let revoked = read_muse_handover(&claimed);
         assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
         assert_eq!(revoked.state, "revoked");
-        // The recorded file is untouched: the watcher claimed it away.
-        let original = read_muse_handover(&handover_path);
-        assert_eq!(original.revoked, None);
-        assert_eq!(original.state, "requested");
+        assert!(!handover_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn reclaim_removes_unclaimed_muse_handover() {
+        // Preservation pin, not a revoke discriminator: the
+        // unclaimed case removes the file under both old and new
+        // code (issue #496); only the claimed case revokes.
         let (dir, mut queue, dry, handover_path) = muse_spawn_setup("reclaim-muse-remove", 1000);
         let inspector = FakeInspector::new();
         let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
@@ -12681,7 +12681,7 @@ mod tests {
             .record_action_intent_for("foo", "", "file", &dry)
             .unwrap();
         let claimed = dir.join("handover").join("run-1.claimed.json");
-        std::fs::copy(&handover_path, &claimed).unwrap();
+        std::fs::rename(&handover_path, &claimed).unwrap();
         let inspector = FakeInspector::new();
         let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
         assert_eq!(summary.queue_parked, 1);
@@ -12702,7 +12702,11 @@ mod tests {
         let (dir, mut queue, dry, handover_path) = muse_spawn_setup("reclaim-muse-done", 1000);
         // The worker finished: its completion file is present,
         // so the next cycle collects it instead of reclaiming
-        // the spawn and the handover away from under it.
+        // the spawn and the handover away from under it. The
+        // file lives at the claimed variant (Low 1): the watcher
+        // claimed it by rename before the worker finished.
+        let claimed = dir.join("handover").join("run-1.claimed.json");
+        std::fs::rename(&handover_path, &claimed).unwrap();
         std::fs::write(
             dir.join("handover")
                 .join("work")
@@ -12718,8 +12722,60 @@ mod tests {
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "in_progress");
         assert!(stored.spawn_record.is_some());
-        let untouched = read_muse_handover(&handover_path);
+        let untouched = read_muse_handover(&claimed);
         assert_eq!(untouched.revoked, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_does_not_escalate_finished_muse_run_for_content_silence() {
+        // Low 2: collect heartbeats a parked Muse lock fresh each
+        // cycle, so a finished run's content freezes while its
+        // lock stays fresh — without the exemption the same pass
+        // would escalate it for content silence and park it out
+        // of collect's reach. The heartbeat below models that
+        // collect pass; the run must stay parked, un-escalated.
+        let (dir, mut queue, dry, handover_path) = muse_spawn_setup("reclaim-muse-silence", 1000);
+        let claimed = dir.join("handover").join("run-1.claimed.json");
+        std::fs::rename(&handover_path, &claimed).unwrap();
+        std::fs::write(
+            dir.join("handover")
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        queue
+            .heartbeat_entry_for("foo", "", None, HandoffProgress::default(), 4600, &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_content_silence, 0);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "in_progress");
+        assert!(stored.spawn_record.is_some());
+        assert!(stored.lock.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_escalates_unfinished_muse_run_for_content_silence() {
+        // Control for the exemption above: an unfinished run with
+        // the same fresh lock and frozen content still escalates
+        // — the exemption is completion-specific, not a blanket
+        // Muse pass.
+        let (dir, mut queue, dry, _handover_path) =
+            muse_spawn_setup("reclaim-muse-silence-live", 1000);
+        queue
+            .heartbeat_entry_for("foo", "", None, HandoffProgress::default(), 4600, &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_content_silence, 1);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        assert!(stored.spawn_record.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
