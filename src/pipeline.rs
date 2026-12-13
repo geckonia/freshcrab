@@ -35,7 +35,10 @@ use crate::error::map_obs_credentials_error;
 use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardVerdict;
-use crate::handover::revoke_handover_file;
+use crate::handover::{
+    revoke_handover_file, HandoverFile, HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED,
+    HANDOVER_STATE_FAILED, HANDOVER_STATE_REVOKED,
+};
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::live_executor::{
     reports_missing_container, CompletionFile, ContainerInspector, ContainerState, LiveExecutor,
@@ -46,7 +49,7 @@ use crate::observer::Observer;
 use crate::queue::{
     now_iso, now_unix, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue, QueueEntry,
     QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
-    ReviewerDiscoveryRecord, SubmissionBaseline, DAILY_SR_CAP_REASON,
+    ReviewerDiscoveryRecord, SpawnRecord, SubmissionBaseline, DAILY_SR_CAP_REASON,
 };
 use crate::review_queue::{
     act_accept_trivial, act_follow_up, acting_login, classify_records, discover, effective_obs_url,
@@ -62,7 +65,10 @@ use crate::sources::registry::DownSet;
 use crate::sources::{env_token, ForgeKind, ForgeSource, PollScope};
 use crate::testing::Testing;
 use crate::watcher::{WatchCoverage, Watcher};
-use crate::worker::{DryRunExecutor, UpdateExecutor, Worker, WorkerOutcome};
+use crate::worker::{
+    merge_muse_verdict, read_verdict_sidecar, DryRunExecutor, MuseCompletion, MuseVerdictMerge,
+    UpdateExecutor, Worker, WorkerOutcome,
+};
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::{BuildResults, DevelRecord};
@@ -715,8 +721,13 @@ fn park_with_heartbeat(
 /// alone (the call site gates on that).
 ///
 /// The state machine, per spawned entry:
-/// - opencode only: a non-opencode spawn (Muse) stays parked for
-///   its own collector (M5 makes collect backend-agnostic).
+/// - Muse: no container to inspect — the state machine is the
+///   handover state plus heartbeat freshness (M5): a `failed`
+///   handover takes the crash path; `revoked`/`collected` stay
+///   parked; a completion present validates (a sidecar is only
+///   trusted once the watcher marked the pair `completed`);
+///   no completion with a fresh lock parks, with a stale lock
+///   or over the backstop takes the crash path.
 /// - inspect error: leave parked, log loudly, and heartbeat
 ///   the lock so reclaim does not clear the spawn while the
 ///   container may still mutate the branch; a running container
@@ -796,17 +807,35 @@ pub(crate) fn collect_finished_runs(
             .spawn_record
             .as_ref()
             .expect("filtered on spawn_record");
+        if spawn.backend == AgentBackend::Muse {
+            if collect_muse_entry(
+                queue,
+                observer,
+                &router,
+                &mut report,
+                entry,
+                spawn,
+                worker,
+                config,
+                dry_run,
+                testing,
+                now,
+                max_run_secs,
+            )? {
+                cleared_any = true;
+            }
+            continue;
+        }
         if spawn.backend != AgentBackend::Opencode {
             eprintln!(
                 "collect: {}: backend {:?} has no collector yet, leaving parked",
                 entry.package, spawn.backend
             );
-            // No collector exists for this backend yet (M5 makes
-            // collect backend-agnostic), so the entry stays parked
-            // — but a stale lock would let reclaim clear the spawn
-            // and requeue it while the run may still mutate the
-            // branch: heartbeat first, like the inspect-error and
-            // kill-failure paths.
+            // No collector exists for this backend yet, so the
+            // entry stays parked — but a stale lock would let
+            // reclaim clear the spawn and requeue it while the run
+            // may still mutate the branch: heartbeat first, like
+            // the inspect-error and kill-failure paths.
             park_with_heartbeat(queue, entry, &mut report, now, dry_run);
             continue;
         }
@@ -931,114 +960,21 @@ pub(crate) fn collect_finished_runs(
             }
         };
         let outcome = worker.collect(entry, queue, &completion);
-        // Cap pre-check: a filing needs an SR slot, and the cap
-        // is spent — cap-stop the entry instead of routing it.
-        // Routing would reserve, fail, and abort the whole
-        // collect (spawn uncleared, spend already recorded). The
-        // entry stays parked with its spawn and a heartbeat, so
-        // reclaim does not clear it and requeue it while the
-        // filing waits for the cap to reset; the next cycle
-        // collects it again. Non-filing outcomes need no slot and
-        // route normally. A held testing filing never consumes a
-        // slot, so it is never cap-stopped (see dispatch).
-        if matches!(outcome, WorkerOutcome::ReadyToFile { .. })
-            && queue.no_sr_slot_left(config.daily_sr_cap)
-            && Queue::sr_bound(entry)
-            && !entry.testing_hold_applies(testing)
-        {
-            report.count_cap_stopped(ForgeKind::Obs.as_str(), &entry.instance);
-            report.outcomes.push(DispatchEntryOutcome {
-                package: entry.package.clone(),
-                forge: ForgeKind::Obs.as_str().to_string(),
-                instance: entry.instance.clone(),
-                outcome: "cap-stopped".to_string(),
-                reason: DAILY_SR_CAP_REASON.to_string(),
-                sr_id: None,
-                forward: false,
-            });
-            // Heartbeat before the decision save, so the save
-            // persists it: no filing is recorded on this path
-            // (routing is skipped), so nothing cleared the lock —
-            // the heartbeat is the operative protection, not a
-            // no-op: without it reclaim (later this run) would
-            // clear the spawn and requeue the entry while the
-            // filing waits for the cap.
-            if let Err(e) = queue.heartbeat_entry_for(
-                &entry.package,
-                &entry.instance,
-                None,
-                HandoffProgress::default(),
-                now,
-                dry_run,
-            ) {
-                eprintln!(
-                    "collect: {}: heartbeat for cap-stopped entry failed: {e}",
-                    entry.package
-                );
-            }
-            // A failed recording must not abort the whole collect:
-            // the entry stays parked with its spawn and a
-            // heartbeat, so the next cycle retries it — one entry's
-            // disk error must not strand every entry behind it in
-            // snapshot order. The failure still rides the report's
-            // `save_failed` to the cycle-end rescue save (see
-            // `finish_cycle`): without it the flush shortcut would
-            // report clean and the next reload would drop the
-            // cap-stop decision the heartbeat exists to protect.
-            if let Err(e) = record_dispatch_outcome(
-                queue,
-                dry_run,
-                report.outcomes.last().expect("outcome just pushed"),
-            ) {
-                eprintln!(
-                    "collect: {}: recording the cap-stop failed: {e}; continuing with the next entry",
-                    entry.package
-                );
-                report.save_failed = true;
-            }
-            continue;
-        }
-        // Clear the spawn before routing (see
-        // `route_and_clear_spawn`): the routing save inside
-        // route() then lands the routed + cleared state in one
-        // save, so a crash or save failure can never leave a
-        // routed-but-spawned entry behind for the next cycle to
-        // re-collect.
-        route_and_clear_spawn(
+        if route_collected_outcome(
             queue,
             &router,
             observer,
             entry,
             outcome,
+            Some(&completion),
             &mut report,
+            config,
             dry_run,
-        )
-        .map_err(|e| format!("collect: {}: routing failed: {e}", entry.package))?;
-        // Metered spend, from the completion file, recorded only
-        // once the routing save landed the routed + cleared entry:
-        // the dispatch estimate already stands, so only the
-        // overshoot over it is recorded (see
-        // `record_metered_actual`), and a re-collection must never
-        // record the same overshoot twice. The ledger input folds
-        // cache reads and writes into the input count at the input
-        // price. A failed record logs loudly and the estimate
-        // stands — accounting never blocks a filing. No observer
-        // or no tokens: nothing to commit. The overshoot is priced
-        // at the model the estimate was committed at, never the
-        // agent-reported model from the completion.
-        if completion.has_tokens() {
-            if let Some(observer) = observer.as_deref_mut() {
-                let model = observer.action_unit_model().to_string();
-                let actual = completion.to_token_usage();
-                if let Err(e) = observer.record_metered_actual(&model, actual, dry_run) {
-                    eprintln!(
-                        "collect: {}: metered spend not recorded: {e}; the estimate stands",
-                        entry.package
-                    );
-                }
-            }
+            testing,
+            now,
+        )? {
+            cleared_any = true;
         }
-        cleared_any = true;
     }
     // Persist the cleared spawn records (and the routings) before
     // dispatch runs: a run that aborts after collect must not
@@ -1051,6 +987,405 @@ pub(crate) fn collect_finished_runs(
     Ok(report)
 }
 
+/// Collect one Muse-backend run (Muse backend, M5): no container
+/// to inspect, so the state machine is the handover state plus
+/// heartbeat freshness. Returns `Ok(true)` when the spawn was
+/// cleared (routed or crash-pathed) and `Ok(false)` when the
+/// entry stays parked with its spawn. An error aborts the whole
+/// collect, like the opencode crash path's `?`.
+#[allow(clippy::too_many_arguments)]
+fn collect_muse_entry(
+    queue: &mut Queue,
+    observer: &mut Option<&mut Observer>,
+    router: &CollectRouter<'_>,
+    report: &mut DispatchReport,
+    entry: &QueueEntry,
+    spawn: &SpawnRecord,
+    worker: &Worker<'_>,
+    config: &Config,
+    dry_run: &DryRun,
+    testing: bool,
+    now: u64,
+    max_run_secs: u64,
+) -> Result<bool, String> {
+    // The handover file is the run's liveness signal: the
+    // watcher transitions it, the daemon reads it. An unreadable
+    // file proves nothing, so the entry parks with a heartbeat
+    // like the opencode inspect-error path — reclaim must not
+    // clear the spawn while the run may still mutate the branch.
+    let Some(handover_path) = spawn.handover_path.as_deref() else {
+        eprintln!(
+            "collect: {}: Muse spawn record carries no handover path, leaving parked",
+            entry.package
+        );
+        if heartbeat_parked_log(queue, entry, now, dry_run) {
+            report.save_failed = true;
+        }
+        return Ok(false);
+    };
+    let handover = match HandoverFile::read_from(std::path::Path::new(handover_path)) {
+        Ok(handover) => handover,
+        Err(e) => {
+            eprintln!(
+                "collect: {}: handover file unreadable: {e}, leaving parked",
+                entry.package
+            );
+            if heartbeat_parked_log(queue, entry, now, dry_run) {
+                report.save_failed = true;
+            }
+            return Ok(false);
+        }
+    };
+    if handover.run_id != spawn.run_id {
+        eprintln!(
+            "collect: {}: handover file names run {} but the spawn is {}, leaving parked",
+            entry.package, handover.run_id, spawn.run_id
+        );
+        if heartbeat_parked_log(queue, entry, now, dry_run) {
+            report.save_failed = true;
+        }
+        return Ok(false);
+    }
+    // A failed handover is the watcher's terminal stop without a
+    // completion file: the crash path, per the design.
+    if handover.state == HANDOVER_STATE_FAILED {
+        route_crash_handoff(
+            queue,
+            router,
+            observer,
+            report,
+            entry,
+            &spawn.workdir,
+            "handover state is failed: the watcher reported a terminal stop without a completion file",
+            dry_run,
+        )?;
+        return Ok(true);
+    }
+    // Revoked is reclaim's (M6) and collected is the daemon's own
+    // mark: neither is collected twice.
+    if handover.state == HANDOVER_STATE_REVOKED || handover.state == HANDOVER_STATE_COLLECTED {
+        if heartbeat_parked_log(queue, entry, now, dry_run) {
+            report.save_failed = true;
+        }
+        return Ok(false);
+    }
+    // Completion presence comes before the freshness crash: a
+    // finished run's lock goes stale — the worker stops
+    // heartbeating when it exits — so a stale lock with a
+    // completion present is a finished run, not a dead one. A
+    // missing completion is not an error (#565 item 5): the run
+    // has not finished yet, so it parks.
+    let workdir = std::path::Path::new(&spawn.workdir);
+    let completion = match MuseCompletion::read_from_opt(workdir) {
+        Ok(completion) => completion,
+        Err(e) => {
+            route_crash_handoff(
+                queue,
+                router,
+                observer,
+                report,
+                entry,
+                &spawn.workdir,
+                &format!("completion file unreadable: {e}"),
+                dry_run,
+            )?;
+            return Ok(true);
+        }
+    };
+    let Some(completion) = completion else {
+        // No completion yet. The watcher marked the pair complete
+        // but the file is gone: fail closed on the crash path
+        // instead of parking a run the watcher already attested
+        // as finished.
+        if handover.state == HANDOVER_STATE_COMPLETED {
+            route_crash_handoff(
+                queue,
+                router,
+                observer,
+                report,
+                entry,
+                &spawn.workdir,
+                "handover state is completed but the completion file is missing",
+                dry_run,
+            )?;
+            return Ok(true);
+        }
+        let stale = entry.lock.as_ref().is_some_and(|lock| lock.is_stale(now));
+        let started = spawn.started_at.parse::<u64>().unwrap_or(0);
+        // An unparsable started_at cannot prove the run fresh:
+        // fail closed and treat it as over the backstop, like
+        // the opencode path.
+        let over_backstop = started == 0 || now.saturating_sub(started) > max_run_secs;
+        if !stale && !over_backstop {
+            return Ok(false);
+        }
+        let why = match (stale, over_backstop) {
+            (true, true) => "stale and over max_run_secs",
+            (true, false) => "stale (no progress for the worker limit)",
+            (false, true) => "over max_run_secs",
+            (false, false) => unreachable!(),
+        };
+        route_crash_handoff(
+            queue,
+            router,
+            observer,
+            report,
+            entry,
+            &spawn.workdir,
+            &format!("Muse worker still running: {why}"),
+            dry_run,
+        )?;
+        return Ok(true);
+    };
+    // A present completion validates against the spawn and the
+    // entry (shapes, timestamps, null tokens/model): a worker
+    // that died without attesting takes the crash path, like the
+    // opencode invalid completion.
+    if let Err(e) = validate_muse_completion(&completion, spawn, entry) {
+        route_crash_handoff(
+            queue,
+            router,
+            observer,
+            report,
+            entry,
+            &spawn.workdir,
+            &format!("completion file invalid: {e}"),
+            dry_run,
+        )?;
+        return Ok(true);
+    }
+    // The verdict sidecar: a present but malformed sidecar fails
+    // the read and the run takes the crash path — it escalates
+    // fail-closed instead of filing on an unproven verdict.
+    // Absent parks: the watcher spawns the delegate.
+    let sidecar = match read_verdict_sidecar(workdir) {
+        Ok(sidecar) => sidecar,
+        Err(e) => {
+            route_crash_handoff(
+                queue,
+                router,
+                observer,
+                report,
+                entry,
+                &spawn.workdir,
+                &format!("verdict file unreadable: {e}"),
+                dry_run,
+            )?;
+            return Ok(true);
+        }
+    };
+    // The sidecar is only trusted once the watcher attested the
+    // pair (handover state `completed`): the delegate is spawned
+    // by the watcher, so a verdict present while the run is still
+    // `working` may be the worker's own forgery — it parks until
+    // the watcher marks the pair complete. The grader binding in
+    // the merge is the second half of that boundary.
+    if sidecar.is_some() && handover.state != HANDOVER_STATE_COMPLETED {
+        eprintln!(
+            "collect: {}: verdict sidecar present but handover state is {}, leaving parked until the watcher attests the pair",
+            entry.package, handover.state
+        );
+        if heartbeat_parked_log(queue, entry, now, dry_run) {
+            report.save_failed = true;
+        }
+        return Ok(false);
+    }
+    let (outcome, converted) = match merge_muse_verdict(&completion, sidecar.as_ref()) {
+        MuseVerdictMerge::Parked => {
+            if heartbeat_parked_log(queue, entry, now, dry_run) {
+                report.save_failed = true;
+            }
+            return Ok(false);
+        }
+        MuseVerdictMerge::Escalated {
+            reason: _,
+            verdict: Some(verdict),
+        } => {
+            // NO-GO: convert the pair to the opencode shape and
+            // let Worker::collect record the verdict and build the
+            // ocr-review handoff, exactly like the opencode NO-GO.
+            let converted = CompletionFile { verdict: Some(verdict), ..completion.clone() };
+            (worker.collect(entry, queue, &converted), Some(converted))
+        }
+        MuseVerdictMerge::Escalated {
+            reason,
+            verdict: None,
+        } => {
+            // A worker-written verdict, unattested steps, a tree
+            // mismatch, or an unbound grader: escalate with the
+            // merge's precise reason, not the crash path — the
+            // run finished, only the verdict is untrusted.
+            (
+                worker.escalate(
+                    entry,
+                    "collect",
+                    reason,
+                    Some(completion.branch_project.as_str()),
+                ),
+                None,
+            )
+        }
+        MuseVerdictMerge::ReadyToFile { verdict } => {
+            let converted = CompletionFile { verdict: Some(verdict), ..completion.clone() };
+            (worker.collect(entry, queue, &converted), Some(converted))
+        }
+    };
+    route_collected_outcome(
+        queue,
+        router,
+        observer,
+        entry,
+        outcome,
+        converted.as_ref(),
+        &mut *report,
+        config,
+        dry_run,
+        testing,
+        now,
+    )
+}
+
+/// Route one collected outcome: the cap pre-check, the
+/// spawn-clearing route, and the metered-spend commit, shared by
+/// the opencode and Muse collectors (Muse backend, M5) — the two
+/// backends differ only in how the outcome was produced, never in
+/// what routing does with it. Returns `Ok(true)` when the spawn
+/// was cleared (routed) and `Ok(false)` when the entry stays
+/// parked with its spawn (cap-stopped). `completion` is the
+/// opencode completion, or the converted Muse one; `None` when
+/// the outcome carries no completion to meter (a merge-Escalated
+/// Muse outcome without a converted completion) — the metered
+/// block is skipped, the routing stands.
+#[allow(clippy::too_many_arguments)]
+fn route_collected_outcome(
+    queue: &mut Queue,
+    router: &CollectRouter<'_>,
+    observer: &mut Option<&mut Observer>,
+    entry: &QueueEntry,
+    outcome: WorkerOutcome,
+    completion: Option<&CompletionFile>,
+    report: &mut DispatchReport,
+    config: &Config,
+    dry_run: &DryRun,
+    testing: bool,
+    now: u64,
+) -> Result<bool, String> {
+    // Cap pre-check: a filing needs an SR slot, and the cap
+    // is spent — cap-stop the entry instead of routing it.
+    // Routing would reserve, fail, and abort the whole
+    // collect (spawn uncleared, spend already recorded). The
+    // entry stays parked with its spawn and a heartbeat, so
+    // reclaim does not clear it and requeue it while the
+    // filing waits for the cap to reset; the next cycle
+    // collects it again. Non-filing outcomes need no slot and
+    // route normally. A held testing filing never consumes a
+    // slot, so it is never cap-stopped (see dispatch).
+    if matches!(outcome, WorkerOutcome::ReadyToFile { .. })
+        && queue.no_sr_slot_left(config.daily_sr_cap)
+        && Queue::sr_bound(entry)
+        && !entry.testing_hold_applies(testing)
+    {
+        report.count_cap_stopped(ForgeKind::Obs.as_str(), &entry.instance);
+        report.outcomes.push(DispatchEntryOutcome {
+            package: entry.package.clone(),
+            forge: ForgeKind::Obs.as_str().to_string(),
+            instance: entry.instance.clone(),
+            outcome: "cap-stopped".to_string(),
+            reason: DAILY_SR_CAP_REASON.to_string(),
+            sr_id: None,
+            forward: false,
+        });
+        // Heartbeat before the decision save, so the save
+        // persists it: no filing is recorded on this path
+        // (routing is skipped), so nothing cleared the lock —
+        // the heartbeat is the operative protection, not a
+        // no-op: without it reclaim (later this run) would
+        // clear the spawn and requeue the entry while the
+        // filing waits for the cap.
+        if let Err(e) = queue.heartbeat_entry_for(
+            &entry.package,
+            &entry.instance,
+            None,
+            HandoffProgress::default(),
+            now,
+            dry_run,
+        ) {
+            eprintln!(
+                "collect: {}: heartbeat for cap-stopped entry failed: {e}",
+                entry.package
+            );
+        }
+        // A failed recording must not abort the whole collect:
+        // the entry stays parked with its spawn and a
+        // heartbeat, so the next cycle retries it — one entry's
+        // disk error must not strand every entry behind it in
+        // snapshot order. The failure still rides the report's
+        // `save_failed` to the cycle-end rescue save (see
+        // `finish_cycle`): without it the flush shortcut would
+        // report clean and the next reload would drop the
+        // cap-stop decision the heartbeat exists to protect.
+        if let Err(e) = record_dispatch_outcome(
+            queue,
+            dry_run,
+            report.outcomes.last().expect("outcome just pushed"),
+        ) {
+            eprintln!(
+                "collect: {}: recording the cap-stop failed: {e}; continuing with the next entry",
+                entry.package
+            );
+            report.save_failed = true;
+        }
+        return Ok(false);
+    }
+    // Clear the spawn before routing (see
+    // `route_and_clear_spawn`): the routing save inside
+    // route() then lands the routed + cleared state in one
+    // save, so a crash or save failure can never leave a
+    // routed-but-spawned entry behind for the next cycle to
+    // re-collect.
+    route_and_clear_spawn(
+        queue,
+        router,
+        observer,
+        entry,
+        outcome,
+        &mut *report,
+        dry_run,
+    )
+    .map_err(|e| format!("collect: {}: routing failed: {e}", entry.package))?;
+    // A merge-Escalated outcome without a converted
+    // completion carries no tokens to commit: routing
+    // already happened above, so the spawn is cleared
+    // either way.
+    let Some(completion) = completion else {
+        return Ok(true);
+    };
+    // Metered spend, from the completion file, recorded only
+    // once the routing save landed the routed + cleared entry:
+    // the dispatch estimate already stands, so only the
+    // overshoot over it is recorded (see
+    // `record_metered_actual`), and a re-collection must never
+    // record the same overshoot twice. The ledger input folds
+    // cache reads and writes into the input count at the input
+    // price. A failed record logs loudly and the estimate
+    // stands — accounting never blocks a filing. No observer
+    // or no tokens: nothing to commit. The overshoot is priced
+    // at the model the estimate was committed at, never the
+    // agent-reported model from the completion.
+    if completion.has_tokens() {
+        if let Some(observer) = observer.as_deref_mut() {
+            let model = observer.action_unit_model().to_string();
+            let actual = completion.to_token_usage();
+            if let Err(e) = observer.record_metered_actual(&model, actual, dry_run) {
+                eprintln!(
+                    "collect: {}: metered spend not recorded: {e}; the estimate stands",
+                    entry.package
+                );
+            }
+        }
+    }
+    Ok(true)
+}
 /// Route one collected outcome and clear the spawn record before
 /// the routing save lands, so the routed + cleared state persists
 /// in a single save: a crash or save failure between the route
@@ -1199,6 +1534,8 @@ fn stable_crash_unknown(reason: &str) -> String {
         "completion file invalid".to_string()
     } else if reason.starts_with("completion file unreadable:") {
         "completion file unreadable".to_string()
+    } else if reason.starts_with("verdict file unreadable:") {
+        "verdict file unreadable".to_string()
     } else {
         reason.to_string()
     }
@@ -11296,7 +11633,8 @@ mod tests {
     use crate::target::Target;
     use crate::test_support::{gateway_for_leap_foo, tmp_queue, FakeObsGateway};
     use crate::worker::{
-        CompletedSteps, Execution, OcrFinding, OcrGrade, OcrVerdict, UpdateExecutor, UpdatePlan,
+        CompletedSteps, Execution, MuseCompletion, OcrFinding, OcrGrade, OcrVerdict,
+        UpdateExecutor, UpdatePlan,
     };
     use geectl::error::{ErrorKind, GeectlError};
     use std::collections::{BTreeMap, HashMap};
@@ -11923,6 +12261,473 @@ mod tests {
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
         assert!(stored.pending_filing.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_muse_completion(workdir: &std::path::Path, completion: &MuseCompletion) {
+        let text = serde_json::to_string_pretty(completion).unwrap();
+        std::fs::write(workdir.join("completion.json"), text).unwrap();
+    }
+
+    fn write_muse_verdict(workdir: &std::path::Path, verdict: &OcrVerdict) {
+        let text = serde_json::to_string_pretty(verdict).unwrap();
+        std::fs::write(workdir.join("verdict.json"), text).unwrap();
+    }
+
+    fn muse_go_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::go(
+            tree.to_string(),
+            "muse-ocr-delegate:run-1".to_string(),
+            None,
+            "2026-12-13T08:00:00Z".to_string(),
+        )
+        .unwrap()
+    }
+
+    /// The Muse round-trip: run the worker to a filing, then hand
+    /// the collect step a Muse spawn (handover file + Muse
+    /// completion + delegate verdict) attesting exactly that
+    /// filing, on the gate tree it carries. Returns the queue,
+    /// workdir, completion, and verdict (not yet written — the
+    /// caller writes them, so the invalid variants can tamper
+    /// with them first). The handover state and the lock
+    /// freshness are the caller's knobs.
+    fn muse_valid_setup(
+        tag: &str,
+        handover_state: &str,
+        stale_lock: bool,
+    ) -> (
+        std::path::PathBuf,
+        Queue,
+        DryRun,
+        std::path::PathBuf,
+        MuseCompletion,
+        OcrVerdict,
+    ) {
+        let dir = test_dir(tag);
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let handover_dir = dir.join("handover");
+        std::fs::create_dir_all(&handover_dir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let gateway = leap_gateway();
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        // No spawn preset: run() never reads the spawn record,
+        // and record_spawn_for refuses a second live spawn — the
+        // Muse spawn is recorded after run() returns the filing.
+        let entry = leap_entry();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let run_outcome = worker.run(&entry, &mut queue);
+        let WorkerOutcome::ReadyToFile { filing, .. } = run_outcome else {
+            panic!("expected run() to reach ReadyToFile, got {run_outcome:?}");
+        };
+        let handover_path = handover_dir.join("run-1.json");
+        let spawn = SpawnRecord::new_muse(
+            "run-1",
+            handover_path.to_str().unwrap(),
+            workdir.to_str().unwrap(),
+        );
+        queue
+            .record_spawn_for("foo", "", spawn, &dry)
+            .expect("record Muse spawn");
+        let now = now_unix();
+        let locked_at = if stale_lock { now - 3600 } else { now };
+        queue
+            .lock_entry("foo", "worker", locked_at, &dry)
+            .expect("lock entry");
+        // Collect reads only run_id + state from the handover;
+        // the rest is a faithful fixture, not a second contract.
+        let handover = HandoverFile {
+            run_id: "run-1".to_string(),
+            backend: AgentBackend::Muse,
+            package: "foo".to_string(),
+            instance: String::new(),
+            factory_version: "1.9".to_string(),
+            upstream_version: "2.0".to_string(),
+            target: Target::Leap {
+                version: "15.6".to_string(),
+            },
+            kind: UpdateKind::Routine,
+            brief_text: "brief".to_string(),
+            plan: factory_plan(),
+            handoff: None,
+            handoff_decision: None,
+            workdir: workdir.to_str().unwrap().to_string(),
+            worktree: None,
+            completion_path: workdir
+                .join("completion.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            verdict_path: workdir.join("verdict.json").to_str().unwrap().to_string(),
+            log_path: workdir.join("agent-log.txt").to_str().unwrap().to_string(),
+            heartbeat: HandoverHeartbeat {
+                package: "foo".to_string(),
+                instance: String::new(),
+            },
+            max_run_secs: 6 * 60 * 60,
+            observer_reservation: None,
+            state: handover_state.to_string(),
+            created_at: "2026-12-13T08:00:00Z".to_string(),
+            revoked: None,
+        };
+        std::fs::write(&handover_path, serde_json::to_string(&handover).unwrap()).unwrap();
+        let verdict = muse_go_verdict(&filing.tree);
+        let completion = MuseCompletion {
+            run_id: "run-1".to_string(),
+            package: "foo".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: filing.tree.clone(),
+            branch_project: filing.source_project.clone(),
+            pending_filing: Some(filing),
+            verdict: None,
+            tokens_in: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 1000,
+            finished_at: 2000,
+            model: None,
+            log_tail: vec![],
+        };
+        (dir, queue, dry, workdir, completion, verdict)
+    }
+
+    fn muse_collect(
+        queue: &mut Queue,
+        dry: &DryRun,
+        observer: &mut Option<&mut Observer>,
+    ) -> DispatchReport {
+        let gateway = leap_gateway();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", dry);
+        let inspector = FakeInspector::new();
+        collect_finished_runs(
+            queue,
+            observer,
+            &test_config(),
+            dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn collect_muse_completed_valid_files() {
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-valid", "completed", false);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.stuck, 0);
+        assert!(report
+            .outcomes
+            .iter()
+            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert!(stored.pending_filing.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_completed_invalid_crashes() {
+        let (dir, mut queue, dry, workdir, mut completion, verdict) =
+            muse_valid_setup("muse-invalid", "completed", false);
+        // Tamper with the run id: the completion no longer
+        // belongs to this spawn.
+        completion.run_id = "run-2".to_string();
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.filed, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert_eq!(stored.status, "pending");
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert!(
+            handoff.unknown.contains("completion file invalid"),
+            "unexpected unknown: {}",
+            handoff.unknown
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_no_go_escalates_with_ocr_review() {
+        let (dir, mut queue, dry, workdir, completion, _) =
+            muse_valid_setup("muse-nogo", "completed", false);
+        // Swap the GO verdict for a NO-GO on the same tree: the
+        // run finished and graded, but the verdict refuses it.
+        let verdict = OcrVerdict::no_go(
+            completion.gate_stamp_tree.clone(),
+            "muse-ocr-delegate:run-1".to_string(),
+            None,
+            "2026-12-13T08:00:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 3,
+                evidence: "the spec still says 1.9".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .unwrap();
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        // The NO-GO parks for the fix loop: the entry stays
+        // pending with the verdict as its handoff unknown, and
+        // the routing counts it as stuck, not escalated.
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.filed, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert_eq!(stored.status, "pending");
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.step, "ocr-review");
+        assert_eq!(
+            handoff.fingerprint,
+            format!("ocr-review:{}", completion.gate_stamp_tree)
+        );
+        assert_eq!(handoff.unknown, completion.gate_stamp_tree);
+        assert!(
+            handoff.evidence.contains("foo.spec:3"),
+            "unexpected evidence: {}",
+            handoff.evidence
+        );
+        assert!(queue.llm_outage_packages().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_still_running_fresh_leaves_parked() {
+        // No completion file yet (#565 item 5: the absent read
+        // parks, it does not escalate) and a fresh lock: the run
+        // is still working.
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+            muse_valid_setup("muse-fresh", "working", false);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.escalated, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        assert!(stored.lock.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_still_running_stale_crashes() {
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+            muse_valid_setup("muse-stale", "working", true);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        // A stale lock's time remainder is spent, so the crash
+        // routes to escalate, not park: a re-spawn would have no
+        // time left in its window (see route_handoff's rule).
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.stuck, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert!(stored.handoff.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_unattested_sidecar_parks() {
+        // Both files present, but the watcher has not marked the
+        // pair complete: the sidecar is not trusted for filing
+        // yet (#565 item 1) — it parks until the watcher attests.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-unattested", "working", false);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.escalated, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_unbound_grader_escalates() {
+        let (dir, mut queue, dry, workdir, completion, _) =
+            muse_valid_setup("muse-grader", "completed", false);
+        let verdict = OcrVerdict::go(
+            completion.gate_stamp_tree.clone(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-13T08:00:00Z".to_string(),
+        )
+        .unwrap();
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        // An Escalated outcome with a handoff routes through the
+        // fix loop, like the NO-GO: stuck, not escalated.
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.escalated, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert_eq!(stored.status, "pending");
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.step, "collect");
+        assert!(
+            handoff.unknown.contains("grader"),
+            "unexpected unknown: {}",
+            handoff.unknown
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_failed_handover_crashes() {
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+            muse_valid_setup("muse-failed", "failed", false);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 1);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert!(
+            handoff.unknown.contains("handover state is failed"),
+            "unexpected unknown: {}",
+            handoff.unknown
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_revoked_leaves_parked() {
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+            muse_valid_setup("muse-revoked", "revoked", false);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.filed, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_null_tokens_estimate_stands() {
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-tokens", "completed", false);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let queue_path = dir.join("queue.json");
+        let mut settings = ObserverSettings {
+            action_unit_model: "anthropic/claude-opus-4-1".to_string(),
+            ..ObserverSettings::default()
+        };
+        settings.model_prices.insert(
+            "anthropic/claude-opus-4-1".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1000,
+                output_per_million_micros: 5000,
+            },
+        );
+        let mut observer =
+            Observer::initialize(&settings, queue_path.to_str().unwrap(), &dry).unwrap();
+        let report = muse_collect(&mut queue, &dry, &mut Some(&mut observer));
+        assert_eq!(report.filed, 0);
+        // The Muse completion carries null tokens, so collect
+        // records no metered actual: the dispatch estimate
+        // stands, untouched.
+        assert_eq!(observer.spent_in_current_month().0, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_completed_missing_completion_crashes() {
+        // The watcher attested the pair complete but the
+        // completion file is gone: fail closed on the crash path
+        // instead of parking a run already attested as finished.
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+            muse_valid_setup("muse-missing-completion", "completed", false);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 1);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(
+            handoff.unknown,
+            "handover state is completed but the completion file is missing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_malformed_sidecar_crashes_stable() {
+        // A present but malformed sidecar fails the read and the
+        // run takes the crash path — and the unknown it files
+        // under is the stable class, not the run-specific read
+        // error, so the per-fingerprint respawn cap can trip on
+        // the next cycle instead of re-spawning forever.
+        let (dir, mut queue, dry, workdir, completion, _verdict) =
+            muse_valid_setup("muse-bad-sidecar", "completed", false);
+        write_muse_completion(&workdir, &completion);
+        std::fs::write(workdir.join("verdict.json"), "{\"bogus\": 1}").unwrap();
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 1);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.unknown, "verdict file unreadable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_stale_lock_with_completion_collects() {
+        // Completion presence is checked before freshness: a
+        // stale lock does not crash a run whose completion and
+        // attested verdict are already in hand.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-stale-valid", "completed", true);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.escalated, 0);
+        assert!(report
+            .outcomes
+            .iter()
+            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert!(stored.pending_filing.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_handover_unreadable_parks() {
+        // No handover file at all: the run's state cannot be
+        // proven, so it parks with a heartbeat instead of
+        // collecting on unproven state.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-no-handover", "completed", false);
+        std::fs::remove_file(dir.join("handover").join("run-1.json")).unwrap();
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.escalated, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13244,6 +14049,12 @@ mod tests {
                 "completion file invalid: completion run id run-2 does not match spawn run id run-1"
             ),
             "completion file invalid"
+        );
+        assert_eq!(
+            stable_crash_unknown(
+                "verdict file unreadable: cannot parse verdict file /tmp/work/run-abc123/verdict.json: unknown field `bogus` at line 1 column 8"
+            ),
+            "verdict file unreadable"
         );
         assert_eq!(
             stable_crash_unknown("container exited with code 137"),
