@@ -95,7 +95,7 @@ use crate::notify::{strip_newlines, NotifyEvent};
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{
     now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, PendingFiling, Queue,
-    QueueEntry, QueueError, SpawnRecord, UpdateKind,
+    QueueEntry, QueueError, SpawnRecord, UpdateKind, OCR_REVIEW_STEP,
 };
 use crate::sources::registry::{DownMatch, DownSet};
 use crate::sources::ForgeKind;
@@ -551,7 +551,10 @@ fn route_handoff(
 /// record the same way; the one helper keeps the two arms from
 /// drifting. A router-created record is a task, not failure
 /// evidence: the Hotfix arm passes `outage_evidence` false, so
-/// ordinary fix work never declares a backend outage.
+/// ordinary fix work never declares a backend outage. An
+/// `ocr-review` record is fix-loop work by the same rule: a NO-GO
+/// verdict is the grader working, not the backend failing — the
+/// step refines the flag below, so every routing arm inherits it.
 // One argument per routing input; the three call sites pass the
 // same context, and a bundle would obscure the call sites.
 #[allow(clippy::too_many_arguments)]
@@ -577,6 +580,12 @@ fn stamp_and_route_handoff(
     let handoff = handoff
         .with_tokens_remaining(tokens)
         .with_micros_remaining(micros);
+    // A NO-GO verdict is not backend-failure evidence: the grader
+    // ran and judged, so the backend is demonstrably up — counting
+    // verdict refusals would pause dispatch on healthy backends
+    // once enough packages NO-GO, and the fix loop the NO-GO feeds
+    // would never run (live executor leaf 9).
+    let outage_evidence = outage_evidence && handoff.step != OCR_REVIEW_STEP;
     if outage_evidence && handoff.kind == HandoffKind::Llm {
         outage_packages.insert(package.to_string());
         queue.note_llm_outage_package(package);

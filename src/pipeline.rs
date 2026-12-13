@@ -11266,7 +11266,9 @@ mod tests {
     use crate::queue::{HandoffProgress, ItemLock, PendingFiling, SpawnRecord, UpdateKind};
     use crate::target::Target;
     use crate::test_support::{gateway_for_leap_foo, tmp_queue, FakeObsGateway};
-    use crate::worker::{CompletedSteps, Execution, OcrVerdict, UpdateExecutor, UpdatePlan};
+    use crate::worker::{
+        CompletedSteps, Execution, OcrFinding, OcrGrade, OcrVerdict, UpdateExecutor, UpdatePlan,
+    };
     use geectl::error::{ErrorKind, GeectlError};
     use std::collections::{BTreeMap, HashMap};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -11694,6 +11696,71 @@ mod tests {
             "unexpected unknown: {}",
             handoff.unknown
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_no_go_verdict_parks_ocr_review_handoff() {
+        let (dir, mut queue, dry, workdir, completion) = valid_setup("no-go");
+        // Swap the GO verdict for a NO-GO on the same tree: the
+        // run finished and graded, but the verdict refuses it.
+        let verdict = OcrVerdict::no_go(
+            completion.gate_stamp_tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 3,
+                evidence: "the spec still says 1.9".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .unwrap();
+        let mut completion = completion;
+        completion.verdict = Some(verdict);
+        write_completion(&workdir, &completion);
+        let gateway = leap_gateway();
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        // The NO-GO parks for the fix loop: the entry stays
+        // pending with the verdict as its handoff unknown, and
+        // the routing counts it as stuck, not escalated.
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.filed, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert_eq!(stored.status, "pending");
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.step, "ocr-review");
+        assert_eq!(
+            handoff.fingerprint,
+            format!("ocr-review:{}", completion.gate_stamp_tree)
+        );
+        assert_eq!(handoff.unknown, completion.gate_stamp_tree);
+        assert!(
+            handoff.evidence.contains("foo.spec:3"),
+            "unexpected evidence: {}",
+            handoff.evidence
+        );
+        // A verdict refusal is not backend-failure evidence: the
+        // grader ran, so the backend is up — the outage detector
+        // sees nothing for it.
+        assert!(queue.llm_outage_packages().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
