@@ -589,7 +589,7 @@ pub(crate) fn reclaim_for_cycle(
     for (path, reason) in &queue_report.cleared_handover_paths {
         match revoke_handover_file(std::path::Path::new(path), reason) {
             Ok(RevokeOutcome::Completed) => {
-                eprintln!("reclaim: handover file {path} already completed, left parked");
+                eprintln!("reclaim: handover file {path} already completed, left in place");
             }
             Ok(_) => {}
             Err(e) => {
