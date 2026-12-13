@@ -2894,7 +2894,13 @@ impl Queue {
     /// the caller reloads, re-applies its mutation, and retries, bounded by
     /// `HEARTBEAT_SAVE_ATTEMPTS`. A successful write refreshes the load-time
     /// stamps, so a second guarded save without a reload compares against the
-    /// just-written file.
+    /// just-written file. The guard read carries no size cap: the queue load
+    /// reads unbounded, so a cap here would refuse a store the daemon itself
+    /// wrote — a valid queue over the cap would load fine but could never
+    /// heartbeat again, letting live locks go stale. The guard read allocates
+    /// a second full copy of the file (peak 2x the store while the load's
+    /// copy is held); the no-follow, nonblocking and regular-file checks
+    /// still apply.
     pub fn save_if_unmodified(&mut self, dry_run: &DryRun) -> Result<GuardedSave, QueueError> {
         if !dry_run.allow(&format!("write queue state file {}", self.path)) {
             return Ok(GuardedSave::Written);
@@ -2905,6 +2911,7 @@ impl Queue {
             &text,
             self.loaded_mtime,
             self.loaded_hash,
+            None,
         )
         .map_err(QueueError)?;
         if written {
@@ -14203,8 +14210,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let handover_path = dir.path().join("run-1.json");
         std::fs::write(&handover_path, "{}").unwrap();
-        std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o000))
-            .unwrap();
+        std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o000)).unwrap();
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_entry(&mut q, "foo", UpdateKind::Routine);
@@ -14224,8 +14230,55 @@ mod tests {
         assert_eq!(entry.status, "in_progress");
         assert!(entry.lock.is_some());
         assert!(entry.spawn_record.is_some());
-        std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o644))
+        std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn guarded_save_accepts_a_queue_over_the_old_cap() {
+        // The daemon can write a valid queue over 64 MiB (load and
+        // save are unbounded), so the heartbeat's guarded save must
+        // accept it too: a cap the load does not enforce would
+        // refuse the store and let every live lock go stale.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        // Pad one entry past the old 64 MiB cap: the serialized
+        // store is a legitimate queue the daemon wrote, not a
+        // runaway file.
+        let entry = q.entries.iter_mut().find(|e| e.package == "foo").unwrap();
+        entry.escalation_reason = Some("x".repeat(65 * 1024 * 1024));
+        q.save(&live()).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 64 * 1024 * 1024);
+        let mut heartbeat = Queue::open_read(&path).unwrap();
+        heartbeat
+            .heartbeat_entry(
+                "foo",
+                Some("build".to_string()),
+                HandoffProgress::default(),
+                2000,
+                &live(),
+            )
             .unwrap();
+        assert_eq!(
+            heartbeat.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        drop(heartbeat);
+        drop(q);
+        let reloaded = Queue::open_read(&path).unwrap();
+        assert_eq!(
+            reloaded
+                .find("foo")
+                .unwrap()
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .len(),
+            65 * 1024 * 1024
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
