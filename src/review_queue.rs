@@ -5978,14 +5978,13 @@ pub fn enumerate_instances() -> Result<InstanceScan, GeectlError> {
 /// set is misconfigured.
 /// True when a credential error is a real misconfiguration worth
 /// surfacing. Geectl refuses to forward the default instance's
-/// credentials to another URL ("never forwarded to another
-/// instance") — that is expected safety behaviour for the other
-/// backend on every URL, not a misconfiguration, so it stays
-/// silent. Any other credential error (a half-configured pair,
-/// both credential types set, an unreadable token file) names
-/// something to fix.
-fn is_credential_misconfiguration(message: &str) -> bool {
-    !message.contains("never forwarded to another instance")
+/// credentials to another URL (`CredentialsNotForwarded`) — that
+/// is expected safety behaviour for the other backend on every
+/// URL, not a misconfiguration, so it stays silent. Any other
+/// credential error (a half-configured pair, both credential
+/// types set, an unreadable token file) names something to fix.
+fn is_credential_misconfiguration(err: &GeectlError) -> bool {
+    err.kind() != ErrorKind::CredentialsNotForwarded
 }
 
 pub fn enumerate_instances_with(
@@ -6048,7 +6047,7 @@ pub fn enumerate_instances_with(
                 // unscannable: it stays out of the reasons so the
                 // fallback "no credentials configured" message is
                 // used instead.
-                if is_credential_misconfiguration(&message) {
+                if is_credential_misconfiguration(&e) {
                     reasons.push(format!("OBS credentials unusable: {message}"));
                     obs_error = Some(message);
                 }
@@ -6061,7 +6060,7 @@ pub fn enumerate_instances_with(
             Ok(creds) => Some(creds),
             Err(e) => {
                 let message = e.to_string();
-                if is_credential_misconfiguration(&message) {
+                if is_credential_misconfiguration(&e) {
                     reasons.push(format!("Gitea token unusable: {message}"));
                     gitea_error = Some(message);
                 }
