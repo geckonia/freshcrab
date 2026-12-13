@@ -11307,6 +11307,28 @@ mod tests {
     }
 
     #[test]
+    fn reset_stale_in_progress_keeps_the_parked_handoff() {
+        // Leaf 9b (#549): the handoff an earlier stop left must
+        // survive the reclaim reset — the re-spawn after the crash
+        // delivers it, so the crash path does not lose the context.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let record = handoff_record();
+        q.record_stuck_handoff("foo", record.clone(), &live())
+            .unwrap();
+        // Simulate a crash mid-dispatch: the entry was marked
+        // in_progress and the run never saved its outcome.
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        assert_eq!(q.reset_stale_in_progress(&live()).unwrap(), 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.handoff, Some(record));
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn reset_stale_in_progress_skips_entries_with_a_live_spawn() {
         // A parked live-executor run keeps its lock and its spawn
         // until the collect step finishes it (opencode leaf 6):

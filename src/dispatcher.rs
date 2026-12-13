@@ -2914,6 +2914,8 @@ mod tests {
             _gateway: &dyn ObsGateway,
             _dry_run: &DryRun,
             _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+            _handoff: Option<&HandoffRecord>,
+            _handoff_decision: Option<&HandoffDecision>,
         ) -> Result<Execution, String> {
             // The verdict tree is the gate tree the worker stamps
             // for this plan's branch listing (#279): the dispatcher
@@ -7814,6 +7816,8 @@ mod tests {
             _gateway: &dyn ObsGateway,
             _dry_run: &DryRun,
             _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+            _handoff: Option<&HandoffRecord>,
+            _handoff_decision: Option<&HandoffDecision>,
         ) -> Result<Execution, String> {
             if plan.package == "slow-a" {
                 std::thread::sleep(std::time::Duration::from_secs(1));

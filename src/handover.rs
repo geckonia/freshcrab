@@ -469,6 +469,8 @@ impl UpdateExecutor for MuseExecutor {
         gateway: &dyn ObsGateway,
         dry_run: &DryRun,
         report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+        handoff: Option<&HandoffRecord>,
+        handoff_decision: Option<&HandoffDecision>,
     ) -> Result<Execution, String> {
         // The Muse handover needs no OBS reads: the plan already
         // carries the versions, the target, and the branch project.
@@ -527,8 +529,8 @@ impl UpdateExecutor for MuseExecutor {
             kind: plan.kind,
             brief_text,
             plan: plan.clone(),
-            handoff: None,
-            handoff_decision: None,
+            handoff: handoff.cloned(),
+            handoff_decision: handoff_decision.cloned(),
             workdir: workdir.to_string_lossy().into_owned(),
             worktree: None,
             completion_path: workdir
@@ -936,7 +938,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let execution = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
         let spawn = match execution {
             Execution::Started { spawn } => spawn,
@@ -983,7 +985,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
         let execution = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
         assert_eq!(execution, Execution::Planned);
         assert!(!dir.path().join("handover").exists());
@@ -997,7 +999,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("not configured"), "{err}");
         assert!(!dir.path().join("handover").exists());
@@ -1014,9 +1016,14 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| {
-                Err("lock gone".to_string())
-            })
+            .execute(
+                &plan,
+                &gateway,
+                &dry,
+                &mut |_, _| Err("lock gone".to_string()),
+                None,
+                None,
+            )
             .unwrap_err();
         assert!(err.contains("lock gone"), "{err}");
         assert!(!dir.path().join("handover").exists());
