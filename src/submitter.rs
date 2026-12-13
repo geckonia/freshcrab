@@ -3966,10 +3966,16 @@ mod tests {
             "maintenance pull request",
             is_open_gitea_pr_duplicate,
         ) {
-            FileOutcome::Retryable { reason } => assert_eq!(
+            FileOutcome::Retryable {
                 reason,
-                "creating the maintenance pull request for foo failed: server_error: the server returned an error (boom)"
-            ),
+                reached_post,
+            } => {
+                assert!(reached_post, "map_filing_error only maps POST errors");
+                assert_eq!(
+                    reason,
+                    "creating the maintenance pull request for foo failed: server_error: the server returned an error (boom)"
+                )
+            }
             _ => panic!("expected Retryable"),
         }
         // The matcher stays per-arm: a Gitea 409 that says
@@ -4076,10 +4082,16 @@ mod tests {
         gateway.source_files = Err(GeectlError::new(ErrorKind::InternalError, "boom"));
         let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
         match outcome {
-            FileOutcome::Retryable { reason } => assert!(
-                reason.contains("cannot re-read the branch tree for foo"),
-                "the Retryable names the re-read failure: {reason}"
-            ),
+            FileOutcome::Retryable {
+                reason,
+                reached_post,
+            } => {
+                assert!(!reached_post, "the tree re-read runs before the POST");
+                assert!(
+                    reason.contains("cannot re-read the branch tree for foo"),
+                    "the Retryable names the re-read failure: {reason}"
+                )
+            }
             _ => panic!("expected Retryable for a tree re-read error"),
         }
         let entry = queue.find("foo").expect("entry");
@@ -4099,10 +4111,19 @@ mod tests {
         gateway.devel_version = Err(GeectlError::new(ErrorKind::NetworkError, "transport error"));
         let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
         match outcome {
-            FileOutcome::Retryable { reason } => assert!(
-                reason.contains("cannot re-check the stranded/landed legs for foo"),
-                "the Retryable names the re-check failure: {reason}"
-            ),
+            FileOutcome::Retryable {
+                reason,
+                reached_post,
+            } => {
+                assert!(
+                    !reached_post,
+                    "the stranded/landed re-check runs before the POST"
+                );
+                assert!(
+                    reason.contains("cannot re-check the stranded/landed legs for foo"),
+                    "the Retryable names the re-check failure: {reason}"
+                )
+            }
             _ => panic!("expected Retryable for a stranded re-check error"),
         }
         let entry = queue.find("foo").expect("entry");
