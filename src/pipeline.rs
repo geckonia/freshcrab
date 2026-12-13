@@ -4854,19 +4854,25 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
     }
 
     /// Whether a discovery record instance is in scope for the
-    /// gate: the filing instance when known, every instance when
-    /// the filing instance is unknown. Only the filing instance's
-    /// buckets count — a contributor item or an outage on another
-    /// instance is that instance's state, not this filing's, and
-    /// must not INCOMING-gate a filing on the first. The synthetic
-    /// unknown filing leg needs no special case: it exists only
-    /// when no enumerated instance matches the filing URL, and
-    /// then the filing alias is unknown too, so scope is already
+    /// gate: the entry's own instance when tagged, the filing
+    /// instance when the entry is unlabeled, every instance when
+    /// neither is known. Only the entry instance's buckets count
+    /// — a contributor item or an outage on another instance is
+    /// that instance's state, not this entry's, and must not
+    /// INCOMING-gate a filing on the first. The synthetic unknown
+    /// filing leg needs no special case: it exists only when no
+    /// enumerated instance matches the filing URL, and then the
+    /// filing alias is unknown too, so scope is already
     /// everything.
-    fn instance_in_gate_scope(&self, alias: &str) -> bool {
-        match &self.filing_alias {
+    fn instance_in_gate_scope(&self, entry: &QueueEntry, alias: &str) -> bool {
+        let scope = if entry.instance.is_empty() {
+            self.filing_alias.as_deref()
+        } else {
+            Some(entry.instance.as_str())
+        };
+        match scope {
             None => true,
-            Some(filing) => alias == filing,
+            Some(scope) => alias == scope,
         }
     }
 }
@@ -5006,14 +5012,21 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 None
             }
         };
-        // The reviewer role is read on the filing instance, so only
-        // the filing instance's acting identity filters it: a login
-        // that is the user on another instance never proves the
-        // holder is self here. The fallback is the filing client's
-        // own username (the pipeline's OBS credentials), so it is a
-        // filing-instance identity too.
+        // The reviewer role is read on the entry's instance
+        // (`obs`, the per-entry client resolved above via
+        // `obs_for_entry`), so only the entry instance's acting
+        // identity filters it: a login that is the user on another
+        // instance never proves the holder is self here. An
+        // unlabeled entry reads the filing instance. The fallback
+        // is the entry client's own username (the pipeline's OBS
+        // credentials), so it is an entry-instance identity too.
         let mut filing_users: Vec<String> = Vec::new();
-        if let Some(alias) = &self.filing_alias {
+        let self_alias = if entry.instance.is_empty() {
+            self.filing_alias.as_deref()
+        } else {
+            Some(entry.instance.as_str())
+        };
+        if let Some(alias) = self_alias {
             if let Some(user) = obs_user_for(alias) {
                 filing_users.push(user);
             }
@@ -5072,7 +5085,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 ));
             }
             for instance in &record.instances {
-                if !self.instance_in_gate_scope(&instance.alias) {
+                if !self.instance_in_gate_scope(entry, &instance.alias) {
                     continue;
                 }
                 if !instance.unknown_items.is_empty() {
@@ -5134,7 +5147,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 record
                     .instances
                     .iter()
-                    .filter(|instance| self.instance_in_gate_scope(&instance.alias))
+                    .filter(|instance| self.instance_in_gate_scope(entry, &instance.alias))
                     .flat_map(|instance| {
                         instance
                             .bucket_a
@@ -5210,7 +5223,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
             if record.status == "terminal" {
                 continue;
             }
-            if !self.instance_in_gate_scope(&record.instance) {
+            if !self.instance_in_gate_scope(entry, &record.instance) {
                 continue;
             }
             let Some(binding) = &record.binding else {
@@ -5384,8 +5397,16 @@ impl GateSource for PipelineGateSource<'_, '_> {
         })
     }
 
-    fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
-        let devel = self.obs.devel_project(FACTORY_PROJECT, package)?;
+    fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
+        // The devel read runs on the entry's own OBS client: a
+        // tagged entry with no client fails the wait closed for
+        // that entry instead of judging another instance's builds.
+        // The dispatcher records the failure as a skip, never a
+        // proceed.
+        let obs = self
+            .obs_for_entry(entry)
+            .map_err(|message| GeectlError::new(ErrorKind::ConfigError, message))?;
+        let devel = obs.devel_project(FACTORY_PROJECT, &entry.package)?;
         let Some(DevelRecord {
             project: devel_project,
             package: devel_package,
@@ -5400,7 +5421,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
                     state: None,
                     results: Vec::new(),
                 },
-                package.to_string(),
+                entry.package.to_string(),
             ));
         };
         // The matrix is queried by the devel package name, and the
@@ -5409,7 +5430,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // never-scheduled name, so querying (or judging) on the
         // Factory name would read NoAnswer for a renamed devel
         // package and file on a failed build.
-        let client = PullRequestClient::new(Some(self.obs), None);
+        let client = PullRequestClient::new(Some(obs), None);
         let results = client.build_results(&devel_project, &devel_package)?;
         Ok((results, devel_package))
     }
@@ -11279,7 +11300,7 @@ mod gate_tests {
             std::collections::HashMap::new(),
             None,
         );
-        let (results, build_package) = source.build_results("foo").unwrap();
+        let (results, build_package) = source.build_results(&gate_entry("1.9", "2.0")).unwrap();
         assert_eq!(build_package, "foo-renamed");
         assert_eq!(results.results.len(), 1);
         assert_eq!(results.results[0].statuses[0].package, "foo-renamed");
@@ -11293,6 +11314,39 @@ mod gate_tests {
         // proceeded to file on the failed devel build.
         let (verdict, _) = judge_build(&results, "foo", None, 1000);
         assert_eq!(verdict, BuildWaitVerdict::NoAnswer);
+    }
+
+    #[test]
+    fn gate_scope_follows_the_entry_instance() {
+        // A tagged entry gates only on its own instance's buckets:
+        // the filing alias scopes unlabeled entries only. The
+        // counterfactual is the old shape, which scoped every
+        // entry to the filing instance — another instance's
+        // contributor items then INCOMING-gated a filing on the
+        // first.
+        let source = PipelineGateSource::new(
+            renamed_gate_obs(),
+            InstanceIdentities::new(),
+            None,
+            std::collections::HashMap::new(),
+            Some("suse".to_string()),
+        );
+        let mut tagged = gate_entry("1.9", "2.0");
+        tagged.instance = "production".to_string();
+        assert!(source.instance_in_gate_scope(&tagged, "production"));
+        assert!(!source.instance_in_gate_scope(&tagged, "suse"));
+        let unlabeled = gate_entry("1.9", "2.0");
+        assert!(source.instance_in_gate_scope(&unlabeled, "suse"));
+        assert!(!source.instance_in_gate_scope(&unlabeled, "production"));
+        // No filing alias and no tag: everything is in scope.
+        let unscoped = PipelineGateSource::new(
+            renamed_gate_obs(),
+            InstanceIdentities::new(),
+            None,
+            std::collections::HashMap::new(),
+            None,
+        );
+        assert!(unscoped.instance_in_gate_scope(&unlabeled, "production"));
     }
 
     /// Landed compares devel against the upstream version: devel

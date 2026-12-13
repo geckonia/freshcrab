@@ -120,13 +120,16 @@ pub trait GateSource {
         entry: &QueueEntry,
     ) -> Result<GateInput, GateError>;
 
-    /// The devel-package build-results matrix for `package`, plus
-    /// the devel package name the cells belong to: the devel name
-    /// can differ from the Factory name, and the wait judge filters
-    /// cells by package name, so the judge must use the returned
-    /// name — judging on the Factory name would read NoAnswer for a
-    /// renamed devel package and file on a failed build.
-    fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError>;
+    /// The devel-package build-results matrix for the entry's
+    /// package, plus the devel package name the cells belong to:
+    /// the devel name can differ from the Factory name, and the
+    /// wait judge filters cells by package name, so the judge must
+    /// use the returned name — judging on the Factory name would
+    /// read NoAnswer for a renamed devel package and file on a
+    /// failed build. The matrix is read on the entry's own OBS
+    /// client, so a tagged entry with no client fails closed
+    /// instead of judging another instance's builds.
+    fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError>;
 }
 
 /// One queue entry, one outcome: the dispatcher's view of the
@@ -1765,8 +1768,7 @@ impl<'a> Dispatcher<'a> {
             // must not linger for a later read to escalate off its
             // stale window.
             let wait_state = entry.wait.clone();
-            let (verdict, reason, entry_now) = match self.gate_source.build_results(&entry.package)
-            {
+            let (verdict, reason, entry_now) = match self.gate_source.build_results(entry) {
                 Ok((results, build_package)) => {
                     // One clock read per entry, taken after the
                     // build read: the judge's 30-minute
@@ -2618,7 +2620,10 @@ mod tests {
             Ok(self.input.clone())
         }
 
-        fn build_results(&self, _package: &str) -> Result<(BuildResults, String), GeectlError> {
+        fn build_results(
+            &self,
+            _entry: &QueueEntry,
+        ) -> Result<(BuildResults, String), GeectlError> {
             Ok((self.results.clone(), self.results_package.clone()))
         }
     }
@@ -2644,9 +2649,9 @@ mod tests {
             self.inner.gate_input(queue, package, entry)
         }
 
-        fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
+        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
             *self.build_results_calls.lock().unwrap() += 1;
-            self.inner.build_results(package)
+            self.inner.build_results(entry)
         }
     }
 
@@ -2668,9 +2673,9 @@ mod tests {
             self.inner.gate_input(queue, package, entry)
         }
 
-        fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
+        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
             std::thread::sleep(self.delay);
-            self.inner.build_results(package)
+            self.inner.build_results(entry)
         }
     }
 
@@ -2697,8 +2702,8 @@ mod tests {
             self.inner.gate_input(queue, package, entry)
         }
 
-        fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
-            self.inner.build_results(package)
+        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
+            self.inner.build_results(entry)
         }
     }
 
@@ -2722,7 +2727,10 @@ mod tests {
             self.inner.gate_input(queue, package, entry)
         }
 
-        fn build_results(&self, _package: &str) -> Result<(BuildResults, String), GeectlError> {
+        fn build_results(
+            &self,
+            _entry: &QueueEntry,
+        ) -> Result<(BuildResults, String), GeectlError> {
             Err(GeectlError::new(self.kind, self.error.clone()))
         }
     }
@@ -2747,8 +2755,8 @@ mod tests {
             })
         }
 
-        fn build_results(&self, package: &str) -> Result<(BuildResults, String), GeectlError> {
-            self.inner.build_results(package)
+        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
+            self.inner.build_results(entry)
         }
     }
 

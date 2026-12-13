@@ -1723,7 +1723,7 @@ impl<'a> Worker<'a> {
         // dry-run — a failed read must not read as planned, and an
         // auth failure must abort the batch instead of escalating
         // one package.
-        let target = match self.maintenance_target(&plan, instance) {
+        let target = match self.maintenance_target(gateway, &plan, instance) {
             Ok(target) => Some(target),
             Err(e) => {
                 if is_missing_gitea_arm(&e) {
@@ -2342,11 +2342,18 @@ impl<'a> Worker<'a> {
             Ok(maint) => maint,
             Err(outcome) => return outcome,
         };
-        // 5. Execute the update steps.
+        // 5. Execute the update steps, through the entry's
+        // resolved gateway view — never the root gateway, so a
+        // tagged maintenance entry executes against its own
+        // instance's client like the Factory path does.
+        let gateway = match self.gateway_for(entry) {
+            Ok(gateway) => gateway,
+            Err(outcome) => return outcome,
+        };
         let mut report = self.progress_reporter(entry, queue);
         let execution = self.executor.execute(
             &plan,
-            self.gateway,
+            gateway,
             self.dry_run,
             &mut report,
             entry.handoff.as_ref(),
@@ -2636,8 +2643,7 @@ impl<'a> Worker<'a> {
                         ),
                     ));
                 };
-                let files = self
-                    .gateway
+                let files = gateway
                     .gitea_branch_files(login, repo, branch)
                     .map_err(|e| {
                         GeectlError::new(
@@ -2646,7 +2652,7 @@ impl<'a> Worker<'a> {
                         )
                     })?;
                 let (changelog, local_snapshot) =
-                    self.gitea_changelog_outcome(plan, login, repo, branch)?;
+                    self.gitea_changelog_outcome(plan, gateway, login, repo, branch)?;
                 (files, changelog, local_snapshot)
             }
             _ => {
@@ -2761,11 +2767,18 @@ impl<'a> Worker<'a> {
     fn gitea_changelog_outcome(
         &self,
         plan: &UpdatePlan,
+        gateway: &dyn ObsGateway,
         owner: &str,
         repo: &str,
         branch: &str,
     ) -> Result<(CheckOutcome, Option<PackageSnapshot>), GeectlError> {
-        let local = match self.read_gitea_changelog_snapshot(owner, repo, branch, &plan.package)? {
+        let local = match self.read_gitea_changelog_snapshot(
+            gateway,
+            owner,
+            repo,
+            branch,
+            &plan.package,
+        )? {
             Some(snapshot) => snapshot,
             None => {
                 return Ok((
@@ -2789,6 +2802,7 @@ impl<'a> Worker<'a> {
 
     fn read_gitea_changelog_snapshot(
         &self,
+        gateway: &dyn ObsGateway,
         owner: &str,
         repo: &str,
         branch: &str,
@@ -2796,7 +2810,7 @@ impl<'a> Worker<'a> {
     ) -> Result<Option<PackageSnapshot>, GeectlError> {
         let mut files: BTreeMap<String, String> = BTreeMap::new();
         for name in [format!("{package}.spec"), format!("{package}.changes")] {
-            match self.gateway.gitea_file(owner, repo, branch, &name) {
+            match gateway.gitea_file(owner, repo, branch, &name) {
                 Ok(text) => {
                     files.insert(name, text);
                 }
@@ -2902,6 +2916,7 @@ impl<'a> Worker<'a> {
     /// path.
     fn maintenance_target(
         &self,
+        gateway: &dyn ObsGateway,
         plan: &UpdatePlan,
         instance: Option<&MaintainedInstance>,
     ) -> Result<MaintenanceTarget, GeectlError> {
@@ -2912,8 +2927,8 @@ impl<'a> Worker<'a> {
             }
             None => {
                 let release = plan.target.to_string();
-                let pool = self.gateway.maintenance_pool(&plan.package, &release)?;
-                let login = self.gateway.gitea_login()?;
+                let pool = gateway.maintenance_pool(&plan.package, &release)?;
+                let login = gateway.gitea_login()?;
                 let head = format!(
                     "{login}:{}",
                     gitea_fix_branch_name(&plan.package, &plan.target)
@@ -3580,7 +3595,13 @@ mod tests {
                 Some("home:scarabeus_iv".to_string()),
             )
             .unwrap();
-        match worker.gitea_changelog_outcome(&plan, "scarabeus_iv", "foo", "foo-leap-16.0") {
+        match worker.gitea_changelog_outcome(
+            &plan,
+            &gateway,
+            "scarabeus_iv",
+            "foo",
+            "foo-leap-16.0",
+        ) {
             Ok((CheckOutcome::Fail { reason }, _)) => {
                 assert!(
                     reason.contains("EntryAuthorMatchesSubmitter"),
