@@ -291,8 +291,16 @@ impl AgentSettings {
         // Blank (whitespace-only) counts as absent: the spawner
         // gates on trim().is_empty(), so a whitespace-only field
         // must not select the opencode path here only to fail
-        // fast there.
+        // fast there. The model must also have the load-time
+        // shape (no whitespace, `:`, or `=`): under `muse` the
+        // three fields pass load unvalidated, so a
+        // muse-configured model like `test model` or `a:b` would
+        // select the opencode fallback here only to die in the
+        // spawner instead of refusing cleanly.
         !self.model.trim().is_empty()
+            && !self.model.contains(char::is_whitespace)
+            && !self.model.contains(':')
+            && !self.model.contains('=')
             && !self.container_image.trim().is_empty()
             && !self.workdir_root.trim().is_empty()
     }
@@ -4324,6 +4332,33 @@ mod tests {
         let agent = cfg.agent.as_ref().unwrap();
         assert_eq!(agent.model, blank);
         assert!(!agent.opencode_configured());
+    }
+
+    #[test]
+    fn agent_unpriceable_model_shape_is_not_opencode_configured() {
+        // Under `muse` the model passes load unvalidated, so a
+        // muse-configured model with the load-time shape
+        // violation (whitespace, `:`, `=`) must not select the
+        // opencode fallback: the spawner would die on it instead
+        // of refusing cleanly.
+        for model in ["test model", "a:b", "a=b"] {
+            let cfg = load_config_text(&format!(
+                "agent:\n  backend: muse\n  model: '{model}'\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+            ))
+            .unwrap();
+            let agent = cfg.agent.as_ref().unwrap();
+            assert_eq!(agent.model, model);
+            assert!(
+                !agent.opencode_configured(),
+                "model {model:?} must not select the opencode fallback"
+            );
+        }
+        // A well-shaped model still selects the fallback.
+        let cfg = load_config_text(
+            "agent:\n  backend: muse\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+        )
+        .unwrap();
+        assert!(cfg.agent.as_ref().unwrap().opencode_configured());
     }
 
     #[test]
