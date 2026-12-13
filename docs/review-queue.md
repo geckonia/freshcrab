@@ -277,7 +277,7 @@ incomplete instead of reporting nothing pending.
   multi-action request escalates whole to the human tier; the queue
   never acts on the first-action view. A real fix needs a geectl
   surface change (all actions' endpoints), not freshcrab-side
-  parsing. The action count is exposed (https://github.com/geckonia/geectl/issues/527), and the queue refuses to
+  parsing. The action count is exposed by geectl, and the queue refuses to
   check multi-action requests; what still blocks auto-acts is the
   per-action target revision and per-action diff — the target
   endpoints carry no revision, so an act cannot be bound to the
