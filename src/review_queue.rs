@@ -14876,6 +14876,7 @@ fn follow_up_write_obs(
         message,
         geectl::working_copy::ServiceSkips::none(),
         true,
+        false,
         None,
         dry_run,
         DevelGuardBypass::Enforce,
@@ -23013,6 +23014,7 @@ mod tests {
                 })
                 .collect(),
             linkinfo: linkinfo.map(|(project, package)| (project.to_string(), package.to_string())),
+            link_error: None,
             serviceinfo: None,
             srcmd5: srcmd5.map(str::to_string),
         }
@@ -23170,6 +23172,7 @@ mod tests {
                 md5: None,
             }],
             linkinfo: None,
+            link_error: None,
             serviceinfo: None,
             srcmd5: Some("a".repeat(32)),
         };

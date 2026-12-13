@@ -3095,7 +3095,7 @@ mod tests {
         let target_changes = "-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n";
         let local_spec = "Name:           foo\nVersion:        1.1\nRelease:        0\nSummary:        Foo test package\nLicense:        MIT\nSource0:        foo-1.1.tar.gz\nPatch0:         foo-crash.patch\n\n%description\nFoo test package.\n\n%changelog\n";
         let local_changes = format!(
-            "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - {author}\n\n- Update to 1.1.\n- Fix the crash when opening an empty file (foo-crash.patch).\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n"
+            "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - {author}\n\n- Update to 1.1.\n  * Fix the crash when opening an empty file (foo-crash.patch).\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n"
         );
         let mut target_files = BTreeMap::new();
         target_files.insert("foo.spec".to_string(), target_spec.to_string());
@@ -3736,7 +3736,7 @@ mod tests {
     /// security bump names the fix.
     fn changelog_branch_changes(cve: Option<&str>) -> String {
         let (detail, cve_suffix) = match cve {
-            Some(cve) => (format!("- Fix {cve}."), format!(" ({cve})")),
+            Some(cve) => (format!("  * Fix {cve}."), format!(" ({cve})")),
             // The marker is a nested bullet: a top-level `*` fails
             // `ChangesFileFormat` — use `-` at the first level and
             // `*` only nested under it.
