@@ -1651,8 +1651,12 @@ fn is_auth_error(err: &GeectlError) -> bool {
 /// server already holds a submit for this package. The kind alone
 /// is not enough — a 409 whose message says nothing about an
 /// existing request is a retryable failure, not a duplicate.
+/// The wording anchor reads the error's context, not its Display:
+/// Display always carries the kind message ("the resource already
+/// exists"), so matching on it would call every AlreadyExists a
+/// duplicate.
 fn is_open_submit_duplicate(err: &GeectlError) -> bool {
-    err.kind() == ErrorKind::AlreadyExists && err.to_string().contains("already")
+    err.kind() == ErrorKind::AlreadyExists && err.context.contains("already exists")
 }
 
 /// The filing-time foreign-open refusal from geectl's
@@ -1686,8 +1690,12 @@ fn is_open_maintenance_incident_duplicate(err: &GeectlError) -> bool {
 
 /// A 409 from the Gitea pull-request create is the open-PR dedup
 /// refusal: a pull request already exists for the head branch.
+/// The wording anchor reads the error's context, not its Display:
+/// Display always carries the kind message ("the resource already
+/// exists"), so matching on it would call every AlreadyExists a
+/// Gitea duplicate — including the maintenance-incident wording.
 fn is_open_gitea_pr_duplicate(err: &GeectlError) -> bool {
-    err.kind() == ErrorKind::AlreadyExists && err.to_string().contains("already exists")
+    err.kind() == ErrorKind::AlreadyExists && err.context.contains("already exists")
 }
 
 // --- Forward evaluation ---
@@ -4332,6 +4340,11 @@ mod tests {
         // whole file_maintenance_update call here.
         assert!(!is_open_gitea_pr_duplicate(&incident));
         assert!(!is_open_maintenance_incident_duplicate(&dup));
+        // The submit matcher reads the context, not Display: an
+        // AlreadyExists whose context says nothing about an
+        // existing request is retryable, not a duplicate.
+        let no_request = GeectlError::new(ErrorKind::AlreadyExists, "quota exceeded");
+        assert!(!is_open_submit_duplicate(&no_request));
         let old_wording = GeectlError::new(
             ErrorKind::InvalidInput,
             "an open maintenance_incident request already targets foo",

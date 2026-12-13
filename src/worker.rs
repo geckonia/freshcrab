@@ -55,7 +55,6 @@
 
 use crate::cve::changelog_names_cve;
 use crate::dry_run::DryRun;
-use crate::error::map_obs_credentials_error;
 use crate::gates::{
     evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
 };
@@ -1587,14 +1586,13 @@ pub enum AuthForge {
 /// carries the right remediation. The variant is preserved: an auth
 /// failure at filing time stays distinguishable so the dispatcher
 /// fails the run loudly instead of escalating the package. Geectl's
-/// no-credentials error names its own `GEECTL_OBS_*` variables; the
-/// error is mapped first so the reason names freshcrab's `OSC_*`
-/// variables instead (see [`map_obs_credentials_error`]). The kind is
-/// preserved, so the auth/escalate decision is unaffected.
+/// no-credentials error names its own `GEECTL_OBS_*` variables and
+/// freshcrab reads the same ones, so the reason carries them
+/// verbatim. The kind is preserved, so the auth/escalate decision is
+/// unaffected.
 fn map_failure_to_outcome(e: &GeectlError, what: &str, forge: AuthForge) -> WorkerOutcome {
-    let mapped = map_obs_credentials_error(e);
-    let reason = format!("{what}: {mapped}");
-    if mapped.kind() == ErrorKind::AuthFailed {
+    let reason = format!("{what}: {e}");
+    if e.kind() == ErrorKind::AuthFailed {
         WorkerOutcome::AuthRejected { reason, forge }
     } else {
         WorkerOutcome::Escalated {
@@ -5743,7 +5741,7 @@ mod tests {
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.has_open_sr = Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
         ));
         let executor = CompletedExecutor;
@@ -5752,40 +5750,51 @@ mod tests {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("open-SR check failed"), "{reason}");
                 // The geectl no-credentials error names GEECTL_OBS_*;
-                // the worker reason must name freshcrab's OSC_*
-                // variables instead.
-                assert!(reason.contains("OSC_USERNAME"), "{reason}");
-                assert!(reason.contains("OSC_PASSWORD"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                // freshcrab reads the same variables, so the worker
+                // reason names them verbatim.
+                assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_PASSWORD"), "{reason}");
+                assert!(!reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
     }
 
     #[test]
-    fn map_failure_to_outcome_maps_geectl_credential_names_and_preserves_kind() {
+    fn map_failure_to_outcome_names_geectl_credential_vars_and_preserves_kind() {
         // A fake geectl error naming GEECTL_OBS_* variables: the
-        // outcome reason names freshcrab's OSC_* variables instead,
-        // and the kind still decides auth-reject vs escalate. One
-        // mapping serves both the OBS-check and the filing paths;
-        // only `what` differs.
+        // outcome reason names them verbatim — freshcrab reads the
+        // same variables — and the kind still decides auth-reject
+        // vs escalate. One mapper serves both the OBS-check and the
+        // filing paths; only `what` differs.
         let err = GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
         );
         match map_failure_to_outcome(&err, "open-SR check failed for foo", AuthForge::Obs) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("open-SR check failed for foo"), "{reason}");
-                assert!(reason.contains("(OSC_USERNAME + OSC_PASSWORD)"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                assert!(
+                    reason.contains(
+                        "(GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    ),
+                    "{reason}"
+                );
+                assert!(!reason.contains("OSC_"), "{reason}");
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
         match map_failure_to_outcome(&err, "SR filing failed", AuthForge::Obs) {
             WorkerOutcome::Escalated { reason, .. } => {
                 assert!(reason.contains("SR filing failed"), "{reason}");
-                assert!(reason.contains("(OSC_USERNAME + OSC_PASSWORD)"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                assert!(
+                    reason.contains(
+                        "(GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])"
+                    ),
+                    "{reason}"
+                );
+                assert!(!reason.contains("OSC_"), "{reason}");
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
@@ -5796,25 +5805,27 @@ mod tests {
         match map_failure_to_outcome(&auth_err, "open-SR check failed for foo", AuthForge::Obs) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Obs);
-                assert!(reason.contains("OSC_USERNAME"), "{reason}");
-                assert!(reason.contains("OSC_PASSWORD"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_PASSWORD"), "{reason}");
+                assert!(!reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
             other => panic!("expected AuthRejected, got {other:?}"),
         }
         match map_failure_to_outcome(&auth_err, "SR filing failed", AuthForge::Obs) {
             WorkerOutcome::AuthRejected { reason, forge } => {
                 assert_eq!(forge, AuthForge::Obs);
-                assert!(reason.contains("OSC_USERNAME"), "{reason}");
-                assert!(reason.contains("OSC_PASSWORD"), "{reason}");
-                assert!(!reason.contains("GEECTL_OBS"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_USERNAME"), "{reason}");
+                assert!(reason.contains("GEECTL_OBS_PASSWORD"), "{reason}");
+                assert!(!reason.contains("OSC_USERNAME"), "{reason}");
+                assert!(!reason.contains("OSC_PASSWORD"), "{reason}");
             }
             other => panic!("expected AuthRejected, got {other:?}"),
         }
         // A Gitea auth failure carries the Gitea forge: the
         // dispatcher renders the Gitea token remediation from it,
-        // never the OBS one. The Gitea wording passes the OBS
-        // credential-name mapping through unchanged.
+        // never the OBS one. The Gitea wording passes through
+        // unchanged.
         let gitea_auth_err = GeectlError::new(
             ErrorKind::AuthFailed,
             "Gitea authentication failed: check GEECTL_GITEA_TOKEN",
@@ -6990,7 +7001,7 @@ mod tests {
         let dry = DryRun::new(true);
         let mut gateway = gateway_for_leap_foo();
         gateway.maintained_instances = Err(GeectlError::new(
-            ErrorKind::ConfigError,
+            ErrorKind::MissingCredentials,
             "listing maintained instances requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
         ));
         let executor = DryRunExecutor;
