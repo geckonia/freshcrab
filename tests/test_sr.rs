@@ -12,6 +12,7 @@
 
 use freshcrab::http::FakeHttpClient;
 use geectl::auth::Credentials;
+use geectl::error::ErrorKind;
 use geectl::obs::{DryRun, ObsClient, SrFiling, SrPayload};
 
 fn payload() -> SrPayload {
@@ -59,17 +60,23 @@ fn with_factory_meta(http: FakeHttpClient) -> FakeHttpClient {
     )
 }
 
-/// The two `foo.spec` bodies the live version guard and the
-/// validator registry both read: source 2.0 over target 1.0. One
-/// copy, so a future edit cannot silently diverge the two.
-fn with_spec_bodies(http: FakeHttpClient) -> FakeHttpClient {
+/// The two `foo.spec` bodies at the given versions, one copy, so
+/// a future edit cannot silently diverge the two. The live version
+/// guard and the validator registry both read them.
+fn with_spec_bodies_versions(
+    http: FakeHttpClient,
+    source_version: &str,
+    target_version: &str,
+) -> FakeHttpClient {
+    let source_spec = format!("Name: foo\nVersion: {source_version}\nRelease: 1\n\n%changelog\n");
+    let target_spec = format!("Name: foo\nVersion: {target_version}\nRelease: 1\n\n%changelog\n");
     http.with(
         "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
-        "Name: foo\nVersion: 2.0\nRelease: 1\n\n%changelog\n",
+        &source_spec,
     )
     .with(
         "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-        "Name: foo\nVersion: 1.0\nRelease: 1\n\n%changelog\n",
+        &target_spec,
     )
 }
 
@@ -80,6 +87,19 @@ fn with_spec_bodies(http: FakeHttpClient) -> FakeHttpClient {
 /// entries, no copyright holders, and a changelog entry whose
 /// detail is nested under the update line.
 fn with_validator_views(http: FakeHttpClient) -> FakeHttpClient {
+    with_validator_views_versions(http, "2.0", "1.0")
+}
+
+/// The same views at the given spec versions: the clean upgrade
+/// is source 2.0 over target 1.0; the downgrade variant files
+/// source 1.0 over target 2.0, which the version-downgrade guard
+/// refuses. The listings and `.changes` files are the same in
+/// both: only the spec versions move.
+fn with_validator_views_versions(
+    http: FakeHttpClient,
+    source_version: &str,
+    target_version: &str,
+) -> FakeHttpClient {
     let listing = |spec_md5: &str, changes_md5: &str| {
         format!(
             "<directory name=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"{spec_md5}\" size=\"40\"/><entry name=\"foo.changes\" md5=\"{changes_md5}\" size=\"400\"/></directory>"
@@ -87,7 +107,7 @@ fn with_validator_views(http: FakeHttpClient) -> FakeHttpClient {
     };
     let source_changes = "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n  * No user-visible changes.\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n";
     let target_changes = "-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n";
-    with_spec_bodies(http)
+    with_spec_bodies_versions(http, source_version, target_version)
         .with(
             "https://api.opensuse.org/source/home:scarabeus_iv/foo",
             &listing(
@@ -216,4 +236,35 @@ fn create_request_rejects_unexpected_response() {
     let obs = obs_with_creds(&http);
     let filing = SrFiling::new(&obs, &live, geectl::validators::ValidatorRegistry::new());
     assert!(filing.file(&payload()).is_err());
+}
+
+/// The downgrade variant: source 1.0 over target 2.0, which the
+/// version-downgrade guard refuses as an error finding.
+fn with_downgrade_validator_views(http: FakeHttpClient) -> FakeHttpClient {
+    with_validator_views_versions(http, "1.0", "2.0")
+}
+
+#[test]
+fn error_finding_refuses_filing() {
+    // #563(1): an error-severity finding refuses the filing
+    // inside geectl — the version-downgrade guard fires on a
+    // source spec older than the target, and the refusal arrives
+    // as InvalidInput naming the rule. No POST is attempted.
+    let live = DryRun::new(false);
+    let http = with_downgrade_validator_views(with_factory_meta(FakeHttpClient::new()))
+        .with(&hop_search_url(), "<collection matches=\"0\"></collection>")
+        .with(&sweep_url(), "<collection matches=\"0\"></collection>")
+        .with_post(
+            "https://api.opensuse.org/request?cmd=create&addrevision=1",
+            "<request id=\"1400001\" creator=\"scarabeus_iv\"></request>",
+        );
+    let obs = obs_with_creds(&http);
+    let filing = SrFiling::new(&obs, &live, geectl::validators::ValidatorRegistry::new());
+    let err = filing.file(&payload()).expect_err("downgrade must refuse");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(
+        err.to_string().contains("version-downgrade"),
+        "refusal names the rule: {err}"
+    );
+    assert!(http.posted().is_empty());
 }
