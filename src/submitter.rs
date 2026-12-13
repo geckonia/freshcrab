@@ -1308,11 +1308,11 @@ fn file_submit(
             reached_post: false,
         };
     }
-    match gateway.file_submit(&payload, dry_run) {
+    match post_error::post_once(|| gateway.file_submit(&payload, dry_run)) {
         Ok(Some(filed)) => FileOutcome::Filed(filed.id),
         Ok(None) => FileOutcome::Planned,
         Err(err) => map_filing_error(
-            &err,
+            err,
             &entry.package,
             "OBS",
             "filing the submit",
@@ -1373,11 +1373,13 @@ fn file_maintenance_obs(
             reached_post: false,
         };
     }
-    match gateway.file_maintenance_update(&MaintenanceTarget::Obs(payload), dry_run) {
+    match post_error::post_once(|| {
+        gateway.file_maintenance_update(&MaintenanceTarget::Obs(payload), dry_run)
+    }) {
         Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
         Ok(None) => FileOutcome::Planned,
         Err(err) => map_filing_error(
-            &err,
+            err,
             &entry.package,
             "OBS",
             "filing the maintenance incident",
@@ -1523,11 +1525,11 @@ fn file_maintenance_gitea(
             reached_post: false,
         };
     }
-    match gateway.file_maintenance_update(&target, dry_run) {
+    match post_error::post_once(|| gateway.file_maintenance_update(&target, dry_run)) {
         Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
         Ok(None) => FileOutcome::Planned,
         Err(err) => map_filing_error(
-            &err,
+            err,
             &entry.package,
             "Gitea",
             "creating the maintenance pull request",
@@ -1546,22 +1548,51 @@ fn submitted_id(submitted: &Submitted) -> String {
     }
 }
 
+/// A filing error from a POST that was attempted: the only way to
+/// obtain one is `post_once`, which runs the POST. A pre-POST failure
+/// (a payload build, the filing-intent record) cannot produce one, so
+/// `map_filing_error` can never read a pre-POST error as one that
+/// reached the POST.
+mod post_error {
+    use geectl::error::GeectlError;
+
+    /// An error returned by a filing POST that was attempted.
+    pub struct PostError(GeectlError);
+
+    impl PostError {
+        /// The underlying error.
+        pub fn error(&self) -> &GeectlError {
+            &self.0
+        }
+    }
+
+    /// Run one filing POST and wrap its error: the only way to obtain
+    /// a `PostError`.
+    pub fn post_once<T, F>(call: F) -> Result<T, PostError>
+    where
+        F: FnOnce() -> Result<T, GeectlError>,
+    {
+        call().map_err(PostError)
+    }
+}
+
 /// Map a filing error to the outcome: the one filing-error rule
-/// the three filing arms read. This helper only maps filing (POST)
-/// errors, so the retryable it returns always reached the POST.
-/// An auth error stops the whole run;
+/// the three filing arms read. It takes a `PostError`, which only
+/// `post_once` can produce by running the POST, so the retryable it
+/// returns always reached the POST. An auth error stops the whole run;
 /// a duplicate (per the arm's own matcher) is a duplicate;
 /// anything else is retryable. The per-arm duplicate matchers
 /// stay per-arm: the submit 409, the incident wording, and the
 /// Gitea 409 key on different signals.
 fn map_filing_error(
-    err: &GeectlError,
+    err: post_error::PostError,
     package: &str,
     forge: &'static str,
     what: &str,
     duplicate_what: &str,
     duplicate_matcher: fn(&GeectlError) -> bool,
 ) -> FileOutcome {
+    let err = err.error();
     if is_auth_error(err) {
         return FileOutcome::AuthFailed { forge };
     }
@@ -3946,7 +3977,7 @@ mod tests {
         let auth = GeectlError::new(ErrorKind::AuthFailed, "bad token");
         assert!(matches!(
             map_filing_error(
-                &auth,
+                post_error::post_once(|| Err::<(), _>(auth)).unwrap_err(),
                 "foo",
                 "OBS",
                 "filing the submit",
@@ -3957,7 +3988,7 @@ mod tests {
         ));
         let dup = GeectlError::new(ErrorKind::AlreadyExists, "already exists");
         match map_filing_error(
-            &dup,
+            post_error::post_once(|| Err::<(), _>(dup.clone())).unwrap_err(),
             "foo",
             "OBS",
             "filing the submit",
@@ -3977,7 +4008,7 @@ mod tests {
             "an open maintenance_incident request already targets foo",
         );
         match map_filing_error(
-            &incident,
+            post_error::post_once(|| Err::<(), _>(incident.clone())).unwrap_err(),
             "foo",
             "OBS",
             "filing the maintenance incident",
@@ -3992,7 +4023,7 @@ mod tests {
         }
         let other = GeectlError::new(ErrorKind::ServerError, "boom");
         match map_filing_error(
-            &other,
+            post_error::post_once(|| Err::<(), _>(other)).unwrap_err(),
             "foo",
             "Gitea",
             "creating the maintenance pull request",
