@@ -83,15 +83,14 @@ pub(crate) fn http_to_geectl(e: &HttpError) -> geectl::error::GeectlError {
     }
 }
 
-/// True when a geectl error is a rate-limit rejection: the status
-/// recorded by [`http_to_geectl`], never the error text. Geectl
-/// 0.3.7 has no rate-limit kind, so the 429 distinction crosses
-/// the `HttpError` → `GeectlError` hop on the recorded status —
-/// the shape geectl's own transport uses (`with_status`), so a
-/// caller can tell a 429 from any other `ServerError` without
-/// parsing the context string.
+/// True when a geectl error is a rate-limit rejection: the
+/// `RateLimited` kind, or the status recorded by [`http_to_geectl`]
+/// for a 429 that crossed the `HttpError` → `GeectlError` hop as a
+/// `ServerError` — the shape geectl's own transport uses
+/// (`with_status`), so a caller can tell a 429 from any other
+/// `ServerError` without parsing the context string.
 pub(crate) fn is_rate_limited_geectl(e: &geectl::error::GeectlError) -> bool {
-    e.status() == Some(429)
+    e.kind() == GeectlErrorKind::RateLimited || e.status() == Some(429)
 }
 
 /// Map a keyed-call failure to a source error with fixed strings:
@@ -163,93 +162,16 @@ pub(crate) fn map_search_error(e: GeectlError) -> SourceError {
 }
 
 /// True when a geectl `ServerError` is a transient HTTP failure (429
-/// or 5xx). The recorded status decides first — geectl's transport
-/// attaches it when mapping a non-2xx response, so a 429 or 5xx
-/// reads transient without parsing any text. A status-less error
-/// falls back to the context shape geectl's HTTP layer writes:
-/// `"<url> returned <code>"`, with the server's own diagnosis
-/// appended as `": <summary>"` when the error body carried one.
-/// The status is the code in that one position: the FIRST
-/// shape-valid `returned` anchors the match — an http(s) URL token
-/// right before it, exactly three digits right after it, and a
-/// valid tail (the end of the string, the `": "` summary
-/// separator, or a closing wrapper char when the phrase itself is
-/// quoted). The geectl occurrence always precedes any server text
-/// (geectl builds the `returned` context exactly once, in
-/// `http.rs::status_action`, and the summary follows it), so a
-/// later `returned` lives in the summary and is server text, and
-/// a prose `returned` before the URL is not the status position.
-/// A `ServerError` without that shape is a malformed wire answer
-/// (an unparsable document, a body over the cap), not a failure
-/// to retry — and if geectl ever changes the shape, the error
-/// lands as a wrong response, loudly and per-forge, instead of
-/// silently reclassifying.
+/// or 5xx). The recorded status decides: geectl's transport attaches
+/// it when mapping a non-2xx response, and a 429 carries the
+/// `RateLimited` kind. A status-less `ServerError` is a malformed
+/// wire answer (an unparsable document, a body over the cap), not a
+/// failure to retry — it lands as a wrong response, loudly and
+/// per-forge, instead of silently reclassifying.
 fn is_transient_server_error(e: &GeectlError) -> bool {
-    // The recorded status decides first: geectl's transport attaches
-    // it when mapping a non-2xx response (`with_status`), so a 429
-    // or 5xx reads transient without parsing any text. The text
-    // parse below is the legacy shape, for status-less errors only
-    // (hand-built errors, or a geectl older than the status field).
-    if let Some(status) = e.status() {
-        return is_rate_limited_geectl(e) || (500..=599).contains(&status);
-    }
-    let context = e.context.trim_end();
-    // Scan `returned` occurrences left to right and take the FIRST
-    // shape-valid one: an http(s) URL token right before it,
-    // exactly three digits right after it, and a valid tail. The
-    // geectl occurrence always precedes any server text (geectl
-    // 0.3.0 builds the `returned` context exactly once, in
-    // `http.rs::status_action`, and the summary follows it), so a
-    // later `returned` lives in the summary: a 5xx mentioned there
-    // does not make a 404 answer transient, and a prose `returned`
-    // before the URL does not demote a 5xx to a wrong response.
-    let mut rest = context;
-    while let Some(idx) = rest.find(" returned ") {
-        let before = &rest[..idx];
-        let after = &rest[idx + " returned ".len()..];
-        // The status position is the URL token immediately before
-        // this `returned`: a prefix before it is geectl context
-        // words, and the token may be wrapped in punctuation
-        // (quotes, backticks, parens) or start a new line — strip
-        // the wrapping and the token itself is the bare http(s) URL.
-        if let Some(url_token) = before.split_whitespace().last() {
-            let url = url_token.trim_matches(|c| {
-                matches!(c, '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '<' | '>')
-            });
-            if url.starts_with("http://") || url.starts_with("https://") {
-                let mut chars = after.chars();
-                let code = match (chars.next(), chars.next(), chars.next()) {
-                    (Some('4'), Some('2'), Some('9')) => Some(true),
-                    (Some('5'), Some(a), Some(b)) if a.is_ascii_digit() && b.is_ascii_digit() => {
-                        Some(true)
-                    }
-                    (Some(a), Some(b), Some(c))
-                        if a.is_ascii_digit() && b.is_ascii_digit() && c.is_ascii_digit() =>
-                    {
-                        Some(false)
-                    }
-                    _ => None,
-                };
-                if let Some(transient) = code {
-                    // Exactly three digits, then the end of the
-                    // string, the summary separator, or a closing
-                    // wrapper char (the `<url> returned <code>`
-                    // phrase itself may be quoted): a fourth digit
-                    // is a longer number, not an HTTP status, and
-                    // any other tail is not geectl's shape.
-                    let tail = chars.as_str();
-                    let tail = tail
-                        .strip_prefix(|c| matches!(c, '"' | '\'' | '`' | ')' | ']' | '>'))
-                        .unwrap_or(tail);
-                    if tail.is_empty() || tail.starts_with(':') {
-                        return transient;
-                    }
-                }
-            }
-        }
-        rest = after;
-    }
-    false
+    is_rate_limited_geectl(e)
+        || e.status()
+            .is_some_and(|status| (500..=599).contains(&status))
 }
 
 #[cfg(test)]
@@ -367,116 +289,45 @@ mod tests {
     #[test]
     fn transient_5xx_is_down_malformed_is_wrong_response() {
         // A transient HTTP 5xx skips the forge for this cycle; a
-        // malformed wire answer is a wrong response.
-        let transient = GeectlError::new(
-            GeectlErrorKind::ServerError,
-            "https://api.opensuse.org/request returned 500",
-        );
+        // malformed wire answer is a wrong response. Only the
+        // recorded status (or the RateLimited kind) decides — the
+        // context text never does.
+        let transient =
+            GeectlError::new(GeectlErrorKind::ServerError, "internal error").with_status(500);
         assert!(matches!(map_search_error(transient), SourceError::Down(_)));
-        let rate_limited = GeectlError::new(
-            GeectlErrorKind::ServerError,
-            "https://api.opensuse.org/request returned 429",
-        );
+        let rate_limited = GeectlError::new(GeectlErrorKind::RateLimited, "http status: 429");
         assert!(matches!(
             map_search_error(rate_limited),
             SourceError::Down(_)
         ));
-        // The server's diagnosis follows the code after ": " and
-        // is server text: a 5xx mentioned there does not make a
-        // non-transient answer transient.
-        let with_summary = GeectlError::new(
+        let rate_limited_status = GeectlError::new(
             GeectlErrorKind::ServerError,
-            "https://api.opensuse.org/request returned 500: upstream timeout",
-        );
+            "https://api.opensuse.org/request returned 429",
+        )
+        .with_status(429);
         assert!(matches!(
-            map_search_error(with_summary),
+            map_search_error(rate_limited_status),
             SourceError::Down(_)
         ));
-        let summary_mentions_5xx = GeectlError::new(
+        // A 404 stays a wrong response even when its text quotes a 5xx.
+        let not_found = GeectlError::new(
             GeectlErrorKind::ServerError,
             "https://api.opensuse.org/request returned 404: the gateway returned 500",
-        );
+        )
+        .with_status(404);
         assert!(matches!(
-            map_search_error(summary_mentions_5xx),
+            map_search_error(not_found),
             SourceError::WrongResponse(_)
         ));
-        // Plusky's counterexample: the summary quotes a 5xx URL,
-        // but the answer's own status is 404 — the FIRST
-        // shape-valid `returned` decides, so this is a wrong
-        // response, not a transient failure.
-        let summary_quotes_5xx_url = GeectlError::new(
+        // A status-less ServerError is a malformed wire answer, even
+        // when its text carries a 5xx: the text shape no longer
+        // decides.
+        let status_less = GeectlError::new(
             GeectlErrorKind::ServerError,
-            "https://api.opensuse.org/request returned 404: see https://evil.example/x returned 500",
+            "https://api.opensuse.org/request returned 500",
         );
         assert!(matches!(
-            map_search_error(summary_quotes_5xx_url),
-            SourceError::WrongResponse(_)
-        ));
-        // Wire data quoted in the context is not the status
-        // position: the text before `returned` is prose here, not
-        // the bare URL.
-        let quoted_5xx = GeectlError::new(
-            GeectlErrorKind::ServerError,
-            "unexpected Gitea issue-search response: repository \"x returned 500 y\" is not owner/repo",
-        );
-        assert!(matches!(
-            map_search_error(quoted_5xx),
-            SourceError::WrongResponse(_)
-        ));
-        // A prefixed geectl context still carries the transient
-        // status: the FIRST shape-valid `returned` anchors the
-        // match, so context words before it do not demote a 5xx
-        // to a wrong response — even when the prefix itself
-        // contains `returned`.
-        let prefixed = GeectlError::new(
-            GeectlErrorKind::ServerError,
-            "search failed: https://api.opensuse.org/request returned 500",
-        );
-        assert!(matches!(map_search_error(prefixed), SourceError::Down(_)));
-        let prefix_returns = GeectlError::new(
-            GeectlErrorKind::ServerError,
-            "search failed: the request returned an error: https://api.opensuse.org/request returned 500",
-        );
-        assert!(matches!(
-            map_search_error(prefix_returns),
-            SourceError::Down(_)
-        ));
-        // A URL token wrapped in punctuation is still the status
-        // position: the wrapping is stripped before the check.
-        let backticked_url = GeectlError::new(
-            GeectlErrorKind::ServerError,
-            "search failed: `https://api.opensuse.org/request` returned 503",
-        );
-        assert!(matches!(
-            map_search_error(backticked_url),
-            SourceError::Down(_)
-        ));
-        let paren_url = GeectlError::new(
-            GeectlErrorKind::ServerError,
-            "search failed: (https://api.opensuse.org/request) returned 500",
-        );
-        assert!(matches!(map_search_error(paren_url), SourceError::Down(_)));
-        let quoted_url = GeectlError::new(
-            GeectlErrorKind::ServerError,
-            "unexpected response: \"https://example.com/x returned 500\"",
-        );
-        assert!(matches!(map_search_error(quoted_url), SourceError::Down(_)));
-        // ... and so is a URL starting a new line.
-        let newline_url = GeectlError::new(
-            GeectlErrorKind::ServerError,
-            "search failed:\nhttps://api.opensuse.org/request returned 500",
-        );
-        assert!(matches!(
-            map_search_error(newline_url),
-            SourceError::Down(_)
-        ));
-        // A longer number is not a three-digit HTTP status.
-        let four_digits = GeectlError::new(
-            GeectlErrorKind::ServerError,
-            "https://api.opensuse.org/request returned 5000",
-        );
-        assert!(matches!(
-            map_search_error(four_digits),
+            map_search_error(status_less),
             SourceError::WrongResponse(_)
         ));
         let malformed = GeectlError::new(
@@ -496,8 +347,7 @@ mod tests {
         // A recorded status decides, even against misleading text:
         // a 429 whose context quotes a 404 is transient, and a 404
         // whose context quotes a 5xx is not. A status-less error
-        // still keys on the text shape (legacy path, pinned by
-        // `transient_5xx_is_down_malformed_is_wrong_response`).
+        // never reads transient from its text.
         let status_429 = GeectlError::new(
             GeectlErrorKind::ServerError,
             "https://x returned 404: the gateway returned 500",
@@ -516,5 +366,13 @@ mod tests {
         let status_500 =
             GeectlError::new(GeectlErrorKind::ServerError, "unparsable document").with_status(500);
         assert!(matches!(map_search_error(status_500), SourceError::Down(_)));
+        let status_less = GeectlError::new(
+            GeectlErrorKind::ServerError,
+            "https://api.opensuse.org/request returned 500",
+        );
+        assert!(matches!(
+            map_search_error(status_less),
+            SourceError::WrongResponse(_)
+        ));
     }
 }
