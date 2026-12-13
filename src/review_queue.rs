@@ -320,7 +320,7 @@ impl Default for GracePeriods {
 /// endpoints (the OBS source srcmd5 at a pinned rev and the target
 /// srcmd5, or the Gitea PR head and base SHAs). Re-checked right
 /// before acting, so an accept never copies content nobody looked at.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Eq, Default, Serialize, Deserialize)]
 pub struct ReviewBinding {
     #[serde(default)]
     pub source_repository: String,
@@ -330,6 +330,22 @@ pub struct ReviewBinding {
     pub target_repository: String,
     #[serde(default)]
     pub target_commit: Option<String>,
+}
+
+impl PartialEq for ReviewBinding {
+    /// Binding identity is the request, not the read: the source
+    /// and target repositories and the source commit. The target
+    /// commit is a read-time pin — None from a search summary,
+    /// Some from a show read — and it advances as the target
+    /// advances, so comparing it would flag every OBS request as
+    /// changed: discovery stores the summary's None, the pre-act
+    /// re-check reads the show's Some, and the binding-change
+    /// reset would fire on every refresh.
+    fn eq(&self, other: &Self) -> bool {
+        self.source_repository == other.source_repository
+            && self.source_commit == other.source_commit
+            && self.target_repository == other.target_repository
+    }
 }
 
 /// One recorded action on a review item (a posted comment or a
@@ -10082,7 +10098,18 @@ fn hash_fingerprint(
     snapshot: &SignalSnapshot,
     binding: &Option<ReviewBinding>,
 ) -> String {
-    let text = serde_json::to_string(&(ruleset_version, snapshot, binding)).unwrap_or_default();
+    // The binding's target commit is a read-time pin, not request
+    // identity — None from a search summary, Some from a show read
+    // — so it is blanked before hashing, or a refresh that re-reads
+    // the binding flips the fingerprint and reposts every comment
+    // / restarts every grace (same class as the blanked snapshot
+    // fields above). The source commit stays: a moved head must
+    // still move the fingerprint.
+    let binding = binding.as_ref().map(|binding| ReviewBinding {
+        target_commit: None,
+        ..binding.clone()
+    });
+    let text = serde_json::to_string(&(ruleset_version, snapshot, &binding)).unwrap_or_default();
     // FNV-1a, not std's DefaultHasher: the fingerprint is
     // persisted, and std does not guarantee its hash algorithm
     // across releases — a toolchain bump must not flip every
@@ -30943,6 +30970,54 @@ mod tests {
         let new_file = serialized.replace("\"event_id\":987654", "\"event_id\":null");
         let from_new: SignalSnapshot = serde_json::from_str(&new_file).unwrap();
         assert_eq!(base, classification_fingerprint("1", &from_new, &None));
+    }
+
+    #[test]
+    fn binding_identity_ignores_target_commit() {
+        // The target commit is a read-time pin, not request
+        // identity: discovery stores the search summary's None,
+        // a show read carries Some — the two bindings name the
+        // same request, so the pre-act re-check and the
+        // binding-change reset must not treat them as different.
+        // The source commit stays identity: a moved head is a
+        // different request.
+        let discovered = ReviewBinding {
+            source_repository: "home:alice/pkg".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "openSUSE:Factory/pkg".to_string(),
+            target_commit: None,
+        };
+        let mut shown = discovered.clone();
+        shown.target_commit = Some("targetmd5".to_string());
+        assert_eq!(discovered, shown);
+        let mut moved = discovered.clone();
+        moved.source_commit = Some("newsrcmd5".to_string());
+        assert_ne!(discovered, moved);
+    }
+
+    #[test]
+    fn fingerprints_ignore_target_commit() {
+        // Same class as the binding identity: a refresh that
+        // re-reads the binding must not move either fingerprint,
+        // or the grace restarts and the triage comment reposts on
+        // every refresh.
+        let discovered = ReviewBinding {
+            source_repository: "home:alice/pkg".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "openSUSE:Factory/pkg".to_string(),
+            target_commit: None,
+        };
+        let mut shown = discovered.clone();
+        shown.target_commit = Some("targetmd5".to_string());
+        let snapshot = trivial_snapshot();
+        assert_eq!(
+            classification_fingerprint("1", &snapshot, &Some(discovered.clone())),
+            classification_fingerprint("1", &snapshot, &Some(shown.clone()))
+        );
+        assert_eq!(
+            content_fingerprint("1", &snapshot, &Some(discovered)),
+            content_fingerprint("1", &snapshot, &Some(shown))
+        );
     }
 
     #[test]
