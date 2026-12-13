@@ -514,11 +514,7 @@ pub(crate) fn validate_muse_completion(
                 .to_string(),
         );
     }
-    if completion
-        .model
-        .as_deref()
-        .is_some_and(|m| !m.trim().is_empty())
-    {
+    if completion.model.is_some() {
         return Err(
             "completion reports a model: a Muse worker's model is not metered".to_string(),
         );
@@ -7141,6 +7137,22 @@ mod tests {
             .validate_for(&muse_spawn(), &entry("bar"))
             .unwrap_err();
         assert!(err.contains("package"), "{err}");
+    }
+
+    #[test]
+    fn muse_completion_validate_for_rejects_an_empty_model() {
+        // A reported model is rejected whatever it says — like
+        // the tokens check, which rejects any `Some(_)` value:
+        // an empty string is still a reported model, not an
+        // absent one.
+        for model in ["", "   "] {
+            let mut completion = muse_valid_completion();
+            completion.model = Some(model.to_string());
+            let err = completion
+                .validate_for(&muse_spawn(), &entry("foo"))
+                .unwrap_err();
+            assert!(err.contains("model"), "{err}");
+        }
     }
 
     #[test]

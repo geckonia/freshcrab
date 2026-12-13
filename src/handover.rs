@@ -816,6 +816,41 @@ pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, 
     Ok(RevokeOutcome::Revoked)
 }
 
+/// What marking a handover file `collected` did (M5): the run
+/// was collected, so the watcher archives the file; a file
+/// already gone needs nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarkCollectedOutcome {
+    Marked,
+    Gone,
+}
+
+/// Write `collected` into the handover file at `path` (M5): the
+/// daemon's own collect mark (design §2), written once the
+/// outcome was routed, so the watcher archives the file and a
+/// later cycle never collects the run twice. The write is atomic
+/// (the same `atomic_write` the writer uses) and preserves every
+/// other field. A file already gone is already gone. A malformed
+/// file errors: it stays for human triage, never silently
+/// deleted. Only the routed tail calls this: crash-pathed runs
+/// keep their terminal state, and a cap-stopped run stays
+/// parked, unmarked.
+pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, String> {
+    let live = live_handover_path(path);
+    if !live.exists() {
+        return Ok(MarkCollectedOutcome::Gone);
+    }
+    let text = std::fs::read_to_string(&live)
+        .map_err(|e| format!("cannot read handover file {}: {e}", live.display()))?;
+    let mut file: HandoverFile = serde_json::from_str(&text)
+        .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
+    file.state = HANDOVER_STATE_COLLECTED.to_string();
+    let text = serde_json::to_string_pretty(&file)
+        .map_err(|e| format!("cannot serialize handover file {}: {e}", live.display()))?;
+    atomic_write(&live, &text)?;
+    Ok(MarkCollectedOutcome::Marked)
+}
+
 /// True when the Muse run behind the handover file at `path`
 /// finished: the watcher marked it `completed`, or its
 /// completion file exists (M6 re-attach — the watcher marks
@@ -1226,6 +1261,9 @@ mod tests {
         assert!(brief.contains(
             "/home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo/"
         ));
+        // The temp-dir creation is quoted too: an unterminated
+        // quote breaks the delegate's first step outright.
+        assert!(brief.contains("mkdir -p \"/home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/\""));
         // The verdict claim is atomic: a second delegate's link
         // fails instead of overwriting the first verdict.
         assert!(brief.contains("ln <temp> /srv/freshcrab/handover/work/muse-run-1/verdict.json"));

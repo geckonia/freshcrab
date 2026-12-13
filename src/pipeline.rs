@@ -36,8 +36,8 @@ use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardVerdict;
 use crate::handover::{
-    revoke_handover_file, HandoverFile, HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED,
-    HANDOVER_STATE_FAILED, HANDOVER_STATE_REVOKED,
+    mark_handover_collected, revoke_handover_file, HandoverFile, HANDOVER_STATE_COLLECTED,
+    HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED, HANDOVER_STATE_REVOKED,
 };
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::live_executor::{
@@ -1230,7 +1230,7 @@ fn collect_muse_entry(
             (worker.collect(entry, queue, &converted), Some(converted))
         }
     };
-    route_collected_outcome(
+    let routed = route_collected_outcome(
         queue,
         router,
         observer,
@@ -1242,7 +1242,23 @@ fn collect_muse_entry(
         dry_run,
         testing,
         now,
-    )
+    )?;
+    if routed && dry_run.live() {
+        // The daemon's own collect mark (design §2): the outcome
+        // was routed, so the watcher archives the file and a
+        // later cycle never collects the run twice. A mark
+        // failure is bookkeeping, not a routing failure: the
+        // filing already happened, so log it loudly and carry
+        // on instead of failing the collect.
+        if let Err(e) = mark_handover_collected(std::path::Path::new(handover_path)) {
+            eprintln!(
+                "collect: {}: cannot mark handover collected: {e}",
+                entry.package
+            );
+            report.save_failed = true;
+        }
+    }
+    Ok(routed)
 }
 
 /// Route one collected outcome: the cap pre-check, the
@@ -12709,6 +12725,43 @@ mod tests {
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
         assert!(stored.pending_filing.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_collect_marks_handover_collected() {
+        // The daemon's own collect mark (design §2): once the
+        // outcome was routed, the handover file reads
+        // `collected`, so the watcher archives it and a later
+        // cycle never collects the run twice.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-mark-collected", "completed", true);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        let marked = read_muse_handover(&dir.join("handover").join("run-1.json"));
+        assert_eq!(marked.state, HANDOVER_STATE_COLLECTED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_dry_run_collect_leaves_handover_unmarked() {
+        // A dry-run collect routes nothing for real, so the
+        // handover file keeps its pre-collect state: the mark
+        // is a live write, never a planned one.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-mark-dry-run", "completed", true);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        dry.set_enabled(true);
+        let _report = muse_collect(&mut queue, &dry, &mut None);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        let unmarked = read_muse_handover(&dir.join("handover").join("run-1.json"));
+        assert_eq!(unmarked.state, "completed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
