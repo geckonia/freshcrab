@@ -413,6 +413,29 @@ fn try_lock_queue(queue: &Mutex<Queue>) -> Option<MutexGuard<'_, Queue>> {
     }
 }
 
+/// Lock the shared queue for a mutation, or answer 503: the one
+/// lock-or-refuse rule the mutation handlers read (`handle_decide`,
+/// `handle_review_decide`). A held lock logs the refused target
+/// and answers 503, retry after the cycle — never blocking on a
+/// cycle that runs for minutes (see `try_lock_queue`).
+fn lock_queue_or_503<'a>(
+    queue: &'a Mutex<Queue>,
+    target_desc: &str,
+) -> Result<MutexGuard<'a, Queue>, Response> {
+    match try_lock_queue(queue) {
+        Some(guard) => Ok(guard),
+        None => {
+            eprintln!(
+                "freshcrab-ui: {target_desc} refused: queue locked by a cycle, retry after the cycle"
+            );
+            Err(Response::service_unavailable(
+                true,
+                "queue locked by a cycle, retry after the cycle",
+            ))
+        }
+    }
+}
+
 /// Lock the shared observer, recovering from a poisoned mutex:
 /// a cycle that panicked while holding the lock must not wedge
 /// the daemon (or the dashboard) forever — the observer it held
@@ -1516,15 +1539,12 @@ fn handle_decide(
     // here would stall the entire dashboard and hang the client.
     // A held lock is 503, retry after the cycle, matching the
     // snapshot discipline.
-    let Some(mut locked) = try_lock_queue(queue) else {
-        eprintln!(
-            "freshcrab-ui: decide for {} refused: queue locked by a cycle, retry after the cycle",
-            sanitize_for_log(&body.package)
-        );
-        return Response::service_unavailable(
-            true,
-            "queue locked by a cycle, retry after the cycle",
-        );
+    let mut locked = match lock_queue_or_503(
+        queue,
+        &format!("decide for {}", sanitize_for_log(&body.package)),
+    ) {
+        Ok(locked) => locked,
+        Err(response) => return response,
     };
     // Nothing to decide on: no entry for the package and no held
     // forward answering the fingerprint — 404, like the item
@@ -1705,16 +1725,16 @@ fn handle_review_decide(
     let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
     // Never block on a cycle (see `handle_decide`): a held lock
     // is 503, retry after the cycle.
-    let Some(mut locked) = try_lock_queue(queue) else {
-        eprintln!(
-            "freshcrab-ui: review-decide for {} on {} refused: queue locked by a cycle, retry after the cycle",
+    let mut locked = match lock_queue_or_503(
+        queue,
+        &format!(
+            "review-decide for {} on {}",
             sanitize_for_log(&reference),
             sanitize_for_log(&instance)
-        );
-        return Response::service_unavailable(
-            true,
-            "queue locked by a cycle, retry after the cycle",
-        );
+        ),
+    ) {
+        Ok(locked) => locked,
+        Err(response) => return response,
     };
     if dry_run.enabled() {
         // Validate without mutating (see the doc comment): the
@@ -5673,6 +5693,30 @@ mod tests {
         assert_eq!(body["outcome"], "forward-approved");
         let locked = lock_queue(&queue);
         assert!(locked.reviews()[0].testing_review_approved());
+    }
+
+    #[test]
+    fn lock_queue_or_503_locks_free_and_refuses_held() {
+        // The one lock-or-refuse rule: a free queue hands the
+        // guard over, a held queue answers 503 with the retry
+        // message. Both mutation handlers read this, so a
+        // handler that re-spelled the refusal breaks the 503
+        // tests through the helper.
+        let (queue, _dir, _path) = decide_test_queue();
+        assert!(lock_queue_or_503(&queue, "decide for foo").is_ok());
+        let _held = queue.lock().unwrap();
+        let response = match lock_queue_or_503(&queue, "decide for foo") {
+            Ok(_) => panic!("expected 503 for a held queue"),
+            Err(response) => response,
+        };
+        assert_eq!(response.status, 503);
+        assert!(
+            response
+                .body
+                .contains("queue locked by a cycle, retry after the cycle"),
+            "unexpected body: {}",
+            response.body
+        );
     }
 
     #[test]
