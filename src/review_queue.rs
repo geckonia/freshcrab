@@ -5415,8 +5415,6 @@ impl<'a> ReviewQueue<'a> {
         }
     }
 
-    /// Record the forward verdict decided for a review item
-    /// (issue #43): the `ForwardDecision` from
     /// Record the forward verdict decided for a review item:
     /// the `ForwardDecision` from
     /// `forward::evaluate_forward`, stored as its spelling with

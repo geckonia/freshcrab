@@ -7,8 +7,9 @@
 //! (defaults `127.0.0.1:8080`, config keys `ui_bind` /
 //! `ui_port`), serving `GET /` (the server-rendered dashboard),
 //! `GET /api/queue` (the same list as JSON), `GET /item?...` and
-//! `GET /api/item?...` (one item as HTML or JSON). There is one
-//! mutation, the priority override below, and no live forge
+//! `GET /api/item?...` (one item as HTML or JSON). There are
+//! three mutations — the priority override below and the two
+//! human-decision endpoints (§2.11) — and no live forge
 //! section: every value is store-read, from the last poll,
 //! labelled as such on every page.
 //!
@@ -19,7 +20,7 @@
 //! snapshot and the config, and the last-cycle dispatch line —
 //! all rendered from one per-request panel, HTML and JSON alike.
 //!
-//! The one mutation (§2.6): `POST /api/priority`
+//! The priority mutation (§2.6): `POST /api/priority`
 //! stores a priority override through the same
 //! `config::set_priority_override` the CLI uses, with the §2.7
 //! auth rule (loopback-or-token, 403 + log otherwise), the
@@ -106,9 +107,10 @@ use crate::status::{
 /// A dashboard request is a short GET line; anything larger is a
 /// client error, never a read into an unbounded buffer.
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
-/// The largest request body the parser accepts: 64 KiB. The server
-/// serves GET only, so a body is never read for routing — the cap
-/// is the refusal boundary for a client that sends one anyway.
+/// The largest request body the parser accepts: 64 KiB. The
+/// mutations take POST bodies, so a body is read for routing —
+/// anything larger is a client error, never a read into an
+/// unbounded buffer.
 const MAX_BODY_BYTES: usize = 64 * 1024;
 /// The socket timeout for one dashboard connection, and the total
 /// deadline for reading its request: a slow client holds the
@@ -704,10 +706,10 @@ struct DashboardSnapshot {
 }
 
 /// One parsed HTTP request: the method, the path, the query
-/// pairs, and the (optional) body. The server routes GET only; the
-/// body is parsed (and capped) so a client that sends one is
-/// refused cleanly instead of leaving unread bytes on the
-/// connection.
+/// pairs, and the (optional) body. The body is parsed (and
+/// capped) for routing: POST bodies reach the mutations, and a
+/// body sent where none is accepted is refused cleanly instead
+/// of leaving unread bytes on the connection.
 #[derive(Debug, PartialEq, Eq)]
 struct HttpRequest {
     method: String,
@@ -1288,7 +1290,7 @@ fn is_json_content_type(value: Option<&str>) -> bool {
     })
 }
 
-/// The one mutation (§2.6): `POST /api/priority
+/// The priority mutation (§2.6): `POST /api/priority
 /// {handle, priority}` stores a priority override through the
 /// same `config::set_priority_override` the CLI uses — one path,
 /// not two. Auth (§2.7) runs before the body is parsed: loopback
