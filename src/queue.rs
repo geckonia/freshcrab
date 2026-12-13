@@ -2750,7 +2750,7 @@ impl Queue {
             let Some(other) = disk
                 .reviews
                 .iter()
-                .find(|r| r.instance == record.instance && r.reference == record.reference)
+                .find(|r| r.matches_review(&record.instance, &record.reference))
             else {
                 continue;
             };
@@ -13211,6 +13211,59 @@ mod tests {
         let lock = entry.lock.clone().unwrap();
         assert_eq!(lock.step.as_deref(), Some("validate"));
         assert_eq!(lock.progress_at, "2000");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_heartbeat_fields_adopts_record_heartbeat_by_instance_and_reference() {
+        // The records loop reads the shared (instance, reference)
+        // match: a heartbeat on ("default", "obs:123") merges into
+        // that record only — the same reference on another instance
+        // keeps its own lock untouched. A reference-only match
+        // would adopt the heartbeat into the wrong record.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        for instance in ["default", "other"] {
+            let mut record =
+                ReviewRecord::new("obs:123", instance, "obs", "bump foo", "someone", None);
+            record.lock = Some(ItemLock::new("dispatcher", 1000));
+            daemon.reviews_mut().push(record);
+        }
+        daemon.save(&live()).unwrap();
+        // A heartbeat lands on the default instance only: a new
+        // step at 2000, like a record heartbeat report would write.
+        let mut disk = Queue::open_read(&path).unwrap();
+        let record = disk
+            .reviews_mut()
+            .iter_mut()
+            .find(|r| r.instance == "default")
+            .unwrap();
+        let lock = record.lock.as_mut().unwrap();
+        lock.step = Some("build".to_string());
+        lock.progress_at = "2000".to_string();
+        lock.last_progress_at = "2000".to_string();
+        assert!(matches!(
+            disk.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(disk);
+        assert!(daemon.merge_heartbeat_fields().unwrap());
+        let matched = daemon
+            .reviews()
+            .iter()
+            .find(|r| r.instance == "default")
+            .unwrap();
+        assert_eq!(
+            matched.lock.as_ref().unwrap().step.as_deref(),
+            Some("build")
+        );
+        let other = daemon
+            .reviews()
+            .iter()
+            .find(|r| r.instance == "other")
+            .unwrap();
+        assert_eq!(other.lock.as_ref().unwrap().step, None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
