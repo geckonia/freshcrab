@@ -1154,7 +1154,7 @@ fn main() -> ExitCode {
     let credentials = match obs_credentials_from_env() {
         Ok(credentials) => credentials,
         Err(e) => {
-            eprintln!("invalid OBS credentials (OSC_USERNAME/OSC_PASSWORD): {e}");
+            eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
             return ExitCode::from(1);
         }
     };
@@ -1563,12 +1563,14 @@ fn print_enforcement_report(report: &freshcrab::daemon::EnforcementReport) -> Ex
 /// carries the value), so a static message is printed per case
 /// instead, and no username or project value reaches the log.
 fn report_resolution_error(e: &str) {
-    if e.starts_with("invalid OSC_USERNAME") {
-        eprintln!("invalid OSC_USERNAME: expected a valid OBS username");
+    if e.starts_with("invalid GEECTL_OBS_USERNAME") {
+        eprintln!("invalid GEECTL_OBS_USERNAME: expected a valid OBS username");
     } else if e.starts_with("invalid --project") {
         eprintln!("invalid --project: expected a valid OBS project name");
     } else if e == "missing OBS credentials" {
-        eprintln!("project hygiene needs OBS credentials (OSC_USERNAME + OSC_PASSWORD)");
+        eprintln!(
+            "project hygiene needs OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD)"
+        );
     } else if e == freshcrab::hygiene::MAINTAINED_PROJECTS_LOOKUP_FAILED {
         eprintln!(
             "cannot list maintained projects: the OBS membership lookup failed; nothing was swept"
@@ -1646,7 +1648,7 @@ fn run_hygiene_enforce_cli(
     let credentials = match obs_credentials_from_env() {
         Ok(credentials) => credentials,
         Err(e) => {
-            eprintln!("invalid OBS credentials (OSC_USERNAME/OSC_PASSWORD): {e}");
+            eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
             return ExitCode::from(1);
         }
     };
@@ -1784,7 +1786,7 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
     let credentials = match obs_credentials_from_env() {
         Ok(credentials) => credentials,
         Err(e) => {
-            eprintln!("invalid OBS credentials (OSC_USERNAME/OSC_PASSWORD): {e}");
+            eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
             return ExitCode::from(1);
         }
     };
@@ -1829,19 +1831,19 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
     ExitCode::from(0)
 }
 
-/// Read OBS credentials from the environment (`OSC_USERNAME` /
-/// `OSC_PASSWORD`), as geectl Basic credentials. None when either
-/// variable is unset or empty. The pair is validated with geectl's
-/// `validate_basic` (no `:` in the username, non-empty password), so
-/// a malformed pair fails fast here instead of 401ing at the first
-/// request. geectl's own resolver reads the `GEECTL_OBS_*` variables,
-/// which are the wrong names for freshcrab users, so freshcrab resolves
-/// credentials itself.
+/// Read OBS credentials from the environment (geectl's
+/// `GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`), as geectl Basic
+/// credentials. None when either variable is unset or empty. The pair
+/// is validated with geectl's `validate_basic` (no `:` in the username,
+/// non-empty password), so a malformed pair fails fast here instead of
+/// 401ing at the first request. Freshcrab resolves the pair itself
+/// (rather than letting geectl's resolver do it) because it passes the
+/// credentials explicitly to `ObsClient`.
 fn obs_credentials_from_env() -> Result<Option<Credentials>, GeectlError> {
-    let username = std::env::var("OSC_USERNAME")
+    let username = std::env::var(geectl::auth::OBS_USERNAME_VAR)
         .ok()
         .filter(|v| !v.trim().is_empty());
-    let password = std::env::var("OSC_PASSWORD")
+    let password = std::env::var(geectl::auth::OBS_PASSWORD_VAR)
         .ok()
         .filter(|v| !v.trim().is_empty());
     match (username, password) {

@@ -616,16 +616,13 @@ pub fn render_opencode_brief(brief_md: &str, plan: &UpdatePlan, run_id: &str) ->
 
 /// The credential env vars the spawner passes through to the
 /// worker container, when present in the daemon's environment
-/// (runbook "Credentials"): the OBS pair the daemon reads
-/// (`OSC_*`) and the geectl pair the worker's geectl reads
-/// (`GEECTL_OBS_*`), plus the forge tokens the worker's
-/// collectors use. `_FILE` variants are host paths, meaningless
-/// inside the container, so they are never passed.
+/// (runbook "Credentials"): the OBS pair (geectl's variables, which
+/// the daemon and the worker's geectl both read), plus the forge
+/// tokens the worker's collectors use. `_FILE` variants are host
+/// paths, meaningless inside the container, so they are never passed.
 const CREDENTIAL_ENV: &[&str] = &[
-    "OSC_USERNAME",
-    "OSC_PASSWORD",
-    "GEECTL_OBS_USERNAME",
-    "GEECTL_OBS_PASSWORD",
+    geectl::auth::OBS_USERNAME_VAR,
+    geectl::auth::OBS_PASSWORD_VAR,
     "GITHUB_TOKEN",
     "GITLAB_TOKEN",
 ];
@@ -1303,8 +1300,6 @@ mod tests {
         assert_eq!(
             names,
             vec![
-                "OSC_USERNAME",
-                "OSC_PASSWORD",
                 "GEECTL_OBS_USERNAME",
                 "GEECTL_OBS_PASSWORD",
                 "GITHUB_TOKEN",
@@ -1328,7 +1323,7 @@ mod tests {
             "GITHUB_TOKEN_FOO_BAR",
             "GITLAB_TOKEN",
             "GITHUB_TOKEN_GHE_EXAMPLE_COM",
-            "OSC_USERNAME",
+            "SOME_OTHER_VAR",
         ]
         .into_iter()
         .map(|n| n.to_string())
@@ -1352,8 +1347,6 @@ mod tests {
         assert_eq!(
             credential_env_names_in("anthropic/claude-opus-4-1", &env),
             vec![
-                "OSC_USERNAME",
-                "OSC_PASSWORD",
                 "GEECTL_OBS_USERNAME",
                 "GEECTL_OBS_PASSWORD",
                 "GITHUB_TOKEN",
@@ -1424,7 +1417,10 @@ mod tests {
             container_name: "freshcrab-worker-run-1".to_string(),
             workdir_host: PathBuf::from("/srv/freshcrab/runs/run-1"),
             run_as: "1001:1001".to_string(),
-            env_passthrough: vec!["OSC_USERNAME".to_string(), "ANTHROPIC_API_KEY".to_string()],
+            env_passthrough: vec![
+                "GEECTL_OBS_USERNAME".to_string(),
+                "ANTHROPIC_API_KEY".to_string(),
+            ],
             command: vec![
                 "opencode".to_string(),
                 "run".to_string(),
@@ -1451,7 +1447,7 @@ mod tests {
                 "-e",
                 "HOME=/work",
                 "-e",
-                "OSC_USERNAME",
+                "GEECTL_OBS_USERNAME",
                 "-e",
                 "ANTHROPIC_API_KEY",
                 "localhost/freshcrab-worker:latest",

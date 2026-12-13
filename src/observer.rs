@@ -125,7 +125,7 @@ impl BudgetClient {
     /// read public APIs.
     pub fn credential_source(self) -> &'static str {
         match self {
-            BudgetClient::Obs => "env:OSC_USERNAME/OSC_PASSWORD",
+            BudgetClient::Obs => "env:GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD",
             BudgetClient::Gitea => "env:GEECTL_GITEA_TOKEN (or GEECTL_GITEA_TOKEN_FILE)",
             BudgetClient::GitHub => "github token (environment variable or mounted secret)",
             BudgetClient::GitLab => "gitlab token (environment variable or mounted secret)",
@@ -3838,7 +3838,7 @@ mod tests {
         }
         assert_eq!(
             BudgetClient::Obs.credential_source(),
-            "env:OSC_USERNAME/OSC_PASSWORD"
+            "env:GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD"
         );
         assert_eq!(
             BudgetClient::Repology.credential_source(),
