@@ -999,7 +999,7 @@ every submission).
 
 ## Secrets
 
-Credentials live outside the repo. OBS credentials (oscrc) and the
+Credentials live outside the repo. OBS credentials and the
 GitHub and GitLab tokens are injected via environment variables /
 mounted secrets (GitHub Actions secrets in CI, a mounted file in the
 container). The Factory and devel-project reads use the OBS public API and need no
@@ -1009,7 +1009,7 @@ the package is skipped (fail-closed) instead of being queued on an
 unchecked dedup. The credentials are read from the `OSC_USERNAME` /
 `OSC_PASSWORD` environment variables; the search uses them (HTTP Basic
 auth) when present, and filing a submit request requires them (the OBS
-API accepts HTTP Basic auth with oscrc credentials). The GitHub and
+API accepts HTTP Basic auth). The GitHub and
 GitLab tokens come from `GITHUB_TOKEN` and `GITLAB_TOKEN` for the
 default host, and `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` per
 host; empty or unset reads that host unconfigured, and the tokens are never stored

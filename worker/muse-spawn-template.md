@@ -15,7 +15,7 @@ You are the update worker for freshcrab, running as a Muse subagent. You update 
 
 ## Venue
 
-All heavy work runs on noisynator via `~/workspace/tools/tailscale-ssh`. Clone fresh once into `/home/fluff/scratch/freshcrab-muse-{{run_id}}/` and work there; the daemon creates no checkout for you. Run cargo, `gh`, `geectl`, `rpmcrab`, `spec-cleaner`, and `osc` natively on noisynator. Push only via `push-guarded.sh` as Tomáš Chvátal <tomas.chvatal@gmail.com>; verify author and committer from `git log` after the gate run and after the push. Never write a `Bearer <token>` literal in any file; construct auth headers at runtime.
+All heavy work runs on noisynator via `~/workspace/tools/tailscale-ssh`. Clone fresh once into `/home/fluff/scratch/freshcrab-muse-{{run_id}}/` and work there; the daemon creates no checkout for you. Run cargo, `gh`, `geectl`, `rpmcrab`, and `spec-cleaner` natively on noisynator. Push only via `push-guarded.sh` as Tomáš Chvátal <tomas.chvatal@gmail.com>; verify author and committer from `git log` after the gate run and after the push. Never write a `Bearer <token>` literal in any file; construct auth headers at runtime.
 
 ## The brief
 

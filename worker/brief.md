@@ -14,7 +14,7 @@ openSUSE repos. Invoke them by name; do not build them from source.
   Target: 0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final
   step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
-- `osc` — the OBS client. Branch, build, and commit with it (see
+- `geectl` — the OBS client. Branch, build, and commit with it (see
   below). You never file a submit request in this run — a separate
   submitter agent run files (step 7).
 - `bugwarden` — the Bugzilla helper. Use it to read bugs and post
@@ -44,8 +44,8 @@ step in that record, with its decision applied, instead of starting cold.
 3. **Clean the spec.** Run spec-cleaner in full mode (the distro
    version) as the final step. If its output is wrong, fix spec-cleaner
    — never hand-pick parts of its diff.
-4. **Build in OBS.** Commit with `osc build/commit --noservice` and wait
-   for the build. Use a per-worker buildroot if building locally.
+4. **Build in OBS.** Build with `geectl local-build build`, commit with
+   `geectl commit`, and wait for the server build.
 5. **Validate.** Run rpmcrab over the built RPMs. Target: 0 errors /
    0 warnings. Fix findings; never add a filter. Info-severity findings
    are not fix targets.
@@ -77,9 +77,8 @@ step in that record, with its decision applied, instead of starting cold.
      report `--step file --pending-filing` through the heartbeat
      CLI. The filing is pending with the submitter run once both
      are done.
-   - Never file in this run, by any path: no `osc api ...
-     /request?cmd=create`, no `osc submitrequest`, no SR creation
-     of any kind. The SR carries exactly one new `.changes` entry
+   - Never file in this run, by any path: no `geectl request file`,
+     no `geectl request refile`, no SR creation of any kind. The SR carries exactly one new `.changes` entry
      — the submitter run enforces that, not you.
 
 ## Completion file
@@ -295,11 +294,11 @@ them into the Muse brief.
 
 ### Tools via SSH
 
-You work in a fresh clone on noisynator; run cargo, `gh`, `geectl`, `rpmcrab`, `spec-cleaner`, and `osc` natively there. No container is involved. Clone fresh once into `<worktree>` and work there.
+You work in a fresh clone on noisynator; run cargo, `gh`, `geectl`, `rpmcrab`, and `spec-cleaner` natively there. No container is involved. Clone fresh once into `<worktree>` and work there.
 
 - `rpmcrab` — the linter. Run it over the built RPMs: `rpmcrab <rpm>`. Target: 0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
-- `osc` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
+- `geectl` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
 - `bugwarden` — the Bugzilla helper. It is not on the host: for bug-involved items, run it inside the worker-image container (`podman run --rm localhost/freshcrab-worker:latest bugwarden ...`); until that image exists, escalate the bug-reading part instead of improvising it.
 - opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
 - Heartbeat via the worktree (no `freshcrab` binary on the host): `cargo run --quiet --manifest-path <worktree>/Cargo.toml --bin freshcrab -- --queue <data-dir>/queue.json --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — compile happens once, cached after.
@@ -312,7 +311,7 @@ You work in a fresh clone on noisynator; run cargo, `gh`, `geectl`, `rpmcrab`, `
    - Freeze the tree: make no further edits after this point. If you must edit after grading, grade again — the verdict must judge the exact final tree.
    - Compute the tree key the way gate.sh `key()` does: one line `<md5>  <name>` per file in the branch package except `_link` and `_service:*`, names sorted, sha256 over the whole text. This is the gate-stamp tree.
    - Write the completion file (see "Completion file") in the per-run workdir — the directory holding this brief — and report `--step file --pending-filing` through the heartbeat CLI. The filing is pending with the submitter run once both are done.
-   - Never file in this run, by any path: no `osc api ... /request?cmd=create`, no `osc submitrequest`, no SR creation of any kind. The SR carries exactly one new `.changes` entry — the submitter run enforces that, not you.
+   - Never file in this run, by any path: no `geectl request file`, no `geectl request refile`, no SR creation of any kind. The SR carries exactly one new `.changes` entry — the submitter run enforces that, not you.
    - Never write `verdict.json`: the OCR delegate grades the final diff and writes the verdict sidecar. Your completion file carries `verdict: null`.
 
 ### Completion file (Muse)

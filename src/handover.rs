@@ -1413,7 +1413,7 @@ mod tests {
 
     #[test]
     fn render_handles_post_489_step_7() {
-        let post_489 = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **Grade the final diff and hand the filing over — you never\n   file in this run.** A separate submitter agent run files the SR.\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
+        let post_489 = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **Grade the final diff and hand the filing over — you never\n   file in this run.** A separate submitter agent run files the SR.\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
         let brief =
             render_muse_brief(post_489, &factory_plan(), "run-1", Path::new("/srv")).unwrap();
         assert!(brief.contains("Hand the filing over — you never file in this run"));
@@ -1429,7 +1429,7 @@ mod tests {
         // the Steps-section bound, the search would splice into
         // the appendix instead of failing closed when the base
         // step 7 is absent (issue #528).
-        let no_base_step_7 = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
+        let no_base_step_7 = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
         let err = render_muse_brief(no_base_step_7, &factory_plan(), "run-1", Path::new("/srv"))
             .unwrap_err();
         assert!(err.contains("step 7"), "{err}");
@@ -1439,12 +1439,12 @@ mod tests {
     fn render_refuses_empty_variant_subsections() {
         // An empty Step 7 (Muse) subsection splices as Ok today;
         // it must fail closed like a missing one (issue #528).
-        let empty_step_7 = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n### Completion file (Muse)\n\nMuse completion.\n";
+        let empty_step_7 = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n### Completion file (Muse)\n\nMuse completion.\n";
         let err = render_muse_brief(empty_step_7, &factory_plan(), "run-1", Path::new("/srv"))
             .unwrap_err();
         assert!(err.contains("no Step 7 subsection"), "{err}");
         // Same for an empty Tools subsection.
-        let empty_tools = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
+        let empty_tools = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
         let err = render_muse_brief(empty_tools, &factory_plan(), "run-1", Path::new("/srv"))
             .unwrap_err();
         assert!(err.contains("no Tools via SSH subsection"), "{err}");
@@ -1456,7 +1456,7 @@ mod tests {
         // "## Completion file" as a substring: without the anchor,
         // the lookup would splice into the appendix instead of
         // failing closed when the base section is absent.
-        let no_base_completion = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
+        let no_base_completion = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
         let err = render_muse_brief(
             no_base_completion,
             &factory_plan(),
@@ -1469,7 +1469,7 @@ mod tests {
 
     #[test]
     fn render_refuses_a_brief_without_the_variant_appendix() {
-        let no_appendix = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n";
+        let no_appendix = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n";
         let err = render_muse_brief(no_appendix, &factory_plan(), "run-1", Path::new("/srv"))
             .unwrap_err();
         assert!(err.contains("Muse variant appendix"), "{err}");
@@ -1477,13 +1477,13 @@ mod tests {
 
     #[test]
     fn strip_muse_variant_appendix_drops_the_appendix_only() {
-        let with_appendix = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Muse variant (Muse backend only)\n\n### Tools via SSH\n\nWork natively.\n\n## Steps (in order)\n\n1. **Branch.**\n";
+        let with_appendix = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Muse variant (Muse backend only)\n\n### Tools via SSH\n\nWork natively.\n\n## Steps (in order)\n\n1. **Branch.**\n";
         let stripped = strip_muse_variant_appendix(with_appendix);
         assert!(!stripped.contains("Muse variant"));
         assert!(!stripped.contains("Tools via SSH"));
         assert!(stripped.contains("## Tools in the container"));
         assert!(stripped.contains("## Steps (in order)"));
-        let plain = "## Tools in the container\n\n- `osc` — the OBS client.\n";
+        let plain = "## Tools in the container\n\n- `geectl` — the OBS client.\n";
         assert_eq!(strip_muse_variant_appendix(plain).as_str(), plain);
     }
 

@@ -660,7 +660,7 @@ them by name:
 |---|---|---|
 | `rpmcrab` | the linter | `rpmcrab <rpm>` — target 0 errors / 0 warnings |
 | `spec-cleaner` | the spec cleaner | `spec-cleaner -i --remove-groups --suse-copyright <spec>` (full mode, final step) |
-| `osc` | the OBS client | branch, build, commit, file SRs via the OBS API |
+| `geectl` | the OBS client | `geectl branch`, `geectl local-build build`, `geectl commit`, `geectl request file` |
 | `bugwarden` | the Bugzilla helper | read bugs, post comments |
 | `opencode` | the agent runtime | the live executor spawns it as the agent command (`opencode run`, see the `agent:` config) |
 | `ocr` | the review grader (open-code-review) | the agent runs it over the final diff |
@@ -690,8 +690,8 @@ podman build -t localhost/freshcrab-worker:latest -f Dockerfile .
 That is the tag the `agent: container_image` config points at. The
 image carries every tool in the table above, and the build verifies
 the inventory: each of the seven tools must be present (smoke tests
-only), and five of them — `opencode`, `ocr`, `freshcrab`, `rpmcrab`,
-`spec-cleaner` — must answer `--version`, or the build fails. No tool is pinned
+only), and six of them — `opencode`, `ocr`, `freshcrab`, `rpmcrab`,
+`spec-cleaner`, `geectl` — must answer `--version`, or the build fails. No tool is pinned
 to a version: the image installs whatever Tumbleweed currently carries,
 because a pinned version that leaves Tumbleweed fails the build.
 The resolved `opencode` and `ocr` versions are recorded in the image
@@ -710,16 +710,16 @@ injected at run time via environment, like the OBS credentials
 To re-check the inventory of a built image without rebuilding:
 
 ```sh
-podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner osc bugwarden ocr opencode freshcrab; do command -v "$tool" >/dev/null || { echo "$tool missing" >&2; exit 1; }; done; opencode --version || { echo "opencode --version failed" >&2; exit 1; }; ocr --version || { echo "ocr --version failed" >&2; exit 1; }; freshcrab --version || { echo "freshcrab --version failed" >&2; exit 1; }; cat /usr/share/doc/freshcrab/worker-tool-versions.txt'
+podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool in rpmcrab spec-cleaner geectl bugwarden ocr opencode freshcrab; do command -v "$tool" >/dev/null || { echo "$tool missing" >&2; exit 1; }; done; opencode --version || { echo "opencode --version failed" >&2; exit 1; }; ocr --version || { echo "ocr --version failed" >&2; exit 1; }; freshcrab --version || { echo "freshcrab --version failed" >&2; exit 1; }; cat /usr/share/doc/freshcrab/worker-tool-versions.txt'
 ```
 
 ## Credentials
 
-Secrets stay outside the image. OBS credentials (oscrc) and the GitHub
+Secrets stay outside the image. OBS credentials and the GitHub
 and GitLab tokens are injected at run time:
 
-- **In the container:** mount a file or pass environment variables,
-  e.g. `podman run --rm -v "$HOME/.config/osc:/root/.config/osc:ro"
+- **In the container:** pass environment variables,
+  e.g. `podman run --rm -e OSC_USERNAME -e OSC_PASSWORD
   freshcrab ...`.
 - **In CI:** GitHub Actions secrets.
 
@@ -731,8 +731,7 @@ credentials — without OBS credentials the check fails and the package
 is skipped (fail-closed) instead of being queued on an unchecked
 dedup. Filing a submit request needs credentials too. The credentials
 are read from the `OSC_USERNAME` / `OSC_PASSWORD` environment
-variables (the OBS API accepts HTTP Basic auth with oscrc
-credentials); pass them to the container with `-e`:
+variables (the OBS API accepts HTTP Basic auth); pass them to the container with `-e`:
 
 ```sh
 podman run --rm -e OSC_USERNAME=scarabeus_iv -e OSC_PASSWORD=... \
