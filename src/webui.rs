@@ -707,9 +707,10 @@ struct DashboardSnapshot {
 
 /// One parsed HTTP request: the method, the path, the query
 /// pairs, and the (optional) body. The body is read (and
-/// capped at 64 KiB) whatever the route: POST bodies reach the
-/// mutations, and a body on a read route is ignored by the GET
-/// handler instead of leaving unread bytes on the connection.
+/// rejected when over 64 KiB, `ParseError::Oversized`) whatever
+/// the route: POST bodies reach the mutations, and a body on a
+/// read route is ignored by the GET handler instead of leaving
+/// unread bytes on the connection.
 #[derive(Debug, PartialEq, Eq)]
 struct HttpRequest {
     method: String,

@@ -2736,7 +2736,9 @@ pub struct GateInput {
     /// A stranded devel update (a forward is due). The submitter
     /// queue sets this from a matching DUE forward verdict
     /// (`ReviewRecord::forward_verdict`); the gate returns FORWARD
-    /// for it unless a higher-precedence stop applies.
+    /// for it unless a higher-precedence verdict applies (a failed
+    /// gate check, an in-flight stop, a contributor submission in
+    /// flight, or an already-landed version).
     pub stranded_forward: bool,
     /// Whether the devel project has `<scmsync>`. `None` means
     /// the read failed: the gate fails closed.
