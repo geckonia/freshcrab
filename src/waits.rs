@@ -1,6 +1,6 @@
-//! Bounded waits (issue #40, component 6, from `obs-wait.py`
-//! and `build-wait.sh`): judge a devel-package build into a
-//! verdict with a next-check time, so the dispatcher waits
+//! Bounded waits (from `obs-wait.py` and `build-wait.sh`):
+//! judge a devel-package build into a verdict with a next-check
+//! time, so the dispatcher waits
 //! instead of blocking, and never files on a failed build.
 //!
 //! The verdicts mirror obs-wait's exit codes. The judge reads

@@ -182,9 +182,7 @@ flowchart TD
 ### Submitter queue
 
 - Files submissions: the SR to the devel project (Factory updates),
-  and maintenance-request filing for Leap
-  ([#15](https://github.com/geckonia/freshcrab/pull/15),
-  [#7](https://github.com/geckonia/freshcrab/issues/7)).
+  and maintenance-request filing for Leap.
 - The worker never files: on a completed executor it records the
   gate run — the exact-tree gate (a GREEN build and a PASS review
   for HEAD's exact tree, with the real geectl changelog validation
@@ -276,8 +274,7 @@ flowchart TD
   identity match; a group id itself never grants. Empty means
   proven-absent: a failed read fails the gate, never substitutes
   empty.
-- [#15](https://github.com/geckonia/freshcrab/pull/15) reworks Leap
-  maintenance-request filing to go through geectl only.
+- Leap maintenance-request filing goes through geectl only.
 
 ### Cleanups
 
@@ -292,19 +289,15 @@ flowchart TD
   lock reclaim: locks expire, a long-running item returns to
   the queue after 1 hour, and staleness is judged by progress,
   not wall-clock time since dispatch.
-  [#22](https://github.com/geckonia/freshcrab/issues/22) is the
-  hygiene sweep:
-  obsolete repositories and long-broken never-integrated packages
-  (90-day threshold; broken means not building anywhere,
-  Tumbleweed counting only for Factory packages; never-integrated
-  means no accepted submit request ever; scope is both devel and
-  home projects — policy decided on the issue, comments
-  7221694672 and 7221715192). The daemon enforces the findings
+  The hygiene sweep covers obsolete repositories and
+  long-broken never-integrated packages (90-day threshold; broken
+  means not building anywhere, Tumbleweed counting only for Factory
+  packages; never-integrated means no accepted submit request ever;
+  scope is both devel and home projects). The daemon enforces the findings
   after a 7-day grace period and notification, on a weekly timer
   by default; the CLI sweep is report-only unless
   `hygiene --enforce` starts the enforcement run on demand.
-- [#22](https://github.com/geckonia/freshcrab/issues/22) is a CLI
-  sweep (`freshcrab hygiene`), report-only. The planner invokes
+- The hygiene sweep is a CLI sweep (`freshcrab hygiene`), report-only. The planner invokes
   the sweeps on a timer and on a threshold. Past a usage threshold
   the daemon explores what is using
   it, and the user can ask about that.
@@ -552,16 +545,15 @@ flowchart TD
 | Version watching (watcher, collectors, confirmation) | Updater |
 | One queue store, dispatcher, worker (branch, bump, clean, build, validate) | Updater |
 | SR filing to devel | Submitter |
-| [#15](https://github.com/geckonia/freshcrab/pull/15) Leap maintenance-request filing | Submitter |
-| [#21](https://github.com/geckonia/freshcrab/issues/21) review queue — design in the repo docs, issue body superseded | Reviewer |
-| [#22](https://github.com/geckonia/freshcrab/issues/22) hygiene sweeps | Cleanup (planner-run) |
-| [#24](https://github.com/geckonia/freshcrab/issues/24) crates.io publish | — |
-| [#26](https://github.com/geckonia/freshcrab/issues/26) multi-forge (GitHub/GitLab) | Dispatcher (batch composition), Observer (budget gate) |
+| Leap maintenance-request filing | Submitter |
+| review queue — design in the repo docs | Reviewer |
+| hygiene sweeps | Cleanup (planner-run) |
+| crates.io publish | — |
+| multi-forge (GitHub/GitLab) | Dispatcher (batch composition), Observer (budget gate) |
 
 ### Misfits
 
-- [#24](https://github.com/geckonia/freshcrab/issues/24) crates.io
-  publish is release tooling, not a queue item. It is
+- crates.io publish is release tooling, not a queue item. It is
   not owned by any queue, and the planner does not run it:
   publishing happens as release tooling outside the daemon.
 
@@ -613,8 +605,7 @@ transport between processes. ZeroMQ is a transport between watcher
 and worker processes, not the queue itself: it provides no
 persistence and no ack/retry, so it never replaces the queue store.
 It is introduced only when work is actually distributed across
-processes or machines
-([#26](https://github.com/geckonia/freshcrab/issues/26)).
+processes or machines.
 
 ## Updater queue
 
@@ -887,7 +878,7 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   spec-cleaner, changelog-validate, changes-guard, build-summary,
   spec-notices, spec-header, spec-comments, patch-tags,
   changes-entry. The list is the skill's `gate.sh` at the merged
-  skill state (PR #193 head `0e8a9cf`): `changes-patches` is gone —
+  skill state: `changes-patches` is gone —
   the patch-mention rule is rule V4 of `geectl changelog validate`
   — and `source-binaries` is gone with the gate's `--rpms` flow
   (a shipped prebuilt binary is refused by the RPM check over the
@@ -1032,8 +1023,8 @@ never logged.
 ## Web UI
 
 The daemon serves a read-first dashboard of its own queue store
-(issue #39, `src/webui.rs`): the same view `freshcrab status`
-renders, over HTTP, plus the mutations the issue allows. It is a
+(`src/webui.rs`): the same view `freshcrab status` renders, over
+HTTP, plus the priority and decision mutations. It is a
 view, not a second system — every value comes from the daemon's
 in-memory queue and observer, never from a fresh forge read, and
 every value is labelled store-read.
@@ -1143,7 +1134,7 @@ src/
   config.rs            load + validate config.yaml (noyalib + strict subset validation)
   version.rs           rpmvercmp core (sandogasa-rpmvercmp) + EVR comparison
   http.rs              HTTP client trait (ureq) + fake for tests
-  webui.rs             web UI dashboard (issue #39): in-daemon HTTP
+  webui.rs             web UI dashboard: in-daemon HTTP
                        server, dashboard + item + activity pages,
                        JSON API, the one priority mutation
   sources/             ForgeSource trait + registry (one boxed source per

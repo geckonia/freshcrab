@@ -1,5 +1,5 @@
 //! Notification hooks (Discord and Slack webhooks) for items needing
-//! human attention (issue #38).
+//! human attention.
 //!
 //! The four events:
 //!
@@ -112,7 +112,7 @@ pub struct NotifyItem {
     /// The link to the submission on the forge, when one can be
     /// built from the handle and the instance.
     pub url: Option<String>,
-    /// The link to this item's page in the web UI (issue #39, leaf 4).
+    /// The link to this item's page in the web UI.
     /// Set by the `Notifier` at notify time from the configured base
     /// plus `ui_path`; `None` means no UI line in the notification.
     /// Never part of the dedup key.
@@ -177,7 +177,7 @@ impl NotifyItem {
 }
 
 /// The item-page path for one kind (`/item?kind=<kind>&<key>=<value>`),
-/// the §2.2 URL the UI link line points at (issue #39, leaf 4). The
+/// the §2.2 URL the UI link line points at. The
 /// instance is omitted when empty, so a legacy record with no
 /// instance still resolves by the key alone. Values are encoded
 /// with the dashboard's encoder (`crate::webui::encode_query_value`).
@@ -848,7 +848,7 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
     // Truncate the head first, so the link line always survives:
     // a long title must not push the URL past the cut.
     // Both link lines count against the head cap, so a long title
-    // truncates before either link line (issue #39, leaf 4).
+    // truncates before either link line.
     let url_len = item
         .url
         .as_ref()
@@ -914,8 +914,8 @@ pub struct Notifier {
     /// already landed, so the drop must not take them with it.
     /// Shared across clones, like `pending`.
     retries: Arc<Mutex<Vec<NotifyEvent>>>,
-    /// The web UI base URL for the notification link line (issue #39,
-    /// leaf 4). Shared across clones like `sent`, so a per-cycle
+    /// The web UI base URL for the notification link line.
+    /// Shared across clones like `sent`, so a per-cycle
     /// update from the reloaded config reaches every view over one
     /// store. `None` means no UI line. The sink itself never reads
     /// config; the daemon sets this from the reloaded config.
@@ -1018,7 +1018,7 @@ impl Notifier {
         self.discord_url.is_some() || self.slack_url.is_some()
     }
 
-    /// Point the notification link line at `base` (issue #39, leaf 4).
+    /// Point the notification link line at `base`.
     /// Shared across clones, so one call updates every view over one
     /// store; the daemon calls it each cycle from the reloaded
     /// config. `None` drops the UI line.
@@ -1076,7 +1076,7 @@ impl Notifier {
     /// previewed it). The hygiene enforcement gate reads this: an
     /// entry is due only once its notification is confirmed
     /// delivered, so a failing webhook can never let the grace
-    /// period run untold (see issue #117). A note is not a send,
+    /// period run untold. A note is not a send,
     /// so it counts only when the caller is not about to enforce
     /// for real: a dry-run preview is the only telling a dry run
     /// does — counting it keeps the dry-run listing identical to
@@ -1440,7 +1440,7 @@ mod tests {
     fn submission_url_path_bearing_label_links_nothing() {
         // The label is a host, never a path: a `/` in it would
         // build a base under a path the label only pretends to
-        // name (issue #422), and a scheme in it is not a bare
+        // name, and a scheme in it is not a bare
         // host either. A port in the label still links.
         assert_eq!(
             submission_url("github:acme/widgets#7", "ghe.example.com/evil", ""),

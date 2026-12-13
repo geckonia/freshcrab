@@ -67,7 +67,7 @@ concurrency: 4
 # 0 means unlimited.
 daily_sr_cap: 20
 
-# The review-action caps (gap 9): how many reviewer actions
+# The review-action caps: how many reviewer actions
 # (comments, request-changes, trivial-fix follow-ups) the daemon
 # may post per run and per UTC day, in total and per kind — the
 # per-kind caps sit inside the totals, so one kind cannot spend
@@ -161,7 +161,7 @@ maintenance_gitea_host: ""
 # nothing.
 bugzilla_search: product:openSUSE Tumbleweed
 
-# The assignee emails the bugwarden poll selects for (issue #74):
+# The assignee emails the bugwarden poll selects for:
 # only bugs assigned to one of these enter the queue; unassigned
 # bugs never enter. Empty (the default) leaves the source
 # unconfigured with the search, so a search without assignees
@@ -169,7 +169,7 @@ bugzilla_search: product:openSUSE Tumbleweed
 bugzilla_assignees:
   - someone@example.com
 
-# The base JQL fragment the Jira source polls with (issue #247):
+# The base JQL fragment the Jira source polls with:
 # the operator's issue selection, e.g. an issuetype narrowing
 # (`issuetype = Bug`). The source parenthesises it and appends
 # the invariant clauses (`project IN`, `statusCategory != Done`,
@@ -679,7 +679,7 @@ tags only.
 
 ## Worker image (live executor)
 
-The live executor (issue #467) runs its agent in a worker container,
+The live executor runs its agent in a worker container,
 not on the daemon host. The worker image is the runtime image from
 the Dockerfile — same build, tagged for the worker:
 

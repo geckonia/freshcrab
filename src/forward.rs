@@ -1,4 +1,4 @@
-//! Submitter forward rules (issue #43): the packaging skill's
+//! Submitter forward rules: the packaging skill's
 //! `forward-check.py` verdicts and `autoforward-gate.sh` eligibility,
 //! reimplemented as pure functions over the single store's inputs.
 //!
@@ -339,8 +339,8 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
 /// identity against the group half.)
 ///
 /// The git `_maintainership.json` package entry feeds leg 1
-/// alongside the OBS package-scoped owners (issue #43, the #140
-/// wiring question): a package entry in that file is package
+/// alongside the OBS package-scoped owners: a package entry
+/// in that file is package
 /// maintainership of this package, the same as an OBS
 /// package-scoped owner entry, so a caller the file names for
 /// this package holds the first leg, and a package the file
@@ -601,8 +601,8 @@ pub fn may_file(verdict: ForwardVerdict) -> bool {
 
 /// The approval evidence a DUE filing needs: the approver identity,
 /// the snapshot hash of the exact reviewed revision, and the head
-/// commit it was read at — the review record's `approval_*` fields,
-/// which land with #139 (see `record_approval` in the review queue).
+/// commit it was read at — the review record's `approval_*` fields
+/// (see `record_approval` in the review queue).
 /// The server-side review-event id is recorded when the backend
 /// supplies one (Gitea); OBS reviews carry none, so it is never
 /// required here — the proof binds on approver + snapshot + head,

@@ -279,7 +279,7 @@ pub trait ObsGateway {
     ) -> Result<Option<GiteaMaintenanceBranchResult>, GeectlError>;
     /// File `payload` as a change-devel request: move the devel
     /// project of a package. Returns the new request id in live mode,
-    /// None in dry-run. The admin operation from geectl #18; no
+    /// None in dry-run. The admin operation has no
     /// production caller yet (a caller is a separate decision), but
     /// the seam is the complete maintenance-request surface so an
     /// admin flow never reaches past the gateway.
@@ -290,8 +290,8 @@ pub trait ObsGateway {
     ) -> Result<Option<String>, GeectlError>;
     /// File `payload` as a delete request: delete a package, a
     /// repository, or a whole project. Returns the new request id in
-    /// live mode, None in dry-run. The admin operation from geectl
-    /// #18; no production caller yet (a caller is a separate
+    /// live mode, None in dry-run. The admin operation has no
+    /// production caller yet (a caller is a separate
     /// decision), but the seam is the complete maintenance-request
     /// surface so an admin flow never reaches past the gateway.
     fn file_delete_request(

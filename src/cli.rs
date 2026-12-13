@@ -78,12 +78,12 @@ pub struct Cli {
 /// handover step leads them: the executor reports it when the item
 /// is handed to the Muse backend, carrying the branch project —
 /// without a known step the report is heartbeat-only and the refs
-/// never land (issue #496). Anything else is refused before the
+/// never land. Anything else is refused before the
 /// report runs.
 pub const HEARTBEAT_STEPS: &[&str] = &[
     "handover",
     "branch",
-    "spawn", // opencode live-executor spawn step (issue #509)
+    "spawn", // opencode live-executor spawn step
     "bump",
     "build",
     "validate",
@@ -351,8 +351,8 @@ mod tests {
         // Exact set, in pipeline order: a renamed, added or
         // dropped name breaks this test instead of silently
         // passing validation. The head is the Muse live-executor
-        // handover step (issue #496); the tail stays the review
-        // stage names (see `ReviewStage::name`).
+        // handover step; the tail stays the review stage names
+        // (see `ReviewStage::name`).
         assert_eq!(
             HEARTBEAT_STEPS,
             &[

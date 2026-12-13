@@ -1,9 +1,9 @@
-//! The live unified status view (issue #40, component 4, from
-//! `sr-status.py`): open OBS submit requests and Gitea pull
-//! requests across all configured instances, declines first, with
+//! The live unified status view (from `sr-status.py`): open OBS
+//! submit requests and Gitea pull requests across all configured
+//! instances, declines first, with
 //! STALE checks on the OBS rows. Below the live view, a
 //! held-filings section lists the testing-mode filings the
-//! submitter held for human review (testing-operation leaf 3):
+//! submitter held for human review:
 //! that section reads the queue store, never the forges, and is
 //! labelled store-read so it is never mistaken for live forge
 //! state. Below it, an escalated section lists the entries the
@@ -651,7 +651,7 @@ fn held_target_package(filing: &PendingFiling) -> Option<&str> {
 /// the live view down with it.
 ///
 /// The store-read section predicates, shared by the status view
-/// and the web UI dashboard (issue #39, leaf 1): both render the
+/// and the web UI dashboard: both render the
 /// same sections from the same data, so the filtering lives once,
 /// here. Each helper is a pure read over the queue store; the
 /// sections below (and the dashboard) only render what these
@@ -669,7 +669,7 @@ pub(crate) fn held_filings(entries: &[QueueEntry]) -> Vec<(&QueueEntry, &Pending
 }
 
 /// The withheld forwards: review records whose forward is
-/// withheld pending human review (R3b-M1) — held for testing
+/// withheld pending human review — held for testing
 /// review, or refused a hold for a missing fingerprint (see
 /// `ReviewRecord::forward_withheld`). The store-read predicate,
 /// read by the status view: the filtering lives once, here.
@@ -1099,7 +1099,7 @@ fn render_jira_source_section(config: &Config, credentials: &Option<(String, Str
 /// The gate verdict for a held filing, judged from the store
 /// alone: the entry's gate stamp names the filing's tree and
 /// carries a GREEN build and a PASS review, and the recorded OCR
-/// verdict is a clean GO for this tree (issue #238). GREEN means
+/// verdict is a clean GO for this tree. GREEN means
 /// the stored legs and the verdict leg both prove the tree;
 /// WAIT-NITS means a GO with nits (the filing waits for the fix
 /// loop); NO-GO means a recorded NO-GO (the submitter refuses
@@ -1595,8 +1595,8 @@ pub(crate) fn format_cycle_time(at: &str) -> String {
 }
 
 /// The last-cycle dispatch section: the per-forge dispatched/
-/// skipped counts the last pipeline pass recorded (gap 10, leaf
-/// 3), read from the queue store (never the forges). The counts
+/// skipped counts the last pipeline pass recorded, read from the
+/// queue store (never the forges). The counts
 /// are the same events the cycle log's `pipeline by forge` line
 /// printed, so the operator reads the assignment where they
 /// already read cycle output — and in the status view, which is
@@ -3672,7 +3672,7 @@ mod tests {
 
     #[test]
     fn held_forwards_section_lists_a_testing_held_forward() {
-        // R-H2: a testing-held forward renders in its own section
+        // A testing-held forward renders in its own section
         // with the decide fingerprint; an unheld record never
         // appears there.
         let path = missing_queue_path();
@@ -3736,7 +3736,7 @@ mod tests {
 
     #[test]
     fn held_forwards_section_lists_a_refusal_only_forward() {
-        // R3b-M1: a refusal-only record — hold refused for a
+        // A refusal-only record — hold refused for a
         // missing fingerprint — is withheld too, so it lists in
         // the held-forwards section. The row distinguishes it
         // from a held forward: no fingerprint to decide on, so
@@ -4030,7 +4030,7 @@ mod tests {
         // A renamed devel package (Factory `foo`, devel
         // `foo-renamed`): the held row filters by the target name,
         // like the live row — `--packages foo-renamed` shows it,
-        // `--packages foo` does not (issue #268).
+        // `--packages foo` does not.
         let path = missing_queue_path();
         let mut queue = Queue::open(&path).unwrap();
         let entry = stamped_entry();
@@ -4068,7 +4068,7 @@ mod tests {
         // A maintenance incident targets the maintenance project
         // with no package, so its live row carries no target
         // package and a packages filter drops it; the held row
-        // matches (issue #268).
+        // matches.
         let path = missing_queue_path();
         let mut queue = Queue::open(&path).unwrap();
         let entry = stamped_entry();
@@ -4111,8 +4111,7 @@ mod tests {
     #[test]
     fn held_filings_section_filters_gitea_maintenance_by_repo() {
         // A Gitea maintenance PR targets `owner/repo`, so the live
-        // filter reads the repo name; the held row matches (issue
-        // #268).
+        // filter reads the repo name; the held row matches.
         let path = missing_queue_path();
         let mut queue = Queue::open(&path).unwrap();
         let entry = stamped_entry();

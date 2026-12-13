@@ -1060,8 +1060,8 @@ Spot-checked against the same skill head; the list holds.
 ## Gaps — as they stand
 
 - No hotfix queue exists in the skill's scripts — the closest is the
-  FIXABLE stamp + hold, now specified above as the hotfix record
-  (edit 5, issue #41). The hotfix queue is freshcrab's to build.
+  FIXABLE stamp + hold, now specified above as the hotfix record.
+  The hotfix queue is freshcrab's to build.
 - No monetary token-budget enforcement anywhere. The skill's budget
   is context economy; the money budget, pacing and enforcement are
   freshcrab's to build (per-lab config, default unlimited; forges

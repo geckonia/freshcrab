@@ -17,7 +17,7 @@
 //! unconfigured: it reports NotConfigured and polls nothing, instead
 //! of polling an unbounded bug list.
 //!
-//! Selection (issue #74): a bug becomes a queue item when it
+//! Selection: a bug becomes a queue item when it
 //! matches the operator's quicksearch and one of the pinned open
 //! statuses (`OPEN_STATUSES`), is assigned to one of the
 //! configured assignee emails (Bugzilla `assigned_to`), and falls
@@ -60,9 +60,9 @@ pub(crate) fn is_open_status(status: &str) -> bool {
 /// The bug fields one poll reads: exactly the fields a queue item
 /// carries — the identity, the title, the state, the reporter, the
 /// assignee, and the product/component routing hint. `assigned_to`
-/// is read: the poll selects bugs assigned to a configured email
-/// (issue #74). `last_change_time` stays unread — no queue item
-/// carries a last-change time, and the queue does not triage by
+/// is read: the poll selects bugs assigned to a configured email.
+/// `last_change_time` stays unread — no queue item carries a
+/// last-change time, and the queue does not triage by
 /// severity, priority, or keywords, so that field stays unread.
 const INCLUDE_FIELDS: &str = "id,summary,status,creator,assigned_to,product,component";
 
@@ -129,7 +129,7 @@ struct BugzillaSearchResponse {
 pub struct BugwardenSource<'a> {
     http: &'a dyn HttpClient,
     search: String,
-    /// The assignee emails the poll selects for (issue #74):
+    /// The assignee emails the poll selects for:
     /// only bugs assigned to one of these enter the queue.
     assignees: Vec<String>,
     /// The Bugzilla API key, when configured. Held, never logged;
@@ -141,7 +141,7 @@ impl<'a> BugwardenSource<'a> {
     /// A bugwarden source polling `search` (the configured
     /// `bugzilla_search` quicksearch text) for bugs assigned to
     /// one of `assignees` (the configured `bugzilla_assignees`
-    /// emails, issue #74). `api_key` is the Bugzilla API key
+    /// emails). `api_key` is the Bugzilla API key
     /// when one is configured (None for public reads); the caller
     /// reads it from the environment or a mounted secret, never
     /// from the repo.
@@ -161,7 +161,7 @@ impl<'a> BugwardenSource<'a> {
 
     /// True when the source is configured to poll: a non-empty
     /// search and at least one assignee email. A search without
-    /// assignees selects nobody, so it polls nothing (issue #74).
+    /// assignees selects nobody, so it polls nothing.
     pub fn is_configured(&self) -> bool {
         !self.search.trim().is_empty() && !self.assignees.is_empty()
     }
@@ -366,7 +366,7 @@ impl ForgeSource for BugwardenSource<'_> {
                 if !scope.admits(&target) {
                     continue;
                 }
-                // Assignee-only (issue #74): only bugs assigned
+                // Assignee-only: only bugs assigned
                 // to a configured email enter the queue.
                 // Unassigned bugs carry an empty `assigned_to`
                 // and never match; the match is case-insensitive
@@ -379,7 +379,7 @@ impl ForgeSource for BugwardenSource<'_> {
                 {
                     continue;
                 }
-                // Status backstop (gap 3 leaf 4): only bugs in
+                // Status backstop: only bugs in
                 // the pinned open set enter the queue. The search
                 // URL already asks the server for `bug_status` in
                 // the set, but a server that ignored it must not
@@ -947,7 +947,7 @@ mod tests {
 
     #[test]
     fn poll_selects_only_bugs_assigned_to_configured_emails() {
-        // Assignee-only (issue #74): a bug assigned to someone
+        // Assignee-only: a bug assigned to someone
         // else, and an unassigned bug, never enter the queue —
         // only the configured assignees' bugs do.
         let search = "foo";
@@ -969,7 +969,7 @@ mod tests {
 
     #[test]
     fn poll_drops_bugs_outside_the_open_set_even_when_the_server_lists_them() {
-        // Status backstop (gap 3 leaf 4): the server was asked
+        // Status backstop: the server was asked
         // for the pinned open statuses, but it listed resolved
         // bugs anyway — the poll drops them before counting.
         let search = "foo";

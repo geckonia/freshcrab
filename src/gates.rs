@@ -1,4 +1,4 @@
-//! Daemon pre-submit gates (issue #42): the packaging skill's
+//! Daemon pre-submit gates: the packaging skill's
 //! `gate.sh` check list and stamp semantics, reimplemented as
 //! daemon-side checks recorded in the single queue store.
 //!
@@ -33,10 +33,8 @@
 //! `changes-range` (note only), `build-summary`, `spec-notices`,
 //! `spec-header`, `spec-comments`, `patch-tags`, `changes-entry`.
 //! Two checks the old 18-check inventory carried are gone, and the
-//! inventory is pinned to the merged skill state (skill PR #193
-//! head `0e8a9cf`, re-derived from `gate.sh` there, not from the
-//! `a6b1841` inventory): `changes-patches` left in #193 — the
-//! patch-mention rule is now rule V4 (`PatchesMentionedInChangelog`)
+//! inventory is pinned to the merged skill state: `changes-patches` left
+//! — the patch-mention rule is now rule V4 (`PatchesMentionedInChangelog`)
 //! of `geectl changelog validate`, judged by that leaf with target
 //! args (see [`validate_changelog`]) — and `source-binaries` left
 //! in skill commit `69f0708` with the gate's `--rpms` flow: a
@@ -1170,9 +1168,8 @@ mod tests {
             GateRecord::Stamped
         );
         assert!(entry.gate_stamp.is_some());
-        // Testing-operation leaf 6: the recorded verdict binds the
-        // stamped tree, so a red run that drops the stamp drops the
-        // verdict with it.
+        // The recorded verdict binds the stamped tree, so a red
+        // run that drops the stamp drops the verdict with it.
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         entry.ocr_verdict = Some(
             OcrVerdict::go(

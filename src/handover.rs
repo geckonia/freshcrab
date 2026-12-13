@@ -1,4 +1,4 @@
-//! The Muse backend handover (live executor, Muse backend M1).
+//! The Muse backend handover.
 //!
 //! The daemon writes one JSON handover file per dispatched item
 //! and parks the entry; a Muse-side watcher claims the file and
@@ -30,23 +30,23 @@ pub const HANDOVER_STATE_REQUESTED: &str = "requested";
 
 /// The handover state the watcher writes when the completion and
 /// the verdict sidecar are both present: the run finished, so
-/// reclaim must leave it parked for collect (M6 re-attach).
-/// Collect reads it (M5) as the attestation that both files are
+/// reclaim must leave it parked for collect.
+/// Collect reads it as the attestation that both files are
 /// present — a sidecar present while the run is still `working`
 /// is not trusted for filing.
 pub const HANDOVER_STATE_COMPLETED: &str = "completed";
 
-/// The handover state the daemon writes on collect (M5): the run
+/// The handover state the daemon writes on collect: the run
 /// was collected, so reclaim and the watcher leave it parked.
 pub const HANDOVER_STATE_COLLECTED: &str = "collected";
 
-/// The handover state the daemon writes on reclaim (M6): the run
+/// The handover state the daemon writes on reclaim: the run
 /// is revoked, so the watcher closes the worker on sight instead
 /// of spawning or collecting it.
 pub const HANDOVER_STATE_REVOKED: &str = "revoked";
 
 /// The handover state the watcher writes on a terminal stop
-/// without a completion file (M5): collect takes the crash path.
+/// without a completion file: collect takes the crash path.
 pub const HANDOVER_STATE_FAILED: &str = "failed";
 
 /// The brief the daemon renders into the handover file.
@@ -101,8 +101,8 @@ pub struct HandoverFile {
 }
 
 impl HandoverFile {
-    /// Read and parse the handover file at `path` (Muse backend,
-    /// M5): the same bounded, symlink-safe read the completion
+    /// Read and parse the handover file at `path`:
+    /// the same bounded, symlink-safe read the completion
     /// uses — the file is watcher-written, so a missing,
     /// unparsable, over-cap, or non-regular file fails here. The
     /// failure keeps its kind (`WorkdirReadError`): absence is
@@ -131,8 +131,8 @@ impl HandoverFile {
         })
     }
 
-    /// Read the handover file at its live path (Muse backend,
-    /// M5 / #574 CR): the watcher claims by renaming
+    /// Read the handover file at its live path:
+    /// the watcher claims by renaming
     /// `<run_id>.json` to `<run_id>.claimed.json`, so the
     /// daemon's recorded path is gone after claim and reading it
     /// directly strands every claimed run parked. Read the
@@ -225,8 +225,8 @@ pub fn new_run_id_with_prefix(prefix: &str) -> String {
 }
 
 /// The Muse variant appendix in `worker/brief.md`: the variant
-/// sections the renderer splices into the base brief (Muse
-/// backend, M3). The brief file is the single source of truth —
+/// sections the renderer splices into the base brief.
+/// The brief file is the single source of truth —
 /// the renderer extracts, it never hardcodes the variant text.
 const MUSE_VARIANT_HEADING: &str = "## Muse variant";
 /// The subsection headings inside the variant appendix.
@@ -248,7 +248,7 @@ fn variant_subsection<'a>(appendix: &'a str, heading: &str) -> Option<&'a str> {
     let section = appendix[start..end].trim_matches('\n');
     // An empty subsection is a missing one: splicing an empty
     // string would hand the worker a brief with a hole in it
-    // instead of failing closed (issue #528).
+    // instead of failing closed.
     if section.trim().is_empty() {
         return None;
     }
@@ -321,8 +321,8 @@ pub fn render_muse_brief(
             .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
         let tools_end = section_end(&brief, tools_start);
         // The worktree lives under the daemon's data dir, beside
-        // the handover dir — never a hardcoded host path (issue
-        // #496): the worker clones fresh into it on the configured worker host.
+        // the handover dir — never a hardcoded host path: the
+        // worker clones fresh into it on the configured worker host.
         let worktree = data_dir
             .join("worktrees")
             .join(format!("freshcrab-muse-{run_id}"));
@@ -340,7 +340,7 @@ pub fn render_muse_brief(
         // appendix's own step 7 ("7. **Hand the filing over...")
         // sits after it, and an unscoped search would splice into
         // the appendix instead of failing closed when the base
-        // step 7 is absent or misshaped (issue #528).
+        // step 7 is absent or misshaped.
         let steps_end = section_end(&brief, steps_start);
         let step_start = brief[steps_start..steps_end]
             .find("\n7. ")
@@ -383,7 +383,7 @@ pub fn render_muse_brief(
     Ok(format!("{assignment}{brief}"))
 }
 
-/// The watcher spawn template (Muse backend, M2): the wrapper
+/// The watcher spawn template: the wrapper
 /// the watcher passes to the worker subagent, with the rendered
 /// brief embedded. Loaded from `worker/muse-spawn-template.md`
 /// so the text is reviewed as a file, not buried in a cron body.
@@ -410,7 +410,7 @@ const SPAWN_PLACEHOLDERS: [&str; 15] = [
     "data_dir",
 ];
 
-/// The watcher OCR-delegate template (Muse backend, M4): the
+/// The watcher OCR-delegate template: the
 /// wrapper the watcher passes to the OCR delegate subagent, with
 /// the run's paths and the completion's tree embedded. Loaded
 /// from `worker/muse-ocr-delegate-template.md` so the text is
@@ -432,8 +432,8 @@ const DELEGATE_PLACEHOLDERS: [&str; 9] = [
     "data_dir",
 ];
 
-/// The values the watcher fills into the OCR delegate template
-/// (Muse backend, M4): the run's identity and paths from the
+/// The values the watcher fills into the OCR delegate template:
+/// the run's identity and paths from the
 /// handover file, plus the tree and branch project from the
 /// completion file the worker wrote.
 pub struct OcrDelegateBrief {
@@ -465,8 +465,8 @@ pub fn render_spawn_brief(
     render_spawn_brief_template(SPAWN_TEMPLATE_MD, item, handover_path, data_dir)
 }
 
-/// Render one `{{placeholder}}` template in a single pass
-/// (Muse backend, M4): literal text and substituted values are
+/// Render one `{{placeholder}}` template in a single pass:
+/// literal text and substituted values are
 /// pushed verbatim, never rescanned, so a value containing
 /// marker-like text passes through untouched. `deferred` names
 /// the one placeholder whose occurrences are recorded by
@@ -581,8 +581,8 @@ fn render_spawn_brief_template(
     )
 }
 
-/// Render the OCR delegate brief for one completed Muse run
-/// (Muse backend, M4): fill every `{{placeholder}}` from the
+/// Render the OCR delegate brief for one completed Muse run:
+/// fill every `{{placeholder}}` from the
 /// brief values — the run's identity and paths, plus the tree
 /// and branch project from the completion the worker wrote.
 pub fn render_ocr_delegate_brief(brief: &OcrDelegateBrief) -> Result<String, String> {
@@ -661,11 +661,11 @@ pub(crate) fn remove_orphan_handover_file(path: &str, dry_run: &DryRun, context:
     }
 }
 
-/// The Muse-backend executor (Muse backend, M1): renders the
+/// The Muse-backend executor: renders the
 /// brief + context into `<data-dir>/handover/<run_id>.json`,
 /// writes the spawn record (via the `Started` return), and
 /// returns `Started`; dry-run logs `Planned`; live without a
-/// configured backend refuses. No worker exists yet — M2's
+/// configured backend refuses. No worker exists yet — the
 /// watcher claims the file and spawns one.
 pub struct MuseExecutor {
     /// The daemon's data dir: the handover dir lives under it.
@@ -770,10 +770,10 @@ impl UpdateExecutor for MuseExecutor {
             max_run_secs: agent.max_run_secs,
             // The observer reservation is not visible to the
             // executor (the dispatcher reserves it before the
-            // worker runs); the dispatcher swap (opencode leaf 10
-            // / Muse M7) wires it through when it constructs the
-            // executor. Until then the field is null and the
-            // watcher treats a null reservation as unreserved.
+            // worker runs); the dispatcher wires it through when
+            // it constructs the executor. Until then the field is
+            // null and the watcher treats a null reservation as
+            // unreserved.
             observer_reservation: None,
             state: HANDOVER_STATE_REQUESTED.to_string(),
             created_at: rfc3339_from_unix(now_unix()),
@@ -792,7 +792,7 @@ impl UpdateExecutor for MuseExecutor {
     }
 }
 
-/// What writing `revoked` into a handover file did (M6): the
+/// What writing `revoked` into a handover file does: the
 /// worker may be alive, so the file carries the revoke for the
 /// watcher; a file the watcher never claimed names no worker,
 /// so it is removed instead; a file already gone needs nothing;
@@ -812,8 +812,8 @@ fn claimed_handover_path(path: &Path) -> PathBuf {
     path.with_extension("claimed.json")
 }
 
-/// The failure of a live handover read (Muse backend, M5 /
-/// #574 CR): `NotFound` when neither the claimed variant nor the
+/// The failure of a live handover read:
+/// `NotFound` when neither the claimed variant nor the
 /// recorded path exists — the run has no handover file to read —
 /// and `Other` for any other read or parse failure, which the
 /// caller treats as corruption, not absence.
@@ -859,14 +859,14 @@ fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::i
     }
 }
 
-/// Write `revoked` into the handover file at `path` (M6): the
+/// Write `revoked` into the handover file at `path`: the
 /// reclaim signal to the watcher, which closes the worker on
 /// sight. The write is atomic (the same `atomic_write` the
 /// writer uses), preserves every other field, and sets the state
 /// to `revoked` alongside the reason. A file still `requested`
 /// at its recorded path was never claimed, so no worker exists
 /// to close: it is removed instead, like the orphan cleanup
-/// before it (issue #496). A file already gone is already gone.
+/// before it. A file already gone is already gone.
 /// A file whose run already finished (`completed` state, or its
 /// completion file present) is left parked for collect, never
 /// revoked: reclaim's filter races the run finishing, so the
@@ -907,7 +907,7 @@ pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, 
     Ok(RevokeOutcome::Revoked)
 }
 
-/// What marking a handover file `collected` did (M5): the run
+/// What marking a handover file `collected` does: the run
 /// was collected, so the watcher archives the file; a file
 /// already gone needs nothing; a file no longer `completed` is
 /// left in place — the watcher moved it, and the mark must not
@@ -983,9 +983,9 @@ fn completion_file_present(file: &HandoverFile, live: &Path) -> bool {
 
 /// True when the Muse run behind the handover file at `path`
 /// finished: the watcher marked it `completed`, or its
-/// completion file exists (M6 re-attach — the watcher marks
-/// `completed` only when the verdict sidecar is present too, so
-/// a finished run awaiting its delegate still shows the
+/// completion file exists — the watcher marks `completed`
+/// only when the verdict sidecar is present too, so a
+/// finished run awaiting its delegate still shows the
 /// completion file). Any unreadable or malformed file reads as
 /// unfinished: reclaim proceeds as before, never parked on a
 /// file it cannot prove finished.
@@ -1044,9 +1044,9 @@ mod tests {
     fn orphan_handover_removal_is_live_only() {
         // The dry-run contract (see `DryRun`): a dry run writes
         // nothing — the orphan cleanup removes the handover file
-        // live and leaves it for inspection in dry-run mode
-        // (merged PR #508 OCR nit). A missing file is already
-        // gone, never an error: the removal swallows NotFound.
+        // live and leaves it for inspection in dry-run mode. A
+        // missing file is already gone, never an error: the
+        // removal swallows NotFound.
         let dry_path = format!(
             "{}/freshcrab-handover-orphan-dry-{}",
             std::env::temp_dir().display(),
@@ -1276,7 +1276,7 @@ mod tests {
 
     #[test]
     fn render_spawn_brief_sweep_never_fires_via_template() {
-        // Pin for the #515 OCR nit: the unfilled-marker sweep in
+        // The unfilled-marker sweep in
         // `render_spawn_brief_template` can never fire through
         // the template path. The single pass consumes every `{{`
         // in the template — known names are substituted,
@@ -1431,7 +1431,7 @@ mod tests {
         // The appendix's own step 7 carries a "7. " line: without
         // the Steps-section bound, the search would splice into
         // the appendix instead of failing closed when the base
-        // step 7 is absent (issue #528).
+        // step 7 is absent.
         let no_base_step_7 = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
         let err = render_muse_brief(no_base_step_7, &factory_plan(), "run-1", Path::new("/srv"))
             .unwrap_err();
@@ -1441,7 +1441,7 @@ mod tests {
     #[test]
     fn render_refuses_empty_variant_subsections() {
         // An empty Step 7 (Muse) subsection splices as Ok today;
-        // it must fail closed like a missing one (issue #528).
+        // it must fail closed like a missing one.
         let empty_step_7 = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n### Completion file (Muse)\n\nMuse completion.\n";
         let err = render_muse_brief(empty_step_7, &factory_plan(), "run-1", Path::new("/srv"))
             .unwrap_err();

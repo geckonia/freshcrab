@@ -1732,7 +1732,7 @@ fn run_hygiene_enforce_cli(
 }
 
 /// The `freshcrab hygiene` subcommand: run both project-hygiene
-/// sweeps (issue #22) report-only over the resolved projects and
+/// sweeps report-only over the resolved projects and
 /// print the findings as JSON on stdout. The kill switch pauses the
 /// run before anything is resolved or read, like the pipeline, and
 /// still prints an empty report so callers always get JSON.

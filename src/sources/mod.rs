@@ -541,7 +541,7 @@ pub struct PollScope {
     /// True when the scope admits nothing: a Listed scope with an
     /// empty list. Distinct from the broad default — an empty
     /// `repositories` admits everything, while an empty Listed list
-    /// names no target, so it admits none (R3-L1). Set only by
+    /// names no target, so it admits none. Set only by
     /// `PollScope::listed`; every other scope leaves it false.
     pub admit_none: bool,
     /// The most items one poll takes from one source, or None for
@@ -745,7 +745,7 @@ mod tests {
 
     #[test]
     fn poll_scope_effective_limit() {
-        // R4-L1: no limit names the default; a configured limit
+        // No limit names the default; a configured limit
         // passes through; a limit past u32 saturates.
         let scope = PollScope::listed(&[]);
         assert_eq!(scope.effective_limit(), POLL_LIMIT);
@@ -781,7 +781,7 @@ mod tests {
 
     #[test]
     fn forge_kind_handle_prefix_is_not_as_str() {
-        // R4b-L2: the handle prefix is its own table, not derived
+        // The handle prefix is its own table, not derived
         // from the config spelling — Bugwarden handles carry
         // `bugzilla:`, not `bugwarden:`.
         assert_eq!(ForgeKind::Obs.handle_prefix(), "obs:");

@@ -89,7 +89,7 @@ pub trait Collector {
 /// outcomes (see `collect_outcomes`) and reported once, deduped, by the
 /// caller — so an outage reads differently from "no updates" without
 /// one warning line per package.
-/// One source's read outcome for a package (issue #40): the
+/// One source's read outcome for a package: the
 /// per-source state the daemon records on queue items, never
 /// text-only. `NotFound` is an answer with no version (a Repology
 /// or PyPI 404, an empty Anitya list, a Distrowatch miss). Only a
@@ -119,7 +119,7 @@ pub enum CollectorRead {
     Lost(HttpError),
 }
 
-/// Collect with per-source outcomes (issue #40): the candidates
+/// Collect with per-source outcomes: the candidates
 /// plus one outcome per source, so the watcher can record the
 /// per-source state on queue items and name lost sources in the
 /// coverage verdict instead of swallowing the failure in a

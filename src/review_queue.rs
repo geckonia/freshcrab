@@ -16,7 +16,7 @@
 //! and merges nothing. The ruleset (step 3), the human handoff
 //! (step 4) and the actions (steps 5-7) are not built here.
 //!
-//! Stamp fields (issue #41): a recorded review verdict
+//! Stamp fields: a recorded review verdict
 //! (`verdict`, bound by the sha256 `stamp_key` over the reviewed
 //! content) and its `hold` live on the queue record, with the
 //! `binding` — the same stamp semantics as the skill's
@@ -59,7 +59,7 @@
 //! The initial rule set encodes only the clear cases the step-2
 //! snapshot supports: signal statuses (build, review, server),
 //! file names from the diff (risk-flag files), and the bumped
-//! version string (pre-release markers). The rest of #21's
+//! version string (pre-release markers). The rest of the
 //! ruleset signals needs diff text the snapshot does not carry
 //! (changelog wording and format, `%check` changes, spec findings,
 //! patch-to-changelog naming, tarball equality, `setBadness`);
@@ -180,8 +180,8 @@
 //! changed files are read whole from the source package at the
 //! reviewed revision and written into a target checkout at the
 //! recorded target revision, then committed. No build-green gate:
-//! the pre-submit gate suite has no Rust runner yet (issue
-//! #42), so the verification is the rule's already-required
+//! the pre-submit gate suite has no Rust runner yet, so the
+//! verification is the rule's already-required
 //! green build plus `commit`'s own service and changelog
 //! gates. An approval authorizes only on the fresh snapshot:
 //! an Approved review by a reviewer other than the acting
@@ -628,8 +628,8 @@ pub struct ReviewRecord {
     /// hold outlives the record's terminal state.
     #[serde(default)]
     pub hold: bool,
-    /// The forward verdict decided for this record's package
-    /// (issue #43): the `ForwardVerdict` spelling (`DUE`,
+    /// The forward verdict decided for this record's package:
+    /// the `ForwardVerdict` spelling (`DUE`,
     /// `HOLD`, `FOREIGN-DECLINED`, ...). None until the submitter
     /// wiring evaluates it. The verdict is submitter input, not
     /// an act: a DUE here files nothing by itself — the submitter
@@ -708,7 +708,7 @@ pub struct ReviewRecord {
     #[serde(default)]
     pub cooldown_until: Option<String>,
     /// The filed submit-request id for a self-filed forward
-    /// (R-H1): the durable cap record beside `self_filed` — a
+    /// The durable cap record beside `self_filed` — a
     /// forward has no queue entry to mark, so the filed id and
     /// filed-at time live on the record itself instead of only in
     /// the bounded decision ledger. None when the record was never
@@ -722,7 +722,7 @@ pub struct ReviewRecord {
     #[serde(default)]
     pub self_filed_at: Option<String>,
     /// True when this record's forward was held in a testing run
-    /// (R-H2): the work is real, the filing is not filed. The hold
+    /// The work is real, the filing is not filed. The hold
     /// is sticky — a testing-held forward stays held when the
     /// daemon later runs live, until a human approves the exact
     /// forward (see `testing_review_approved`) or the forward is
@@ -731,7 +731,7 @@ pub struct ReviewRecord {
     #[serde(default)]
     pub testing_held: bool,
     /// True when a testing run escalated this record's forward for
-    /// a missing forward fingerprint (R3-M1): the hold could not be
+    /// a missing forward fingerprint: the hold could not be
     /// recorded, so the refusal is the durable mark — a later live
     /// run withholds the forward instead of filing it unreviewed.
     /// The mark is sticky until a human decides: graduation
@@ -1221,7 +1221,7 @@ impl ReviewRecord {
     }
 
     /// Whether this record is the (`instance`, `reference`) record
-    /// (R3c-L1): the instance is part of the record key — the same
+    /// The instance is part of the record key — the same
     /// ref on two instances is two records — so both parts must
     /// match. The one (instance, reference) match: the store's
     /// `find_review`/`find_review_mut` both read it through here,
@@ -1285,7 +1285,7 @@ impl ReviewRecord {
     }
 
     /// Whether this record's forward is withheld from filing
-    /// pending human review (R3b-M1): held for testing review,
+    /// pending human review: held for testing review,
     /// or refused a hold for a missing fingerprint. The one
     /// withheld-forward definition: the submitter's live-run
     /// skip and the held-forwards listing both read it, so a new
@@ -1296,12 +1296,12 @@ impl ReviewRecord {
     }
 
     /// The fingerprint a testing-review decision must carry to
-    /// answer this record's withheld forward (testing-operation
-    /// leaf 4, forward half): the `testing-review` step with the
+    /// answer this record's withheld forward: the `testing-review`
+    /// step with the
     /// forward fingerprint. None when the record's forward is not
     /// withheld or carries no forward fingerprint — there is
     /// nothing to review. A refusal-only record answers once a
-    /// fingerprint arrives (R3b-L2); without one it still answers
+    /// fingerprint arrives; without one it still answers
     /// nothing. Mirrors `QueueEntry::testing_review_fingerprint`:
     /// the same step, the same shape, the forward fingerprint
     /// in place of the tree.
@@ -3207,7 +3207,7 @@ pub(crate) fn repair_review_records(records: Vec<ReviewRecord>) -> Vec<ReviewRec
             // the window every load — each load re-appended
             // already-evicted old fingerprints and drained the head
             // until it evicted the fingerprint the Accept canary
-            // needs (plusky CR on #460). Audit-ordered merge is a
+            // needs. Audit-ordered merge is a
             // no-op on the second load. Hand-added seeds the audit
             // does not name go last, so a truncate can never evict
             // proof that cannot be re-derived from the audit.
@@ -4119,7 +4119,7 @@ impl<'a> ReviewQueue<'a> {
     /// never clears it: the verdict was not spent, only observed.
     /// The filed SR id and filed-at time are recorded beside
     /// `self_filed`: the durable cap record for the forward
-    /// (R-H1) — the count reads the record, not the bounded
+    /// The count reads the record, not the bounded
     /// decision ledger.
     pub fn record_self_filed(
         &mut self,
@@ -4175,7 +4175,7 @@ impl<'a> ReviewQueue<'a> {
         if clear_verdict {
             record.forward_verdict = None;
             record.forward_decided_at = None;
-            // Filing releases the testing hold (R-H2) and any
+            // Filing releases the testing hold and any
             // recorded refusal: the forward is filed, so there is
             // nothing held anymore. The decision stays as the audit
             // trail of what released it. A detection never clears
@@ -4205,7 +4205,7 @@ impl<'a> ReviewQueue<'a> {
         true
     }
 
-    /// Mark the record's forward as held in a testing run (R-H2):
+    /// Mark the record's forward as held in a testing run:
     /// the work is real, the filing is not filed. The hold is
     /// sticky — a later live run skips the held forward until a
     /// human approves the exact forward (see
@@ -4244,8 +4244,8 @@ impl<'a> ReviewQueue<'a> {
         true
     }
 
-    /// Record that a testing run refused this record's forward hold
-    /// (R3-M1): the record carries no forward fingerprint, so the
+    /// Record that a testing run refused this record's forward hold:
+    /// the record carries no forward fingerprint, so the
     /// hold cannot be recorded — and the escalation alone is
     /// report-only, so the next live run would file the forward
     /// unreviewed. The refusal is sticky: a later live run
@@ -5381,7 +5381,7 @@ impl<'a> ReviewQueue<'a> {
         }
     }
 
-    /// The forward's validator-refusal streak (#563 item 4): the
+    /// The forward's validator-refusal streak: the
     /// rule refusing it and the consecutive count, or (None, 0)
     /// when no streak stands.
     pub fn validator_refusal(&self, instance: &str, reference: &str) -> (Option<String>, u32) {
@@ -5417,6 +5417,8 @@ impl<'a> ReviewQueue<'a> {
 
     /// Record the forward verdict decided for a review item
     /// (issue #43): the `ForwardDecision` from
+    /// Record the forward verdict decided for a review item:
+    /// the `ForwardDecision` from
     /// `forward::evaluate_forward`, stored as its spelling with
     /// the decision time. The verdict is submitter input, not an
     /// act: recording files nothing, and a recorded DUE is never
@@ -6883,7 +6885,7 @@ macro_rules! review_stage_reports {
     };
 }
 
-/// The per-arm clients for one instance (issue #40): the OBS
+/// The per-arm clients for one instance: the OBS
 /// and Gitea clients from whatever arms have credentials,
 /// mirroring `run_arms`. An arm without credentials yields None —
 /// its leg reads UNKNOWN from the search error, never "nothing
@@ -8971,7 +8973,7 @@ impl ArmSummary<ReconcileInstanceReport> for ReconcileReport {
 }
 
 /// Reconcile the parked records whose follow-up intent is
-/// unreconciled (gap 8, leaf 5): a daemon-cycle pass over parked
+/// unreconciled: a daemon-cycle pass over parked
 /// records whose forge is readable, re-reading the server for the
 /// intent's refs and applying the three outcomes. The pass only
 /// reads; it writes nothing to the forge. Landed records the
@@ -9776,7 +9778,7 @@ pub struct VerdictStageReport {
     pub not_found: usize,
 }
 
-/// The daemon reviewer stage (gap 1, leaf 3): record the verdict
+/// The daemon reviewer stage: record the verdict
 /// grades staged on review records (see `PendingGrade`), one
 /// cycle after they were staged. It runs after classification,
 /// so the records it records on are current, and before the
@@ -9939,7 +9941,7 @@ pub struct FixWorkRouteReport {
     pub skipped: usize,
 }
 
-/// The fix-work router (gap 1, leaf 4): route the fix for a
+/// The fix-work router: route the fix for a
 /// FIXABLE record as a Hotfix update entry, so the dispatcher
 /// takes it before Routine work in the same run. It runs after
 /// the verdict stage, so the records it routes on are current,
@@ -9982,7 +9984,7 @@ pub struct FixWorkRouteReport {
 /// re-derives which finding was graded by re-reviewing the
 /// pinned content.
 /// Whether the record's stamp key re-validates against the
-/// snapshot's held inputs (issue #210 item 1): true for a Gitea
+/// snapshot's held inputs: true for a Gitea
 /// record — the check is the OBS stamp-key re-validation, and a
 /// Gitea record holds no inputs (the daemon lists no trees) while
 /// its binding already covers the key's moving parts — and for an
@@ -11273,7 +11275,7 @@ impl ActionBudget {
     /// reason None while `can_spend` is false, so the stage
     /// skips the record as canary_stopped through the canary
     /// check instead of counting a cap-hit. The adoption
-    /// deferral is separate — the gap 9 leaf 3 gate before the
+    /// deferral is separate — the canary gate before the
     /// lock, which never records an adoption while the canary
     /// is pending.
     pub fn cap_hit_reason(
@@ -11394,7 +11396,7 @@ pub(crate) struct CanaryAction {
     pub fingerprint: String,
 }
 
-/// Verify the kind's canary on one arm (gap 9 leaf 3): while the
+/// Verify the kind's canary on one arm: while the
 /// canary is outstanding, re-read this arm's canary actions
 /// before the arm acts, and record the verdict on the budget, so
 /// the kind continues to its cap when every arm holding a canary
@@ -11412,9 +11414,7 @@ pub(crate) struct CanaryAction {
 /// canary it runs again on the next run, so a kind that acted
 /// past it re-verifies the first actions before acting further.
 /// The acting identity resolves lazily, after the early returns:
-/// an arm with no canary to verify never pays the Gitea `whoami`
-/// — the joined pass used to resolve it per arm before this
-/// function could return (issue #354, second half).
+/// an arm with no canary to verify never pays the Gitea `whoami`.
 #[allow(clippy::too_many_arguments)]
 fn verify_canary(
     source: &dyn PullRequestSource,
@@ -11764,7 +11764,7 @@ struct CanaryArm<'a> {
 }
 
 /// Verify the kind's canary on each arm in turn: the joined
-/// per-arm verification (issue #285). Every arm's pass runs
+/// per-arm verification. Every arm's pass runs
 /// before any arm acts — the driver calls this over the whole
 /// scan first — so an early arm is never starved by a later
 /// holding arm that simply has not run yet. The acting identity
@@ -11793,7 +11793,7 @@ fn verify_canary_for_arms(
     for arm in arms {
         // The acting identity resolves lazily inside the pass:
         // an arm with no canary to verify never pays the Gitea
-        // `whoami` (issue #354, second half).
+        // `whoami`.
         verify_canary(
             arm.source,
             arm.backend,
@@ -11809,7 +11809,7 @@ fn verify_canary_for_arms(
 }
 
 /// Verify the kind's canary on every arm the scan enumerates,
-/// before any arm acts (issue #285): the joined per-arm
+/// before any arm acts: the joined per-arm
 /// verification, so an early arm is never starved by a later
 /// holding arm that simply has not run yet — by the time any arm
 /// acts, every holding arm has had its verification pass. A later
@@ -11885,7 +11885,7 @@ fn verify_canary_on_scan(
 /// token with no username, a failed `whoami`): the caller fails
 /// closed on any check that needs the identity.
 /// True when the arm has anything to do this run: targets to act
-/// on, or a pending canary to verify. The one #354 guard, so a
+/// on, or a pending canary to verify. That guard means a
 /// target-less arm with no pending canary returns before the
 /// acting identity is resolved — a wasted Gitea `whoami` per arm —
 /// and before `verify_canary` would return before reading
@@ -11916,7 +11916,7 @@ pub(crate) fn acting_login(
     }
 }
 
-/// The shared per-arm setup (M7): target selection plus the
+/// The shared per-arm setup: target selection plus the
 /// pre-loop gates, run once per arm. The four arm drivers used to
 /// repeat this preamble — actionable list, target filter, priority
 /// sort, work guard, acting identity, canary probe — with only
@@ -11926,7 +11926,7 @@ pub struct ArmSetup {
     /// The records to act on, in actionable order.
     pub targets: Vec<ReviewRecord>,
     /// The acting identity, resolved once per arm after the work
-    /// guard (see H6).
+    /// guard.
     pub acting: Option<String>,
 }
 
@@ -11991,7 +11991,7 @@ impl ArmSetup {
         // record, so a flaky `whoami` cannot change the arm's
         // decisions mid-arm.
         let acting = acting_login(source, backend, instance);
-        // Canary probe-and-verify (gap 9 leaf 3): while the kind's
+        // Canary probe-and-verify: while the kind's
         // canary is outstanding, re-read this arm's canary actions
         // before the loop acts — the kind pauses until they verify
         // landed cleanly.
@@ -12010,7 +12010,7 @@ impl ArmSetup {
     }
 }
 
-/// The outcome of the shared per-record pre-act check (M8): the
+/// The outcome of the shared per-record pre-act check: the
 /// parsed inputs the arm-specific middle and the binding re-check
 /// act on. The four arm drivers used to repeat this prefix —
 /// cooldown, snapshot parse, freshness, reference parse, verdict
@@ -12048,7 +12048,7 @@ impl PreActSkip {
     }
 }
 
-/// The shared per-record pre-act check (M8): cooldown, snapshot
+/// The shared per-record pre-act check: cooldown, snapshot
 /// parse, freshness, reference parse, verdict re-derive. Returns
 /// the parsed inputs, or the skip (with its warning already
 /// printed) when the record must not be acted on. The arm-specific
@@ -12156,8 +12156,8 @@ pub struct OpenBinding<'a> {
     pub fresh: PullRequest,
 }
 
-/// The live binding and status re-check, right before acting
-/// (M8): the pull request is re-read and its fresh binding
+/// The live binding and status re-check, right before acting:
+/// the pull request is re-read and its fresh binding
 /// compared with the recorded one — a head or base change or a
 /// close between classify and act produces a stale verdict, so
 /// anything but Open with the exact recorded binding fails
@@ -12216,7 +12216,7 @@ pub fn recheck_open_binding<'a>(
 }
 
 /// Select the approval authorizing a follow-up write from a fresh
-/// read (M8): the freshest non-self approval whose timestamp binds
+/// read: the freshest non-self approval whose timestamp binds
 /// to the running grace. With `fallback`, a stale first approval
 /// stands in so the staleness warning below can name it — the
 /// first check waits on a stale approval with its reason, while
@@ -12688,7 +12688,7 @@ where
     // pause the kind (see `ActionBudget::set_live_arms`).
     budget.set_live_arms(&scan, queue);
     // Join the per-arm canary verification into one pass before
-    // any arm acts (issue #285): an early arm is never starved
+    // any arm acts: an early arm is never starved
     // by a later holding arm that simply has not run yet.
     verify_canary_on_scan(http, &scan, queue, budget, kind, ruleset, freshness);
     run_arms(http, scan, config, own_filings, queue, dry_run, arm)
@@ -13039,7 +13039,7 @@ pub fn comment_on(
         // posts the deterministic body first would suppress ours.
         // An unresolvable acting identity never adopts: the
         // comment is posted instead.
-        // Canary (gap 9 leaf 3): never record an adoption while
+        // Canary: never record an adoption while
         // the kind's canary is pending — an adopted action counts
         // toward the day's total, so recording one while the
         // canary is outstanding would push the count past it and
@@ -13086,7 +13086,7 @@ pub fn comment_on(
                             report.cap_stopped += 1;
                         }
                         GateHit::CanaryPending => {
-                            // Canary (gap 9 leaf 3): the kind pauses until the
+                            // Canary: the kind pauses until the
                             // run verifies the canary — skip without acting,
                             // counted as canary-stopped, apart from skipped and
                             // cap-stopped: no cap binds here, the pause is the
@@ -13593,7 +13593,7 @@ pub fn request_changes_on(
                 }
                 None => false,
             };
-            // Canary (gap 9 leaf 3): never record an adoption
+            // Canary: never record an adoption
             // while the kind's canary is pending — an adopted
             // action counts toward the day's total, so recording
             // one while the canary is outstanding would push the
@@ -13672,7 +13672,7 @@ pub fn request_changes_on(
                             report.cap_stopped += 1;
                         }
                         GateHit::CanaryPending => {
-                            // Canary (gap 9 leaf 3): the kind pauses until the
+                            // Canary: the kind pauses until the
                             // run verifies the canary — skip without acting,
                             // counted as canary-stopped, apart from skipped and
                             // cap-stopped: no cap binds here, the pause is the
@@ -13925,8 +13925,7 @@ fn act_accept_trivial_with_scan(
 
 /// True when the package tier the drop reading gives could
 /// shorten under another reading of the colliding entries, so
-/// the tier is unprovable and the caller must fail closed
-/// (issue #349).
+/// the tier is unprovable and the caller must fail closed.
 ///
 /// The expansion drops a colliding entry it cannot prove
 /// (neither whois email nor realname). Dropping it from the
@@ -13993,7 +13992,7 @@ fn grace_tier_unprovable(
 /// A failed read is cached as the raw error, so a later
 /// resolution naming the same group fails the same way without
 /// a second read — and the caller still names the side whose
-/// pass attempted the read then (issue #372). The group-list
+/// pass attempted the read then. The group-list
 /// failure reads the same reason every time, like
 /// `GroupDirectory` (which the signal path keeps using).
 struct GroupMemberships<'a> {
@@ -14042,7 +14041,7 @@ impl<'a> GroupMemberships<'a> {
     /// as owned copies of the cached reads — the set is names
     /// only, and the copy is what lets the member reads share
     /// the same struct. The error names the side whose pass
-    /// attempted the read and the group (issue #372): the side
+    /// attempted the read and the group: the side
     /// is the pass, not which list owns the group — a group in
     /// both lists is read on the package pass, so a package-side
     /// failure can be a shared group.
@@ -14094,7 +14093,7 @@ impl<'a> GroupMemberships<'a> {
 /// maintainer. The expansion drops a colliding entry it cannot
 /// prove (neither whois email nor realname), so a package tier
 /// the drop reading gives is only kept when no reading of the
-/// colliding entries could shorten it (issue #349): otherwise
+/// colliding entries could shorten it: otherwise
 /// the tier is unprovable and the read fails closed. The package read is a union of the
 /// package and project entries, so a non-empty package list
 /// alone never proves a package maintainer — the project read
@@ -14102,7 +14101,7 @@ impl<'a> GroupMemberships<'a> {
 /// grace periods — never in stage constants. The error names
 /// why the tier could not be resolved: a target that does not
 /// split into project/package, or a failed maintainer or group
-/// read (naming the package or project side, issue #372), or an
+/// read (naming the package or project side), or an
 /// unprovable tier. All fail closed in the caller.
 fn resolve_grace_tier(
     forge: ForgeKind,
@@ -14592,7 +14591,7 @@ pub fn accept_trivial_on(
                     continue;
                 }
             };
-            // Canary (gap 9 leaf 3): never record an adoption
+            // Canary: never record an adoption
             // while the kind's canary is pending — an adopted
             // action counts toward the day's total, so recording
             // one while the canary is outstanding would push the
@@ -14644,7 +14643,7 @@ pub fn accept_trivial_on(
                                 report.cap_stopped += 1;
                             }
                             GateHit::CanaryPending => {
-                                // Canary (gap 9 leaf 3): the kind pauses until the
+                                // Canary: the kind pauses until the
                                 // run verifies the canary — skip without acting,
                                 // counted as canary-stopped, apart from skipped and
                                 // cap-stopped: no cap binds here, the pause is the
@@ -15226,7 +15225,7 @@ pub fn follow_up_trivial_on(
                             report.cap_stopped += 1;
                         }
                         GateHit::CanaryPending => {
-                            // Canary (gap 9 leaf 3): the kind pauses until the
+                            // Canary: the kind pauses until the
                             // run verifies the canary — skip without acting,
                             // counted as canary-stopped, apart from skipped and
                             // cap-stopped: no cap binds here, the pause is the
@@ -16251,7 +16250,7 @@ mod tests {
         assert!(record.grace_seeds.is_empty());
         assert!(record.binding.is_none());
         assert!(record.action_history.is_empty());
-        // The stamp fields (issue #41) default too.
+        // The stamp fields default too.
         assert_eq!(record.verdict, None);
         assert_eq!(record.verdict_role, "");
         assert_eq!(record.stamp_key, None);
@@ -16736,7 +16735,7 @@ mod tests {
 
     #[test]
     fn obs_stamp_inputs_defers_on_link_error_without_target() {
-        // #563(3): a `<linkinfo error="..."/>` without a project
+        // A `<linkinfo error="..."/>` without a project
         // parses to `linkinfo: None` with `link_error: Some`, and
         // geectl's own filing path reads that as a broken link —
         // so the stamp defers on the error too, not only on a
@@ -16760,7 +16759,7 @@ mod tests {
 
     #[test]
     fn obs_stamp_inputs_defers_on_target_link_error_without_target() {
-        // #563(3): the same broken-link rule on the target side —
+        // The same broken-link rule on the target side —
         // a target link whose expansion failed defers too, even
         // when its `<linkinfo>` names no target.
         let source = FakeSource::new(vec![])
@@ -22247,7 +22246,7 @@ mod tests {
     /// The Gitea arm of discovery searches the instance globally
     /// and must return every open pull request, past geectl's
     /// 500-entry bound (10 pages of 50). The unbounded read
-    /// (geectl #492) returns them all; it reads each
+    /// returns them all; it reads each
     /// item back for its endpoints, so the transport cans those
     /// reads too. The search runs through the real geectl client
     /// over a canned HTTP transport — the transport is the fake,
@@ -29581,7 +29580,7 @@ mod tests {
 
     #[test]
     fn comment_on_pauses_kind_at_canary() {
-        // The canary (gap 9 leaf 3): with K = 2, the first run
+        // The canary: with K = 2, the first run
         // posts the two canary comments and pauses the kind —
         // the third record waits, unposted, until a later run
         // verifies the canary landed.
@@ -29636,7 +29635,7 @@ mod tests {
 
     #[test]
     fn comment_on_skips_whoami_when_arm_has_no_targets_and_no_canary_outstanding() {
-        // The outstanding guard (issue #354): an arm with no
+        // The outstanding guard: an arm with no
         // targets and no outstanding canary resolves no acting
         // identity — the Gitea `whoami` is a server call per arm,
         // and `verify_canary` would return before reading it.
@@ -29708,7 +29707,7 @@ mod tests {
 
     #[test]
     fn verify_canary_for_arms_issues_no_whoami_when_no_canary_outstanding() {
-        // The joined pass (issues #388/#397): with no canary
+        // The joined pass: with no canary
         // outstanding for the kind, the pass resolves no acting
         // identity at all — the Gitea `whoami` is a server call
         // per arm, and `verify_canary` would return before
@@ -29916,7 +29915,7 @@ mod tests {
 
     #[test]
     fn verify_canary_for_arms_skips_whoami_when_nothing_to_verify() {
-        // The joined pass (H6, second half of #354): it resolved
+        // The joined pass: it resolved
         // the acting identity per arm before `verify_canary`'s
         // early returns — a target-less Gitea arm paid a `whoami`
         // per stage even with no canary to verify. The identity
@@ -30045,7 +30044,7 @@ mod tests {
 
     #[test]
     fn comment_on_defers_adoption_while_canary_pending() {
-        // The canary (gap 9 leaf 3): with K = 2, the third
+        // The canary: with K = 2, the third
         // record already carries its comment on the server — but
         // the kind's canary is outstanding when the loop reaches
         // it, so the adoption is not recorded: recording it would
@@ -30121,8 +30120,8 @@ mod tests {
 
     #[test]
     fn verify_canary_request_changes_checks_the_review() {
-        // The canary verification for request-changes (gap 9 leaf
-        // 3): the recorded review — reviewer plus pinned head —
+        // The canary verification for request-changes: the recorded
+        // review — reviewer plus pinned head —
         // must be visible on the server as changes-requested, or
         // the kind stays paused. The body is not re-checked: the
         // arm's post-read verified it at record time, and the
@@ -30468,8 +30467,8 @@ mod tests {
 
     #[test]
     fn verify_canary_follow_up_verifies_after_snapshot_and_binding_move() {
-        // The canary for a landed follow-up (#284 post-merge
-        // HIGH): the write lands under the content fingerprint
+        // The canary for a landed follow-up: the write lands
+        // under the content fingerprint
         // at write time, and the write itself moves the request
         // content — the next run's refresh stores a moved
         // snapshot and a moved binding, so a fingerprint
@@ -31236,7 +31235,7 @@ mod tests {
 
     #[test]
     fn accept_crash_between_comment_and_grace_is_invisible_to_comment_canary() {
-        // H2 (abstraction audit 2026-12-11): the accept arm posts
+        // The accept arm posts
         // the comment, records it, then seeds the grace -- a crash
         // between the record and the seed leaves the comment on
         // the server with no grace, and the Comment canary
@@ -31357,7 +31356,7 @@ mod tests {
 
     #[test]
     fn verify_canary_action_accept_fails_when_grace_never_seeded() {
-        // The crash window H2 closes: the comment posted and was
+        // The crash window: the comment posted and was
         // recorded, but the run died before `set_grace` — the
         // Accept canary must fail, not read the accept as
         // complete the way the Comment leg did.
@@ -31468,7 +31467,7 @@ mod tests {
     #[test]
     fn verify_canary_action_accept_verifies_superseded_grace() {
         // A re-seed for newer content overwrites the live grace
-        // but leaves the seed line behind (OCR on #400): the
+        // but leaves the seed line behind: the
         // superseded accept still verifies from the audit trail
         // instead of stalling the kind for the rest of the day.
         // A crash that never seeded still fails — the seed line
@@ -31568,7 +31567,7 @@ mod tests {
 
     #[test]
     fn repair_backfills_grace_seeds_from_audit_log() {
-        // The upgrade backfill gap (#452): a record seeded before
+        // The upgrade backfill: a record seeded before
         // `grace_seeds` existed carries the proof only in the
         // audit trail, so load repair restores it into the
         // structured list. Lines that do not match the seed shape
@@ -31615,7 +31614,7 @@ mod tests {
 
     #[test]
     fn repair_backfill_is_stable_across_loads() {
-        // The rotation bug (plusky CR on #460): the old backfill
+        // The rotation bug: the old backfill
         // appended missing audit fingerprints at the tail, so past
         // the cap each load re-appended already-evicted old
         // fingerprints and drained the head, rotating the window
@@ -31694,7 +31693,7 @@ mod tests {
 
     #[test]
     fn verify_canary_action_accept_verifies_audit_only_seed() {
-        // The upgrade backfill gap (#452) end to end: a record
+        // The upgrade backfill end to end: a record
         // seeded before `grace_seeds` existed carries the proof
         // only in the audit trail, so a still-Open superseded
         // accept paused "grace not seeded" until the next re-seed.
@@ -31907,7 +31906,7 @@ mod tests {
 
     #[test]
     fn accept_spend_does_not_consume_comment_cap() {
-        // H2: the accept arm spends the Accept budget, not
+        // The accept arm spends the Accept budget, not
         // Comment's -- an accept never starves comments, and a
         // spent comment cap never stops an accept.
         let path = tmp_path("accept-own-budget");
@@ -32166,7 +32165,7 @@ mod tests {
 
     #[test]
     fn verify_canary_comment_stays_paused_when_acting_unresolvable() {
-        // The comment canary (issue #285): the server shows the
+        // The comment canary: the server shows the
         // comment under the recorded id, but the acting identity
         // is unresolvable this run, so the id alone must not
         // verify it — an id-only match would let the kind act on
@@ -32235,7 +32234,7 @@ mod tests {
 
     #[test]
     fn verify_canary_comment_verifies_merged_with_a_moved_binding() {
-        // A merged request verifies (issue #285): the write
+        // A merged request verifies: the write
         // landed and the item completed, so a merge never pauses
         // the kind — even when a post-landing push moved the
         // source commit past the recorded binding. The binding
@@ -32293,7 +32292,7 @@ mod tests {
     #[test]
     fn verify_canary_comment_verifies_closed_with_a_moved_binding() {
         // A request closed without merging verifies on the
-        // presence checks (the #284 remainder): the comment
+        // presence checks: the comment
         // landed and the lifecycle is over, so a close never
         // pauses the kind — even when a post-landing push moved
         // the source commit past the recorded binding. Gitea
@@ -32388,8 +32387,8 @@ mod tests {
 
     #[test]
     fn verify_canary_accept_verifies_merged_after_grace_cleared() {
-        // The Accept equivalent of the merged-comment invariant
-        // (OCR on #400): a merged request verifies on the comment
+        // The Accept equivalent of the merged-comment invariant:
+        // a merged request verifies on the comment
         // alone — the grace leg must not stall the kind for the
         // rest of the day. No grace is seeded here on purpose:
         // the audit trail carries no seed line, so the test passes
@@ -32460,8 +32459,8 @@ mod tests {
 
     #[test]
     fn verify_canary_request_changes_verifies_merged_with_a_moved_head() {
-        // The same reconciliation for request-changes (issue
-        // #285): the review is by the recorded reviewer, the
+        // The same reconciliation for request-changes: the review
+        // is by the recorded reviewer, the
         // request merged, and a post-landing push moved the head
         // past the pinned one. Neither the binding nor the pinned
         // head blocks verification once merged: the merge froze
@@ -32515,7 +32514,7 @@ mod tests {
 
     #[test]
     fn verify_canary_request_changes_stays_paused_when_acting_unresolvable() {
-        // The request-changes canary (issue #354): the server
+        // The request-changes canary: the server
         // shows the review by the recorded reviewer, but the
         // acting identity is unresolvable this run, so the
         // recorded name alone must not verify it — a name-only
@@ -32582,7 +32581,7 @@ mod tests {
 
     #[test]
     fn verify_canary_request_changes_stays_paused_when_review_by_another_reviewer() {
-        // The request-changes canary (issue #354): the server
+        // The request-changes canary: the server
         // shows a review by the recorded reviewer, but the
         // recorded reviewer is not the acting identity — the
         // credentials changed since the review was recorded, or
@@ -32633,7 +32632,7 @@ mod tests {
 
     #[test]
     fn verify_canary_request_changes_verifies_on_gitea_when_review_by_acting_identity() {
-        // The request-changes canary (issue #354) on Gitea: the
+        // The request-changes canary on Gitea: the
         // recorded reviewer is the bare login there, and the
         // review by that login verifies once the acting identity
         // resolves to it.
@@ -32721,7 +32720,7 @@ mod tests {
 
     #[test]
     fn verify_canary_skips_re_read_when_arm_already_verified() {
-        // The joined driver pass (issue #285) verifies an arm
+        // The joined driver pass verifies an arm
         // before the stage's own pass runs: the verdict stands
         // for the run, so the stage's pass must not re-read the
         // same actions. The second pass makes no server read at
@@ -32830,7 +32829,7 @@ mod tests {
 
     #[test]
     fn comment_on_first_arm_posts_after_joined_verification() {
-        // The joined canary verification (issue #285): the
+        // The joined canary verification: the
         // canary is split across two arms, one action each, so
         // the first arm alone can never unblock the kind — its
         // own pass verifies, but the second arm has not run yet,
@@ -34021,7 +34020,7 @@ mod tests {
     #[test]
     fn grace_tier_colliding_project_entry_is_unknown() {
         // The package maintainer is a proven person sharing a
-        // project group id (issue #349): the project entry
+        // project group id: the project entry
         // carries neither whois email nor realname, so the
         // flattened list cannot tell whether the grant belongs
         // to the person or the group — the drop reading says
@@ -34112,8 +34111,8 @@ mod tests {
     #[test]
     fn grace_tier_colliding_package_entry_is_unknown() {
         // The package entry collides with a group id and the
-        // project list holds that login only through a group
-        // (issue #349): read as the person, the package login
+        // project list holds that login only through a group:
+        // read as the person, the package login
         // is also a project login, so the tier could be project
         // while the drop reading says package — unprovable.
         let mut snapshot = SignalSnapshot::unknown(vec![]);
@@ -34240,7 +34239,7 @@ mod tests {
     #[test]
     fn grace_tier_colliding_entry_with_uncovered_login_stays_package() {
         // The project entry collides, but another package
-        // login is covered by no reading of it (issue #349):
+        // login is covered by no reading of it:
         // the tier stays package — the check errs only when
         // a reading could actually shorten it.
         let mut snapshot = SignalSnapshot::unknown(vec![]);
@@ -34292,7 +34291,7 @@ mod tests {
     #[test]
     fn resolve_grace_tier_names_the_package_side_on_expansion_failure() {
         // A group read failing on the package pass names the
-        // package side and the group (issue #372): the side is
+        // package side and the group: the side is
         // the pass that attempted the read, not which list owns
         // the group.
         let mut snapshot = SignalSnapshot::unknown(vec![]);
@@ -34331,7 +34330,7 @@ mod tests {
     #[test]
     fn resolve_grace_tier_names_the_project_side_on_expansion_failure() {
         // A group read failing on the project pass names the
-        // project side and the group (issue #372): the side is
+        // project side and the group: the side is
         // the pass that attempted the read.
         let mut snapshot = SignalSnapshot::unknown(vec![]);
         snapshot.target_repository = "devel:foo/foo".to_string();
@@ -35195,7 +35194,7 @@ mod tests {
     fn accept_trivial_on_skips_unprovable_grace_when_a_package_login_matches_a_project_group_id() {
         // The package-only person `alice` shares her login with
         // a group maintaining the project, and the project entry
-        // carries neither whois email nor realname (issue #349):
+        // carries neither whois email nor realname:
         // the flattened list cannot tell whether the grant
         // belongs to the person or the group, so the tier could
         // be project instead of package — the grace is skipped
@@ -39577,7 +39576,7 @@ mod tests {
     #[test]
     fn action_budget_from_config_uses_configured_caps() {
         let _clock = crate::observer::PinnedToday::pin();
-        // The budget reads its caps from config (gap 9 leaf 2):
+        // The budget reads its caps from config:
         // a configured comment run cap of 1 binds after one
         // spend while request-changes room remains, a configured
         // comment day cap of 1 binds on one comment today, and
@@ -39654,7 +39653,7 @@ mod tests {
     #[test]
     fn action_budget_canary_pauses_until_verified() {
         let _clock = crate::observer::PinnedToday::pin();
-        // The canary (gap 9 leaf 3): with K = 2, two comments
+        // The canary: with K = 2, two comments
         // today pause the kind until the run verifies them; the
         // other kinds keep their room, and the kind resumes once
         // the stage marks the canary verified.
@@ -40520,7 +40519,7 @@ mod tests {
 
     #[test]
     fn action_budget_canary_outstanding_above_size_after_shrink() {
-        // The canary gate (issue #285): the count is above the
+        // The canary gate: the count is above the
         // canary when the config shrinks it — three comments
         // today under a canary of two — so the gate must still
         // be outstanding: exact equality would never pause the
@@ -40558,8 +40557,8 @@ mod tests {
 
     #[test]
     fn verify_canary_cross_arm_shrink_clears_pending_after_window_verifies() {
-        // The shrink case through verify_canary, cross-arm
-        // (issue #285): three comments today under a canary of
+        // The shrink case through verify_canary, cross-arm:
+        // three comments today under a canary of
         // two — the first two on one arm, the third on another.
         // The third sits past the canary window, so the arm
         // holding it never marks, and must not block: once the
@@ -40634,7 +40633,7 @@ mod tests {
 
     #[test]
     fn action_budget_canary_outstanding_with_legacy_history_above_canary() {
-        // The same gate on legacy history (issue #285): five
+        // The same gate on legacy history: five
         // comments today predate the canary — recorded while its
         // size was zero — so the count already passed it. The
         // kind must still pause until the first two verify, not
@@ -40744,7 +40743,7 @@ mod tests {
 
     #[test]
     fn record_self_filed_stores_the_cap_record_detection_stores_none() {
-        // R-H1: the filed path records the filed SR id and
+        // The filed path records the filed SR id and
         // filed-at time beside `self_filed` — the durable cap
         // record for the forward. A detection knows no filed id,
         // so it records neither.
@@ -40824,7 +40823,7 @@ mod tests {
 
     #[test]
     fn testing_held_forward_needs_an_exact_approval() {
-        // R-H2: a held forward answers only a decision whose
+        // A held forward answers only a decision whose
         // value folds to `approve` (case-insensitive) and whose
         // fingerprint is the testing-review fingerprint for the
         // current forward. A changed record moves the fingerprint,
@@ -40880,7 +40879,7 @@ mod tests {
 
     #[test]
     fn refused_forward_with_a_fingerprint_answers_a_decision() {
-        // R3b-L2: a refusal-only record answers a testing-review
+        // A refusal-only record answers a testing-review
         // decision once a fingerprint arrives — the fingerprint
         // rule gates on withheld in either form, not on the hold
         // alone. Without a fingerprint there is still nothing to
@@ -40913,7 +40912,7 @@ mod tests {
 
     #[test]
     fn review_action_kind_day_cap_reads_the_config_field() {
-        // R4-L7: each kind reads its own config field, and None
+        // Each kind reads its own config field, and None
         // stays unlimited — the cap table and the action budget
         // both read this one mapping.
         let config = Config {
@@ -40931,7 +40930,7 @@ mod tests {
 
     #[test]
     fn review_action_kind_run_cap_reads_the_config_field() {
-        // R4b-L1: the run half mirrors the day half — each kind
+        // The run half mirrors the day half — each kind
         // reads its own config field, and None stays unlimited.
         let config = Config {
             max_comment_actions_per_run: Some(2),
@@ -40948,7 +40947,7 @@ mod tests {
 
     #[test]
     fn cap_reached_needs_a_set_cap_and_a_full_count() {
-        // R4-L4: unlimited never binds; below the cap is open;
+        // Unlimited never binds; below the cap is open;
         // at the cap and over it bind.
         assert!(!cap_reached(None, 99));
         assert!(!cap_reached(Some(10), 9));
@@ -40958,7 +40957,7 @@ mod tests {
 
     #[test]
     fn has_forward_fingerprint_needs_a_snapshot() {
-        // R4-L9: a record with no signal snapshot carries no
+        // A record with no signal snapshot carries no
         // forward fingerprint — the hold and refusal guards both
         // read this one predicate.
         let record = review_record("obs:42");
@@ -40967,7 +40966,7 @@ mod tests {
 
     #[test]
     fn matches_review_needs_both_key_parts() {
-        // R3c-L1: the (instance, reference) match lives on the
+        // The (instance, reference) match lives on the
         // record — both parts must match, so the same ref on
         // another instance is another record.
         let record = review_record("obs:42");
@@ -41053,7 +41052,7 @@ mod tests {
 
     #[test]
     fn testing_hold_clears_on_filing_not_on_detection() {
-        // R-H2: filing releases the testing hold; a server
+        // Filing releases the testing hold; a server
         // detection only observes the filing and never clears it
         // — the hold was not spent, only observed.
         let path = tmp_path("testing-hold-clear");
@@ -41077,7 +41076,7 @@ mod tests {
 
     #[test]
     fn upsert_rebind_carries_testing_hold() {
-        // R-H2: the testing hold and its recorded decision carry
+        // The testing hold and its recorded decision carry
         // across an instance rebind with the record, like the
         // self-filed cooldown — the hold is record state, not
         // instance state.
@@ -41955,7 +41954,7 @@ mod tests {
 
     #[test]
     fn daemon_save_keeps_a_mid_cycle_review_heartbeat() {
-        // Blocker 1 (plusky CR on #493), review-record half: the
+        // The review-record half: the
         // heartbeat reports on a review record lock-free, and the
         // daemon's next save must adopt the report instead of
         // overwriting it with its stale copy.

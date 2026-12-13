@@ -583,8 +583,8 @@ pub struct PollSummary {
     /// response (their items wait; the other forges still polled).
     pub skipped_wrong_response: usize,
     /// The (forge, instance) pairs down or malformed this cycle:
-    /// dispatch skips their entries without a gate read (gap 10,
-    /// leaf 1). Empty when every forge answered.
+    /// dispatch skips their entries without a gate read. Empty
+    /// when every forge answered.
     pub down: DownSet,
     /// Items ingested as new review records.
     pub upserted: usize,
@@ -970,8 +970,8 @@ fn poll_and_ingest_with_tokens(
             );
         }
     }
-    // The down set is keyed by the aliases entries are keyed by
-    // (#264): the poll's ForgePoll instances are config labels
+    // The down set is keyed by the aliases entries are keyed by:
+    // the poll's ForgePoll instances are config labels
     // (host, alias, or forge name), while entry.instance carries
     // the geectl alias — an exact match across the two spellings
     // would miss a down instance whose label is not its alias.
@@ -1105,7 +1105,7 @@ pub fn save_after_cleanup(
 /// flush sends it later, and a failing webhook re-queues it to
 /// retries, so without this gate a misconfigured webhook would
 /// record first-seen, run the 7-day grace, and enforce with zero
-/// deliveries (issue #117). A held entry keeps its first-seen
+/// deliveries. A held entry keeps its first-seen
 /// record and is re-checked at the next trigger; its notification
 /// is re-queued when it is in none of the notifier's sets (a
 /// restart drops the in-memory sent set, so a delivered-before
@@ -1320,7 +1320,7 @@ fn run_cleanup_triggered(
     // starter resolves its --project overrides, the daemon's
     // trigger resolves the config's list. Resolving again here
     // with empty overrides would silently enforce in the config's
-    // projects while the log line names the CLI's (issue #120).
+    // projects while the log line names the CLI's.
     let prev_last_run = queue.cleanup_last_run();
     let mut newly_recorded = Vec::new();
     let mut swept = false;
@@ -1605,10 +1605,10 @@ fn finish_cycle(
     run: &CleanupRun,
     queue_clean: bool,
     mid_cycle_failed: bool,
-    // A changed last-cycle dispatch record (gap 10, leaf 3): the
-    // cycle-end save persists it even when nothing else in the
-    // cycle mutated the store, or the status view would keep
-    // reading the cycle before.
+    // A changed last-cycle dispatch record: the cycle-end save
+    // persists it even when nothing else in the cycle mutated
+    // the store, or the status view would keep reading the
+    // cycle before.
     last_cycle_changed: bool,
 ) -> bool {
     if run.newly_recorded.is_empty()
@@ -1855,7 +1855,7 @@ pub fn run_daemon(
     // attention. The webhooks come from the environment; without
     // them the sink is a no-op and the run behaves exactly as before.
     // The UI base travels with the notifier from the start
-    // (#476 follow-up): the startup reclaim below flushes
+    // The startup reclaim below flushes
     // escalations, and without the base those notifications go out
     // without the UI link line even when ui_base_url is configured
     // -- the loop sets it again on every cycle from the reloaded
@@ -1892,18 +1892,18 @@ pub fn run_daemon(
         }
     }
     let mut current = config;
-    // The queue is shared with the dashboard server thread
-    // (issue #39, leaf 1): the thread serves snapshots of the
-    // in-memory queue, never the file, and takes them under a
-    // try_lock, so a cycle never blocks on a dashboard request
+    // The queue is shared with the dashboard server thread:
+    // the thread serves snapshots of the in-memory queue, never
+    // the file, and takes them under a try_lock, so a cycle
+    // never blocks on a dashboard request
     // (and a request never blocks on a cycle). The handle is
     // intentionally dropped: the thread is detached and serves
     // until the process exits.
     let shared_queue = Arc::new(Mutex::new(queue));
     // The observer is shared with the dashboard server thread
-    // the same way (issue #39, leaf 2): the thread snapshots the
-    // budget from the in-memory observer, never the ledger file,
-    // so the panel shows live reservations. The daemon loop locks
+    // the same way: the thread snapshots the budget from the
+    // in-memory observer, never the ledger file, so the panel
+    // shows live reservations. The daemon loop locks
     // it per cycle, like the queue.
     let shared_observer = Arc::new(Mutex::new(observer));
     let _ui_server = match spawn_ui_server(
@@ -1971,8 +1971,8 @@ pub fn run_daemon(
             let mut queue = lock_queue(&shared_queue);
             let mut observer = lock_observer(&shared_observer);
             maybe_reload_queue(&mut queue, queue_clean, dry_run);
-            // The notification link line follows the reloaded config
-            // (issue #39, leaf 4): a base-URL change lands this cycle.
+            // The notification link line follows the reloaded config:
+            // a base-URL change lands this cycle.
             queue
                 .notifier()
                 .set_ui_base_url(current.ui_base_url.clone());
@@ -2268,7 +2268,7 @@ mod tests {
 
     #[test]
     fn built_label_keys_cover_only_built_arms() {
-        // The builder case the #347 re-OCR flagged: OBS
+        // The builder case: OBS
         // https://forge.example.com and Gitea
         // http://forge.example.com survive dedup as two instances
         // with the same host label under different aliases. Each
@@ -3099,7 +3099,7 @@ mod tests {
 
     #[test]
     fn ingest_poll_items_with_vars_resolves_shared_alias_label_per_forge() {
-        // The cross-forge case #367 left behind: `[instances]`
+        // The cross-forge case: `[instances]`
         // configures `default` for OBS and for Gitea at different
         // URLs, and both items arrive under the shared alias label.
         // A single forge-agnostic label map would resolve `default`
@@ -3174,7 +3174,7 @@ mod tests {
 
     #[test]
     fn ingest_poll_items_with_vars_resolves_shared_host_label_per_forge() {
-        // The residual sharp edge the #347 re-OCR flagged: one URL
+        // The sharp edge: one URL
         // host serves the OBS API and the Gitea API under different
         // geectl aliases, so both items arrive under the shared
         // host label. A forge-agnostic label map would resolve the
@@ -3995,7 +3995,7 @@ mod tests {
 
     #[test]
     fn ingest_key_round_trips_every_builder_handle() {
-        // R4b-L2: each builder's handle parses back to its own
+        // Each builder's handle parses back to its own
         // key — the forward and inverse sides share the one
         // `ForgeKind::handle_prefix` table, so they cannot drift.
         let labels = labels();
@@ -4136,7 +4136,7 @@ mod tests {
         let path_str = path.to_str().unwrap();
         let mut queue = Queue::open(path_str).unwrap();
         let (notifier, client) = test_notifier();
-        // Pin for the #476 follow-up: with the UI base set on the
+        // With the UI base set on the
         // notifier before the reclaim -- as run_daemon now does -- a
         // startup escalation carries the UI link line.
         notifier.set_ui_base_url(Some("https://freshcrab.lab.example".to_string()));
@@ -4345,7 +4345,7 @@ mod tests {
     #[test]
     fn watch_scope_keeps_only_qualified_entries() {
         // A bare project name in `packages:` no longer loads: the
-        // pre-pass fails it fast (#116), so only the bare name pins
+        // pre-pass fails it fast, so only the bare name pins
         // the filtered-out side here.
         let config = load_config_text("packages:\n  - foo\n  - devel:foo/foo\n").unwrap();
         let scope = watch_scope(&config);
@@ -4425,7 +4425,7 @@ mod tests {
 
     #[test]
     fn scope_for_forge_empty_listed_list_admits_nothing() {
-        // R3-L1: a Listed scope with an empty list admits nothing —
+        // A Listed scope with an empty list admits nothing —
         // the poll scope and the ingest admission agree, so an empty
         // jira_projects cannot poll broad while ingest drops.
         let config = Config::default();
@@ -5087,9 +5087,9 @@ mod tests {
                 truncated: 1,
             }
         );
-        // The same outcomes build the down set (gap 10, leaf 1):
-        // the down OBS instance and the malformed Bugwarden
-        // instance, in registry order; the polled and
+        // The same outcomes build the down set: the down OBS
+        // instance and the malformed Bugwarden instance, in
+        // registry order; the polled and
         // unconfigured forges are never in it.
         let down = DownSet::from_outcomes(&outcomes);
         assert_eq!(
@@ -6564,7 +6564,7 @@ mod tests {
         // Both entries are due by grace, but their notifications
         // were never delivered (no notify, no flush): enforcement
         // is held, not run — a failing webhook must never let the
-        // grace period run untold (issue #117). The held entries
+        // grace period run untold. The held entries
         // keep first-seen, and their notifications are re-queued
         // for this cycle's flush.
         let dir = tempfile::TempDir::new().unwrap();

@@ -1,32 +1,32 @@
-//! The web UI dashboard (issue #39, leaf 1): a read-only view of
+//! The web UI dashboard: a read-only view of
 //! the daemon's queue store, served by the daemon itself on
 //! loopback.
 //!
-//! Leaf 1 is the read API plus the dashboard page (§4 of the
-//! design): the daemon spawns one server thread on
-//! `ui_bind:ui_port` (defaults `127.0.0.1:8080`, config keys
-//! `ui_bind` / `ui_port`), serving `GET /` (the server-rendered
-//! dashboard), `GET /api/queue` (the same list as JSON),
-//! `GET /item?...` and `GET /api/item?...` (one item as HTML or
-//! JSON). There is no mutation in this leaf — leaf 3 adds it —
-//! and no live forge section: every value is store-read, from the
-//! last poll, labelled as such on every page.
+//! The read API plus the dashboard page (§4 of the design): the
+//! daemon spawns one server thread on `ui_bind:ui_port`
+//! (defaults `127.0.0.1:8080`, config keys `ui_bind` /
+//! `ui_port`), serving `GET /` (the server-rendered dashboard),
+//! `GET /api/queue` (the same list as JSON), `GET /item?...` and
+//! `GET /api/item?...` (one item as HTML or JSON). There is one
+//! mutation, the priority override below, and no live forge
+//! section: every value is store-read, from the last poll,
+//! labelled as such on every page.
 //!
-//! Leaf 2 adds the budget panel (§2.5) and `GET /api/budget`:
+//! The budget panel (§2.5) and `GET /api/budget`:
 //! the money control from the daemon's in-memory observer
 //! (`Observer::snapshot`, live reservations included), the
 //! review-action caps and the daily SR cap from the queue
 //! snapshot and the config, and the last-cycle dispatch line —
 //! all rendered from one per-request panel, HTML and JSON alike.
 //!
-//! Leaf 3 adds the one mutation (§2.6): `POST /api/priority`
+//! The one mutation (§2.6): `POST /api/priority`
 //! stores a priority override through the same
 //! `config::set_priority_override` the CLI uses, with the §2.7
 //! auth rule (loopback-or-token, 403 + log otherwise), the
 //! unknown-handle warning, and one stderr audit line per
 //! adjustment.
 //!
-//! Leaf 6 is the activity view (issue #39): `GET /activity` (the
+//! The activity view: `GET /activity` (the
 //! server-rendered page) and `GET /api/activity` (the same stats
 //! as JSON). The stats are an aggregation over the snapshot's
 //! review records and updater entries — % rejected by us, %
@@ -38,7 +38,7 @@
 //! to a recorded field; nothing is invented. See the mock in
 //! `web-ui-activity-view-mock-2026-12-11.md`.
 //!
-//! Leaf 7 is the human decisions interface (§2.11): `POST
+//! The human decisions interface (§2.11): `POST
 //! /api/decide` and `POST /api/review-decide` host the same
 //! decisions the CLI offers — `freshcrab decide` on held filings
 //! and escalated entries, `--review-decide` on review records —
@@ -47,7 +47,7 @@
 //! auth rule (loopback-or-token, 403 + log otherwise) and one
 //! stderr audit line per decision apply, like the priority
 //! mutation; the item page shows the recorded decision
-//! afterwards. Carries `Fixes #39`.
+//! afterwards.
 //!
 //! The server thread serves from the daemon's in-memory queue:
 //! each request takes a fresh snapshot under a `try_lock` (the
@@ -106,7 +106,7 @@ use crate::status::{
 /// A dashboard request is a short GET line; anything larger is a
 /// client error, never a read into an unbounded buffer.
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
-/// The largest request body the parser accepts: 64 KiB. Leaf 1
+/// The largest request body the parser accepts: 64 KiB. The server
 /// serves GET only, so a body is never read for routing — the cap
 /// is the refusal boundary for a client that sends one anyway.
 const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -704,7 +704,7 @@ struct DashboardSnapshot {
 }
 
 /// One parsed HTTP request: the method, the path, the query
-/// pairs, and the (optional) body. Leaf 1 routes GET only; the
+/// pairs, and the (optional) body. The server routes GET only; the
 /// body is parsed (and capped) so a client that sends one is
 /// refused cleanly instead of leaving unread bytes on the
 /// connection.
@@ -1025,7 +1025,7 @@ impl Response {
 
     /// One JSON error body, built with `serde_json`: a message
     /// carrying a quote or a backslash can never break the shape
-    /// (see `service_unavailable`, the #450 escape fix). Every
+    /// (see `service_unavailable`). Every
     /// named error builds its JSON body here, never a hand-written
     /// literal.
     fn json_error_body(message: &str) -> String {
@@ -2051,7 +2051,7 @@ fn item_from_query<'a>(
 const QUEUE_FILTER_VALUES: &[&str] = &["updater", "reviewer", "submitter", "hotfix", "cleanup"];
 /// The kind values the dashboard filter offers.
 const KIND_FILTER_VALUES: &[&str] = &["routine", "security", "hotfix"];
-/// The activity values the per-day table links use (leaf 6): the
+/// The activity values the per-day table links use: the
 /// select lists exactly these, so anything else in the query
 /// string is ignored (treated as "any") rather than rendering
 /// the select with nothing selected.
@@ -2080,7 +2080,7 @@ struct ListQuery {
     /// that UTC day. Parsed once, as the day-start epoch.
     day: Option<u64>,
     /// The activity filter (`activity=reviewed|req-changes|human|
-    /// forwards|declined-to-us`, leaf 6): only review records
+    /// forwards|declined-to-us`): only review records
     /// carrying that activity (on `day` when one is set, any day
     /// otherwise). An updater entry carries no review activity,
     /// so an activity filter excludes entries.
@@ -2276,7 +2276,7 @@ fn updated_day(updated_at: &str) -> Option<u64> {
 }
 
 /// Whether an updater entry passes the list day/activity
-/// filters (leaf 6): an entry carries no review activity, so an
+/// filters: an entry carries no review activity, so an
 /// activity filter excludes it; a day filter keeps it only when
 /// its last update falls on that UTC day.
 fn list_day_matches_entry(entry: &QueueEntry, query: &ListQuery) -> bool {
@@ -2289,10 +2289,10 @@ fn list_day_matches_entry(entry: &QueueEntry, query: &ListQuery) -> bool {
     }
 }
 
-/// Whether a review record passes the list day/activity filters
-/// (leaf 6): an activity filter keeps only records carrying that
-/// activity (on `day` when one is set, any day otherwise); a day
-/// filter alone keeps records last updated on that UTC day.
+/// Whether a review record passes the list day/activity filters:
+/// an activity filter keeps only records carrying that activity
+/// (on `day` when one is set, any day otherwise); a day filter
+/// alone keeps records last updated on that UTC day.
 fn list_day_matches_record(record: &ReviewRecord, query: &ListQuery) -> bool {
     match (&query.day, &query.activity) {
         (Some(day), Some(activity)) => record_has_activity_on_day(record, activity, *day),
@@ -3341,7 +3341,7 @@ fn item_field(out: &mut String, name: &str, value: &str) {
     ));
 }
 
-// The activity view (leaf 6, issue #39).
+// The activity view.
 //
 // The stats are an aggregation over the snapshot's review
 // records and updater entries, over a 7 / 30 / 90-day preset or
@@ -3372,7 +3372,7 @@ const MAX_ACTIVITY_DAYS: u64 = TERMINAL_RETENTION_DAYS;
 /// The default activity range, in days.
 const DEFAULT_ACTIVITY_DAYS: u64 = 30;
 
-/// The activity range query (leaf 6): a preset (`range=7|30|90`,
+/// The activity range query: a preset (`range=7|30|90`,
 /// days back from today) or a custom range (`from` + `to` as
 /// `YYYY-MM-DD`); a lone `from` runs to today, a lone `to` runs
 /// from the 90-day cap. Anything malformed falls back to the
@@ -3468,7 +3468,7 @@ fn ts_secs(value: Option<&str>) -> Option<u64> {
     value?.parse::<u64>().ok()
 }
 
-/// One decided-outcome event on a record (leaf 6): a posted
+/// One decided-outcome event on a record: a posted
 /// action, a human decision, or a forward decision. The single
 /// source the list filter (`record_has_activity_in`) and the stats
 /// aggregator (`activity_stats`) both read, so a leg's membership
@@ -3530,20 +3530,20 @@ fn record_activity_events(record: &ReviewRecord) -> Vec<ActivityEvent<'_>> {
     events
 }
 
-/// Whether a record carries the named activity at any time
-/// (leaf 6): the list `activity` filter without a day.
+/// Whether a record carries the named activity at any time:
+/// the list `activity` filter without a day.
 fn record_has_activity(record: &ReviewRecord, activity: &str) -> bool {
     record_has_activity_in(record, activity, u64::MIN, u64::MAX)
 }
 
-/// Whether a record carries the named activity on one UTC day
-/// (leaf 6): the list `activity` filter with a day.
+/// Whether a record carries the named activity on one UTC day:
+/// the list `activity` filter with a day.
 fn record_has_activity_on_day(record: &ReviewRecord, activity: &str, day: u64) -> bool {
     record_has_activity_in(record, activity, day, day + DAY_SECS)
 }
 
-/// Whether a record carries the named activity in [from, to)
-/// (leaf 6). Activities are the per-day table's columns:
+/// Whether a record carries the named activity in [from, to).
+/// Activities are the per-day table's columns:
 /// `reviewed` is any decided-outcome event (a posted action or
 /// a human decision — the decision plus its timestamp, like the
 /// stats, never a bare timestamp); `req-changes` a posted
@@ -3578,7 +3578,7 @@ fn record_has_activity_in(record: &ReviewRecord, activity: &str, from: u64, to: 
     })
 }
 
-/// One day of the per-day table (leaf 6): the counts for that
+/// One day of the per-day table: the counts for that
 /// UTC day, zero-filled — a day with no activity still renders,
 /// so the table (and the graph) never hides a quiet day.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -3602,7 +3602,7 @@ struct DayActivity {
     rejected_to_us_pct: Option<f64>,
 }
 
-/// The activity stats for one range (leaf 6): the two headline
+/// The activity stats for one range: the two headline
 /// percentages, the supporting counts, the reason breakdowns,
 /// and the per-day table the graph plots from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -3683,7 +3683,7 @@ fn bump_day(per_day: &mut [DayActivity], from: u64, ts: u64, f: impl FnOnce(&mut
     }
 }
 
-/// Aggregate the activity stats for [from, to) (leaf 6). `now`
+/// Aggregate the activity stats for [from, to). `now`
 /// bounds the cooldown expiry (a cooldown counts as expired only
 /// once its time has passed). `from` and `to` are day-start
 /// epochs with `to` exclusive, as `resolve_activity_range`
@@ -3899,7 +3899,7 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
     }
 }
 
-/// One breakdown as an HTML table (leaf 6): rows sorted by
+/// One breakdown as an HTML table: rows sorted by
 /// count descending, then name ascending, so the top reasons
 /// read first. An empty map renders a "none" line instead of an
 /// empty table.
@@ -3928,7 +3928,7 @@ fn breakdown_table(title: &str, map: &BTreeMap<String, u64>) -> String {
 /// None on a day with no denominator.
 type ActivitySeries = fn(&DayActivity) -> Option<f64>;
 
-/// The per-day % graph (leaf 6, Tom 2026-12-11): % accepted, %
+/// The per-day % graph: % accepted, %
 /// rejected by us, % rejected to us over the selected range, one
 /// line each, from the same per-day aggregation as the table.
 /// Server-rendered inline SVG — no JavaScript, no static files,
@@ -4026,9 +4026,9 @@ fn render_activity_graph(per_day: &[DayActivity]) -> String {
     out
 }
 
-/// The From/To values the form and the JSON link carry (leaf 6,
-/// issue #465): normally the resolved range the stats cover, but
-/// an empty range resolves to (from, from) with days 0, which
+/// The From/To values the form and the JSON link carry:
+/// normally the resolved range the stats cover, but an empty
+/// range resolves to (from, from) with days 0, which
 /// re-resolves as a 1-day range — so an empty range carries the
 /// original custom query instead, which re-resolves to the same
 /// empty range. A side the query never named stays absent, so a
@@ -4044,7 +4044,7 @@ fn activity_link_range(
     }
 }
 
-/// The activity page (leaf 6): the headline percentages, the
+/// The activity page: the headline percentages, the
 /// reason breakdowns, the supporting counts, the per-day table
 /// with links to the list view filtered to that day, and the
 /// per-day % graph — all from `activity_stats` over the
@@ -4506,8 +4506,8 @@ mod tests {
     fn json_error_body_escapes_the_message() {
         // The shared error-body home, pinned on a hostile
         // message: a quote and a backslash in the message must
-        // round-trip through JSON, never break the shape — the
-        // #450 escape fix, now owned by every error constructor.
+        // round-trip through JSON, never break the shape — every
+        // error constructor owns that now.
         let body = Response::json_error_body("bad \"quoted\" \\ request");
         let value: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(value["error"], "bad \"quoted\" \\ request");
@@ -7173,7 +7173,7 @@ mod tests {
 
     #[test]
     fn api_parse_errors_are_json_over_the_socket() {
-        // The OCR repro, end to end: a 413 for /api/* is JSON,
+        // End to end: a 413 for /api/* is JSON,
         // and a 400 on a malformed /api/* request is JSON too.
         let path = std::env::temp_dir().join(format!(
             "freshcrab-webui-smoke-api-err-{}.json",
