@@ -40,6 +40,10 @@ const WORKER_BRIEF_MD: &str = include_str!("../worker/brief.md");
 /// file all live here, on both sides of the mount.
 pub const WORK_MOUNT: &str = "/work";
 
+/// The geectl config path inside the worker container: HOME is
+/// [`WORK_MOUNT`] there, and the config file lives under it.
+pub const GEECTL_CONFIG_MOUNT: &str = "/work/.config/geectl/config.toml";
+
 /// The worker container's pids limit: generous for
 /// an agent run — cargo-scale process trees stay well under it —
 /// bounded against a fork bomb.
@@ -617,12 +621,13 @@ pub fn render_opencode_brief(brief_md: &str, plan: &UpdatePlan, run_id: &str) ->
 /// The credential env vars the spawner passes through to the
 /// worker container, when present in the daemon's environment
 /// (runbook "Credentials"): the OBS pair (geectl's variables, which
-/// the daemon and the worker's geectl both read), plus the forge
+/// the daemon and the worker's geectl both read) and the API key the worker's geectl reads, plus the forge
 /// tokens the worker's collectors use. `_FILE` variants are host
 /// paths, meaningless inside the container, so they are never passed.
 const CREDENTIAL_ENV: &[&str] = &[
     geectl::auth::OBS_USERNAME_VAR,
     geectl::auth::OBS_PASSWORD_VAR,
+    geectl::auth::OBS_APIKEY_VAR,
     "GITHUB_TOKEN",
     "GITLAB_TOKEN",
 ];
@@ -648,6 +653,44 @@ fn per_host_token_names(env_names: &[String]) -> Vec<String> {
                 return false;
             };
             !suffix.is_empty()
+                && suffix
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        })
+        .cloned()
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// The per-instance OBS credential variables present in the
+/// daemon's environment: every `GEECTL_OBS_USERNAME_<ALIAS>` /
+/// `GEECTL_OBS_PASSWORD_<ALIAS>` / `GEECTL_OBS_APIKEY_<ALIAS>`
+/// name in `env_names`, where `<ALIAS>` is the uppercased alias
+/// geectl's alias variables use. The spawner cannot know the
+/// configured instances — it holds no config — so it passes
+/// what the daemon has, and the worker's geectl resolves per
+/// URL; a variable for an unconfigured alias is inert. `_FILE`
+/// variants are host paths, meaningless inside the container,
+/// so they are never passed: a suffix of exactly `FILE` or
+/// starting with `FILE_` is excluded. Sorted, deduplicated:
+/// the passthrough order is deterministic. The plain pair is
+/// already in [`CREDENTIAL_ENV`], so it never appears here.
+fn per_instance_obs_names(env_names: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = env_names
+        .iter()
+        .filter(|name| {
+            let Some(suffix) = name
+                .strip_prefix("GEECTL_OBS_USERNAME_")
+                .or_else(|| name.strip_prefix("GEECTL_OBS_PASSWORD_"))
+                .or_else(|| name.strip_prefix("GEECTL_OBS_APIKEY_"))
+            else {
+                return false;
+            };
+            !suffix.is_empty()
+                && suffix != "FILE"
+                && !suffix.starts_with("FILE_")
                 && suffix
                     .chars()
                     .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
@@ -711,10 +754,11 @@ fn env_present_and_nonblank(name: &str) -> bool {
 }
 
 /// Every credential env name the spawner passes through for a
-/// model: the fixed list, the per-host forge tokens present in
-/// the daemon's environment, plus the provider key. Names, never
-/// values — the spawner hands podman `-e NAME` and podman reads
-/// the value from the daemon's environment at spawn time.
+/// model: the fixed list, the per-host forge tokens and the
+/// per-instance OBS credential variables present in the daemon's
+/// environment, plus the provider key. Names, never values — the
+/// spawner hands podman `-e NAME` and podman reads the value from
+/// the daemon's environment at spawn time.
 pub fn credential_env_names(model: &str) -> Vec<String> {
     let env_names: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
@@ -730,6 +774,11 @@ fn credential_env_names_in(model: &str, env_names: &[String]) -> Vec<String> {
     for per_host in per_host_token_names(env_names) {
         if !names.contains(&per_host) {
             names.push(per_host);
+        }
+    }
+    for per_instance in per_instance_obs_names(env_names) {
+        if !names.contains(&per_instance) {
+            names.push(per_instance);
         }
     }
     if let Some(provider_key) = provider_api_key_env(model) {
@@ -761,6 +810,12 @@ pub struct ContainerSpec {
     /// Credential env var names to pass through (`-e NAME`),
     /// never values.
     pub env_passthrough: Vec<String>,
+    /// The host geectl config file, mounted read-only at the
+    /// container's config path when present: the worker's geectl
+    /// reads the same `[instances]` table the daemon scanned.
+    /// None when the host carries no config file — the worker
+    /// falls back to the defaults.
+    pub geectl_config: Option<PathBuf>,
     /// The agent command inside the container.
     pub command: Vec<String>,
 }
@@ -784,8 +839,8 @@ pub trait ContainerSpawner {
 /// The `podman run` argv for a spec, as a pure function so the
 /// shape is pinned by a unit test: detached, removed on exit,
 /// named, confined, one read-write workdir mount,
-/// env passthrough by name only, then the image and the agent
-/// command.
+/// an optional read-only geectl config mount, env passthrough
+/// by name only, then the image and the agent command.
 pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
     let mut argv = vec![
         "run".to_string(),
@@ -811,6 +866,10 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         "-e".to_string(),
         format!("HOME={WORK_MOUNT}"),
     ];
+    if let Some(config) = &spec.geectl_config {
+        argv.push("-v".to_string());
+        argv.push(format!("{}:{GEECTL_CONFIG_MOUNT}:ro", config.display()));
+    }
     for name in &spec.env_passthrough {
         argv.push("-e".to_string());
         argv.push(name.clone());
@@ -931,6 +990,17 @@ impl LiveExecutor {
         command
     }
 
+    /// The host geectl config file, when it exists: the worker
+    /// container mounts it read-only so the worker's geectl reads
+    /// the same `[instances]` table the daemon scanned. No file
+    /// means no mount — the worker falls back to the defaults,
+    /// exactly as a daemon with no config file does.
+    fn geectl_config_file() -> Option<PathBuf> {
+        geectl::config::config_path()
+            .ok()
+            .filter(|path| path.is_file())
+    }
+
     /// The container spec for a run: the configured image, a
     /// `freshcrab-worker-<run_id>` name, the per-run workdir
     /// mounted read-write, the credential env names present in
@@ -960,6 +1030,7 @@ impl LiveExecutor {
             workdir_host: workdir.to_path_buf(),
             run_as,
             env_passthrough,
+            geectl_config: Self::geectl_config_file(),
             command: Self::agent_command(agent, run_id),
         })
     }
@@ -1302,6 +1373,7 @@ mod tests {
             vec![
                 "GEECTL_OBS_USERNAME",
                 "GEECTL_OBS_PASSWORD",
+                "GEECTL_OBS_APIKEY",
                 "GITHUB_TOKEN",
                 "GITLAB_TOKEN",
                 "ANTHROPIC_API_KEY",
@@ -1349,9 +1421,43 @@ mod tests {
             vec![
                 "GEECTL_OBS_USERNAME",
                 "GEECTL_OBS_PASSWORD",
+                "GEECTL_OBS_APIKEY",
                 "GITHUB_TOKEN",
                 "GITLAB_TOKEN",
                 "GITHUB_TOKEN_GHE_EXAMPLE_COM",
+                "ANTHROPIC_API_KEY",
+            ]
+            .into_iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn credential_env_names_includes_per_instance_obs_vars() {
+        let env = [
+            "GEECTL_OBS_USERNAME_SUSE".to_string(),
+            "GEECTL_OBS_PASSWORD_SUSE".to_string(),
+            "GEECTL_OBS_APIKEY_SUSE".to_string(),
+            "GEECTL_OBS_PASSWORD_FILE".to_string(),
+            "GEECTL_OBS_PASSWORD_FILE_SUSE".to_string(),
+            "GEECTL_OBS_USERNAME_".to_string(),
+            "GEECTL_OBS_USERNAME_suse".to_string(),
+        ];
+        // The three alias variables pass; the `_FILE` variants
+        // are host paths and never pass, and neither does an
+        // empty or lowercase suffix.
+        assert_eq!(
+            credential_env_names_in("anthropic/claude-opus-4-1", &env),
+            vec![
+                "GEECTL_OBS_USERNAME",
+                "GEECTL_OBS_PASSWORD",
+                "GEECTL_OBS_APIKEY",
+                "GITHUB_TOKEN",
+                "GITLAB_TOKEN",
+                "GEECTL_OBS_APIKEY_SUSE",
+                "GEECTL_OBS_PASSWORD_SUSE",
+                "GEECTL_OBS_USERNAME_SUSE",
                 "ANTHROPIC_API_KEY",
             ]
             .into_iter()
@@ -1421,6 +1527,7 @@ mod tests {
                 "GEECTL_OBS_USERNAME".to_string(),
                 "ANTHROPIC_API_KEY".to_string(),
             ],
+            geectl_config: None,
             command: vec![
                 "opencode".to_string(),
                 "run".to_string(),
@@ -1455,6 +1562,49 @@ mod tests {
                 "run",
                 "--model",
                 "anthropic/claude-opus-4-1",
+            ]
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn podman_argv_mounts_the_geectl_config_read_only() {
+        let spec = ContainerSpec {
+            image: "localhost/freshcrab-worker:latest".to_string(),
+            container_name: "freshcrab-worker-run-1".to_string(),
+            workdir_host: PathBuf::from("/srv/freshcrab/runs/run-1"),
+            run_as: "1001:1001".to_string(),
+            env_passthrough: vec!["GEECTL_OBS_USERNAME".to_string()],
+            geectl_config: Some(PathBuf::from("/srv/freshcrab/geectl/config.toml")),
+            command: vec!["opencode".to_string(), "run".to_string()],
+        };
+        assert_eq!(
+            podman_run_argv(&spec),
+            vec![
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                "freshcrab-worker-run-1",
+                "--user",
+                "1001:1001",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--pids-limit=1024",
+                "--memory=8g",
+                "-v",
+                "/srv/freshcrab/runs/run-1:/work:rw",
+                "-e",
+                "HOME=/work",
+                "-v",
+                "/srv/freshcrab/geectl/config.toml:/work/.config/geectl/config.toml:ro",
+                "-e",
+                "GEECTL_OBS_USERNAME",
+                "localhost/freshcrab-worker:latest",
+                "opencode",
+                "run",
             ]
             .into_iter()
             .map(|s| s.to_string())
