@@ -614,11 +614,12 @@ pub struct PoolStamp {
 pub struct ReclaimReport {
     pub requeued: usize,
     pub parked: usize,
-    /// Handover paths of the spawns the reclaim cleared: the
-    /// watcher would spawn a worker for a file whose entry no
-    /// longer has a spawn behind it, so the caller removes them
-    /// (issue #496).
-    pub cleared_handover_paths: Vec<String>,
+    /// Handover paths of the spawns the reclaim cleared, with the
+    /// revoke reason each carries: the caller writes `revoked`
+    /// into a claimed file — the watcher closes the worker on
+    /// sight — and removes a file still `requested`, which no
+    /// worker was ever spawned for (issue #496).
+    pub cleared_handover_paths: Vec<(String, String)>,
 }
 
 /// What one reclaim pass did, across both stores: the updater
@@ -4859,6 +4860,18 @@ impl Queue {
             .entries
             .iter()
             .filter(|e| e.status == "in_progress" || e.status == "pending")
+            // A finished Muse run stays parked for collect (M6
+            // re-attach): the worker wrote its completion, so the
+            // next cycle collects it instead of reclaiming the
+            // spawn and the handover away from under it.
+            .filter(|e| {
+                !e.spawn_record.as_ref().is_some_and(|spawn| {
+                    spawn.backend == AgentBackend::Muse
+                        && spawn.handover_path.as_deref().is_some_and(|path| {
+                            crate::handover::handover_completion_present(Path::new(path))
+                        })
+                })
+            })
             .filter_map(|e| {
                 e.lock
                     .as_ref()
@@ -4876,18 +4889,14 @@ impl Queue {
         for (package, instance, intent) in reclaimable {
             match intent {
                 Some(intent) => {
-                    self.escalate_for(
-                        &package,
-                        &instance,
-                        &format!("reclaimed with unreconciled action intent: {intent}"),
-                        dry_run,
-                    )?;
+                    let reason = format!("reclaimed with unreconciled action intent: {intent}");
+                    self.escalate_for(&package, &instance, &reason, dry_run)?;
                     // The escalated entry keeps no live spawn: the
                     // stale lock is gone, so a lingering spawn
                     // record would refuse the next spawn when the
                     // entry is re-queued (issue #496).
                     if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
-                        report.cleared_handover_paths.push(path);
+                        report.cleared_handover_paths.push((path, reason));
                     }
                     if dry_run.live() {
                         report.parked += 1;
@@ -4898,7 +4907,9 @@ impl Queue {
                     // The requeued entry keeps no live spawn, for
                     // the same reason as the escalated arm above.
                     if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
-                        report.cleared_handover_paths.push(path);
+                        report
+                            .cleared_handover_paths
+                            .push((path, "reclaimed stale lock".to_string()));
                     }
                     if dry_run.live() {
                         report.requeued += 1;
@@ -11385,6 +11396,57 @@ mod tests {
     }
 
     #[test]
+    fn reset_stale_in_progress_skips_entries_with_a_live_muse_spawn() {
+        // M6: a parked Muse run keeps its lock and its spawn
+        // until collect finishes it — the dispatch-start reset
+        // must not un-park it, same as the opencode spawn above.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.add(
+            QueueEntry::new(
+                "bar",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        // foo is parked with a live Muse spawn; bar crashed
+        // mid-run with no spawn behind it.
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", "/tmp/handover/run-1.json", "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("bar", "in_progress", &live()).unwrap();
+        assert_eq!(q.reset_stale_in_progress(&live()).unwrap(), 1);
+        assert_eq!(q.find("foo").unwrap().status, "in_progress");
+        assert_eq!(q.find("bar").unwrap().status, "pending");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn reclaimable_spawns_snapshot() {
         // foo: reclaimable lock + spawn -> included. bar:
         // reclaimable lock, no spawn -> excluded. baz: fresh
@@ -13541,7 +13603,10 @@ mod tests {
             ReclaimReport {
                 requeued: 1,
                 parked: 0,
-                cleared_handover_paths: vec!["/srv/handover/run-1.json".to_string()],
+                cleared_handover_paths: vec![(
+                    "/srv/handover/run-1.json".to_string(),
+                    "reclaimed stale lock".to_string(),
+                )],
             }
         );
         let entry = q.find("foo").unwrap();
@@ -13591,7 +13656,11 @@ mod tests {
             ReclaimReport {
                 requeued: 0,
                 parked: 1,
-                cleared_handover_paths: vec!["/srv/handover/run-1.json".to_string()],
+                cleared_handover_paths: vec![(
+                    "/srv/handover/run-1.json".to_string(),
+                    "reclaimed with unreconciled action intent: file SR 1401757 for foo"
+                        .to_string(),
+                )],
             }
         );
         let entry = q.find("foo").unwrap();

@@ -27,6 +27,16 @@ use std::path::{Path, PathBuf};
 /// `revoked` on reclaim (Muse design §2).
 pub const HANDOVER_STATE_REQUESTED: &str = "requested";
 
+/// The handover state the daemon writes on reclaim (M6): the run
+/// is revoked, so the watcher closes the worker on sight instead
+/// of spawning or collecting it.
+pub const HANDOVER_STATE_REVOKED: &str = "revoked";
+
+/// The handover state the watcher writes when the completion and
+/// the verdict sidecar are both present: the run finished, so
+/// reclaim must leave it parked for collect (M6 re-attach).
+pub const HANDOVER_STATE_COMPLETED: &str = "completed";
+
 /// The brief the daemon renders into the handover file.
 /// `include_str!` bakes the repo's brief in: the daemon needs
 /// no repo checkout at runtime to hand an item over.
@@ -677,6 +687,96 @@ impl UpdateExecutor for MuseExecutor {
     }
 }
 
+/// What writing `revoked` into a handover file did (M6): the
+/// worker may be alive, so the file carries the revoke for the
+/// watcher; a file the watcher never claimed names no worker,
+/// so it is removed instead; a file already gone needs nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeOutcome {
+    Revoked,
+    Removed,
+    Gone,
+}
+
+/// The claimed variant of a handover path: the watcher claims by
+/// renaming `<run_id>.json` to `<run_id>.claimed.json`, so the
+/// daemon's recorded path names a file that moved. The live file
+/// is the claimed variant when it exists, else the recorded path.
+fn live_handover_path(path: &Path) -> PathBuf {
+    let claimed = path.with_extension("claimed.json");
+    if claimed.exists() {
+        claimed
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Write `revoked` into the handover file at `path` (M6): the
+/// reclaim signal to the watcher, which closes the worker on
+/// sight. The write is atomic (the same `atomic_write` the
+/// writer uses), preserves every other field, and sets the state
+/// to `revoked` alongside the reason. A file still `requested`
+/// at its recorded path was never claimed, so no worker exists
+/// to close: it is removed instead, like the orphan cleanup
+/// before it (issue #496). A file already gone is already gone.
+/// A malformed file errors: it stays for human triage, never
+/// silently deleted.
+pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, String> {
+    let live = live_handover_path(path);
+    if !live.exists() {
+        return Ok(RevokeOutcome::Gone);
+    }
+    let text = std::fs::read_to_string(&live)
+        .map_err(|e| format!("cannot read handover file {}: {e}", live.display()))?;
+    let mut file: HandoverFile = serde_json::from_str(&text)
+        .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
+    if live.as_path() == path && file.state == HANDOVER_STATE_REQUESTED {
+        std::fs::remove_file(&live).map_err(|e| {
+            format!(
+                "cannot remove unclaimed handover file {}: {e}",
+                live.display()
+            )
+        })?;
+        return Ok(RevokeOutcome::Removed);
+    }
+    file.revoked = Some(reason.to_string());
+    file.state = HANDOVER_STATE_REVOKED.to_string();
+    let text = serde_json::to_string_pretty(&file)
+        .map_err(|e| format!("cannot serialize handover file {}: {e}", live.display()))?;
+    atomic_write(&live, &text)?;
+    Ok(RevokeOutcome::Revoked)
+}
+
+/// True when the Muse run behind the handover file at `path`
+/// finished: the watcher marked it `completed`, or its
+/// completion file exists (M6 re-attach — the watcher marks
+/// `completed` only when the verdict sidecar is present too, so
+/// a finished run awaiting its delegate still shows the
+/// completion file). Any unreadable or malformed file reads as
+/// unfinished: reclaim proceeds as before, never parked on a
+/// file it cannot prove finished.
+pub fn handover_completion_present(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(file) = serde_json::from_str::<HandoverFile>(&text) else {
+        return false;
+    };
+    if file.state == HANDOVER_STATE_COMPLETED {
+        return true;
+    }
+    let completion = Path::new(&file.completion_path);
+    let completion = if completion.is_absolute() {
+        completion.to_path_buf()
+    } else {
+        match path.parent() {
+            Some(parent) => parent.join(completion),
+            None => completion.to_path_buf(),
+        }
+    };
+    completion.exists()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1196,5 +1296,120 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("lock gone"), "{err}");
         assert!(!dir.path().join("handover").exists());
+    }
+
+    fn write_handover_file(dir: &std::path::Path, name: &str, state: &str) -> std::path::PathBuf {
+        let mut file = spawn_fixture();
+        file.state = state.to_string();
+        let workdir = dir.join("work").join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        file.workdir = workdir.to_string_lossy().into_owned();
+        file.completion_path = workdir
+            .join("completion.json")
+            .to_string_lossy()
+            .into_owned();
+        file.verdict_path = workdir.join("verdict.json").to_string_lossy().into_owned();
+        file.log_path = workdir.join("agent-log.txt").to_string_lossy().into_owned();
+        let path = dir.join(name);
+        std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        path
+    }
+
+    fn read_handover_file(path: &std::path::Path) -> HandoverFile {
+        let text = std::fs::read_to_string(path).unwrap();
+        serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn revoke_writes_revoked_into_claimed_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let claimed = dir.path().join("run-1.claimed.json");
+        std::fs::copy(&recorded, &claimed).unwrap();
+        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Revoked);
+        let revoked = read_handover_file(&claimed);
+        assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
+        assert_eq!(revoked.state, HANDOVER_STATE_REVOKED);
+        // The recorded file is untouched: the watcher claimed it away.
+        let original = read_handover_file(&recorded);
+        assert_eq!(original.revoked, None);
+        assert_eq!(original.state, HANDOVER_STATE_REQUESTED);
+    }
+
+    #[test]
+    fn revoke_removes_unclaimed_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Removed);
+        assert!(!recorded.exists());
+    }
+
+    #[test]
+    fn revoke_on_gone_file_is_gone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outcome =
+            revoke_handover_file(&dir.path().join("run-1.json"), "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Gone);
+    }
+
+    #[test]
+    fn revoke_errors_on_malformed_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("run-1.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let err = revoke_handover_file(&path, "reclaimed stale lock").unwrap_err();
+        assert!(err.contains("cannot parse handover file"), "{err}");
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn revoke_revokes_non_requested_file_at_recorded_path() {
+        // A recorded-path file past `requested` was claimed and
+        // written back, or the watcher left it: a worker may
+        // exist, so it is revoked, never removed.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Revoked);
+        let revoked = read_handover_file(&recorded);
+        assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
+        assert_eq!(revoked.state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    fn completion_present_reads_completion_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        assert!(!handover_completion_present(&recorded));
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        assert!(handover_completion_present(&recorded));
+    }
+
+    #[test]
+    fn completion_present_reads_completed_state() {
+        // The watcher marks `completed` only when the completion
+        // is present, so the state alone proves the run finished
+        // even if the completion file moved.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        assert!(handover_completion_present(&recorded));
+    }
+
+    #[test]
+    fn completion_present_is_false_for_gone_or_malformed() {
+        let dir = tempfile::TempDir::new().unwrap();
+        assert!(!handover_completion_present(&dir.path().join("run-1.json")));
+        let path = dir.path().join("run-1.json");
+        std::fs::write(&path, "{not json").unwrap();
+        assert!(!handover_completion_present(&path));
     }
 }
