@@ -38,8 +38,7 @@ step in that record, with its decision applied, instead of starting cold.
    project. Verify the branch matches the devel source before editing.
 2. **Bump the version.** Update the tarball/Source to the new upstream
    version, set `Version:` to it, and add exactly ONE new `.changes`
-   entry describing the version update (author: Tomáš Chvátal
-   <tomas.chvatal@gmail.com>). If the upstream tarball moved or the source
+   entry describing the version update (author: the operator's configured packager identity). If the upstream tarball moved or the source
    URL changed, update `Source:` / `URL:` to match.
 3. **Clean the spec.** Run spec-cleaner in full mode (the distro
    version) as the final step. If its output is wrong, fix spec-cleaner
@@ -277,7 +276,7 @@ change, not in the gates:
 
 ## Rules
 
-- Commits are authored as Tomáš Chvátal <tomas.chvatal@gmail.com>.
+- Commits are authored as the operator's configured git identity.
 - One concern per SR; one `.changes` entry per package per SR.
 - Never push directly to a devel project or to Factory. The SR is the
   only way in.
@@ -294,7 +293,7 @@ them into the Muse brief.
 
 ### Tools via SSH
 
-You work in a fresh clone on noisynator; run cargo, `gh`, `geectl`, `rpmcrab`, and `spec-cleaner` natively there. No container is involved. Clone fresh once into `<worktree>` and work there.
+You work in a fresh clone on the configured worker host; run cargo, `gh`, `geectl`, `rpmcrab`, and `spec-cleaner` natively there. No container is involved. Clone fresh once into `<worktree>` and work there.
 
 - `rpmcrab` — the linter. Run it over the built RPMs: `rpmcrab <rpm>`. Target: 0 errors / 0 warnings.
 - `spec-cleaner` — the spec cleaner. Run it in full mode as the final step: `spec-cleaner -i --remove-groups --suse-copyright <spec>`.
@@ -302,7 +301,7 @@ You work in a fresh clone on noisynator; run cargo, `gh`, `geectl`, `rpmcrab`, a
 - `bugwarden` — the Bugzilla helper. It is not on the host: for bug-involved items, run it inside the worker-image container (`podman run --rm localhost/freshcrab-worker:latest bugwarden ...`); until that image exists, escalate the bug-reading part instead of improvising it.
 - opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
 - Heartbeat via the worktree (no `freshcrab` binary on the host): `cargo run --quiet --manifest-path <worktree>/Cargo.toml --bin freshcrab -- --queue <data-dir>/queue.json --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — compile happens once, cached after.
-- Push only via `push-guarded.sh` as Tomáš Chvátal <tomas.chvatal@gmail.com>; never file (step 7 rewritten: report `--step file --pending-filing` and carry the filing refs in the completion file; the submitter files).
+- Push only via the operator-configured lease-guarded push helper, as the operator's configured git identity; never file (step 7 rewritten: report `--step file --pending-filing` and carry the filing refs in the completion file; the submitter files).
 - On completion, write `completion.json` into the workdir (via SSH) and report the final handoff to the watcher turn; never write `verdict.json` (the OCR delegate owns it).
 
 ### Step 7 (Muse)

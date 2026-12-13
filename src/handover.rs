@@ -322,7 +322,7 @@ pub fn render_muse_brief(
         let tools_end = section_end(&brief, tools_start);
         // The worktree lives under the daemon's data dir, beside
         // the handover dir — never a hardcoded host path (issue
-        // #496): the worker clones fresh into it on noisynator.
+        // #496): the worker clones fresh into it on the configured worker host.
         let worktree = data_dir
             .join("worktrees")
             .join(format!("freshcrab-muse-{run_id}"));
@@ -1372,14 +1372,16 @@ mod tests {
         // The diff operands are quoted: the paths come from the
         // worker-written completion file, so each must stay one argument.
         assert!(brief.contains(
-            "diff -ruN \"/home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<devel project, : as %3A>/foo\" \"/home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo\""
+            "diff -ruN \"/srv/freshcrab/worktrees/freshcrab-muse-ocr-muse-run-1/<devel project, : as %3A>/foo\" \"/srv/freshcrab/worktrees/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo\""
         ));
         assert!(brief.contains(
-            "/home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo/"
+            "/srv/freshcrab/worktrees/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo/"
         ));
         // The temp-dir creation is quoted too: an unterminated
         // quote breaks the delegate's first step outright.
-        assert!(brief.contains("mkdir -p \"/home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/\""));
+        assert!(
+            brief.contains("mkdir -p \"/srv/freshcrab/worktrees/freshcrab-muse-ocr-muse-run-1/\"")
+        );
         // The verdict claim is atomic: a second delegate's link
         // fails instead of overwriting the first verdict.
         assert!(brief.contains("ln <temp> /srv/freshcrab/handover/work/muse-run-1/verdict.json"));
