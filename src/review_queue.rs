@@ -12086,7 +12086,8 @@ pub fn recheck_open_binding<'a>(
 /// for this run, or the run never graded and a human must decide.
 enum ValidatorFreshness {
     /// The graded trees are still the live ones, or the target
-    /// moved and the fresh run is clean.
+    /// moved and the fresh run is clean with the live diff
+    /// still trivial-only.
     Fresh,
     /// The graded trees moved, or a re-list or re-run failed:
     /// refuse the accept for this run; the next cycle's refresh
@@ -12186,7 +12187,14 @@ fn check_validator_freshness(
     // re-run — warnings refuse for the next refresh to
     // re-classify them to a human comment, errors refuse, and
     // a re-run that cannot grade refuses too, never reads as
-    // fresh.
+    // fresh. A clean re-run proves the validators pass on the
+    // fresh trees, not that the diff is still the trivial one
+    // the graded run accepted on, so the clean arm rechecks
+    // the live diff: a diff that moved past trivial refuses
+    // for the next refresh to re-grade it. A stable link
+    // re-grades on unchanged stamps, so the recheck — not a
+    // blanket refusal — is what keeps a stable link from
+    // deferring forever.
     let target_listing = source.list_files(&target_project, &target_package, None);
     // A graded run with no target stamp is target-independent:
     // either the target was absent at grade time (base `None`)
@@ -12224,7 +12232,16 @@ fn check_validator_freshness(
         &mut read_errors,
     );
     match fresh.status.as_str() {
-        "clean" => ValidatorFreshness::Fresh,
+        "clean" => match source.diff(reference) {
+            Ok(text) if parse_diff(&text).trivial_only => ValidatorFreshness::Fresh,
+            Ok(_) => ValidatorFreshness::Stale(
+                "validator freshness: the target moved and the fresh run is clean, but the live diff is no longer trivial-only; refusing accept so the next refresh re-grades it"
+                    .to_string(),
+            ),
+            Err(e) => ValidatorFreshness::Stale(format!(
+                "validator freshness: the target moved and the fresh run is clean, but the live diff cannot be re-read: {e}; refusing accept"
+            )),
+        },
         "warnings" => ValidatorFreshness::Stale(format!(
             "validator freshness: the target moved and the fresh run reports warnings ({}); the next refresh re-classifies them to a human comment instead of auto-accepting",
             fresh.rules.join(", ")
@@ -23706,13 +23723,37 @@ mod tests {
         // instead of passing on the delta alone. The expanded
         // tree grades clean, so the accept proceeds on the
         // fresh run — as a re-run, not Stale, since a stable
-        // delta would Stale forever.
-        let source = freshness_link_source(false);
+        // delta would Stale forever. The live diff is still
+        // changelog-only; a stable link with a non-trivial live
+        // diff refuses in the test below.
+        let source =
+            freshness_link_source(false).with_diff("obs:123", Ok(CHANGES_ONLY_DIFF.to_string()));
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         assert!(matches!(
             check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot),
             ValidatorFreshness::Fresh
         ));
+    }
+
+    #[test]
+    fn validator_freshness_guard_refuses_a_link_source_with_a_nontrivial_diff() {
+        // The same stable link, but the live diff is no longer
+        // changelog-only (a new patch file): the re-run is
+        // clean, so the refusal comes from the live-diff
+        // recheck, not the grade. The next refresh re-grades
+        // the moved content, so the refusal is a deferral,
+        // not a forever-defer.
+        let source = freshness_link_source(false).with_diff("obs:123", Ok(PATCH_DIFF.to_string()));
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let ValidatorFreshness::Stale(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a link source with a non-trivial live diff must refuse");
+        };
+        assert!(
+            reason.contains("no longer trivial-only"),
+            "reason: {reason}"
+        );
     }
 
     #[test]
@@ -23810,7 +23851,10 @@ mod tests {
     fn validator_freshness_guard_accepts_a_moved_target_with_a_clean_rerun() {
         // The target moved (stamped `d`, now `e`) but the fresh
         // run over the moved target is clean, so the accept is
-        // backed by the fresh run, not the stale stamp.
+        // backed by the fresh run, not the stale stamp. A clean
+        // grade does not prove a changelog-only diff, so the
+        // live diff is served trivial-only here; the non-trivial
+        // case refuses in the test below.
         let source = freshness_source_with_contents(
             &"a".repeat(32),
             &"e".repeat(32),
@@ -23818,12 +23862,43 @@ mod tests {
             &validator_changes_history("1.1", "1.0"),
             &validator_spec("1.0", "foo-1.0.tar.gz", false),
             &validator_changes_on("1.0", "Mon Nov 30 12:00:00 UTC 2026"),
-        );
+        )
+        .with_diff("obs:123", Ok(CHANGES_ONLY_DIFF.to_string()));
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
         assert!(matches!(
             check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot),
             ValidatorFreshness::Fresh
         ));
+    }
+
+    #[test]
+    fn validator_freshness_guard_refuses_a_moved_target_with_a_clean_rerun_and_nontrivial_diff() {
+        // The target moved and the fresh run over it is clean,
+        // but the live diff is no longer changelog-only (a spec
+        // version bump), so the accept refuses: a clean grade
+        // does not prove a changelog-only diff, and posting on
+        // the stale `diff.trivial_only` would comment and seed
+        // grace for content the graded run never accepted on.
+        // The next refresh re-grades the moved content.
+        let source = freshness_source_with_contents(
+            &"a".repeat(32),
+            &"e".repeat(32),
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_history("1.1", "1.0"),
+            &validator_spec("1.0", "foo-1.0.tar.gz", false),
+            &validator_changes_on("1.0", "Mon Nov 30 12:00:00 UTC 2026"),
+        )
+        .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let ValidatorFreshness::Stale(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a moved target with a clean re-run and a non-trivial diff must refuse");
+        };
+        assert!(
+            reason.contains("no longer trivial-only"),
+            "reason: {reason}"
+        );
     }
 
     #[test]
@@ -34990,6 +35065,152 @@ mod tests {
         assert!(source.posted().is_empty());
         let record = queue.find("default", "obs:123").unwrap();
         assert!(record.grace_until.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_refuses_a_clean_regrade_with_a_nontrivial_diff() {
+        // The target moved and the fresh run over it is clean,
+        // but the live diff now carries a new patch file: the
+        // accept posts no comment and seeds no grace on the
+        // stale graded `trivial_only`, and the record waits for
+        // the next refresh to re-grade it.
+        let path = tmp_path("accept-clean-regrade-nontrivial-diff");
+        let live_run = live();
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                "obs:123",
+                "default",
+                "obs",
+                "bump foo",
+                "someone",
+                Some(ReviewBinding {
+                    source_repository: "home:alice/foo".to_string(),
+                    source_commit: Some("srcmd5".to_string()),
+                    target_repository: "devel:foo/foo".to_string(),
+                    target_commit: Some("targetmd5".to_string()),
+                }),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(graded_trivial_snapshot()).unwrap(),
+            );
+            queue.save(&live_run).unwrap();
+        }
+        {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let source = freshness_source_with_contents(
+            &"a".repeat(32),
+            &"e".repeat(32),
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_history("1.1", "1.0"),
+            &validator_spec("1.0", "foo-1.0.tar.gz", false),
+            &validator_changes_on("1.0", "Mon Nov 30 12:00:00 UTC 2026"),
+        )
+        .with_diff("obs:123", Ok(PATCH_DIFF.to_string()))
+        .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+        .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+        .with_project_maintainers("devel:foo", Ok(vec![]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.grace_until.is_none());
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_accepts_a_clean_regrade_with_a_trivial_diff() {
+        // The same moved target with a clean re-run, but the
+        // live diff is still changelog-only: the accept posts
+        // and seeds grace on the fresh re-run, so a moved
+        // target with unchanged content does not defer forever.
+        let path = tmp_path("accept-clean-regrade-trivial-diff");
+        let live_run = live();
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                "obs:123",
+                "default",
+                "obs",
+                "bump foo",
+                "someone",
+                Some(ReviewBinding {
+                    source_repository: "home:alice/foo".to_string(),
+                    source_commit: Some("srcmd5".to_string()),
+                    target_repository: "devel:foo/foo".to_string(),
+                    target_commit: Some("targetmd5".to_string()),
+                }),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(graded_trivial_snapshot()).unwrap(),
+            );
+            queue.save(&live_run).unwrap();
+        }
+        {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let source = freshness_source_with_contents(
+            &"a".repeat(32),
+            &"e".repeat(32),
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_history("1.1", "1.0"),
+            &validator_spec("1.0", "foo-1.0.tar.gz", false),
+            &validator_changes_on("1.0", "Mon Nov 30 12:00:00 UTC 2026"),
+        )
+        .with_diff("obs:123", Ok(CHANGES_ONLY_DIFF.to_string()))
+        .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+        .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+        .with_project_maintainers("devel:foo", Ok(vec![]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        assert_eq!(source.posted().len(), 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.grace_until.is_some());
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
