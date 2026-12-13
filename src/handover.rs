@@ -570,6 +570,27 @@ fn check_no_unfilled_markers(
     Ok(())
 }
 
+/// Remove an orphaned handover file after a failure, live
+/// only: a dry run writes nothing, so the file stays for
+/// inspection. Best-effort: a missing file is already gone, any
+/// other failure is logged and the original error still
+/// propagates. `context` names the failure in the log line — the
+/// call sites differ only in what failed before the removal
+/// ("after dispatch error (...)", "after outcome save failure
+/// (...)"). The one orphan-removal discipline: the dispatcher
+/// and the outcome-save rollback both read it instead of spelling
+/// the remove + NotFound swallow + log per site.
+pub(crate) fn remove_orphan_handover_file(path: &str, dry_run: &DryRun, context: &str) {
+    if !dry_run.live() {
+        return;
+    }
+    if let Err(remove_err) = std::fs::remove_file(path) {
+        if remove_err.kind() != std::io::ErrorKind::NotFound {
+            eprintln!("failed to remove orphan handover file {path} {context}: {remove_err}");
+        }
+    }
+}
+
 /// The Muse-backend executor (Muse backend, M1): renders the
 /// brief + context into `<data-dir>/handover/<run_id>.json`,
 /// writes the spawn record (via the `Started` return), and
@@ -831,6 +852,40 @@ mod tests {
             cves: Vec::new(),
             cve_regression_test: None,
         }
+    }
+
+    #[test]
+    fn orphan_handover_removal_is_live_only() {
+        // The dry-run contract (see `DryRun`): a dry run writes
+        // nothing — the orphan cleanup removes the handover file
+        // live and leaves it for inspection in dry-run mode
+        // (merged PR #508 OCR nit). A missing file is already
+        // gone, never an error: the removal swallows NotFound.
+        let dry_path = format!(
+            "{}/freshcrab-handover-orphan-dry-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        let live_path = format!(
+            "{}/freshcrab-handover-orphan-live-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        std::fs::write(&dry_path, "{}").unwrap();
+        std::fs::write(&live_path, "{}").unwrap();
+        remove_orphan_handover_file(&dry_path, &DryRun::new(true), "after dispatch error");
+        assert!(
+            std::path::Path::new(&dry_path).exists(),
+            "a dry run keeps the orphan handover file"
+        );
+        remove_orphan_handover_file(&live_path, &DryRun::new(false), "after dispatch error");
+        assert!(
+            !std::path::Path::new(&live_path).exists(),
+            "a live run removes the orphan handover file"
+        );
+        // A missing file is already gone: no panic, no log.
+        remove_orphan_handover_file(&live_path, &DryRun::new(false), "after dispatch error");
+        let _ = std::fs::remove_file(&dry_path);
     }
 
     #[test]
