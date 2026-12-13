@@ -156,7 +156,8 @@ const MUSE_COMPLETION_HEADING: &str = "### Completion file (Muse)";
 
 /// Extract one subsection from the variant appendix: the text
 /// after `heading` up to the next `### ` heading or the end of
-/// the appendix. `None` when the heading is absent.
+/// the appendix. `None` when the heading is absent or the
+/// subsection is empty.
 fn variant_subsection<'a>(appendix: &'a str, heading: &str) -> Option<&'a str> {
     let start = appendix.find(heading)? + heading.len();
     let rest = &appendix[start..];
@@ -164,7 +165,14 @@ fn variant_subsection<'a>(appendix: &'a str, heading: &str) -> Option<&'a str> {
         .find("\n### ")
         .map(|i| start + i)
         .unwrap_or(appendix.len());
-    Some(appendix[start..end].trim_matches('\n'))
+    let section = appendix[start..end].trim_matches('\n');
+    // An empty subsection is a missing one: splicing an empty
+    // string would hand the worker a brief with a hole in it
+    // instead of failing closed (issue #528).
+    if section.trim().is_empty() {
+        return None;
+    }
+    Some(section)
 }
 
 /// The end of the `## ` section starting at `start`: the next
@@ -248,7 +256,13 @@ pub fn render_muse_brief(
         let steps_start = brief
             .find("## Steps (in order)")
             .ok_or_else(|| "brief has no Steps section".to_string())?;
-        let step_start = brief[steps_start..]
+        // Bound the step-7 search to the Steps section: the
+        // appendix's own step 7 ("7. **Hand the filing over...")
+        // sits after it, and an unscoped search would splice into
+        // the appendix instead of failing closed when the base
+        // step 7 is absent or misshaped (issue #528).
+        let steps_end = section_end(&brief, steps_start);
+        let step_start = brief[steps_start..steps_end]
             .find("\n7. ")
             .map(|i| steps_start + i + 1)
             .ok_or_else(|| "brief step 7 has an unknown shape".to_string())?;
@@ -270,7 +284,7 @@ pub fn render_muse_brief(
         // Drop the appendix itself: it was the source.
         let appendix_start = brief
             .find(MUSE_VARIANT_HEADING)
-            .expect("appendix found above");
+            .ok_or_else(|| "brief lost its Muse variant appendix during render".to_string())?;
         let appendix_end = section_end(&brief, appendix_start);
         brief.replace_range(appendix_start..appendix_end, "");
     }
@@ -867,6 +881,33 @@ mod tests {
         assert!(brief.contains("## Tools via SSH"));
         assert!(brief.contains("Muse completion."));
         assert!(!brief.contains("## Muse variant"));
+    }
+
+    #[test]
+    fn render_refuses_a_step_7_found_only_in_the_appendix() {
+        // The appendix's own step 7 carries a "7. " line: without
+        // the Steps-section bound, the search would splice into
+        // the appendix instead of failing closed when the base
+        // step 7 is absent (issue #528).
+        let no_base_step_7 = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
+        let err = render_muse_brief(no_base_step_7, &factory_plan(), "run-1", Path::new("/srv"))
+            .unwrap_err();
+        assert!(err.contains("step 7"), "{err}");
+    }
+
+    #[test]
+    fn render_refuses_empty_variant_subsections() {
+        // An empty Step 7 (Muse) subsection splices as Ok today;
+        // it must fail closed like a missing one (issue #528).
+        let empty_step_7 = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n### Completion file (Muse)\n\nMuse completion.\n";
+        let err = render_muse_brief(empty_step_7, &factory_plan(), "run-1", Path::new("/srv"))
+            .unwrap_err();
+        assert!(err.contains("no Step 7 subsection"), "{err}");
+        // Same for an empty Tools subsection.
+        let empty_tools = "## Tools in the container\n\n- `osc` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
+        let err = render_muse_brief(empty_tools, &factory_plan(), "run-1", Path::new("/srv"))
+            .unwrap_err();
+        assert!(err.contains("no Tools via SSH subsection"), "{err}");
     }
 
     #[test]
