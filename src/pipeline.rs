@@ -710,8 +710,13 @@ fn park_with_heartbeat(
 /// The state machine, per spawned entry:
 /// - Muse: no container to inspect — the state machine is the
 ///   handover state plus heartbeat freshness: a `failed`
-///   handover takes the crash path; `revoked`/`collected` stay
-///   parked; a completion present validates (a sidecar is only
+///   handover takes the crash path; `collected` stays parked
+///   without a heartbeat; `revoked` without a completion parks
+///   without a heartbeat (reclaim clears the spawn and requeues
+///   a fresh run), while `revoked` with a completion present
+///   escalates for triage — the run finished but the watcher
+///   never attested the pair, so the verdict cannot be filed;
+///   otherwise a completion present validates (a sidecar is only
 ///   trusted once the watcher marked the pair `completed`);
 ///   no completion with a fresh lock parks, with a stale lock
 ///   or over the backstop takes the crash path.
@@ -974,6 +979,106 @@ pub(crate) fn collect_finished_runs(
     Ok(report)
 }
 
+/// Escalate a revoked run that finished anyway: the completion
+/// file is present but the watcher never marked the pair
+/// `completed`, so the verdict sidecar is unattested and collect
+/// cannot file on it — the handover-state attestation is the half
+/// of the boundary that stops a worker forging a GO with the exact
+/// grader string. The run escalates for triage with no handoff
+/// record: the run finished, so there is nothing for the fix loop
+/// to re-run, and the reason names the run and workdir so the
+/// human can verify the verdict and file it. Returns `Ok(true)`
+/// when the spawn was cleared (routed or crash-pathed) and
+/// `Ok(false)` when the entry stays parked with its spawn: a
+/// completion that vanished between the presence check and the
+/// read parks without a heartbeat, like a run that never
+/// finished. The handover stays `revoked` — no collect mark: the
+/// mark only moves `completed` files, and the revoked file is the
+/// watcher's to archive.
+#[allow(clippy::too_many_arguments)]
+fn escalate_revoked_finished_run(
+    queue: &mut Queue,
+    observer: &mut Option<&mut Observer>,
+    router: &CollectRouter<'_>,
+    report: &mut DispatchReport,
+    entry: &QueueEntry,
+    spawn: &SpawnRecord,
+    config: &Config,
+    dry_run: &DryRun,
+    testing: bool,
+    now: u64,
+) -> Result<bool, String> {
+    let workdir = std::path::Path::new(&spawn.workdir);
+    let completion = match MuseCompletion::read_from_opt(workdir) {
+        Ok(completion) => completion,
+        Err(e) => {
+            route_crash_handoff(
+                queue,
+                router,
+                observer,
+                report,
+                entry,
+                &spawn.workdir,
+                &format!("completion file unreadable: {e}"),
+                dry_run,
+            )?;
+            return Ok(true);
+        }
+    };
+    let Some(completion) = completion else {
+        // The completion vanished between the presence check and
+        // the read: the run has no state to prove any more, so
+        // park without a heartbeat like a run that never
+        // finished — reclaim clears the spawn and requeues it.
+        eprintln!(
+            "collect: {}: handover revoked and the completion file vanished, leaving parked without a heartbeat",
+            entry.package
+        );
+        return Ok(false);
+    };
+    if let Err(e) = validate_muse_completion(&completion, spawn, entry) {
+        route_crash_handoff(
+            queue,
+            router,
+            observer,
+            report,
+            entry,
+            &spawn.workdir,
+            &format!("completion file invalid: {e}"),
+            dry_run,
+        )?;
+        return Ok(true);
+    }
+    eprintln!(
+        "collect: {}: handover revoked but the run finished; the watcher never attested the pair, so the verdict cannot be filed — escalating for triage",
+        entry.package
+    );
+    // No handoff record: a handoff would route the entry to the
+    // stuck fix loop and re-run a finished run. The reason names
+    // the run and workdir so the human can find the completion
+    // and verdict files to verify and file.
+    let outcome = WorkerOutcome::Escalated {
+        reason: format!(
+            "handover revoked but the run finished (run {}, workdir {}); the watcher never attested the pair, so the verdict cannot be filed",
+            spawn.run_id, spawn.workdir
+        ),
+        handoff: None,
+    };
+    route_collected_outcome(
+        queue,
+        router,
+        observer,
+        entry,
+        outcome,
+        Some(&completion),
+        report,
+        config,
+        dry_run,
+        testing,
+        now,
+    )
+}
+
 /// Collect one Muse-backend run: no container
 /// to inspect, so the state machine is the handover state plus
 /// heartbeat freshness. Returns `Ok(true)` when the spawn was
@@ -1083,13 +1188,38 @@ fn collect_muse_entry(
         )?;
         return Ok(true);
     }
-    // Revoked is reclaim's mark and collected is the daemon's
-    // own mark: neither is collected twice. The park carries no
-    // heartbeat: the entry is terminal and will never progress,
-    // so a heartbeat would defer reclaim forever instead of
-    // letting it clear the spawn and requeue a fresh run.
-    if handover.state == HANDOVER_STATE_REVOKED || handover.state == HANDOVER_STATE_COLLECTED {
+    // `collected` is the daemon's own mark: the outcome was
+    // already routed, so it is never collected twice. The park
+    // carries no heartbeat: the entry is terminal and will never
+    // progress, so a heartbeat would defer reclaim forever
+    // instead of letting it clear the spawn and requeue a fresh
+    // run.
+    if handover.state == HANDOVER_STATE_COLLECTED {
         return Ok(false);
+    }
+    // `revoked` is reclaim's mark: the run was stale when the
+    // revoke ran. Without a completion the run has not finished:
+    // park without a heartbeat, like the absent arm above, so
+    // reclaim clears the spawn and requeues a fresh run. With a
+    // completion present the run finished but the pair is
+    // unattested — the watcher never marked it `completed` — so
+    // collect cannot trust the verdict sidecar, and parking it
+    // would pin the entry forever: reclaim and content-silence
+    // escalation both leave finished runs for collect, which
+    // owns them, and collect would never finish this one. It
+    // escalates for triage instead (see
+    // `escalate_revoked_finished_run`).
+    if handover.state == HANDOVER_STATE_REVOKED {
+        if !crate::handover::handover_completion_present(std::path::Path::new(handover_path)) {
+            eprintln!(
+                "collect: {}: handover revoked and no completion present, leaving parked without a heartbeat",
+                entry.package
+            );
+            return Ok(false);
+        }
+        return escalate_revoked_finished_run(
+            queue, observer, router, report, entry, spawn, config, dry_run, testing, now,
+        );
     }
     // Completion presence comes before the freshness crash: a
     // finished run's lock goes stale — the worker stops
@@ -13272,6 +13402,62 @@ mod tests {
         assert_eq!(report.filed, 0);
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_revoked_finished_run_escalates() {
+        // A revoked handover whose run finished anyway: the
+        // completion is present but the watcher never marked the
+        // pair `completed`, so the verdict sidecar is unattested
+        // — even a perfectly formed delegate GO must not file.
+        // The entry escalates for triage instead of pinning
+        // forever: reclaim and content-silence both leave
+        // finished runs for collect, and collect would never
+        // finish this one.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-revoked-finished", "revoked", false);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.escalated, 1);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        assert!(stored.spawn_record.is_none());
+        assert!(
+            stored
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("watcher never attested"),
+            "{:?}",
+            stored.escalation_reason
+        );
+        // The handover stays revoked: no collect mark, and the
+        // verdict was never trusted.
+        let handover = read_muse_handover(&dir.join("handover").join("run-1.json"));
+        assert_eq!(handover.state, "revoked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_revoked_finished_run_escalates_without_a_verdict() {
+        // Same disposition with no verdict sidecar at all: the
+        // watcher never attested the pair either way, so the run
+        // escalates for triage instead of parking on a delegate
+        // that may never be spawned.
+        let (dir, mut queue, dry, workdir, completion, _verdict) =
+            muse_valid_setup("muse-revoked-finished-no-verdict", "revoked", false);
+        write_muse_completion(&workdir, &completion);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.escalated, 1);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        assert!(stored.spawn_record.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
