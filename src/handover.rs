@@ -1009,6 +1009,19 @@ mod tests {
         assert!(brief.contains("/srv/freshcrab/handover/work/muse-run-1/verdict.json"));
         assert!(brief.contains("muse-ocr-delegate:muse-run-1"));
         assert!(brief.contains("OcrVerdictShape"));
+        // The brief names both checkout trees and the diff operands,
+        // so a literal-following delegate grades the right trees.
+        assert!(brief.contains(
+            "diff -ruN /home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<devel project, : as %3A>/foo \
+            /home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo"
+        ));
+        assert!(brief.contains(
+            "/home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo/"
+        ));
+        // A second delegate never overwrites the first verdict.
+        assert!(brief.contains(
+            "check whether a verdict is already present at /srv/freshcrab/handover/work/muse-run-1/verdict.json"
+        ));
         for name in DELEGATE_PLACEHOLDERS {
             assert!(
                 !brief.contains(&format!("{{{{{name}}}}}")),
