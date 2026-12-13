@@ -59,8 +59,8 @@ use crate::gates::{
 use crate::live_executor::{read_workdir_file, CompletionFile, COMPLETION_FILE, VERDICT_FILE};
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{
-    now_unix, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue, QueueEntry,
-    SpawnRecord, UpdateKind, OCR_REVIEW_STEP,
+    now_unix, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue,
+    QueueEntry, SpawnRecord, UpdateKind, OCR_REVIEW_STEP,
 };
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
@@ -702,6 +702,19 @@ pub trait UpdateExecutor {
     /// plan. The live executor reports through the same surface,
     /// via the `freshcrab heartbeat` CLI (see `worker/brief.md`).
     ///
+    /// `handoff` is the re-spawn context: the record the worker
+    /// left when it stopped mid-item (stuck, crash, or escalated
+    /// with a decision), parked on the queue entry. `Some` when
+    /// the entry carries one, `None` on a first run. The executor
+    /// writes it into the context file the agent reads
+    /// (`WorkerContext`, the Muse handover file) — a re-spawned
+    /// agent resumes from the unknown instead of starting cold —
+    /// and never drops a `Some` record silently.
+    /// `handoff_decision` is the human decision answering that
+    /// unknown, if one was recorded. The crash path parks its own
+    /// record (`route_crash_handoff`), so a re-spawn after a crash
+    /// carries it the same way.
+    ///
     /// Branching is the first step, and it differs by target: a
     /// Factory plan branches from its devel project; a Leap plan
     /// branches with the gateway's `maintenance_branch` into
@@ -722,6 +735,8 @@ pub trait UpdateExecutor {
         gateway: &dyn ObsGateway,
         dry_run: &DryRun,
         report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+        handoff: Option<&HandoffRecord>,
+        handoff_decision: Option<&HandoffDecision>,
     ) -> Result<Execution, String>;
 
     /// Stop the worker container for a spawn that never landed
@@ -747,6 +762,8 @@ impl UpdateExecutor for DryRunExecutor {
         gateway: &dyn ObsGateway,
         dry_run: &DryRun,
         report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+        _handoff: Option<&HandoffRecord>,
+        _handoff_decision: Option<&HandoffDecision>,
     ) -> Result<Execution, String> {
         if dry_run.live() {
             return Err(
@@ -2006,9 +2023,14 @@ impl<'a> Worker<'a> {
         };
         // 7. Execute the update steps.
         let mut report = self.progress_reporter(entry, queue);
-        let execution = self
-            .executor
-            .execute(&plan, self.gateway, self.dry_run, &mut report);
+        let execution = self.executor.execute(
+            &plan,
+            self.gateway,
+            self.dry_run,
+            &mut report,
+            entry.handoff.as_ref(),
+            entry.handoff_decision.as_ref(),
+        );
         drop(report);
         let execution = match execution {
             Ok(execution) => execution,
@@ -2126,9 +2148,14 @@ impl<'a> Worker<'a> {
         };
         // 5. Execute the update steps.
         let mut report = self.progress_reporter(entry, queue);
-        let execution = self
-            .executor
-            .execute(&plan, self.gateway, self.dry_run, &mut report);
+        let execution = self.executor.execute(
+            &plan,
+            self.gateway,
+            self.dry_run,
+            &mut report,
+            entry.handoff.as_ref(),
+            entry.handoff_decision.as_ref(),
+        );
         drop(report);
         let execution = match execution {
             Ok(execution) => execution,
@@ -3542,6 +3569,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -3572,6 +3601,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -3819,6 +3850,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -3958,6 +3991,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -4045,6 +4080,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -4133,6 +4170,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -4184,6 +4223,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -4267,6 +4308,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -4447,6 +4490,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -4788,6 +4833,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -4877,6 +4924,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -4970,6 +5019,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
@@ -5120,6 +5171,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -5196,6 +5249,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -5257,6 +5312,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -5289,6 +5346,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -5503,7 +5562,7 @@ mod tests {
             )
             .unwrap();
         let err = DryRunExecutor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("not a maintained Leap release"), "{err}");
     }
@@ -5606,6 +5665,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
             }
@@ -5693,6 +5754,8 @@ mod tests {
             _gateway: &dyn ObsGateway,
             _dry_run: &DryRun,
             _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+            _handoff: Option<&HandoffRecord>,
+            _handoff_decision: Option<&HandoffDecision>,
         ) -> Result<Execution, String> {
             Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
         }
@@ -6895,6 +6958,8 @@ mod tests {
                 _gateway: &dyn ObsGateway,
                 _dry_run: &DryRun,
                 _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
             ) -> Result<Execution, String> {
                 Ok(Execution::Completed(
                     CompletedSteps::all(),
@@ -6923,7 +6988,7 @@ mod tests {
         let executor = VerdictExecutor {
             verdict: test_verdict(),
         };
-        match executor.execute(&plan, &gateway, &dry, &mut |_, _| Ok(())) {
+        match executor.execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None) {
             Ok(Execution::Completed(steps, verdict)) => {
                 assert_eq!(steps, CompletedSteps::all());
                 assert_eq!(verdict, test_verdict());
@@ -6965,10 +7030,17 @@ mod tests {
         let gateway = gateway_for_foo("1.9", false);
         let plan = factory_plan();
         let mut reported: Vec<(String, HandoffProgress)> = Vec::new();
-        match DryRunExecutor.execute(&plan, &gateway, &dry, &mut |step, progress| {
-            reported.push((step.to_string(), progress));
-            Ok(())
-        }) {
+        match DryRunExecutor.execute(
+            &plan,
+            &gateway,
+            &dry,
+            &mut |step, progress| {
+                reported.push((step.to_string(), progress));
+                Ok(())
+            },
+            None,
+            None,
+        ) {
             Ok(Execution::Planned) => {}
             other => panic!("expected Planned, got {other:?}"),
         }
@@ -6991,11 +7063,70 @@ mod tests {
         let dry = DryRun::new(true);
         let gateway = gateway_for_foo("1.9", false);
         let err = DryRunExecutor
-            .execute(&factory_plan(), &gateway, &dry, &mut |_, _| {
-                Err("lock gone".to_string())
-            })
+            .execute(
+                &factory_plan(),
+                &gateway,
+                &dry,
+                &mut |_, _| Err("lock gone".to_string()),
+                None,
+                None,
+            )
             .unwrap_err();
         assert!(err.contains("lock gone"), "{err}");
+    }
+
+    #[test]
+    fn run_threads_the_entry_handoff_to_the_executor() {
+        // Leaf 9b (#549): a re-dispatched entry carries its
+        // parked handoff record (and the decision answering it)
+        // into the executor, so the re-spawned agent resumes from
+        // the unknown instead of starting cold. The NO-GO case:
+        // the record's unknown is the OCR verdict, fingerprint
+        // `ocr-review:<tree>`.
+        struct CapturingExecutor {
+            seen: std::rc::Rc<
+                std::cell::RefCell<(Option<HandoffRecord>, Option<crate::queue::HandoffDecision>)>,
+            >,
+        }
+        impl UpdateExecutor for CapturingExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                handoff: Option<&HandoffRecord>,
+                handoff_decision: Option<&crate::queue::HandoffDecision>,
+            ) -> Result<Execution, String> {
+                *self.seen.borrow_mut() = (handoff.cloned(), handoff_decision.cloned());
+                Ok(Execution::Planned)
+            }
+        }
+        let seen = std::rc::Rc::new(std::cell::RefCell::new((None, None)));
+        let executor = CapturingExecutor { seen: seen.clone() };
+        let dry = DryRun::new(false);
+        let gateway = gateway_for_foo("1.9", false);
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let mut e = entry("foo");
+        let record = HandoffRecord::new(
+            HandoffKind::Llm,
+            OCR_REVIEW_STEP,
+            HandoffProgress::default(),
+            vec![],
+            "tree-abc",
+            "OCR NO-GO: low finding on the final diff",
+            1,
+            "dispatcher",
+            Some(3000),
+        );
+        assert_eq!(record.fingerprint, "ocr-review:tree-abc");
+        let decision =
+            crate::queue::HandoffDecision::new(&record.fingerprint, "retry", "human", None, None);
+        e.handoff = Some(record.clone());
+        e.handoff_decision = Some(decision.clone());
+        let _outcome = worker.run(&e, &mut test_queue());
+        assert_eq!(seen.borrow().0, Some(record));
+        assert_eq!(seen.borrow().1, Some(decision));
     }
 
     #[test]

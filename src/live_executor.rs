@@ -75,10 +75,11 @@ pub const MAX_LOG_TAIL_BYTES: usize = 524_288;
 /// The context file the spawner writes beside the brief: the
 /// plan the agent executes, the run's paths, and the backstop.
 /// The handoff fields carry the re-spawn context when the item
-/// is re-dispatched after a `Stuck` handoff; the executor's
-/// `execute` receives no handoff, so it writes them null — the
-/// re-spawn path (collect/re-dispatch) fills them, not the
-/// spawn. Field names are the schema; a missing or mistyped
+/// is re-dispatched after a `Stuck` handoff: `execute` receives
+/// the entry's parked record (and the decision answering it, if
+/// one was recorded) and writes them here, so the re-spawned
+/// agent resumes from the unknown instead of starting cold.
+/// Field names are the schema; a missing or mistyped
 /// field fails the collect reader fail-closed. The paths are
 /// in-container paths (issue #509): the workdir is mounted at
 /// `/work` inside the container, so the agent follows them
@@ -834,13 +835,18 @@ impl UpdateExecutor for LiveExecutor {
         gateway: &dyn ObsGateway,
         dry_run: &DryRun,
         report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+        handoff: Option<&HandoffRecord>,
+        handoff_decision: Option<&HandoffDecision>,
     ) -> Result<Execution, String> {
         // The opencode spawn needs no OBS reads: the plan already
         // carries the versions, the target, and the branch project.
         let _ = gateway;
         if !dry_run.live() {
+            let handoff_note = handoff.map_or(String::new(), |h| {
+                format!(" (re-spawn with handoff {})", h.fingerprint)
+            });
             dry_run.note(&format!(
-                "would spawn the worker container for {} {} -> {} (run workdir under {})",
+                "would spawn the worker container for {} {} -> {} (run workdir under {}){handoff_note}",
                 plan.package,
                 plan.factory_version,
                 plan.upstream_version,
@@ -931,8 +937,8 @@ impl UpdateExecutor for LiveExecutor {
             package: plan.package.clone(),
             instance: plan.instance.clone(),
             plan: plan.clone(),
-            handoff: None,
-            handoff_decision: None,
+            handoff: handoff.cloned(),
+            handoff_decision: handoff_decision.cloned(),
             // In-container paths (issue #509): the agent reads
             // this file inside the container, where the workdir
             // is mounted at /work.
@@ -1345,7 +1351,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
         let execution = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
         assert_eq!(execution, Execution::Planned);
         assert!(spawned.borrow().is_empty());
@@ -1361,7 +1367,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("not configured"), "{err}");
         assert!(spawned.borrow().is_empty());
@@ -1383,7 +1389,7 @@ mod tests {
             let gateway = FakeObsGateway::new();
             let dry = DryRun::new(false);
             let err = executor
-                .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+                .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
                 .unwrap_err();
             assert!(err.contains("backend opencode"), "{err}");
             assert!(spawned.borrow().is_empty());
@@ -1411,7 +1417,7 @@ mod tests {
             let gateway = FakeObsGateway::new();
             let dry = DryRun::new(false);
             let err = executor
-                .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+                .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
                 .unwrap_err();
             assert!(
                 err.contains(&format!("non-blank agent {field}")),
@@ -1435,7 +1441,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("must be absolute"), "{err}");
         assert!(spawned.borrow().is_empty());
@@ -1455,7 +1461,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("must not contain ':'"), "{err}");
         assert!(spawned.borrow().is_empty());
@@ -1472,7 +1478,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let execution = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
         let spawn = match execution {
             Execution::Started { spawn } => spawn,
@@ -1552,6 +1558,55 @@ mod tests {
     }
 
     #[test]
+    fn execute_live_carries_the_handoff_into_the_context() {
+        // Leaf 9b (#549): a re-spawned run carries the parked
+        // handoff record (and the decision answering it) into the
+        // context file the agent reads — the record was parked on
+        // the entry by the crash path or a Stuck stop, and the
+        // next spawn delivers it instead of writing nulls.
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = opencode_agent(dir.path());
+        let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
+        let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let record = HandoffRecord::new(
+            crate::queue::HandoffKind::Llm,
+            "build",
+            HandoffProgress::default(),
+            vec!["ran the OBS build".to_string()],
+            "is this build failure mechanical?",
+            "build log line 42",
+            1,
+            "dispatcher",
+            Some(3000),
+        );
+        let decision =
+            HandoffDecision::new(&record.fingerprint, "retry the build", "human", None, None);
+        let execution = executor
+            .execute(
+                &plan,
+                &gateway,
+                &dry,
+                &mut |_, _| Ok(()),
+                Some(&record),
+                Some(&decision),
+            )
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        let workdir = Path::new(&spawn.workdir);
+        let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
+        let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
+        assert_eq!(context.handoff, Some(record));
+        assert_eq!(context.handoff_decision, Some(decision));
+        assert_eq!(spawned.borrow().len(), 1);
+    }
+
+    #[test]
     fn execute_live_reports_a_failed_heartbeat() {
         // A report failure fails the execution before any file
         // is written or any container spawned: no brief, no
@@ -1565,9 +1620,14 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| {
-                Err("lock gone".to_string())
-            })
+            .execute(
+                &plan,
+                &gateway,
+                &dry,
+                &mut |_, _| Err("lock gone".to_string()),
+                None,
+                None,
+            )
             .unwrap_err();
         assert!(err.contains("lock gone"), "{err}");
         assert!(spawned.borrow().is_empty());
@@ -1583,7 +1643,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("no such image"), "{err}");
         // The failure names the run and the workdir (issue #509).

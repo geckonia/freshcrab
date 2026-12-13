@@ -11291,7 +11291,9 @@ mod tests {
     use super::*;
     use crate::config::{AgentSettings, ModelPrice, ObserverSettings};
     use crate::obs_gateway::ObsGateway;
-    use crate::queue::{HandoffProgress, ItemLock, PendingFiling, SpawnRecord, UpdateKind};
+    use crate::queue::{
+        HandoffDecision, HandoffProgress, ItemLock, PendingFiling, SpawnRecord, UpdateKind,
+    };
     use crate::target::Target;
     use crate::test_support::{gateway_for_leap_foo, tmp_queue, FakeObsGateway};
     use crate::worker::{
@@ -11399,7 +11401,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("not configured"), "{err}");
     }
@@ -11415,7 +11417,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
         let execution = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
         assert_eq!(execution, Execution::Planned);
     }
@@ -11436,7 +11438,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
         let execution = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
         assert_eq!(execution, Execution::Planned);
         let plan_lines = dry.plan();
@@ -11480,7 +11482,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("workdir_root must be absolute"), "{err}");
         assert!(!err.contains("not configured"), "{err}");
@@ -11519,7 +11521,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("the agent/CI step"), "{err}");
     }
@@ -11538,7 +11540,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
         let execution = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
         assert_eq!(execution, Execution::Planned);
         let plan_lines = dry.plan();
@@ -11575,7 +11577,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
         let err = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("the agent/CI step"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -11599,7 +11601,7 @@ mod tests {
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
         let execution = executor
-            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
         assert_eq!(execution, Execution::Planned);
         let plan_lines = dry.plan();
@@ -11627,6 +11629,8 @@ mod tests {
             _gateway: &dyn ObsGateway,
             _dry_run: &DryRun,
             _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+            _handoff: Option<&HandoffRecord>,
+            _handoff_decision: Option<&HandoffDecision>,
         ) -> Result<Execution, String> {
             Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
         }
