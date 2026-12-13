@@ -56,7 +56,7 @@ use crate::error::map_obs_credentials_error;
 use crate::gates::{
     evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
 };
-use crate::live_executor::{read_workdir_file, CompletionFile, COMPLETION_FILE, VERDICT_FILE};
+use crate::live_executor::{read_workdir_file, CompletionFile, VERDICT_FILE};
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{
     now_unix, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue,
@@ -404,53 +404,25 @@ impl OcrVerdict {
 
 /// The completion file a Muse worker writes (`completion.json`,
 /// Muse design §3): the same contract as the opencode
-/// completion, with the two Muse deltas — the verdict is always
-/// null (the OCR delegate owns the sidecar; the worker never
-/// writes its own verdict) and the metered tokens and model are
-/// null (a Muse worker cannot meter its own Hatch usage — the
-/// daemon commits the observer's estimate instead). Field names
-/// are the schema; a missing or mistyped field fails the
-/// collect reader fail-closed, so the shape is pinned by the
-/// schema test below, not by convention. Collect (opencode leaf
-/// 7 / Muse M5) reads this shape; M3 pins it here so the
-/// contract is fixed before collect is built.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct MuseCompletion {
-    pub run_id: String,
-    pub package: String,
-    pub steps: CompletedSteps,
-    pub gate_stamp_tree: String,
-    pub branch_project: String,
-    pub pending_filing: Option<PendingFiling>,
-    /// Always null for Muse: the worker never writes a verdict.
-    /// A completion carrying one is contradictory and never
-    /// proven (see [`muse_completion_proven`]).
-    pub verdict: Option<OcrVerdict>,
-    pub tokens_in: Option<u64>,
-    pub tokens_cache_read: Option<u64>,
-    pub tokens_cache_write: Option<u64>,
-    pub tokens_out: Option<u64>,
-    pub started_at: u64,
-    pub finished_at: u64,
-    /// Always null for Muse: the worker's model is not metered.
-    pub model: Option<String>,
-    pub log_tail: Vec<String>,
-}
-
-impl MuseCompletion {
-    /// Read and parse the completion file from the per-run
-    /// workdir (Muse backend, M4): the same bounded,
-    /// symlink-safe read the opencode completion uses — a
-    /// missing file, an unparsable file, or a file over the cap
-    /// fails here, and the caller escalates the entry instead
-    /// of filing on it.
-    pub fn read_from(workdir: &Path) -> Result<Self, String> {
-        let text = read_workdir_file(workdir, COMPLETION_FILE, "completion file")?;
-        let path = workdir.join(COMPLETION_FILE);
-        serde_json::from_str(&text)
-            .map_err(|e| format!("cannot parse completion file {}: {e}", path.display()))
-    }
-}
+/// completion — [`CompletionFile`] is the one completion shape,
+/// shared by both backends, so the field names, the
+/// `deny_unknown_fields` strictness, the bounded read, and
+/// `validate_for` are the same for Muse and opencode instead of
+/// re-spelled per backend. The Muse deltas are value-level, not
+/// shape-level: the verdict is always null (the OCR delegate
+/// owns the sidecar; the worker never writes its own verdict —
+/// a completion carrying one is contradictory and never proven,
+/// see [`muse_completion_proven`]) and the metered tokens and
+/// model are null (a Muse worker cannot meter its own Hatch
+/// usage — the daemon commits the observer's estimate instead).
+/// Field names are the schema; a missing or mistyped field fails
+/// the collect reader fail-closed, so the shape is pinned by the
+/// schema test below, not by convention — a Muse completion
+/// carrying `tokens_input` parses, one carrying the old
+/// `tokens_in` name fails the read. Collect (opencode leaf 7 /
+/// Muse M5) reads this shape; M3 pins it here so the contract is
+/// fixed before collect is built.
+pub type MuseCompletion = CompletionFile;
 
 /// Whether a Muse completion is proven — complete and
 /// consistent, so collect may route it. Proven only when every
@@ -6425,7 +6397,7 @@ mod tests {
             branch_project: "home:scarabeus_iv".to_string(),
             pending_filing: None,
             verdict: None,
-            tokens_in: None,
+            tokens_input: None,
             tokens_cache_read: None,
             tokens_cache_write: None,
             tokens_out: None,
@@ -6445,7 +6417,7 @@ mod tests {
             "branch_project": "home:scarabeus_iv",
             "pending_filing": null,
             "verdict": null,
-            "tokens_in": null,
+            "tokens_input": null,
             "tokens_cache_read": null,
             "tokens_cache_write": null,
             "tokens_out": null,
@@ -6465,6 +6437,67 @@ mod tests {
         let back: serde_json::Value =
             serde_json::to_value(&completion).expect("completion serializes");
         assert_eq!(back, value);
+    }
+
+    #[test]
+    fn muse_completion_old_tokens_in_name_fails_the_read() {
+        // The rename is the drift R5-M1 reconciles: the old Muse
+        // field name is now an unknown field, so a completion
+        // carrying it fails the read instead of silently dropping
+        // the metered input tokens.
+        let mut value = muse_completion_json();
+        let tokens = value
+            .as_object_mut()
+            .expect("completion JSON is an object")
+            .remove("tokens_input")
+            .expect("tokens_input present");
+        value
+            .as_object_mut()
+            .expect("completion JSON is an object")
+            .insert("tokens_in".to_string(), tokens);
+        let err = serde_json::from_value::<MuseCompletion>(value).unwrap_err();
+        assert!(
+            err.to_string().contains("unknown field `tokens_in`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn muse_completion_mistyped_optional_field_fails_the_read() {
+        // Without deny_unknown_fields a typo in an optional field
+        // silently drops it to None; the shared shape fails the
+        // read instead — a mistyped `tokens_cache_read` must not
+        // read as unreported cache.
+        let mut value = muse_completion_json();
+        let tokens = value
+            .as_object_mut()
+            .expect("completion JSON is an object")
+            .remove("tokens_cache_read")
+            .expect("tokens_cache_read present");
+        value
+            .as_object_mut()
+            .expect("completion JSON is an object")
+            .insert("tokens_cache_reed".to_string(), tokens);
+        let err = serde_json::from_value::<MuseCompletion>(value).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown field `tokens_cache_reed`"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn muse_completion_validates_through_the_shared_validate_for() {
+        // validate_for takes the shared shape: a Muse completion
+        // validates against its spawn and entry like an opencode
+        // one, with no second validation spelling.
+        let spawn = SpawnRecord::new_muse("muse-run-1", "/tmp/handover.json", "/tmp/work");
+        muse_completion()
+            .validate_for(&spawn, &entry("foo"))
+            .expect("Muse completion validates");
+        let mut wrong_run = muse_completion();
+        wrong_run.run_id = "other-run".to_string();
+        assert!(wrong_run.validate_for(&spawn, &entry("foo")).is_err());
     }
 
     #[test]

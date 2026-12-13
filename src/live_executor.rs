@@ -106,7 +106,11 @@ pub struct WorkerContext {
 /// The completion file the work agent writes into the per-run
 /// workdir when step 7 finishes (worker/brief.md, "Completion
 /// file"): the contract the collect step (live executor, leaf 7)
-/// reads. Every field is required unless marked optional; the
+/// reads. The one completion shape for both backends: the Muse
+/// completion is the same struct (see the `MuseCompletion` alias
+/// in `worker`), so the field names and the strictness live once
+/// instead of once per backend. Every field is required unless
+/// marked optional; the
 /// field names are the contract — the daemon validates them, it
 /// does not guess. Unknown fields fail the read: a file the
 /// daemon cannot parse exactly is not a filing, it escalates.
