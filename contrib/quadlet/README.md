@@ -33,8 +33,8 @@ scoped to the daemon's executor process only (environment of the
 daemon process); no secret is mounted into any worker sandbox.
 
 ```sh
-printf '%s' "$OSC_USERNAME" | podman secret create freshcrab-osc-username -
-printf '%s' "$OSC_PASSWORD" | podman secret create freshcrab-osc-password -
+printf '%s' "$GEECTL_OBS_USERNAME" | podman secret create freshcrab-geectl-obs-username -
+printf '%s' "$GEECTL_OBS_PASSWORD" | podman secret create freshcrab-geectl-obs-password -
 printf '%s' "$GEECTL_GITEA_TOKEN" | podman secret create freshcrab-gitea-token -
 printf '%s' "$BUGZILLA_API_KEY" | podman secret create freshcrab-bugzilla-api-key -
 ```
