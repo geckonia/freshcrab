@@ -191,6 +191,29 @@ impl TokenUsage {
     }
 }
 
+/// The projected spend over one scope: spent + live reservations +
+/// the new estimate, in (tokens, micros). The one projection rule:
+/// `Observer::check` reads it once for the month base and once for
+/// the day base, so the month and day projections stay the same
+/// shape — a change to one leg lands in both scopes at once.
+fn projected_spend(
+    spent: (u64, u64),
+    reserved: (u64, u64),
+    estimate: TokenUsage,
+    estimate_micros: u64,
+) -> (u64, u64) {
+    (
+        spent
+            .0
+            .saturating_add(reserved.0)
+            .saturating_add(estimate.total()),
+        spent
+            .1
+            .saturating_add(reserved.1)
+            .saturating_add(estimate_micros),
+    )
+}
+
 /// What the daemon loop does with a budget check. The
 /// `BudgetExhausted` outcome is what the loop checks to finish the
 /// daemon; `Throttled` is the day's allowance spent — report
@@ -1108,12 +1131,12 @@ impl Observer {
         let estimate_micros = self.cost_of(model, estimate)?;
         let (spent_tokens, spent_micros) = self.spent_in_current_month_at(today);
         let (reserved_tokens, reserved_micros) = self.reserved();
-        let month_tokens = spent_tokens
-            .saturating_add(reserved_tokens)
-            .saturating_add(estimate.total());
-        let month_micros = spent_micros
-            .saturating_add(reserved_micros)
-            .saturating_add(estimate_micros);
+        let (month_tokens, month_micros) = projected_spend(
+            (spent_tokens, spent_micros),
+            (reserved_tokens, reserved_micros),
+            estimate,
+            estimate_micros,
+        );
         if let Some(cap) = self.settings.token_cap {
             if month_tokens > cap {
                 return Ok(BudgetDecision::BudgetExhausted {
@@ -1135,12 +1158,12 @@ impl Observer {
             }
         }
         let (today_tokens, today_micros) = self.spent_today_at(today);
-        let day_tokens = today_tokens
-            .saturating_add(reserved_tokens)
-            .saturating_add(estimate.total());
-        let day_micros = today_micros
-            .saturating_add(reserved_micros)
-            .saturating_add(estimate_micros);
+        let (day_tokens, day_micros) = projected_spend(
+            (today_tokens, today_micros),
+            (reserved_tokens, reserved_micros),
+            estimate,
+            estimate_micros,
+        );
         if let Some(allowance) = self.daily_allowance_tokens_at(today) {
             if day_tokens > allowance {
                 return Ok(BudgetDecision::Throttled {
@@ -1581,6 +1604,72 @@ mod tests {
 
     fn tmpdir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn projected_spend_sums_spent_reserved_and_estimate() {
+        // The one projection rule: spent + live reservations +
+        // the new estimate, in both components, saturating. The
+        // month and day bases both read it, so a leg dropped
+        // from one scope breaks this.
+        assert_eq!(
+            projected_spend(
+                (100, 200),
+                (30, 40),
+                TokenUsage {
+                    input: 10,
+                    output: 5
+                },
+                50
+            ),
+            (145, 290)
+        );
+        assert_eq!(
+            projected_spend(
+                (u64::MAX, u64::MAX),
+                (1, 1),
+                TokenUsage {
+                    input: 1,
+                    output: 1
+                },
+                1
+            ),
+            (u64::MAX, u64::MAX)
+        );
+    }
+
+    #[test]
+    fn day_projection_counts_a_live_reservation() {
+        // The day base reads the same projection as the month
+        // base: a live reservation counts against the day's
+        // allowance. An estimate that fits the allowance only
+        // when the reservation is forgotten must throttle.
+        let dir = tmpdir();
+        let clock = PinnedToday::pin();
+        let mut s = settings(31_000, u64::MAX);
+        s.action_unit_model = "test-model".to_string();
+        s.action_unit_estimate_input_tokens = 20;
+        s.action_unit_estimate_output_tokens = 10;
+        let mut observer = observer_in(dir.path(), s);
+        let today = clock.today();
+        let allowance = observer.daily_allowance_tokens_at(today).unwrap();
+        let BudgetDecision::Proceed(_) = observer.check_action_unit().unwrap() else {
+            panic!("expected a reservation");
+        };
+        let decision = observer
+            .check(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: allowance - 29,
+                    output: 0,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(decision, BudgetDecision::Throttled { .. }),
+            "a live reservation must count against the day projection, got {decision:?}"
+        );
     }
 
     #[test]
