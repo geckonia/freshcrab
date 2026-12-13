@@ -401,6 +401,26 @@ fn filing_warning_lines(
         .collect()
 }
 
+/// Surface a filing's warning-severity findings on the filing
+/// log: the one surfacing rule the submit and forward entry
+/// points both read. The filing went through (live, or planned
+/// in dry-run): surface its warning-severity findings, which
+/// nothing else reads — error findings refuse the filing inside
+/// geectl, so only warnings can reach here. A failed filing
+/// returns its error unchanged; the refusal is the signal, and
+/// no warning is surfaced from it.
+fn surface_filing_warnings(
+    filing: &SrFiling<'_>,
+    payload: &SrPayload,
+    result: &Result<Option<FiledRequest>, GeectlError>,
+) {
+    if result.is_ok() {
+        for line in filing_warning_lines(payload, &filing.validator_report().findings) {
+            eprintln!("{line}");
+        }
+    }
+}
+
 impl ObsGateway for GeectlObsGateway<'_> {
     fn devel_project(
         &self,
@@ -567,11 +587,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         // else reads — error findings refuse the filing inside
         // geectl, so only warnings can reach here. A failed filing
         // returns its error unchanged; the refusal is the signal.
-        if result.is_ok() {
-            for line in filing_warning_lines(payload, &filing.validator_report().findings) {
-                eprintln!("{line}");
-            }
-        }
+        surface_filing_warnings(&filing, payload, &result);
         dry_run.merge_plan(&geectl_dry.plan());
         result
     }
@@ -597,11 +613,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         // forward path drops the signal the submit path keeps.
         // Errors still refuse inside geectl and are never
         // double-surfaced.
-        if result.is_ok() {
-            for line in filing_warning_lines(payload, &filing.validator_report().findings) {
-                eprintln!("{line}");
-            }
-        }
+        surface_filing_warnings(&filing, payload, &result);
         dry_run.merge_plan(&geectl_dry.plan());
         result
     }
@@ -1005,6 +1017,56 @@ mod tests {
                     .to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn surface_filing_warnings_reads_the_filing_on_ok_and_nothing_on_err() {
+        // The one surfacing rule: on an Ok filing the helper
+        // surfaces the filing's warning lines (the same lines
+        // `filing_warning_lines` renders); on an Err filing it
+        // surfaces nothing and does not panic. The eprintln
+        // output itself is unobservable in-process — this pins
+        // the helper's input and its Ok/Err split, and the exact
+        // line rendering is pinned by the test above.
+        use geectl::auth::Credentials;
+        let http = forward_warning_http();
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let geectl_dry = geectl::obs::DryRun::new(true);
+        let filing = SrFiling::new(
+            &obs,
+            &geectl_dry,
+            geectl::validators::ValidatorRegistry::new(),
+        );
+        let payload = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.",
+            &[],
+        )
+        .unwrap();
+        let result = filing.file_forward(&payload);
+        assert!(result.is_ok());
+        assert_eq!(
+            filing_warning_lines(&payload, &filing.validator_report().findings),
+            vec![
+                "validator warning filing home:scarabeus_iv:foo -> devel:languages:python: warning: copyright-holder-removed: foo.spec: base copyright holder \"# Copyright (c) 2016 Ioda-Net S\u{00e0}rl \u{2026} Bruno Friedmann\" has no line in the new spec"
+                    .to_string(),
+            ]
+        );
+        surface_filing_warnings(&filing, &payload, &result);
+        let err: Result<Option<FiledRequest>, GeectlError> =
+            Err(GeectlError::new(geectl::error::ErrorKind::NotFound, "gone"));
+        surface_filing_warnings(&filing, &payload, &err);
     }
 
     /// The production forward path runs the registry over real
