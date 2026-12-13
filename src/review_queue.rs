@@ -64,9 +64,11 @@
 //! (changelog wording and format, `%check` changes, spec findings,
 //! patch-to-changelog naming, tarball equality, `setBadness`);
 //! those cases match no rule and fall through to the human tier
-//! until diff-text signals land. No rule yields `request-changes`
-//! yet: its case needs diff-text signals the step-2 snapshot does
-//! not capture. `accept-trivial` is yielded by
+//! until diff-text signals land. `validator-errors` yields
+//! `request-changes` over the `validator.status` signal; the
+//! diff-text case still needs diff-text signals the step-2
+//! snapshot does not capture, so it matches no rule.
+//! `accept-trivial` is yielded by
 //! `trivial-changelog-only`, over the `diff.trivial_only` signal
 //! (changelog-only, derived in `parse_diff`).
 //!
@@ -148,13 +150,13 @@
 //! ref the review is pinned to the fresh head commit (geectl
 //! re-checks the head itself); on OBS no pin is passed (geectl
 //! refuses one). Stage-gated like step 5: off by default, and
-//! the reject stage needs the comment stage on. No shipped
-//! ruleset rule yields `request-changes` yet — the spec's case
-//! (a `%check` change without a reason in a spec comment and a
-//! changelog line) needs diff-text signals the step-2 snapshot
-//! does not capture — so the stage is live-inert until such a
-//! rule exists; the driver is complete and tested, waiting on
-//! the rule. (An OBS source with no pinned rev carries no
+//! the reject stage needs the comment stage on. `validator-errors`
+//! yields `request-changes` over the `validator.status` signal,
+//! so the stage acts on validator errors; the spec's diff-text
+//! case (a `%check` change without a reason in a spec comment
+//! and a changelog line) still needs diff-text signals the step-2
+//! snapshot does not capture. (An OBS source with no pinned rev
+//! carries no
 //! revision in the binding, so the re-check compares
 //! repositories only there; the snapshot fingerprint is the
 //! (An OBS source with no pinned rev carries no revision in the
@@ -7489,6 +7491,7 @@ const RULESET_PATHS: &[&str] = &[
     "server.status",
     "server.draft",
     "server.mergeable",
+    "validator.status",
 ];
 
 /// The condition operators. `eq` / `ne` compare a scalar;
@@ -24586,7 +24589,7 @@ mod tests {
     #[test]
     fn ruleset_shipped_file_loads() {
         let ruleset = shipped_ruleset();
-        assert_eq!(ruleset.version, "2");
+        assert_eq!(ruleset.version, "3");
         assert!(
             ruleset.rules.iter().any(|r| r.name == "clean-bump"),
             "shipped ruleset carries the clean-bump rule"
@@ -24601,6 +24604,14 @@ mod tests {
                 .iter()
                 .any(|r| r.name == "trivial-changelog-only"),
             "shipped ruleset carries the trivial-changelog-only rule"
+        );
+        assert!(
+            ruleset.rules.iter().any(|r| r.name == "validator-errors"),
+            "shipped ruleset carries the validator-errors rule"
+        );
+        assert!(
+            ruleset.rules.iter().any(|r| r.name == "validator-warnings"),
+            "shipped ruleset carries the validator-warnings rule"
         );
     }
 
@@ -24664,6 +24675,88 @@ mod tests {
         snapshot.review.state = "changes_requested".to_string();
         let verdict = classify(&ruleset, &snapshot);
         assert_eq!(verdict.rule.as_deref(), Some("changes-requested"));
+    }
+
+    #[test]
+    fn classify_validator_errors_is_auto_request_changes() {
+        let ruleset = shipped_ruleset();
+        // An otherwise-acceptable record with validator errors:
+        // the validator rule fires before the accept rules.
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::from_findings(
+            vec![ValidatorFinding {
+                rule: "source-entry-unresolved".to_string(),
+                severity: "error".to_string(),
+                message: "foo.spec: Source0 resolves to no file in the package".to_string(),
+            }],
+            vec!["source-urls".to_string()],
+            Some("srcmd5".to_string()),
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "auto");
+        assert_eq!(verdict.action, "request-changes");
+        assert_eq!(verdict.rule.as_deref(), Some("validator-errors"));
+        // It wins over accept-trivial too: a trivial diff with
+        // validator errors is request-changes, not an accept.
+        let mut snapshot = base_snapshot();
+        snapshot.diff.files = vec!["foo.changes".to_string()];
+        snapshot.diff.spec_changed = false;
+        snapshot.diff.version_bump_only = false;
+        snapshot.diff.trivial_only = true;
+        snapshot.diff.new_version = None;
+        snapshot.validator = ValidatorSignal::from_findings(
+            vec![ValidatorFinding {
+                rule: "source-entry-unresolved".to_string(),
+                severity: "error".to_string(),
+                message: "foo.spec: Source0 resolves to no file in the package".to_string(),
+            }],
+            Vec::new(),
+            Some("srcmd5".to_string()),
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.action, "request-changes");
+        assert_eq!(verdict.rule.as_deref(), Some("validator-errors"));
+    }
+
+    #[test]
+    fn classify_validator_warnings_is_auto_comment() {
+        let ruleset = shipped_ruleset();
+        // Warnings only: a triage comment, never request-changes.
+        // A skipped source-urls rule never changes the status on
+        // its own, so the warnings verdict stands.
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::from_findings(
+            vec![ValidatorFinding {
+                rule: "copyright-holder-removed".to_string(),
+                severity: "warning".to_string(),
+                message: "foo.spec: base copyright holder has no line in the new spec".to_string(),
+            }],
+            vec!["source-urls".to_string()],
+            Some("srcmd5".to_string()),
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "auto");
+        assert_eq!(verdict.action, "comment");
+        assert_eq!(verdict.rule.as_deref(), Some("validator-warnings"));
+    }
+
+    #[test]
+    fn classify_validator_unknown_and_clean_fall_through() {
+        let ruleset = shipped_ruleset();
+        // Unknown (the run never happened) matches no validator
+        // rule: the record falls through to the accept rules, and
+        // the fail-closed default is the human tier only when
+        // nothing else matches.
+        let verdict = classify(&ruleset, &base_snapshot());
+        assert_eq!(verdict.rule.as_deref(), Some("clean-bump"));
+        // Clean likewise matches no validator rule.
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::clean(Some("srcmd5".to_string()), None);
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.rule.as_deref(), Some("clean-bump"));
     }
 
     #[test]
@@ -24857,7 +24950,7 @@ mod tests {
         assert_eq!(clean_record.tier, "auto");
         assert_eq!(clean_record.action.as_deref(), Some("comment"));
         assert_eq!(clean_record.matched_rule.as_deref(), Some("clean-bump"));
-        assert_eq!(clean_record.ruleset_version.as_deref(), Some("2"));
+        assert_eq!(clean_record.ruleset_version.as_deref(), Some("3"));
         assert_eq!(clean_record.status, "triaged");
         let failed_record = queue.find("default", "obs:124").unwrap();
         assert_eq!(failed_record.tier, "human");
@@ -25680,7 +25773,7 @@ mod tests {
         assert_eq!(item.reference, "obs:124");
         assert_eq!(item.instance, "default");
         assert_eq!(item.tier, "human");
-        assert_eq!(item.ruleset_version.as_deref(), Some("2"));
+        assert_eq!(item.ruleset_version.as_deref(), Some("3"));
         assert!(item.signal_snapshot.is_some());
         assert!(item.question.contains("signal read failed"));
 
@@ -38051,7 +38144,7 @@ mod tests {
                     .unwrap()
                     .ruleset_version
                     .as_deref(),
-                Some("2")
+                Some("3")
             );
             q.lock_record("default", "obs:123", "worker-1", 1000, &live_run)
                 .unwrap();
@@ -38108,7 +38201,7 @@ mod tests {
                     .unwrap()
                     .ruleset_version
                     .as_deref(),
-                Some("2")
+                Some("3")
             );
             // Park it again, now classified: the park carries the
             // real fingerprint and survives the next classify.
