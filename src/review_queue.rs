@@ -3374,6 +3374,8 @@ impl<'a> ReviewQueue<'a> {
     /// valid DUE and hide the stranded-forward signal for the
     /// cooldown, letting dispatch file over a stranded update.
     /// Only the filed path (`record_self_filed`) clears it.
+    /// Neither is the validator-refusal streak cleared: the
+    /// detected filing may be a direct filing unrelated to it.
     pub fn record_self_filed_detected(
         &mut self,
         instance: &str,
@@ -3415,14 +3417,17 @@ impl<'a> ReviewQueue<'a> {
             // it — see `record_self_filed_detected`.
             record.testing_held = false;
             record.testing_hold_refused = false;
+            // A filed forward ends any validator-refusal streak:
+            // the refusal was about content that has now filed, so
+            // a later forward for new content starts its count at
+            // zero. A detection never clears it: detection fires
+            // for direct filings only (sr_id match), so the
+            // detected filing may be unrelated to the forward
+            // streak — clearing here would wipe a live streak and
+            // delay escalation for an unrelated filing.
+            record.validator_refusal_rule = None;
+            record.validator_refusal_count = 0;
         }
-        // A filed forward ends any validator-refusal streak: the
-        // refusal was about content that has now filed, so a later
-        // forward for new content starts its count at zero. This
-        // clears on detection too — a detected filing exists on
-        // the server, so the streak is over either way.
-        record.validator_refusal_rule = None;
-        record.validator_refusal_count = 0;
         // Saturating: `now` is clock-derived, so overflow needs a
         // clock within a day of u64::MAX; saturating avoids an
         // unchecked addition here.
@@ -37519,6 +37524,35 @@ mod tests {
         let record = q.find("default", "obs:123").unwrap();
         assert_eq!(record.forward_verdict, None);
         assert_eq!(record.forward_decided_at, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn detection_keeps_the_validator_streak_filed_path_clears_it() {
+        // Round-2 review (plusky): detection only observes a
+        // direct filing (sr_id match), so it must not wipe the
+        // forward validator streak — a late-matching detection
+        // would delay escalation for an unrelated filing. The
+        // filed path spends the streak it ends.
+        let path = tmp_path("self-filed-detection-keeps-streak");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        q.upsert(review_record("obs:123"));
+        assert!(q.set_validator_refusal("default", "obs:123", Some("version-downgrade"), 2));
+        assert!(q.record_self_filed_detected("default", "obs:123", 1000, &live()));
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(record.self_filed);
+        assert_eq!(
+            record.validator_refusal_rule.as_deref(),
+            Some("version-downgrade")
+        );
+        assert_eq!(record.validator_refusal_count, 2);
+        // The filed path clears the streak it ends.
+        assert!(q.record_self_filed("default", "obs:123", "123", 2000, &live()));
+        let record = q.find("default", "obs:123").unwrap();
+        assert_eq!(record.validator_refusal_rule, None);
+        assert_eq!(record.validator_refusal_count, 0);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
