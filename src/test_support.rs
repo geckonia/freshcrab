@@ -197,6 +197,11 @@ pub struct FakeObsGateway {
     /// (owner, repo) pairs `workflow_reviewers` was called for, in
     /// call order (same pin as `maintainership_calls`).
     pub workflow_reviewers_calls: std::cell::RefCell<Vec<(String, String)>>,
+    /// Per-instance fakes keyed by instance alias: a test that
+    /// needs filings to reach different clients per instance
+    /// pins one fake per alias here. Empty in every other test,
+    /// where the gateway routes every label to itself.
+    pub by_instance: BTreeMap<String, FakeObsGateway>,
 }
 
 impl FakeObsGateway {
@@ -251,6 +256,7 @@ impl FakeObsGateway {
             maintenance_branch_gitea_calls: std::cell::RefCell::new(Vec::new()),
             maintenance_pool_calls: std::cell::RefCell::new(Vec::new()),
             file_maintenance_update_calls: std::cell::RefCell::new(Vec::new()),
+            by_instance: BTreeMap::new(),
         }
     }
 }
@@ -332,6 +338,28 @@ impl Default for FakeObsGateway {
 }
 
 impl ObsGateway for FakeObsGateway {
+    fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
+        if self.by_instance.is_empty() {
+            return Ok(self);
+        }
+        // The queue's default alias: an unlabeled entry files
+        // through the default instance's fake, like the real
+        // gateway routes an empty label to its default view.
+        let alias = if instance.is_empty() {
+            "default"
+        } else {
+            instance
+        };
+        match self.by_instance.get(alias) {
+            Some(view) => Ok(view),
+            None => Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "no OBS client for instance {alias:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
+                ),
+            )),
+        }
+    }
     fn devel_project(
         &self,
         _project: &str,
