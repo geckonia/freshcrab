@@ -914,6 +914,19 @@ fn file_pending_filing(
     if let Some(reason) = malformed_filing_reason(entry, filing) {
         return FileOutcome::Fatal { reason };
     }
+    // Route the filing through the entry's own instance client:
+    // an instance with no client escalates the filing instead of
+    // filing through another instance's credentials, and the
+    // resolution happens before the lock take so a missing client
+    // never spends a filing attempt.
+    let gateway = match gateway.for_instance(&entry.instance) {
+        Ok(gateway) => gateway,
+        Err(err) => {
+            return FileOutcome::Fatal {
+                reason: err.to_string(),
+            };
+        }
+    };
     // Take the filing lock BEFORE the re-checks: a filing on an
     // entry held by another executor predates the owner run and
     // must not reach the submitter while the owner may file it
@@ -1796,12 +1809,28 @@ fn forward_waits_ready(record: &ReviewRecord, now: u64) -> bool {
         && !crate::queue::still_waiting(record.submitter_retry_after.as_deref(), now)
 }
 
-/// The forward candidates for one filing instance: the own-change
+/// The forward candidates for one instance: the own-change
 /// review records on the instance whose forward the submitter
 /// evaluates this cycle — open, triaged or actioned, out of
 /// cooldown and out of retry. Shared by the forward evaluation
 /// and the direct filings' stranded re-check: both judge the same
 /// candidates from the same live state.
+/// The instances with forward candidates this cycle, in
+/// first-seen review order: the forward evaluation judges every
+/// instance's candidates, each through its own gateway, instead
+/// of only the filing instance's.
+fn forward_candidate_instances(queue: &Queue, now: u64) -> Vec<String> {
+    let mut instances = Vec::new();
+    for record in queue.reviews() {
+        if !instances.contains(&record.instance)
+            && !forward_candidates(queue, &record.instance, now).is_empty()
+        {
+            instances.push(record.instance.clone());
+        }
+    }
+    instances
+}
+
 fn forward_candidates(queue: &Queue, instance: &str, now: u64) -> Vec<ForwardCandidate> {
     queue
         .reviews()
@@ -1876,9 +1905,10 @@ fn decide_forward_live(
 /// the direct filing for the forward to file instead. Candidates
 /// match by the entry's package or its devel package, like the
 /// gate's target match — a renamed devel package strands under
-/// its own name. Without a filing instance or an acting login no
-/// forward is evaluated, so the stranded leg abstains and only
-/// the landed leg judges.
+/// its own name. Without an instance on the entry, a filing
+/// instance to fall back to, or an acting login, no forward is
+/// evaluated, so the stranded leg abstains and only the landed
+/// leg judges.
 fn stranded_or_landed(
     queue: &Queue,
     gateway: &dyn ObsGateway,
@@ -1901,7 +1931,15 @@ fn stranded_or_landed(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    let Some(instance) = filing_instance else {
+    // The stranded leg judges the entry's own instance's
+    // candidates: an unlabeled entry falls back to the filing
+    // instance, and with neither the leg abstains.
+    let instance = if entry.instance.is_empty() {
+        filing_instance
+    } else {
+        Some(entry.instance.as_str())
+    };
+    let Some(instance) = instance else {
         return Ok(None);
     };
     let Some(acting_login) = acting_login.filter(|login| !login.trim().is_empty()) else {
@@ -1974,12 +2012,6 @@ fn run_forward_evaluations(
     testing: bool,
     report: &mut SubmitterReport,
 ) -> Result<(), GeectlError> {
-    let Some(instance) = filing_instance else {
-        // No filing instance configured: the submitter cannot know
-        // which records are its own to file, so no forward is
-        // evaluated this cycle.
-        return Ok(());
-    };
     let Some(acting_login) = acting_login.filter(|login| !login.trim().is_empty()) else {
         // No acting login: a proof can never bind and the gate
         // cannot judge maintainership, so no forward is evaluated.
@@ -1987,9 +2019,16 @@ fn run_forward_evaluations(
     };
     // Collect the candidates first: evaluation mutates the queue,
     // so the iteration cannot borrow it — and the testing hold
-    // below counts them without evaluating any.
+    // below counts them without evaluating any. Candidates span
+    // every instance with work this cycle; each is judged
+    // through its own gateway in the loop below, and the filing
+    // instance is only the fallback for a candidate with no
+    // instance label.
     let now = now_unix();
-    let mut candidates = forward_candidates(queue, instance, now);
+    let mut candidates = Vec::new();
+    for instance in forward_candidate_instances(queue, now) {
+        candidates.extend(forward_candidates(queue, &instance, now));
+    }
     // Testing mode holds the forwards too: a testing run files
     // nothing, and a forward is a filing. The hold is recorded
     // on the record — sticky across runs, so a later live run
@@ -2132,14 +2171,28 @@ fn run_forward_evaluations(
             continue;
         }
         report.forwards_evaluated += 1;
-        match evaluate_forward_for_record(
-            queue,
-            gateway,
-            config,
-            &candidate,
-            acting_login,
-            dry_run,
-        )? {
+        // Each candidate files through its own instance's
+        // gateway: an unlabeled candidate falls back to the
+        // filing instance, and an instance with no client
+        // escalates the candidate instead of filing through
+        // another instance's credentials.
+        let instance = if candidate.instance.is_empty() {
+            filing_instance.unwrap_or("")
+        } else {
+            candidate.instance.as_str()
+        };
+        let outcome = match gateway.for_instance(instance) {
+            Ok(gateway) => evaluate_forward_for_record(
+                queue,
+                gateway,
+                config,
+                &candidate,
+                acting_login,
+                dry_run,
+            )?,
+            Err(err) => escalate_forward(queue, &candidate, err.to_string(), dry_run)?,
+        };
+        match outcome {
             ForwardOutcome::Filed(id) => {
                 report.forwards_filed += 1;
                 report.outcomes.push(SubmitterEntryOutcome {
@@ -3502,6 +3555,115 @@ mod tests {
         assert_eq!(entry.status, "done");
         assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
         assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn direct_submit_routes_by_entry_instance() {
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = stamped_entry();
+        entry.instance = "suse".to_string();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("add entry");
+        queue
+            .record_ocr_verdict("foo", "suse", go_verdict(&tree), &tree, &dry)
+            .expect("record verdict");
+        queue
+            .record_pending_filing_for("foo", "suse", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut default_gateway = FakeObsGateway::new();
+        default_gateway.source_files = Ok(gate_files());
+        default_gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let mut suse_gateway = FakeObsGateway::new();
+        suse_gateway.source_files = Ok(gate_files());
+        suse_gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway
+            .by_instance
+            .insert("default".to_string(), default_gateway);
+        gateway.by_instance.insert("suse".to_string(), suse_gateway);
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert_eq!(entry.status, "done");
+        // The filed id is the suse fake's, not the default fake's:
+        // the filing went through the entry's instance client.
+        assert_eq!(entry.sr_id.as_deref(), Some("1400002"));
+        assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn direct_submit_escalates_when_the_entry_instance_has_no_client() {
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = stamped_entry();
+        entry.instance = "missing".to_string();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("add entry");
+        queue
+            .record_ocr_verdict("foo", "missing", go_verdict(&tree), &tree, &dry)
+            .expect("record verdict");
+        queue
+            .record_pending_filing_for("foo", "missing", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut default_gateway = FakeObsGateway::new();
+        default_gateway.source_files = Ok(gate_files());
+        default_gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway
+            .by_instance
+            .insert("default".to_string(), default_gateway);
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.escalated, 1);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        // The filing is dropped and the entry escalated, naming
+        // the missing instance; nothing was filed through any
+        // client, so no sr id is recorded.
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.sr_id.is_none());
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("no OBS client for instance \"missing\""),
+            "wrong escalation reason: {}",
+            report.outcomes[0].reason
+        );
     }
 
     #[test]
@@ -8326,6 +8488,45 @@ mod tests {
         assert!(
             report.outcomes[0].forward,
             "the escalation carries the forward marker"
+        );
+    }
+
+    #[test]
+    fn forward_evaluation_escalates_when_the_candidate_instance_has_no_client() {
+        let dry = live();
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.instance = "missing".to_string();
+        queue.reviews_mut().push(record);
+        let mut gateway = FakeObsGateway::new();
+        gateway
+            .by_instance
+            .insert("default".to_string(), forward_gateway());
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("alice"),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(
+            report.outcomes[0].forward,
+            "the escalation carries the forward marker"
+        );
+        assert!(
+            report.outcomes[0]
+                .reason
+                .contains("no OBS client for instance \"missing\""),
+            "wrong escalation reason: {}",
+            report.outcomes[0].reason
         );
     }
 
