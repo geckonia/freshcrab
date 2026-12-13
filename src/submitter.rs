@@ -2633,6 +2633,29 @@ fn unreadable_spec_version(project: &str, package: &str) -> GeectlError {
     ))
 }
 
+/// Escalate a forward candidate: record the escalation on the
+/// review record and save it. The one forward-escalation rule
+/// the three `file_forward` escalate sites read — a fatal build
+/// error, an open-submit duplicate, and a foreign-open forward
+/// all escalate the same way.
+fn escalate_forward(
+    queue: &mut Queue,
+    candidate: &ForwardCandidate,
+    reason: String,
+    dry_run: &DryRun,
+) -> Result<ForwardOutcome, GeectlError> {
+    let mut reviews = ReviewQueue::new(queue);
+    reviews.escalate(
+        &candidate.instance,
+        &candidate.reference,
+        &reason,
+        None,
+        &candidate.fingerprint,
+    );
+    save_reviews(&mut reviews, dry_run)?;
+    Ok(ForwardOutcome::Escalated(reason))
+}
+
 fn file_forward(
     queue: &mut Queue,
     gateway: &dyn ObsGateway,
@@ -2656,16 +2679,7 @@ fn file_forward(
             return Ok(ForwardOutcome::Skipped(reason));
         }
         Err(ForwardBuildError::Fatal(reason)) => {
-            let mut reviews = ReviewQueue::new(queue);
-            reviews.escalate(
-                &candidate.instance,
-                &candidate.reference,
-                &reason,
-                None,
-                &candidate.fingerprint,
-            );
-            save_reviews(&mut reviews, dry_run)?;
-            return Ok(ForwardOutcome::Escalated(reason));
+            return escalate_forward(queue, candidate, reason, dry_run);
         }
         Err(ForwardBuildError::AuthFailed) => return Err(auth_error("OBS")),
     };
@@ -2721,20 +2735,15 @@ fn file_forward(
                 return Err(auth_error("OBS"));
             }
             if is_open_submit_duplicate(&err) {
-                let reason = format!(
-                    "submit request already open for {}: {err}",
-                    candidate.package
+                return escalate_forward(
+                    queue,
+                    candidate,
+                    format!(
+                        "submit request already open for {}: {err}",
+                        candidate.package
+                    ),
+                    dry_run,
                 );
-                let mut reviews = ReviewQueue::new(queue);
-                reviews.escalate(
-                    &candidate.instance,
-                    &candidate.reference,
-                    &reason,
-                    None,
-                    &candidate.fingerprint,
-                );
-                save_reviews(&mut reviews, dry_run)?;
-                return Ok(ForwardOutcome::Escalated(reason));
             }
             if is_foreign_open_forward(&err) {
                 // The filing-time guard refused: a foreign forward
@@ -2742,17 +2751,12 @@ fn file_forward(
                 // evaluation would have asked a maintainer; the
                 // race refuses the same way — escalate with the
                 // named open request, never retry hourly.
-                let reason = format!("forward for {} refused: {err}", candidate.package);
-                let mut reviews = ReviewQueue::new(queue);
-                reviews.escalate(
-                    &candidate.instance,
-                    &candidate.reference,
-                    &reason,
-                    None,
-                    &candidate.fingerprint,
+                return escalate_forward(
+                    queue,
+                    candidate,
+                    format!("forward for {} refused: {err}", candidate.package),
+                    dry_run,
                 );
-                save_reviews(&mut reviews, dry_run)?;
-                return Ok(ForwardOutcome::Escalated(reason));
             }
             let reason = format!("filing the forward for {} failed: {err}", candidate.package);
             set_submitter_retry(queue, candidate, &reason, dry_run)?;
@@ -7708,6 +7712,43 @@ mod tests {
             .find(|record| record.reference == "obs:1001")
             .expect("record");
         assert!(record.self_filed);
+    }
+
+    #[test]
+    fn escalate_forward_escalates_the_record_with_the_reason() {
+        // The one forward-escalation rule: the candidate's review
+        // record carries the escalation with the reason, and the
+        // outcome is Escalated with the same reason. All three
+        // file_forward escalate sites read this, so a site that
+        // re-spelled the escalation breaks this.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let candidate = ForwardCandidate {
+            instance: "default".to_string(),
+            reference: "obs:1001".to_string(),
+            package: "foo".to_string(),
+            devel_project: "devel:languages:python".to_string(),
+            binding_head: None,
+            fingerprint: "fp-1".to_string(),
+            hold: false,
+            approver: None,
+            review_id: None,
+            snapshot: None,
+            head: None,
+        };
+        let outcome = escalate_forward(&mut queue, &candidate, "test reason".to_string(), &dry)
+            .expect("escalate saves");
+        match outcome {
+            ForwardOutcome::Escalated(reason) => assert_eq!(reason, "test reason"),
+            _ => panic!("expected Escalated"),
+        }
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.escalation_reason.as_deref(), Some("test reason"));
     }
 
     #[test]
