@@ -10344,21 +10344,39 @@ pub fn triage_comment_body(snapshot: &SignalSnapshot, verdict: &Classification) 
     };
     lines.push(format!("server: {server}"));
     // The validator evidence: the run's status, then one line per
-    // finding as rule + flattened message. The message can carry
-    // server-served values (filenames, versions, entry text), so
-    // it is flattened through the terminal-control strip and
-    // capped — the full report stays on the record.
+    // finding as rule + flattened message, capped at a fixed
+    // number of lines with the rest summarized — one line per
+    // finding plus the per-message cap could otherwise push the
+    // body past its size cap and refuse the post every run. The
+    // message can carry server-served values (filenames, versions,
+    // entry text), so it is flattened through the terminal-control
+    // strip and capped — the full report stays on the record.
     let validator = match (&snapshot.validator.status[..], &snapshot.validator.reason) {
         ("unknown", Some(reason)) => format!("unknown — {}", flatten_validator_text(reason)),
         (status, _) => status.to_string(),
     };
     lines.push(format!("validator: {validator}"));
-    for finding in &snapshot.validator.findings {
+    for finding in snapshot
+        .validator
+        .findings
+        .iter()
+        .take(MAX_TRIAGE_FINDING_LINES)
+    {
         lines.push(format!(
             "validator: {} ({}): {}",
             finding.rule,
             finding.severity,
             flatten_validator_text(&finding.message)
+        ));
+    }
+    let remaining = snapshot
+        .validator
+        .findings
+        .len()
+        .saturating_sub(MAX_TRIAGE_FINDING_LINES);
+    if remaining > 0 {
+        lines.push(format!(
+            "validator: and {remaining} more findings — full report on the record"
         ));
     }
     lines.join("\n")
@@ -10381,6 +10399,13 @@ fn flatten_validator_text(text: &str) -> String {
 /// a filename, a version, or an entry line; short enough that a
 /// hostile value cannot push the body past its size cap.
 const MAX_TRIAGE_FINDING_CHARS: usize = 256;
+
+/// The most finding lines the triage body renders: with the
+/// per-message cap, twenty worst-case lines plus the rest of
+/// the body stay under the body size cap, so a finding-heavy
+/// submission still gets its comment or request-changes posted
+/// instead of refused every run.
+const MAX_TRIAGE_FINDING_LINES: usize = 20;
 
 /// Refuse a comment body carrying a line that would read as an
 /// approval on the server: a line starting with `merge ok` or
@@ -29145,6 +29170,42 @@ mod tests {
             "x".repeat(MAX_TRIAGE_FINDING_CHARS)
         )));
         assert!(!body.contains(&"x".repeat(MAX_TRIAGE_FINDING_CHARS + 1)));
+        // The cap value itself, not just the mechanism: a const
+        // change must fail this test.
+        assert_eq!(MAX_TRIAGE_FINDING_CHARS, 256);
+        assert!(check_body_size(&body).is_ok());
+    }
+
+    #[test]
+    fn triage_comment_body_caps_rendered_finding_lines() {
+        let ruleset = shipped_ruleset();
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::from_findings(
+            (0..25)
+                .map(|i| ValidatorFinding {
+                    rule: format!("rule-{i}"),
+                    severity: "error".to_string(),
+                    message: "x".repeat(2000),
+                })
+                .collect(),
+            Vec::new(),
+            None,
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.action, "request-changes");
+        let body = triage_comment_body(&snapshot, &verdict);
+        // Status line, the capped finding lines, and the
+        // overflow line — nothing more, even at max-length
+        // messages, so the body stays postable.
+        assert_eq!(
+            body.lines()
+                .filter(|l| l.starts_with("validator: "))
+                .count(),
+            1 + MAX_TRIAGE_FINDING_LINES + 1
+        );
+        assert!(body.contains("validator: and 5 more findings — full report on the record"));
+        assert!(check_comment_body(&body).is_ok());
         assert!(check_body_size(&body).is_ok());
     }
 
