@@ -170,6 +170,49 @@ pub struct CompletionFile {
     pub log_tail: Vec<String>,
 }
 
+/// The failure of a bounded workdir read (live executor): the
+/// kind crosses the read boundary as a variant, so a caller that
+/// must tell absence from corruption matches structurally —
+/// `NotFound` parks, `Other` crashes — instead of re-matching
+/// the stringified io error, which breaks the moment the io
+/// Display wording moves. Both variants carry the
+/// full message, so `Display` — and the `String` conversion the
+/// `?` sites read — keeps the text callers already assert on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkdirReadError {
+    /// The file is absent.
+    NotFound(String),
+    /// Any other read failure, with the message.
+    Other(String),
+}
+
+impl std::fmt::Display for WorkdirReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            WorkdirReadError::NotFound(message) | WorkdirReadError::Other(message) => {
+                f.write_str(message)
+            }
+        }
+    }
+}
+
+impl From<WorkdirReadError> for String {
+    fn from(error: WorkdirReadError) -> String {
+        error.to_string()
+    }
+}
+
+/// Map an io error from a workdir read to the typed failure: the
+/// kind is the variant, the message is the payload.
+fn workdir_read_io_error(what: &str, path: &Path, e: std::io::Error) -> WorkdirReadError {
+    let message = format!("cannot read {what} {}: {e}", path.display());
+    if e.kind() == std::io::ErrorKind::NotFound {
+        WorkdirReadError::NotFound(message)
+    } else {
+        WorkdirReadError::Other(message)
+    }
+}
+
 /// Read one agent-written file from a per-run workdir, bounded
 /// and symlink-safe: the read `CompletionFile::read_from` uses,
 /// shared (Muse backend, M4) so the Muse completion and
@@ -181,7 +224,7 @@ pub(crate) fn read_workdir_file(
     workdir: &Path,
     filename: &str,
     what: &str,
-) -> Result<String, String> {
+) -> Result<String, WorkdirReadError> {
     let path = workdir.join(filename);
     // The file is agent-written: bound the read itself, not
     // just the checks around it. A metadata pre-check catches
@@ -202,14 +245,17 @@ pub(crate) fn read_workdir_file(
     // not the path that named it.
     if let Ok(metadata) = std::fs::symlink_metadata(&path) {
         if metadata.len() > MAX_COMPLETION_FILE_BYTES {
-            return Err(format!(
+            return Err(WorkdirReadError::Other(format!(
                 "{what} {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
                 path.display(),
                 metadata.len()
-            ));
+            )));
         }
         if !metadata.is_file() {
-            return Err(format!("{what} {} is not a regular file", path.display()));
+            return Err(WorkdirReadError::Other(format!(
+                "{what} {} is not a regular file",
+                path.display()
+            )));
         }
     }
     let file = {
@@ -219,48 +265,38 @@ pub(crate) fn read_workdir_file(
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
     }
-    .map_err(|e| format!("cannot read {what} {}: {e}", path.display()))?;
+    .map_err(|e| workdir_read_io_error(what, &path, e))?;
     // Validate the opened fd, not the path: the fd is the
     // file the read sees, whatever the path names now.
     let opened = file
         .metadata()
-        .map_err(|e| format!("cannot read {what} {}: {e}", path.display()))?;
+        .map_err(|e| workdir_read_io_error(what, &path, e))?;
     if !opened.is_file() {
-        return Err(format!("{what} {} is not a regular file", path.display()));
+        return Err(WorkdirReadError::Other(format!(
+            "{what} {} is not a regular file",
+            path.display()
+        )));
     }
     if opened.len() > MAX_COMPLETION_FILE_BYTES {
-        return Err(format!(
+        return Err(WorkdirReadError::Other(format!(
             "{what} {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
             path.display(),
             opened.len()
-        ));
+        )));
     }
     let mut text = String::new();
     use std::io::Read as _;
     file.take(MAX_COMPLETION_FILE_BYTES + 1)
         .read_to_string(&mut text)
-        .map_err(|e| format!("cannot read {what} {}: {e}", path.display()))?;
+        .map_err(|e| workdir_read_io_error(what, &path, e))?;
     if text.len() as u64 > MAX_COMPLETION_FILE_BYTES {
-        return Err(format!(
+        return Err(WorkdirReadError::Other(format!(
             "{what} {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
             path.display(),
             text.len()
-        ));
+        )));
     }
     Ok(text)
-}
-
-/// Whether a workdir-read error is the file being absent
-/// (Muse backend, #565 item 5): `read_workdir_file` reports a
-/// missing file as a string (`cannot read ...: No such file or
-/// directory (os error 2)`), and the Muse collect path maps
-/// that case back to park — a run with no completion file yet
-/// has not finished — instead of escalating it as an unreadable
-/// file. The match is on the io error's stable Display, the
-/// same string-matching the podman missing-container phrases
-/// already use in this file.
-pub(crate) fn error_is_not_found(msg: &str) -> bool {
-    msg.contains("No such file or directory (os error 2)")
 }
 
 impl CompletionFile {
@@ -304,12 +340,34 @@ impl CompletionFile {
         }
         let text = match read_workdir_file(workdir, COMPLETION_FILE, "completion file") {
             Ok(text) => text,
-            Err(e) if error_is_not_found(&e) => return Ok(None),
-            Err(e) => return Err(e),
+            Err(WorkdirReadError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e.to_string()),
         };
         serde_json::from_str(&text)
             .map_err(|e| format!("cannot parse completion file {}: {e}", path.display()))
             .map(Some)
+    }
+
+    /// Convert a Muse completion into the filing shape (Muse
+    /// backend, M5 / #574 CR): the verdict rides along, and the
+    /// metered tokens and model are forced null — the Muse
+    /// invariant. The wired path validates first, so a converted
+    /// completion already carries nulls; the converter enforces
+    /// it anyway, so a caller that skips validation still files
+    /// nulls instead of the worker's fabricated metering. An
+    /// opencode completion must never pass through here: its
+    /// tokens and model are real, and forcing them null would
+    /// drop the metered spend.
+    pub fn to_completion_file(&self, verdict: OcrVerdict) -> CompletionFile {
+        CompletionFile {
+            verdict: Some(verdict),
+            tokens_input: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            model: None,
+            ..self.clone()
+        }
     }
 
     /// Whether the completion carries any metered token count:
