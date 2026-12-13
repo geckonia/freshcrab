@@ -1855,6 +1855,8 @@ mod tests {
                 gitea_base: None,
                 gitea_title: None,
                 retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
             }),
             verdict: Some(
                 OcrVerdict::go_with_nits(

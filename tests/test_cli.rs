@@ -1591,6 +1591,8 @@ fn clear_backoff_clears_a_corrupt_wait_through_the_cli() {
         gitea_base: None,
         gitea_title: None,
         retry_after: Some("not-a-timestamp".to_string()),
+        validator_refusal_rule: None,
+        validator_refusal_count: 0,
     };
     queue.record_pending_filing("foo", filing, &dry).unwrap();
     queue.save(&dry).unwrap();
@@ -2050,6 +2052,8 @@ fn held_foo_store(
                 gitea_base: None,
                 gitea_title: None,
                 retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
             },
             &dry,
         )

@@ -70,6 +70,13 @@ use std::collections::BTreeMap;
 /// filing every cycle while the cycle still moves on.
 const RETRY_DELAY_SECS: u64 = 3600;
 
+/// Consecutive validator refusals before the submitter escalates
+/// instead of retrying (#563 item 4): the first refusal plus two
+/// hourly retries — about three hours for the packager (or the
+/// LLM) to unblock the filing on its own. A deterministic refusal
+/// never self-heals, so past this point a human owns it.
+const VALIDATOR_REFUSAL_ESCALATE_AFTER: u32 = 3;
+
 /// The re-spawn cap for the OCR fix loop (R-M2, testing-design
 /// Q7): two re-spawns per verdict fingerprint, then a human owns
 /// it. The loop's own cap, not the dispatcher's
@@ -572,27 +579,76 @@ fn run_direct_filings(
                 });
             }
             FileOutcome::Retryable { reason } => {
-                eprintln!("submitter: deferring the filing for {package}: {reason}");
-                let until = (now_unix() + RETRY_DELAY_SECS).to_string();
+                // A deterministic validator refusal escalates after
+                // the third consecutive refusal (first refusal + 2
+                // hourly retries): the same filing refuses
+                // identically every hour until the package content
+                // changes, and the LLM cannot unblock it on its
+                // own — past that point a human owns it. Any other
+                // Retryable resets the streak: the refusal shape
+                // changed, so the count starts over.
                 let mut filing = filing.clone();
-                filing.retry_after = Some(until);
-                queue
-                    .record_pending_filing_for(&package, &instance, filing, dry_run)
-                    .map_err(|err| {
-                        store_error(&format!(
-                            "cannot record the retry backoff for {package}: {err}"
-                        ))
-                    })?;
-                report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
-                report.outcomes.push(SubmitterEntryOutcome {
-                    package: package.clone(),
-                    forge: ForgeKind::Obs.as_str().to_string(),
-                    instance: instance.clone(),
-                    outcome: "skipped".to_string(),
-                    reason,
-                    sr_id: None,
-                    forward: false,
-                });
+                let escalate_reason = match validator_refusal_rule(&reason) {
+                    Some(rule) => {
+                        let count =
+                            if filing.validator_refusal_rule.as_deref() == Some(rule.as_str()) {
+                                filing.validator_refusal_count.saturating_add(1)
+                            } else {
+                                1
+                            };
+                        filing.validator_refusal_rule = Some(rule.clone());
+                        filing.validator_refusal_count = count;
+                        if count >= VALIDATOR_REFUSAL_ESCALATE_AFTER {
+                            Some(format!(
+                                "validator refusal for {package}: rule {rule} refused the filing {count} cycles in a row; escalating for a human"
+                            ))
+                        } else {
+                            None
+                        }
+                    }
+                    None => {
+                        filing.validator_refusal_rule = None;
+                        filing.validator_refusal_count = 0;
+                        None
+                    }
+                };
+                if let Some(reason) = escalate_reason {
+                    queue.clear_pending_filing_for(&package, &instance, dry_run);
+                    queue
+                        .escalate_for(&package, &instance, &reason, dry_run)
+                        .map_err(|err| store_error(&format!("cannot escalate {package}: {err}")))?;
+                    report.escalated += 1;
+                    report.outcomes.push(SubmitterEntryOutcome {
+                        package: package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: instance.clone(),
+                        outcome: "escalated".to_string(),
+                        reason,
+                        sr_id: None,
+                        forward: false,
+                    });
+                } else {
+                    eprintln!("submitter: deferring the filing for {package}: {reason}");
+                    let until = (now_unix() + RETRY_DELAY_SECS).to_string();
+                    filing.retry_after = Some(until);
+                    queue
+                        .record_pending_filing_for(&package, &instance, filing, dry_run)
+                        .map_err(|err| {
+                            store_error(&format!(
+                                "cannot record the retry backoff for {package}: {err}"
+                            ))
+                        })?;
+                    report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
+                    report.outcomes.push(SubmitterEntryOutcome {
+                        package: package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: instance.clone(),
+                        outcome: "skipped".to_string(),
+                        reason,
+                        sr_id: None,
+                        forward: false,
+                    });
+                }
             }
             FileOutcome::WaitNits { reason } => {
                 // A GO with nits waits for the fix loop, bounded
@@ -1524,6 +1580,31 @@ fn is_open_submit_duplicate(err: &GeectlError) -> bool {
 fn is_foreign_open_forward(err: &GeectlError) -> bool {
     err.kind() == ErrorKind::InvalidInput
         && err.to_string().contains("already exists for the same hop")
+}
+
+/// The geectl validator refusal: `SrFiling` refuses before any
+/// filing POST when an error finding stands, as InvalidInput with
+/// the findings rendered — `refusing to submit S to T: error:
+/// <rule>: <message>; ...`. The matcher parses the first error
+/// finding's rule out of the refusal, like the maintenance-incident
+/// duplicate matcher keys on wording. Any other InvalidInput
+/// (payload validation, a read failure, the scmsync/podman
+/// refusals — which carry no `error: <rule>:` segment) is a
+/// retryable failure, never this refusal. A rule id is kebab-case;
+/// an unparsable segment is not a refusal (fail-closed toward
+/// retry, never escalation).
+fn validator_refusal_rule(reason: &str) -> Option<String> {
+    let after = reason.split_once("refusing to submit")?.1;
+    let after = after.split_once("error: ")?.1;
+    let rule = after.split(':').next()?.trim();
+    if rule.is_empty()
+        || !rule
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return None;
+    }
+    Some(rule.to_string())
 }
 
 /// The maintenance-incident dedup refusal carries no AlreadyExists
@@ -2753,6 +2834,58 @@ fn file_forward(
                 );
             }
             let reason = format!("filing the forward for {} failed: {err}", candidate.package);
+            // A deterministic validator refusal escalates after the
+            // third consecutive refusal — the same rule as the
+            // submit arm, keyed on the rule the geectl error
+            // names. Any other filing failure resets the streak:
+            // the refusal shape changed.
+            let mut reviews = ReviewQueue::new(queue);
+            let escalate_reason = match validator_refusal_rule(&reason) {
+                Some(rule) => {
+                    let (prev_rule, prev_count) =
+                        reviews.validator_refusal(&candidate.instance, &candidate.reference);
+                    let count = if prev_rule.as_deref() == Some(rule.as_str()) {
+                        prev_count.saturating_add(1)
+                    } else {
+                        1
+                    };
+                    if count >= VALIDATOR_REFUSAL_ESCALATE_AFTER {
+                        Some(format!(
+                            "validator refusal for {}: rule {rule} refused the filing {count} cycles in a row; escalating for a human",
+                            candidate.package
+                        ))
+                    } else {
+                        reviews.set_validator_refusal(
+                            &candidate.instance,
+                            &candidate.reference,
+                            Some(&rule),
+                            count,
+                        );
+                        None
+                    }
+                }
+                None => {
+                    reviews.set_validator_refusal(
+                        &candidate.instance,
+                        &candidate.reference,
+                        None,
+                        0,
+                    );
+                    None
+                }
+            };
+            if let Some(reason) = escalate_reason {
+                reviews.escalate(
+                    &candidate.instance,
+                    &candidate.reference,
+                    &reason,
+                    None,
+                    &candidate.fingerprint,
+                );
+                save_reviews(&mut reviews, dry_run)?;
+                return Ok(ForwardOutcome::Escalated(reason));
+            }
+            save_reviews(&mut reviews, dry_run)?;
             set_submitter_retry(queue, candidate, &reason, dry_run)?;
             Ok(ForwardOutcome::Skipped(reason))
         }
@@ -3112,6 +3245,8 @@ mod tests {
             gitea_base: None,
             gitea_title: None,
             retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         }
     }
 
@@ -3132,6 +3267,8 @@ mod tests {
             gitea_base: None,
             gitea_title: None,
             retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         }
     }
 
@@ -3152,6 +3289,8 @@ mod tests {
             gitea_base: Some("slfo-1.2".to_string()),
             gitea_title: Some("Update foo to 2.0".to_string()),
             retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         }
     }
 
@@ -4029,6 +4168,549 @@ mod tests {
             until <= before + RETRY_DELAY_SECS + 5,
             "retry is hourly, not unbounded"
         );
+    }
+
+    #[test]
+    fn validator_refusal_rule_parses_first_error_rule() {
+        // #563 item 4: geectl renders the refusal as `refusing to
+        // submit S to T: error: <rule>: <message>; ...` — the
+        // matcher returns the first error finding's rule.
+        assert_eq!(
+            validator_refusal_rule(
+                "filing the submit for foo failed: refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade"
+            ),
+            Some("version-downgrade".to_string())
+        );
+        // A second error finding does not shadow the first.
+        assert_eq!(
+            validator_refusal_rule(
+                "refusing to submit a/b to c/d: error: copyright-holder-removed: foo.spec: holder gone; error: source-entry-unresolved: foo.spec: missing file"
+            ),
+            Some("copyright-holder-removed".to_string())
+        );
+    }
+
+    #[test]
+    fn validator_refusal_rule_rejects_non_refusals() {
+        // The scmsync/podman refusals carry no `error: <rule>:`
+        // segment, so they are retryable failures, never this
+        // refusal.
+        assert_eq!(
+            validator_refusal_rule(
+                "refusing to submit a/b to c/d: the OBS side has no _scmsync.obsinfo yet — the git→OBS sync has not landed the source; wait for the sync and retry"
+            ),
+            None
+        );
+        assert_eq!(
+            validator_refusal_rule(
+                "refusing to submit a/b to c/d: podman is required to verify URL Source: entries but was not found"
+            ),
+            None
+        );
+        // A generic InvalidInput carries no refusal at all.
+        assert_eq!(
+            validator_refusal_rule(
+                "filing the submit for foo failed: cannot reach OBS: connection refused"
+            ),
+            None
+        );
+        // An unparsable rule segment is not a refusal
+        // (fail-closed toward retry, never escalation).
+        assert_eq!(
+            validator_refusal_rule("refusing to submit a/b to c/d: error: Not A Rule: something"),
+            None
+        );
+        assert_eq!(
+            validator_refusal_rule("refusing to submit a/b to c/d: error: : empty"),
+            None
+        );
+    }
+
+    /// A past timestamp for expiring a filing's retry backoff in
+    /// tests (the next cycle after the hour).
+    fn past_timestamp() -> String {
+        (std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_secs()
+            - 60)
+            .to_string()
+    }
+
+    /// Expire the filing's retry backoff by re-recording it with a
+    /// past `retry_after` — the next cycle after the hour, with the
+    /// worker's rebuild (a fresh filing for the same tree) in
+    /// between. The streak must survive the rebuild.
+    fn expire_filing_backoff(queue: &mut Queue, tree: &str, dry: &DryRun) {
+        let mut filing = submit_filing(tree.to_string());
+        filing.retry_after = Some(past_timestamp());
+        queue
+            .record_pending_filing("foo", filing, dry)
+            .expect("re-record filing");
+    }
+
+    fn pending_filing(queue: &Queue, package: &str) -> PendingFiling {
+        queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == package)
+            .expect("entry")
+            .pending_filing
+            .clone()
+            .expect("pending filing")
+    }
+
+    /// A gateway whose submit always refuses with the geectl
+    /// validator error (version-downgrade), plus the reads the
+    /// stamp re-check needs.
+    fn refusing_gateway() -> FakeObsGateway {
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+        ));
+        gateway
+    }
+
+    #[test]
+    fn validator_refusal_escalates_submit_on_third_consecutive_refusal() {
+        // #563 item 4: a deterministic validator refusal escalates
+        // after the third consecutive refusal (first refusal + 2
+        // hourly retries) instead of retrying forever.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        let gateway = refusing_gateway();
+        // First refusal: deferred an hour, streak at 1.
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.direct_skipped, 1);
+        let filing = pending_filing(&queue, "foo");
+        assert_eq!(
+            filing.validator_refusal_rule.as_deref(),
+            Some("version-downgrade")
+        );
+        assert_eq!(filing.validator_refusal_count, 1);
+        // Second refusal, an hour later: the worker's rebuild kept
+        // the streak (same tree), so the count reaches 2.
+        expire_filing_backoff(&mut queue, &tree, &dry);
+        assert_eq!(
+            pending_filing(&queue, "foo").validator_refusal_count,
+            1,
+            "the streak survives the worker's rebuild"
+        );
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        assert_eq!(pending_filing(&queue, "foo").validator_refusal_count, 2);
+        // Third refusal: escalated, filing dropped.
+        expire_filing_backoff(&mut queue, &tree, &dry);
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 1);
+        assert_eq!(
+            report
+                .outcomes
+                .iter()
+                .filter(|outcome| outcome.outcome == "escalated")
+                .count(),
+            1
+        );
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn validator_refusal_two_submit_refusals_do_not_escalate() {
+        // Two consecutive refusals stay deferred: the third is
+        // the escalation point.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        let gateway = refusing_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        expire_filing_backoff(&mut queue, &tree, &dry);
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        let filing = pending_filing(&queue, "foo");
+        assert_eq!(filing.validator_refusal_count, 2);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert_eq!(entry.status, "pending");
+    }
+
+    #[test]
+    fn transient_submit_failure_never_escalates_on_count() {
+        // A transient InvalidInput is not a validator refusal:
+        // three of them in a row still defer, never escalate, and
+        // carry no streak.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "cannot reach OBS: connection refused",
+        ));
+        for _ in 0..3 {
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                None,
+                None,
+                &dry,
+                false,
+            )
+            .expect("submitter run");
+            assert_eq!(report.escalated, 0);
+            let filing = pending_filing(&queue, "foo");
+            assert_eq!(filing.validator_refusal_rule, None);
+            assert_eq!(filing.validator_refusal_count, 0);
+            expire_filing_backoff(&mut queue, &tree, &dry);
+        }
+    }
+
+    #[test]
+    fn submit_success_after_refusals_clears_the_streak() {
+        // A filing that lands after two refusals drops the pending
+        // filing, so the streak dies with it.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        let gateway = refusing_gateway();
+        for _ in 0..2 {
+            run_submitter(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                None,
+                None,
+                &dry,
+                false,
+            )
+            .expect("submitter run");
+            expire_filing_backoff(&mut queue, &tree, &dry);
+        }
+        assert_eq!(pending_filing(&queue, "foo").validator_refusal_count, 2);
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.direct_filed, 1);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert_eq!(entry.status, "done");
+        assert!(entry.pending_filing.is_none());
+    }
+
+    /// A forward candidate for `foo`, as in the #563 refusal test.
+    fn refusal_candidate() -> ForwardCandidate {
+        ForwardCandidate {
+            instance: "default".to_string(),
+            reference: "obs:1001".to_string(),
+            package: "foo".to_string(),
+            devel_project: "devel:languages:python".to_string(),
+            binding_head: Some("1".to_string()),
+            fingerprint: "test".to_string(),
+            hold: false,
+            approver: None,
+            review_id: None,
+            snapshot: None,
+            head: None,
+        }
+    }
+
+    /// A gateway whose forward always refuses with the geectl
+    /// validator error (version-downgrade).
+    fn refusing_forward_gateway() -> FakeObsGateway {
+        let mut gateway = forward_filing_gateway();
+        gateway.file_forward = Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "refusing to submit devel:languages:python/foo to openSUSE:Factory: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+        ));
+        gateway
+    }
+
+    fn forward_record_streak(queue: &Queue) -> (Option<String>, u32) {
+        let record = queue
+            .find_review("default", "obs:1001")
+            .expect("review record");
+        (
+            record.validator_refusal_rule.clone(),
+            record.validator_refusal_count,
+        )
+    }
+
+    #[test]
+    fn validator_refusal_escalates_forward_on_third_consecutive_refusal() {
+        // #563 item 4, forward arm: three consecutive validator
+        // refusals escalate the review record to the human tier.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let gateway = refusing_forward_gateway();
+        let original = parse_request(accepted_request_xml()).expect("parse request");
+        let candidate = refusal_candidate();
+        let outcome = file_forward(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &candidate,
+            &original,
+            &dry,
+        )
+        .expect("forward call");
+        assert!(
+            matches!(outcome, ForwardOutcome::Skipped(_)),
+            "first refusal skips"
+        );
+        assert_eq!(
+            forward_record_streak(&queue),
+            (Some("version-downgrade".to_string()), 1)
+        );
+        let outcome = file_forward(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &candidate,
+            &original,
+            &dry,
+        )
+        .expect("forward call");
+        assert!(
+            matches!(outcome, ForwardOutcome::Skipped(_)),
+            "second refusal skips"
+        );
+        assert_eq!(
+            forward_record_streak(&queue),
+            (Some("version-downgrade".to_string()), 2)
+        );
+        let outcome = file_forward(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &candidate,
+            &original,
+            &dry,
+        )
+        .expect("forward call");
+        assert!(
+            matches!(outcome, ForwardOutcome::Escalated(_)),
+            "third refusal escalates"
+        );
+        let record = queue
+            .find_review("default", "obs:1001")
+            .expect("review record");
+        assert_eq!(record.status, "escalated");
+        // Escalation consumes the streak: the record carries no
+        // count into whatever attempt follows the human's action.
+        assert_eq!(forward_record_streak(&queue), (None, 0));
+        // Reopened (the server state changed), the next refusal
+        // starts a fresh count — it must skip, not re-escalate
+        // on the first refusal after the escalation.
+        let mut reviews = ReviewQueue::new(&mut queue);
+        assert!(reviews.clear_escalation("default", "obs:1001"));
+        reviews.save(&dry).unwrap();
+        drop(reviews);
+        let outcome = file_forward(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &candidate,
+            &original,
+            &dry,
+        )
+        .expect("forward call");
+        assert!(
+            matches!(outcome, ForwardOutcome::Skipped(_)),
+            "first refusal after reopening skips"
+        );
+        assert_eq!(
+            forward_record_streak(&queue),
+            (Some("version-downgrade".to_string()), 1)
+        );
+    }
+
+    #[test]
+    fn validator_refusal_two_forward_refusals_do_not_escalate() {
+        // Two consecutive forward refusals stay skipped: the third
+        // is the escalation point.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let gateway = refusing_forward_gateway();
+        let original = parse_request(accepted_request_xml()).expect("parse request");
+        let candidate = refusal_candidate();
+        for _ in 0..2 {
+            let outcome = file_forward(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                &candidate,
+                &original,
+                &dry,
+            )
+            .expect("forward call");
+            assert!(matches!(outcome, ForwardOutcome::Skipped(_)));
+        }
+        assert_eq!(
+            forward_record_streak(&queue),
+            (Some("version-downgrade".to_string()), 2)
+        );
+        let record = queue
+            .find_review("default", "obs:1001")
+            .expect("review record");
+        assert_ne!(record.status, "escalated");
+    }
+
+    #[test]
+    fn transient_forward_failure_never_escalates_on_count() {
+        // A transient forward failure is not a validator refusal:
+        // three of them in a row still skip, never escalate, and
+        // carry no streak.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        gateway.file_forward = Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "cannot reach OBS: connection refused",
+        ));
+        let original = parse_request(accepted_request_xml()).expect("parse request");
+        let candidate = refusal_candidate();
+        for _ in 0..3 {
+            let outcome = file_forward(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                &candidate,
+                &original,
+                &dry,
+            )
+            .expect("forward call");
+            assert!(matches!(outcome, ForwardOutcome::Skipped(_)));
+            assert_eq!(forward_record_streak(&queue), (None, 0));
+        }
+    }
+
+    #[test]
+    fn forward_success_after_refusals_clears_the_streak() {
+        // A forward that files after two refusals clears the
+        // streak with the filing, so a later forward for new
+        // content starts its count at zero.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let gateway = refusing_forward_gateway();
+        let original = parse_request(accepted_request_xml()).expect("parse request");
+        let candidate = refusal_candidate();
+        for _ in 0..2 {
+            let outcome = file_forward(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                &candidate,
+                &original,
+                &dry,
+            )
+            .expect("forward call");
+            assert!(matches!(outcome, ForwardOutcome::Skipped(_)));
+        }
+        assert_eq!(
+            forward_record_streak(&queue),
+            (Some("version-downgrade".to_string()), 2)
+        );
+        let gateway = forward_filing_gateway();
+        let outcome = file_forward(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &candidate,
+            &original,
+            &dry,
+        )
+        .expect("forward call");
+        assert!(matches!(outcome, ForwardOutcome::Filed(_)));
+        assert_eq!(forward_record_streak(&queue), (None, 0));
     }
 
     fn stuck_handoff() -> HandoffRecord {

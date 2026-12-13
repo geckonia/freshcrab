@@ -2423,6 +2423,8 @@ mod tests {
             gitea_base: None,
             gitea_title: None,
             retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         }
     }
 
@@ -4087,6 +4089,8 @@ mod tests {
             gitea_base: None,
             gitea_title: None,
             retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         };
         add_held(&mut queue, entry, filing);
         queue.save(&live()).unwrap();
@@ -4129,6 +4133,8 @@ mod tests {
             gitea_base: Some("main".to_string()),
             gitea_title: Some("Update foo".to_string()),
             retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
         };
         add_held(&mut queue, entry, filing);
         queue.save(&live()).unwrap();

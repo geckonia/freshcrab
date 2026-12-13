@@ -646,6 +646,15 @@ pub struct ReviewRecord {
     /// it every cycle.
     #[serde(default)]
     pub submitter_retry_after: Option<String>,
+    /// The validator rule refusing this record's forward, and how
+    /// many cycles in a row it has refused it (#563 item 4) — the
+    /// forward arm's half of the `PendingFiling` streak. Both
+    /// default to no streak; `record_self_filed` clears them (a
+    /// filed forward ends the streak).
+    #[serde(default)]
+    pub validator_refusal_rule: Option<String>,
+    #[serde(default)]
+    pub validator_refusal_count: u32,
     /// The audit trail for state resets on this record (a binding
     /// change resetting the classification, an alias rebind
     /// dropping the record): `"<epoch>: <what happened>"` entries,
@@ -1170,6 +1179,8 @@ impl ReviewRecord {
             forward_verdict: None,
             forward_decided_at: None,
             submitter_retry_after: None,
+            validator_refusal_rule: None,
+            validator_refusal_count: 0,
             audit_log: Vec::new(),
             grace_periods: GracePeriods::default(),
             last_checked: now.clone(),
@@ -2855,6 +2866,14 @@ impl<'a> ReviewQueue<'a> {
                     // it must never escalate a follow-up on the
                     // new binding.
                     existing.pending_action_intent = None;
+                    // The refusal streak was earned on the old
+                    // content's refusals, so it goes with the
+                    // classification: a count for content nobody
+                    // reviewed must never escalate the new binding
+                    // early.
+                    let had_streak = existing.validator_refusal_count > 0;
+                    existing.validator_refusal_rule = None;
+                    existing.validator_refusal_count = 0;
                     // The approval was read for the old content's
                     // snapshot, so it goes with the grace: an
                     // approval for content nobody reviewed must
@@ -2906,6 +2925,11 @@ impl<'a> ReviewQueue<'a> {
                     if had_grace {
                         existing.audit_log.push(format!(
                             "{now}: binding changed; grace dropped (deadline belonged to the old content)"
+                        ));
+                    }
+                    if had_streak {
+                        existing.audit_log.push(format!(
+                            "{now}: binding changed; validator refusal streak dropped (refusals belonged to the old content)"
                         ));
                     }
                 }
@@ -3265,6 +3289,12 @@ impl<'a> ReviewQueue<'a> {
                 // consumed by this handoff, so a later run never
                 // re-escalates over it.
                 existing.pending_action_intent = None;
+                // The refusal streak is consumed the same way: a
+                // later attempt after the human's action starts a
+                // fresh three-cycle grace, never one refusal away
+                // from re-escalating.
+                existing.validator_refusal_rule = None;
+                existing.validator_refusal_count = 0;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 let event = NotifyEvent::blocked_escalated(existing, reason, fingerprint);
@@ -3292,6 +3322,12 @@ impl<'a> ReviewQueue<'a> {
                 existing.escalated_at = None;
                 existing.escalation_question = None;
                 existing.escalation_fingerprint = None;
+                // The escalation is void because the server state
+                // changed, so the reopened record starts a fresh
+                // refusal count: the old streak must never
+                // escalate the new attempt early.
+                existing.validator_refusal_rule = None;
+                existing.validator_refusal_count = 0;
                 existing.last_checked = now.clone();
                 existing.updated_at = now;
                 true
@@ -3380,6 +3416,13 @@ impl<'a> ReviewQueue<'a> {
             record.testing_held = false;
             record.testing_hold_refused = false;
         }
+        // A filed forward ends any validator-refusal streak: the
+        // refusal was about content that has now filed, so a later
+        // forward for new content starts its count at zero. This
+        // clears on detection too — a detected filing exists on
+        // the server, so the streak is over either way.
+        record.validator_refusal_rule = None;
+        record.validator_refusal_count = 0;
         // Saturating: `now` is clock-derived, so overflow needs a
         // clock within a day of u64::MAX; saturating avoids an
         // unchecked addition here.
@@ -4561,6 +4604,40 @@ impl<'a> ReviewQueue<'a> {
         match self.position(instance, reference) {
             Some(i) => {
                 self.records[i].submitter_retry_after = Some(until.to_string());
+                self.records[i].updated_at = now_iso();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The forward's validator-refusal streak (#563 item 4): the
+    /// rule refusing it and the consecutive count, or (None, 0)
+    /// when no streak stands.
+    pub fn validator_refusal(&self, instance: &str, reference: &str) -> (Option<String>, u32) {
+        match self.position(instance, reference) {
+            Some(i) => (
+                self.records[i].validator_refusal_rule.clone(),
+                self.records[i].validator_refusal_count,
+            ),
+            None => (None, 0),
+        }
+    }
+
+    /// Record the forward's validator-refusal streak: the rule
+    /// refusing it and the consecutive count. `None` clears the
+    /// streak. Returns false when the record is not found.
+    pub fn set_validator_refusal(
+        &mut self,
+        instance: &str,
+        reference: &str,
+        rule: Option<&str>,
+        count: u32,
+    ) -> bool {
+        match self.position(instance, reference) {
+            Some(i) => {
+                self.records[i].validator_refusal_rule = rule.map(str::to_string);
+                self.records[i].validator_refusal_count = count;
                 self.records[i].updated_at = now_iso();
                 true
             }
@@ -31353,6 +31430,38 @@ mod tests {
             .audit_log
             .iter()
             .any(|l| l.contains("binding changed; grace dropped")));
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_binding_change_drops_validator_refusal_streak() {
+        let path = tmp_path("upsert-streak-drop");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(fake_pr_binding()),
+        );
+        queue.upsert(record.clone());
+        assert!(queue.set_validator_refusal("default", "obs:123", Some("version-downgrade"), 2));
+        let mut moved = fake_pr_binding();
+        moved.source_commit = Some("other-rev".to_string());
+        record.binding = Some(moved);
+        queue.upsert(record);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.validator_refusal_rule, None);
+        assert_eq!(record.validator_refusal_count, 0);
+        assert!(record
+            .audit_log
+            .iter()
+            .any(|l| l.contains("binding changed; validator refusal streak dropped")));
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
