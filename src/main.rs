@@ -1151,7 +1151,7 @@ fn main() -> ExitCode {
     // kill-switch check above: a construction failure must not break
     // the paused pipeline's empty report, or the human-decision
     // return above it.
-    let credentials = match obs_credentials_from_env() {
+    let credentials = match obs_credentials_for_default() {
         Ok(credentials) => credentials,
         Err(e) => {
             eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
@@ -1370,6 +1370,55 @@ fn check_packages(packages: &Option<Vec<String>>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The default instance's OBS credentials, resolved the way the
+/// review queue resolves them: geectl's per-URL resolver over the
+/// config file's `[instances]` table and the environment, so the
+/// alias variables and `_FILE` variants work here exactly as they
+/// do on the queue side. When the geectl resolver finds nothing,
+/// the daemon's documented pair is tried, so a deployment that
+/// only sets it keeps authenticating. Nothing configured anywhere
+/// reads as no credentials. An API key resolves to bearer
+/// credentials, not only the username/password pair.
+fn obs_credentials_for_default() -> Result<Option<Credentials>, GeectlError> {
+    let file_config = geectl::config::load_config()?;
+    let effective = geectl::config::effective_config(&file_config)?;
+    let obs_default = effective
+        .config
+        .obs_url
+        .as_deref()
+        .unwrap_or(geectl::obs::OBS_API_BASE);
+    match geectl::auth::EnvObsAuth::credentials_for_url(
+        obs_default,
+        obs_default,
+        &file_config.instances,
+    )? {
+        Credentials::None => osc_credentials_from_env(),
+        creds => Ok(Some(creds)),
+    }
+}
+
+/// The daemon's documented OBS pair (`OSC_USERNAME` /
+/// `OSC_PASSWORD`), as geectl Basic credentials. None when either
+/// variable is unset or empty. The pair is validated with geectl's
+/// `validate_basic` (no `:` in the username, non-empty password), so
+/// a malformed pair fails fast here instead of 401ing at the first
+/// request. Tried only when the geectl resolver finds nothing.
+fn osc_credentials_from_env() -> Result<Option<Credentials>, GeectlError> {
+    let username = std::env::var("OSC_USERNAME")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    let password = std::env::var("OSC_PASSWORD")
+        .ok()
+        .filter(|v| !v.trim().is_empty());
+    match (username, password) {
+        (Some(username), Some(password)) => {
+            let (username, password) = geectl::auth::validate_basic(&username, &password)?;
+            Ok(Some(Credentials::Basic { username, password }))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Build the OBS client on the given HTTP client: authenticated
@@ -1645,7 +1694,7 @@ fn run_hygiene_enforce_cli(
             return ExitCode::from(1);
         }
     };
-    let credentials = match obs_credentials_from_env() {
+    let credentials = match obs_credentials_for_default() {
         Ok(credentials) => credentials,
         Err(e) => {
             eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
@@ -1783,7 +1832,7 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    let credentials = match obs_credentials_from_env() {
+    let credentials = match obs_credentials_for_default() {
         Ok(credentials) => credentials,
         Err(e) => {
             eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
@@ -1831,30 +1880,6 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
     ExitCode::from(0)
 }
 
-/// Read OBS credentials from the environment (geectl's
-/// `GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`), as geectl Basic
-/// credentials. None when either variable is unset or empty. The pair
-/// is validated with geectl's `validate_basic` (no `:` in the username,
-/// non-empty password), so a malformed pair fails fast here instead of
-/// 401ing at the first request. Freshcrab resolves the pair itself
-/// (rather than letting geectl's resolver do it) because it passes the
-/// credentials explicitly to `ObsClient`.
-fn obs_credentials_from_env() -> Result<Option<Credentials>, GeectlError> {
-    let username = std::env::var(geectl::auth::OBS_USERNAME_VAR)
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let password = std::env::var(geectl::auth::OBS_PASSWORD_VAR)
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    match (username, password) {
-        (Some(username), Some(password)) => {
-            let (username, password) = geectl::auth::validate_basic(&username, &password)?;
-            Ok(Some(Credentials::Basic { username, password }))
-        }
-        _ => Ok(None),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1877,6 +1902,22 @@ mod tests {
         assert_eq!(rest.len(), 2);
         assert_eq!(rest[0].to_str(), Some("foo"));
         assert_eq!(rest[1].to_str(), Some("security"));
+    }
+
+    #[test]
+    fn osc_pair_is_used_when_set_and_ignored_when_incomplete() {
+        std::env::set_var("OSC_USERNAME", "someone");
+        std::env::set_var("OSC_PASSWORD", "secret");
+        let creds = osc_credentials_from_env().expect("pair reads");
+        assert!(matches!(
+            creds,
+            Some(Credentials::Basic { username, password })
+                if username == "someone" && password == "secret"
+        ));
+        std::env::remove_var("OSC_PASSWORD");
+        let creds = osc_credentials_from_env().expect("pair reads");
+        assert!(creds.is_none());
+        std::env::remove_var("OSC_USERNAME");
     }
 
     #[test]

@@ -2978,10 +2978,29 @@ pub fn run_pipeline_once(
     // (built above, before discovery, so own filings can key Gitea
     // filings by its URL); none configured means the Gitea arm
     // fails closed (see `maintenance_gitea_client`).
-    let mut gateway = crate::obs_gateway::GeectlObsGateway::new(obs);
-    if let Some(gitea) = gitea_client.as_ref() {
-        gateway = gateway.with_gitea(gitea);
-    }
+    // The dispatch gateway routes each filing through its entry's
+    // instance client (one view per scannable instance from the
+    // delta watch above); an instance with no client escalates
+    // the filing instead of filing through the default client's
+    // credentials. The Gitea client attaches to the default
+    // instance's view only. With no scannable instances the
+    // gateway is the single default client, as before.
+    let gateway = if delta_obs.is_empty() {
+        let mut gateway = crate::obs_gateway::GeectlObsGateway::new(obs);
+        if let Some(gitea) = gitea_client.as_ref() {
+            gateway = gateway.with_gitea(gitea);
+        }
+        gateway
+    } else {
+        crate::obs_gateway::GeectlObsGateway::from_instance_clients(
+            obs,
+            delta_obs
+                .iter()
+                .map(|(alias, client)| (alias.clone(), client)),
+            filing_alias.clone(),
+            gitea_client.as_ref(),
+        )
+    };
     let worker = Worker::new(
         &gateway,
         executor.as_ref(),
