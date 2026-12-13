@@ -3715,6 +3715,97 @@ mod tests {
         assert_eq!(gateway.has_open_sr_calls(), vec!["foo-renamed".to_string()]);
     }
 
+    #[test]
+    fn validator_refusal_maps_to_retryable_submit() {
+        // #563(1): a validator error finding refuses the filing
+        // inside geectl as InvalidInput; the submit arm maps every
+        // filing error to Retryable, so the filing is deferred an
+        // hour instead of failing the cycle.
+        let dry = live();
+        let mut queue = test_queue();
+        let entry = stamped_entry();
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("add entry");
+        let entry = queue.find("foo").expect("entry").clone();
+        let mut gateway = FakeObsGateway::new();
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+        ));
+        let filing = submit_filing(tree);
+        assert!(
+            matches!(
+                file_submit(&mut queue, &gateway, &entry, &filing, false, &dry),
+                FileOutcome::Retryable { .. }
+            ),
+            "expected Retryable"
+        );
+    }
+
+    #[test]
+    fn validator_refusal_maps_to_skipped_forward_with_hourly_retry() {
+        // #563(1): the forward arm maps a filing error to Skipped
+        // and records an hourly retry on the review record, so the
+        // next cycle skips it until then.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        gateway.file_forward = Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "refusing to submit devel:languages:python/foo to openSUSE:Factory: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
+        ));
+        let candidate = ForwardCandidate {
+            instance: "default".to_string(),
+            reference: "obs:1001".to_string(),
+            package: "foo".to_string(),
+            devel_project: "devel:languages:python".to_string(),
+            binding_head: Some("1".to_string()),
+            fingerprint: "test".to_string(),
+            hold: false,
+            approver: None,
+            review_id: None,
+            snapshot: None,
+            head: None,
+        };
+        let original = parse_request(accepted_request_xml()).expect("parse request");
+        let before = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_secs();
+        let outcome = file_forward(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            &candidate,
+            &original,
+            &dry,
+        )
+        .expect("forward call");
+        assert!(
+            matches!(outcome, ForwardOutcome::Skipped(_)),
+            "expected Skipped"
+        );
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|r| r.reference == "obs:1001")
+            .expect("review record");
+        let until: u64 = record
+            .submitter_retry_after
+            .as_ref()
+            .expect("retry recorded")
+            .parse()
+            .expect("retry is a unix timestamp");
+        assert!(until > before, "retry lies in the future");
+        assert!(
+            until <= before + RETRY_DELAY_SECS + 5,
+            "retry is hourly, not unbounded"
+        );
+    }
+
     fn stuck_handoff() -> HandoffRecord {
         HandoffRecord::new(
             HandoffKind::Llm,

@@ -1605,7 +1605,8 @@ fn listing_file_map(listing: &DirectoryListing) -> Option<BTreeMap<String, Strin
 /// `ObsStampInputs`): a request that is not a single submit, a
 /// target the action does not name, a listing read that fails, a
 /// source listing without a srcmd5 or with no files, a file
-/// without an md5, or a source or target that is a link — the
+/// without an md5, or a source or target that is a link or whose
+/// link expansion failed (`link_error: Some`) — the
 /// listing `list_files` returns is unexpanded, and the key covers
 /// the expanded files, so a link's inputs are not held. A missing
 /// target is the one expected absence: the target does not exist
@@ -1641,7 +1642,13 @@ fn capture_obs_stamp_inputs(
     let source_listing = source
         .list_files(source_project, source_package, source_rev.as_deref())
         .ok()?;
-    if source_listing.linkinfo.is_some() {
+    // A link whose expansion failed is still a link: geectl's own
+    // filing path reads `link_error: Some` as broken even when the
+    // `<linkinfo>` names no target (`<linkinfo error="..."/>`
+    // without a project parses to `linkinfo: None`), so a broken
+    // link defers on the error too — its files are the link's own,
+    // not the expanded tree the key covers.
+    if source_listing.linkinfo.is_some() || source_listing.link_error.is_some() {
         return None;
     }
     let source_srcmd5 = source_listing.srcmd5.clone()?;
@@ -1652,7 +1659,10 @@ fn capture_obs_stamp_inputs(
     let (target_exists, target_files) =
         match source.list_files(target_project, target_package, None) {
             Ok(listing) => {
-                if listing.linkinfo.is_some() {
+                // Same broken-link rule as the source above: a
+                // `link_error` with no target is still a broken
+                // link, so the target defers too.
+                if listing.linkinfo.is_some() || listing.link_error.is_some() {
                     return None;
                 }
                 (true, listing_file_map(&listing)?)
@@ -14876,6 +14886,11 @@ fn follow_up_write_obs(
         message,
         geectl::working_copy::ServiceSkips::none(),
         true,
+        // `require_clean_worktree: false` is the old behaviour:
+        // geectl 0.3.7 had no clean-worktree guard at all, and
+        // 0.3.8 skips the read entirely when the flag is off, so
+        // a default commit pays no extra subprocess and gains no
+        // new failure mode.
         false,
         None,
         dry_run,
@@ -15573,6 +15588,78 @@ mod tests {
             obs_stamp_action(&action).unwrap(),
             obs_stamp_action(&submit_action()).unwrap()
         );
+    }
+
+    fn stamp_listing(link_error: Option<&str>) -> DirectoryListing {
+        DirectoryListing {
+            entries: vec![
+                SourceFile {
+                    name: "foo.spec".to_string(),
+                    size: Some(40),
+                    mtime: None,
+                    md5: Some("11111111111111111111111111111111".to_string()),
+                },
+                SourceFile {
+                    name: "foo.changes".to_string(),
+                    size: Some(400),
+                    mtime: None,
+                    md5: Some("22222222222222222222222222222222".to_string()),
+                },
+            ],
+            linkinfo: None,
+            link_error: link_error.map(str::to_string),
+            serviceinfo: None,
+            srcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+        }
+    }
+
+    #[test]
+    fn obs_stamp_inputs_defers_on_link_error_without_target() {
+        // #563(3): a `<linkinfo error="..."/>` without a project
+        // parses to `linkinfo: None` with `link_error: Some`, and
+        // geectl's own filing path reads that as a broken link —
+        // so the stamp defers on the error too, not only on a
+        // named target.
+        let source = FakeSource::new(vec![])
+            .with_list_files(
+                "home:alice",
+                "foo",
+                Some("5"),
+                Ok(stamp_listing(Some("no project"))),
+            )
+            .with_list_files("devel:foo", "foo", None, Ok(stamp_listing(None)));
+        let request = obs_request_single_submit(42);
+        assert!(capture_obs_stamp_inputs(&source, &request).is_none());
+    }
+
+    #[test]
+    fn obs_stamp_inputs_defers_on_target_link_error_without_target() {
+        // #563(3): the same broken-link rule on the target side —
+        // a target link whose expansion failed defers too, even
+        // when its `<linkinfo>` names no target.
+        let source = FakeSource::new(vec![])
+            .with_list_files("home:alice", "foo", Some("5"), Ok(stamp_listing(None)))
+            .with_list_files(
+                "devel:foo",
+                "foo",
+                None,
+                Ok(stamp_listing(Some("no project"))),
+            );
+        let request = obs_request_single_submit(42);
+        assert!(capture_obs_stamp_inputs(&source, &request).is_none());
+    }
+
+    #[test]
+    fn obs_stamp_inputs_holds_a_clean_listing() {
+        // The control for the link-error deferral: the same
+        // listings with no error hold inputs.
+        let source = FakeSource::new(vec![])
+            .with_list_files("home:alice", "foo", Some("5"), Ok(stamp_listing(None)))
+            .with_list_files("devel:foo", "foo", None, Ok(stamp_listing(None)));
+        let request = obs_request_single_submit(42);
+        let inputs = capture_obs_stamp_inputs(&source, &request).expect("inputs hold");
+        assert_eq!(inputs.source_srcmd5, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+        assert!(inputs.target_exists);
     }
 
     #[test]
