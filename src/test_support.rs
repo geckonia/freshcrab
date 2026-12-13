@@ -157,6 +157,10 @@ pub struct FakeObsGateway {
     pub source_files_at_rev_err_by_key: BTreeMap<(String, String, String), GeectlError>,
     pub maintained_instances: Result<Vec<MaintainedInstance>, GeectlError>,
     pub file_submit: Result<Option<(String, Vec<String>)>, GeectlError>,
+    /// The validator refusal rule a canned `file_submit` error
+    /// carries, if any: the fake has no validator report, so a
+    /// test that needs a refusal streak pins the rule here.
+    pub file_submit_refusal_rule: Option<String>,
     /// Hook run at POST time inside `file_submit`: tests pin
     /// pre-POST state through it (e.g. that the filing intent is
     /// already durable on disk when the POST runs).
@@ -166,6 +170,9 @@ pub struct FakeObsGateway {
     /// only, so a test that cans only `file_submit` proves the
     /// routing instead of passing on the wrong entry point.
     pub file_forward: Result<Option<(String, Vec<String>)>, GeectlError>,
+    /// The validator refusal rule a canned `file_forward` error
+    /// carries, if any — see `file_submit_refusal_rule`.
+    pub file_forward_refusal_rule: Option<String>,
     pub file_maintenance_update: Result<Option<Submitted>, GeectlError>,
     pub maintenance_pool: Result<PoolResolution, GeectlError>,
     pub gitea_login: Result<String, GeectlError>,
@@ -270,8 +277,10 @@ impl FakeObsGateway {
             source_files_at_rev_err_by_key: BTreeMap::new(),
             maintained_instances: Ok(Vec::new()),
             file_submit: Ok(None),
+            file_submit_refusal_rule: None,
             file_submit_hook: std::cell::RefCell::new(None),
             file_forward: Ok(None),
+            file_forward_refusal_rule: None,
             file_maintenance_update: Ok(None),
             maintenance_pool: Err(crate::obs_gateway::missing_gitea_arm()),
             gitea_login: Err(crate::obs_gateway::missing_gitea_arm()),
@@ -304,7 +313,8 @@ impl FakeObsGateway {
     /// answer identically — only the canned field differs.
     fn canned_filed(
         canned: &Result<Option<(String, Vec<String>)>, GeectlError>,
-    ) -> Result<Option<FiledRequest>, GeectlError> {
+        refusal_rule: Option<String>,
+    ) -> Result<Option<FiledRequest>, crate::obs_gateway::FilingError> {
         match canned {
             Ok(Some((id, superseded))) => Ok(Some(FiledRequest {
                 id: id.clone(),
@@ -316,7 +326,10 @@ impl FakeObsGateway {
                 no_recorded_devel: None,
             })),
             Ok(None) => Ok(None),
-            Err(e) => Err(e.clone()),
+            Err(e) => Err(crate::obs_gateway::FilingError {
+                error: e.clone(),
+                validator_refusal_rule: refusal_rule,
+            }),
         }
     }
 
@@ -707,7 +720,7 @@ impl ObsGateway for FakeObsGateway {
         &self,
         _payload: &SrPayload,
         _dry_run: &DryRun,
-    ) -> Result<Option<FiledRequest>, GeectlError> {
+    ) -> Result<Option<FiledRequest>, crate::obs_gateway::FilingError> {
         // Clone the hook out first: the borrow ends with this
         // statement, so a hook that touches the hook cell itself
         // (a one-shot hook clearing itself, say) does not panic
@@ -716,15 +729,15 @@ impl ObsGateway for FakeObsGateway {
         if let Some(hook) = hook {
             hook();
         }
-        Self::canned_filed(&self.file_submit)
+        Self::canned_filed(&self.file_submit, self.file_submit_refusal_rule.clone())
     }
 
     fn file_forward(
         &self,
         _payload: &SrPayload,
         _dry_run: &DryRun,
-    ) -> Result<Option<FiledRequest>, GeectlError> {
-        Self::canned_filed(&self.file_forward)
+    ) -> Result<Option<FiledRequest>, crate::obs_gateway::FilingError> {
+        Self::canned_filed(&self.file_forward, self.file_forward_refusal_rule.clone())
     }
 
     fn file_maintenance_update(
