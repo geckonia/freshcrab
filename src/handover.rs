@@ -882,15 +882,28 @@ fn read_bounded_handover(path: &Path) -> Result<String, (PathBuf, std::io::Error
 /// The reads go through the bounded, symlink-safe reader, like
 /// `HandoverFile::read_from` — an unbounded read would let a
 /// watcher-written file of any size (or a symlink out of the
-/// handover dir) into the daemon. Returns the path actually read
-/// alongside its text; the failing path travels with the error
-/// so the caller names it.
+/// handover dir) into the daemon. A claim landing between the
+/// first two attempts is caught by a second attempt at the
+/// claimed path: without it, both reads miss with `NotFound` and
+/// a live run reads as gone. The claim is a single one-way
+/// rename, so one re-attempt closes the window. Returns the path
+/// actually read alongside its text; the failing path travels
+/// with the error so the caller names it.
 fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::io::Error)> {
     let claimed = claimed_handover_path(path);
     match read_bounded_handover(&claimed) {
         Ok(text) => Ok((claimed, text)),
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            read_bounded_handover(path).map(|text| (path.to_path_buf(), text))
+            match read_bounded_handover(path) {
+                Ok(text) => Ok((path.to_path_buf(), text)),
+                Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                    // The claim may have landed between the two
+                    // reads: try the claimed path once more
+                    // before reporting the run gone.
+                    read_bounded_handover(&claimed).map(|text| (claimed, text))
+                }
+                Err((failed, e)) => Err((failed, e)),
+            }
         }
         Err((failed, e)) => Err((failed, e)),
     }
