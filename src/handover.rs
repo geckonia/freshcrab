@@ -12,7 +12,7 @@
 use crate::atomic::{atomic_write, atomic_write_if_unchanged, hash_bytes};
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
-use crate::live_executor::{read_workdir_file, WorkdirReadError};
+use crate::live_executor::{read_workdir_file, WorkdirReadError, MAX_COMPLETION_FILE_BYTES};
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{
     now_unix, HandoffDecision, HandoffProgress, HandoffRecord, SpawnRecord, UpdateKind,
@@ -1030,6 +1030,7 @@ pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, 
                     &new_text,
                     fresh.mtime,
                     Some(hash_bytes(fresh.text.as_bytes())),
+                    MAX_COMPLETION_FILE_BYTES,
                 )?;
                 if written {
                     return Ok(RevokeOutcome::Revoked);

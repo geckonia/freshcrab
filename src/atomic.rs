@@ -110,6 +110,84 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
     hasher.finish()
 }
 
+/// Read the guarded-write target the way the bounded workdir reader reads:
+/// a metadata pre-check catches the steady-state over-cap or non-regular
+/// file, but the file can change between the check and the read — and a
+/// FIFO reports length 0 yet blocks forever on read — so the open carries
+/// O_NOFOLLOW and O_NONBLOCK, the opened fd is re-validated with fstat,
+/// and the read goes through `take` so the allocation itself is bounded
+/// to the cap plus one byte (the extra byte proves the over-cap case
+/// instead of truncating silently). The checks apply to the opened file,
+/// not the path that named it. Returns `Ok(None)` when the target is
+/// missing; any other failure is a real error, not a change.
+/// `max_bytes` is `None` when the caller enforces no size cap on the
+/// target: the size checks are skipped, but the no-follow, nonblocking
+/// and regular-file checks still apply.
+fn read_guarded_bytes(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Result<Option<(Vec<u8>, std::time::SystemTime)>, String> {
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if !metadata.is_file() {
+            return Err(format!("cannot read file {path:?}: not a regular file"));
+        }
+        if max_bytes.is_some_and(|cap| metadata.len() > cap) {
+            return Err(format!(
+                "cannot read file {path:?}: {} bytes, over the {}-byte cap",
+                metadata.len(),
+                max_bytes.unwrap()
+            ));
+        }
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let mut file = match options.open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read file {path:?}: {e}")),
+    };
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("cannot read metadata for {path:?}: {e}"))?;
+    if !opened.is_file() {
+        return Err(format!("cannot read file {path:?}: not a regular file"));
+    }
+    if let Some(cap) = max_bytes {
+        if opened.len() > cap {
+            return Err(format!(
+                "cannot read file {path:?}: {} bytes, over the {cap}-byte cap",
+                opened.len()
+            ));
+        }
+    }
+    let mtime = opened
+        .modified()
+        .map_err(|e| format!("cannot read metadata for {path:?}: {e}"))?;
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read as _;
+        match max_bytes {
+            Some(cap) => file.take(cap.saturating_add(1)).read_to_end(&mut bytes),
+            None => file.read_to_end(&mut bytes),
+        }
+        .map_err(|e| format!("cannot read file {path:?}: {e}"))?;
+    }
+    if let Some(cap) = max_bytes {
+        if bytes.len() as u64 > cap {
+            return Err(format!(
+                "cannot read file {path:?}: {} bytes, over the {cap}-byte cap",
+                bytes.len()
+            ));
+        }
+    }
+    Ok(Some((bytes, mtime)))
+}
+
 /// Write `text` to `path` atomically, but only when the target is unchanged
 /// since the caller loaded it: the optimistic-concurrency write for a writer
 /// that cannot hold the file lock. Two gates, both read after the tmp file is
@@ -134,11 +212,23 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
 /// when `expected_mtime` is `Some` (the file existed at load and is gone
 /// now); when both are `None` the target must still be missing for the write
 /// to proceed.
+///
+/// The guard read goes through the same checks as the bounded reader the
+/// caller loaded through: no-follow, nonblocking, regular-file, and the
+/// `max_bytes` size cap. A plain `File::open` plus unbounded `read_to_end`
+/// would let a symlink, a FIFO, or an over-cap file past the checks the
+/// load enforced — the FIFO case blocks forever on read, the symlink reads
+/// a file outside the guarded path. Each caller passes the cap its load
+/// enforces, so the handover guard reads at the handover cap; a caller
+/// whose load enforces no cap passes `None`, and the guard read then
+/// carries no size cap either — a cap the load does not enforce would
+/// refuse a file the caller itself wrote.
 pub(crate) fn atomic_write_if_unchanged(
     path: &Path,
     text: &str,
     expected_mtime: Option<std::time::SystemTime>,
     expected_hash: Option<u64>,
+    max_bytes: Option<u64>,
 ) -> Result<bool, String> {
     let tmp = write_tmp_file(path, text)?;
     // One open for both gates: the bytes and the mtime come from the
@@ -152,26 +242,12 @@ pub(crate) fn atomic_write_if_unchanged(
     // Changed, so the caller retried up to ten times and then
     // reported a misleading retries-exhausted instead of the error.
     // The tmp file is removed on the error path.
-    let (current_bytes, current_mtime) = match std::fs::File::open(path) {
-        Ok(mut file) => {
-            let mtime = match file.metadata().and_then(|m| m.modified()) {
-                Ok(mtime) => Some(mtime),
-                Err(e) => {
-                    let _ = std::fs::remove_file(&tmp);
-                    return Err(format!("cannot read metadata for {path:?}: {e}"));
-                }
-            };
-            let mut bytes = Vec::new();
-            if let Err(e) = std::io::Read::read_to_end(&mut file, &mut bytes) {
-                let _ = std::fs::remove_file(&tmp);
-                return Err(format!("cannot read file {path:?}: {e}"));
-            }
-            (Some(bytes), mtime)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (None, None),
+    let (current_bytes, current_mtime) = match read_guarded_bytes(path, max_bytes) {
+        Ok(Some((bytes, mtime))) => (Some(bytes), Some(mtime)),
+        Ok(None) => (None, None),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
-            return Err(format!("cannot read file {path:?}: {e}"));
+            return Err(e);
         }
     };
     let current_hash = current_bytes.as_ref().map(|b| hash_bytes(b));
@@ -270,7 +346,9 @@ mod tests {
         atomic_write(&path, "one\n").unwrap();
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let hash = hash_bytes(b"one\n");
-        assert!(atomic_write_if_unchanged(&path, "two\n", Some(mtime), Some(hash)).unwrap());
+        assert!(
+            atomic_write_if_unchanged(&path, "two\n", Some(mtime), Some(hash), Some(1024)).unwrap()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
         assert!(tmp_files(dir.path()).is_empty());
     }
@@ -292,7 +370,10 @@ mod tests {
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(mtime))
             .unwrap();
-        assert!(!atomic_write_if_unchanged(&path, "three\n", Some(mtime), Some(hash)).unwrap());
+        assert!(
+            !atomic_write_if_unchanged(&path, "three\n", Some(mtime), Some(hash), Some(1024))
+                .unwrap()
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
         assert!(tmp_files(dir.path()).is_empty());
     }
@@ -310,7 +391,10 @@ mod tests {
         // mapping returned `Changed` here and the caller retried.
         let subdir = dir.path().join("unreadable");
         std::fs::create_dir(&subdir).unwrap();
-        assert!(atomic_write_if_unchanged(&subdir, "two\n", Some(mtime), Some(hash)).is_err());
+        assert!(
+            atomic_write_if_unchanged(&subdir, "two\n", Some(mtime), Some(hash), Some(1024))
+                .is_err()
+        );
         assert!(tmp_files(dir.path()).is_empty());
     }
 
@@ -318,11 +402,90 @@ mod tests {
     fn atomic_write_if_unchanged_writes_when_the_target_was_absent() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("queue.json");
-        assert!(atomic_write_if_unchanged(&path, "one\n", None, None).unwrap());
+        assert!(atomic_write_if_unchanged(&path, "one\n", None, None, Some(1024)).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
         // ...but not when the file appeared after the load.
-        assert!(!atomic_write_if_unchanged(&path, "two\n", None, None).unwrap());
+        assert!(!atomic_write_if_unchanged(&path, "two\n", None, None, Some(1024)).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn atomic_write_if_unchanged_refuses_a_symlink_target() {
+        // The guard read must not follow a symlink out of the
+        // guarded path: the outer reader refuses symlinks, and a
+        // plain File::open would have read the link target
+        // instead. The guard errors, and the target stands.
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("target.json");
+        atomic_write(&target, "one\n").unwrap();
+        let link = dir.path().join("queue.json");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let mtime = std::fs::metadata(&target).unwrap().modified().unwrap();
+        let hash = hash_bytes(b"one\n");
+        let err = atomic_write_if_unchanged(&link, "two\n", Some(mtime), Some(hash), Some(1024))
+            .unwrap_err();
+        assert!(err.contains("not a regular file"), "error was: {err}");
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "one\n");
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn atomic_write_if_unchanged_refuses_a_fifo_target() {
+        // A FIFO reports length 0 yet blocks forever on a plain
+        // read: the guard read refuses non-regular files before
+        // opening, and opens nonblocking, so it errors instead of
+        // hanging. This test would hang on the pre-fix code.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        // `mkfifo` has no safe std wrapper; the coreutils
+        // binary is the way the live-executor tests make one.
+        let status = std::process::Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let err = atomic_write_if_unchanged(&path, "two\n", None, None, Some(1024)).unwrap_err();
+        assert!(err.contains("not a regular file"), "error was: {err}");
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn atomic_write_if_unchanged_refuses_an_over_cap_target() {
+        // The guard read is bounded to the caller's cap: a file
+        // grown past it errors instead of being read unbounded.
+        // A plain read_to_end would hash the grown bytes and
+        // return Changed instead of erroring.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        atomic_write(&path, "one\n").unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let hash = hash_bytes(b"one\n");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let err = atomic_write_if_unchanged(&path, "two\n", Some(mtime), Some(hash), Some(10))
+            .unwrap_err();
+        assert!(err.contains("over the 10-byte cap"), "error was: {err}");
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn atomic_write_if_unchanged_without_a_cap_reads_any_size() {
+        // A caller whose load enforces no cap passes `None`: the
+        // guard read then carries no size cap either, so a target
+        // grown past every realistic cap still writes when it is
+        // otherwise unchanged. The no-follow, nonblocking and
+        // regular-file checks still apply.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("queue.json");
+        // Sixteen bytes: past the 10-byte cap the sibling test
+        // refuses, so a capped guard read would error here.
+        atomic_write(&path, "one\ntwo\nthree\n").unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let hash = hash_bytes(b"one\ntwo\nthree\n");
+        assert!(atomic_write_if_unchanged(&path, "two\n", Some(mtime), Some(hash), None).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "two\n");
         assert!(tmp_files(dir.path()).is_empty());
     }
 }
