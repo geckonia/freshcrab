@@ -1000,9 +1000,8 @@ every submission).
 ## Secrets
 
 Credentials live outside the repo. OBS credentials and the
-GitHub and GitLab tokens are injected via environment variables /
-mounted secrets (GitHub Actions secrets in CI, a mounted file in the
-container). The Factory and devel-project reads use the OBS public API and need no
+GitHub and GitLab tokens are injected via environment variables
+(GitHub Actions secrets in CI, podman secrets in the container). The Factory and devel-project reads use the OBS public API and need no
 credentials; the open-submit-request dedup check uses the OBS search
 API, which has no public equivalent — without credentials it fails and
 the package is skipped (fail-closed) instead of being queued on an
