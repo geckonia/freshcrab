@@ -401,8 +401,9 @@ All signals are read through geectl:
   The revisions the write pins are resolved at write time: the
   binding's recorded revision when geectl supplied one, else the
   package's current revision read live (the listing's `srcmd5`) —
-  geectl supplies no target revision for an OBS request. The
-  request is re-read immediately before the write, and the write
+  geectl supplies the target revision for an OBS request (the
+  target commit from `show`). The request is re-read immediately
+  before the write, and the write
   proceeds only on the same Open request with the exact recorded
   binding and a fresh non-self approval. A `.changes` file over
   1 MiB is refused, and an approval timestamp must fall inside
