@@ -2738,11 +2738,12 @@ fn build_forward_input_with_role(
         package_exists: devel_exists,
         in_factory,
         factory_files_older,
-        // The first Factory revision's source history, for
+        // The first devel revision's source history, for
         // new-to-Factory forwards: an unreadable history reads
         // UNKNOWN, never a guess.
         first_revision_by_own_accepted: first_revision_by_own_accepted(
             gateway,
+            &candidate.devel_project,
             &candidate.package,
             in_factory,
             acting_login,
@@ -2798,15 +2799,18 @@ fn declined_own_fixed(
     }
 }
 
-/// Whether the first Factory revision of a package came from an
-/// accepted request of yours: the package log's oldest entry names
-/// the request that filed it, and the request's state and creator
-/// settle it. Only for packages Factory does not hold yet. A
+/// Whether the first devel revision of a package came from an
+/// accepted request of yours: the devel package log's oldest
+/// entry names the request that filed it, and the request's
+/// state and creator settle it. Only for packages Factory does
+/// not hold yet. The Factory log cannot answer this: a package
+/// Factory does not hold has no Factory history to read. A
 /// failed log or show read fails closed to None (UNKNOWN), never
 /// to a guess; no request id, or a request that is not accepted
 /// or not yours, is Some(false).
 fn first_revision_by_own_accepted(
     gateway: &dyn ObsGateway,
+    devel_project: &str,
     package: &str,
     in_factory: bool,
     acting_login: &str,
@@ -2814,7 +2818,7 @@ fn first_revision_by_own_accepted(
     if in_factory {
         return None;
     }
-    let log = gateway.package_log(FACTORY_PROJECT, package).ok()?;
+    let log = gateway.package_log(devel_project, package).ok()?;
     let first = log.last()?;
     let Some(request_id) = first.request_id.as_deref() else {
         return Some(false);
@@ -4684,24 +4688,32 @@ mod tests {
         ]);
         gateway.show_request = Ok(parse_request(accepted_request_xml()).expect("parse request"));
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "foo", false, "alice"),
+            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", false, "alice"),
             Some(true)
+        );
+        assert_eq!(
+            gateway.package_log_calls(),
+            vec![(
+                "devel:languages:python".to_string(),
+                "foo".to_string()
+            )],
+            "the first-revision read queries the devel log, never Factory's"
         );
         // A package Factory already holds never reads the log.
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "foo", true, "alice"),
+            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", true, "alice"),
             None
         );
         // A failed log read fails closed to UNKNOWN.
         gateway.package_log = Err(GeectlError::new(ErrorKind::NotFound, "gone"));
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "foo", false, "alice"),
+            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", false, "alice"),
             None
         );
         // No request id on the first entry: not yours.
         gateway.package_log = Ok(vec![history_entry(None)]);
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "foo", false, "alice"),
+            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", false, "alice"),
             Some(false)
         );
         // A first revision filed by someone else: not yours.
@@ -4711,13 +4723,13 @@ mod tests {
                 .expect("parse request");
         gateway.show_request = Ok(foreign);
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "foo", false, "alice"),
+            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", false, "alice"),
             Some(false)
         );
         // A first revision that was declined, not accepted: not yours.
         gateway.show_request = Ok(parse_request(declined_request_xml()).expect("parse request"));
         assert_eq!(
-            first_revision_by_own_accepted(&gateway, "foo", false, "alice"),
+            first_revision_by_own_accepted(&gateway, "devel:languages:python", "foo", false, "alice"),
             Some(false)
         );
     }

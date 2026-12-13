@@ -226,8 +226,8 @@ flowchart TD
   the decision folds a fixed decline into DUE only when the package
   is otherwise DUE, and what proves the decline is fixed is the
   declined source_rev no longer carrying the current tree. New-to-
-  Factory reads UNKNOWN unless the first Factory revision came from
-  an accepted request of yours: the package log's oldest entry
+  Factory reads UNKNOWN unless the first devel revision came from
+  an accepted request of yours: the devel package log's oldest entry
   names the request that filed it.
 - The forward verdict is evaluated by `forward::evaluate_forward`
   (verdict + filing disposition, with the DUE proof rule) and
