@@ -1,5 +1,5 @@
 {
-  "version": "2",
+  "version": "3",
   "rules": [
     {
       "name": "failed-read",
@@ -216,6 +216,30 @@
       ],
       "action": "hold",
       "message": "No build evidence (a Gitea pull request, or no signal repository); parked until build evidence appears."
+    },
+    {
+      "name": "validator-errors",
+      "when": [
+        {
+          "op": "eq",
+          "path": "validator.status",
+          "value": "errors"
+        }
+      ],
+      "action": "request-changes",
+      "message": "The validator registry reports errors for this submission; changes are requested naming the failing rules."
+    },
+    {
+      "name": "validator-warnings",
+      "when": [
+        {
+          "op": "eq",
+          "path": "validator.status",
+          "value": "warnings"
+        }
+      ],
+      "action": "comment",
+      "message": "The validator registry reports warnings for this submission; a triage comment names them. Accept stays eligible."
     },
     {
       "name": "clean-bump",
