@@ -895,17 +895,25 @@ pub enum MarkCollectedOutcome {
 /// runs out of `completed` only: a watcher failed/revoked
 /// transition landing between collect's read and this write is
 /// left in place, not clobbered to collected, so the terminal
-/// state stands for the watcher. A file already gone is already
-/// gone. A malformed file errors: it stays for human triage,
+/// state stands for the watcher. A file already gone — or gone
+/// between the live-path pick and the read — is already gone:
+/// the inner NotFound maps to Gone, like `read_live` does,
+/// instead of erroring on a file that vanished in between.
+/// A malformed file errors: it stays for human triage,
 /// never silently deleted. Only the routed tail calls this:
 /// crash-pathed runs keep their terminal state, and a
 /// cap-stopped run stays parked, unmarked.
 pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, String> {
     let live = live_handover_path(path);
-    if !live.exists() {
-        return Ok(MarkCollectedOutcome::Gone);
-    }
-    let mut file = HandoverFile::read_from(&live)?;
+    // Read by attempt, not by probe: a file that vanishes
+    // between an `exists()` check and the read would error
+    // instead of reporting Gone, failing the collect's
+    // bookkeeping after the routing already succeeded.
+    let mut file = match HandoverFile::read_from(&live) {
+        Ok(file) => file,
+        Err(WorkdirReadError::NotFound(_)) => return Ok(MarkCollectedOutcome::Gone),
+        Err(e) => return Err(e.to_string()),
+    };
     if file.state != HANDOVER_STATE_COMPLETED {
         return Ok(MarkCollectedOutcome::NotCompleted);
     }
@@ -1718,6 +1726,21 @@ mod tests {
         std::fs::write(&path, " ".repeat((MAX_COMPLETION_FILE_BYTES + 1) as usize)).unwrap();
         let err = mark_handover_collected(&path).unwrap_err();
         assert!(err.contains("over the"), "{err}");
+    }
+
+    #[test]
+    fn mark_collected_on_gone_file_is_gone() {
+        // The mark reads by attempt, not by probe: a file that
+        // vanished between the probe and the read maps its inner
+        // NotFound to Gone instead of erroring, like `read_live`
+        // does — the collect already routed, so a vanished file
+        // must not fail the bookkeeping.
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("run-1.json");
+        assert_eq!(
+            mark_handover_collected(&path).unwrap(),
+            MarkCollectedOutcome::Gone
+        );
     }
 
     #[test]
