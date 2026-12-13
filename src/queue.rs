@@ -3531,14 +3531,19 @@ impl Queue {
     }
 
     /// The daemon's data dir: the parent of the queue file (Muse
-    /// backend, M7) — the handover dir lives under it. The queue
-    /// file always has a parent: `Queue::open` takes a file path,
-    /// so a bare filename reads as the current directory.
+    /// backend, M7) — the handover dir lives under it. A bare
+    /// queue filename has no parent (`Path::parent` yields
+    /// empty), so the empty parent maps to the absolute current
+    /// directory instead of rendering empty in the brief.
     pub fn data_dir(&self) -> std::path::PathBuf {
-        Path::new(&self.path)
+        let parent = Path::new(&self.path)
             .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_default()
+            .unwrap_or_else(|| Path::new(""));
+        if parent.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_default()
+        } else {
+            parent.to_path_buf()
+        }
     }
 
     /// All entries, in queue order.
@@ -5740,6 +5745,27 @@ mod tests {
         // Shares the construction with the daemon poll tests via
         // `unique_tmp_path`; the `queue` prefix keeps the filenames.
         super::unique_tmp_path("queue")
+    }
+
+    #[test]
+    fn data_dir_for_bare_queue_filename_is_absolute_cwd() {
+        // A bare queue filename has no parent: `Path::parent`
+        // yields empty, so the handover dir rendered empty in
+        // the brief and stayed relative. The empty parent maps
+        // to the absolute current directory, as the doc promises.
+        let queue = Queue::open_read("queue.json").unwrap();
+        assert!(queue.data_dir().is_absolute());
+        assert_eq!(queue.data_dir(), std::env::current_dir().unwrap());
+    }
+
+    #[test]
+    fn data_dir_for_nested_queue_filename_keeps_parent() {
+        // A non-empty parent is unchanged: only the empty parent
+        // maps to the current directory.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let parent = std::path::Path::new(&path).parent().unwrap().to_path_buf();
+        assert_eq!(queue.data_dir(), parent);
     }
 
     #[test]
