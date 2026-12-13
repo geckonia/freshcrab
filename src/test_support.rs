@@ -13,8 +13,9 @@ use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution};
 use geectl::maintainership::Maintainership;
 use geectl::obs::{
-    ChangeDevelPayload, DeletePayload, FiledRequest, MaintainedInstance, MaintenanceBranchOptions,
-    MaintenanceBranchResult, Owner, Request, RequestSearch, RevisionSpec, SrPayload,
+    ChangeDevelPayload, DeletePayload, ExpandedLink, FiledRequest, MaintainedInstance,
+    MaintenanceBranchOptions, MaintenanceBranchResult, Owner, Request, RequestSearch, RevisionSpec,
+    SrPayload,
 };
 use geectl::pull_request::{MaintenanceTarget, Submitted};
 use std::collections::BTreeMap;
@@ -650,6 +651,20 @@ pub type ListFilesAnswer = (
     Result<DirectoryListing, GeectlError>,
 );
 
+/// A canned `source_file` answer, as ((project, package, file,
+/// rev), answer).
+pub type SourceFileAnswer = (
+    (String, String, String, Option<String>),
+    Result<String, GeectlError>,
+);
+
+/// A canned `expand_link` answer, as ((project, package, rev),
+/// answer).
+pub type ExpandLinkAnswer = (
+    (String, String, Option<String>),
+    Result<ExpandedLink, GeectlError>,
+);
+
 pub struct FakeSource {
     search_results: Vec<PullRequestSummary>,
     search_error: Option<GeectlError>,
@@ -677,6 +692,14 @@ pub struct FakeSource {
     /// answer) triples: the listings a refresh reads to hold
     /// the OBS stamp-key inputs.
     list_files_answers: Vec<ListFilesAnswer>,
+    /// Canned `source_file` answers, as ((project, package, file,
+    /// rev), answer) tuples: the file contents a validator run
+    /// reads through the fake.
+    source_file_answers: Vec<SourceFileAnswer>,
+    /// Canned `expand_link` answers, as ((project, package, rev),
+    /// answer) triples: the expanded file sets a link read
+    /// resolves to through the fake.
+    expand_link_answers: Vec<ExpandLinkAnswer>,
     whoami_login: String,
     /// `whoami` calls served, so a test pins when the
     /// acting identity is resolved.
@@ -760,6 +783,8 @@ impl FakeSource {
             comments_errors: Vec::new(),
             obs_request_answers: Vec::new(),
             list_files_answers: Vec::new(),
+            source_file_answers: Vec::new(),
+            expand_link_answers: Vec::new(),
             whoami_login: "freshcrab".to_string(),
             whoami_calls: std::cell::Cell::new(0),
             team_member_answers: Vec::new(),
@@ -822,6 +847,44 @@ impl FakeSource {
         answer: Result<DirectoryListing, GeectlError>,
     ) -> Self {
         self.list_files_answers.push((
+            (
+                project.to_string(),
+                package.to_string(),
+                rev.map(str::to_string),
+            ),
+            answer,
+        ));
+        self
+    }
+
+    pub fn with_source_file(
+        mut self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&str>,
+        answer: Result<String, GeectlError>,
+    ) -> Self {
+        self.source_file_answers.push((
+            (
+                project.to_string(),
+                package.to_string(),
+                file.to_string(),
+                rev.map(str::to_string),
+            ),
+            answer,
+        ));
+        self
+    }
+
+    pub fn with_expand_link(
+        mut self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+        answer: Result<ExpandedLink, GeectlError>,
+    ) -> Self {
+        self.expand_link_answers.push((
             (
                 project.to_string(),
                 package.to_string(),
@@ -1313,6 +1376,56 @@ impl PullRequestSource for FakeSource {
         Err(GeectlError::new(
             ErrorKind::NotFound,
             format!("fake source has no list_files answer for {project}/{package}"),
+        ))
+    }
+
+    fn source_file(
+        &self,
+        project: &str,
+        package: &str,
+        file: &str,
+        rev: Option<&str>,
+    ) -> Result<String, GeectlError> {
+        for ((stored_project, stored_package, stored_file, stored_rev), answer) in
+            &self.source_file_answers
+        {
+            if stored_project == project
+                && stored_package == package
+                && stored_file == file
+                && stored_rev.as_deref() == rev
+            {
+                return match answer {
+                    Ok(text) => Ok(text.clone()),
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no source_file answer for {project}/{package}/{file}"),
+        ))
+    }
+
+    fn expand_link(
+        &self,
+        project: &str,
+        package: &str,
+        rev: Option<&str>,
+    ) -> Result<ExpandedLink, GeectlError> {
+        for ((stored_project, stored_package, stored_rev), answer) in &self.expand_link_answers {
+            if stored_project == project
+                && stored_package == package
+                && stored_rev.as_deref() == rev
+            {
+                return match answer {
+                    Ok(expanded) => Ok(expanded.clone()),
+                    Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
+                };
+            }
+        }
+        Err(GeectlError::new(
+            ErrorKind::NotFound,
+            format!("fake source has no expand_link answer for {project}/{package}"),
         ))
     }
 
