@@ -967,6 +967,18 @@ impl Notifier {
         }
     }
 
+    /// The sink from the environment, with the UI base attached:
+    /// the one env-plus-base wiring the run entry points share
+    /// (the one-shot pipeline run, the cleanup-manual run, the
+    /// daemon startup) — a run that notifies without the UI link
+    /// line is a wiring miss, not a notifier difference, so the
+    /// pairing lands once, here, instead of once per entry point.
+    pub fn from_env_with_ui_base(base: Option<String>) -> Self {
+        let notifier = Self::from_env();
+        notifier.set_ui_base_url(base);
+        notifier
+    }
+
     /// A sink that notifies nothing: no webhook URLs. The store
     /// carries this until the run attaches the real sink.
     pub fn disabled() -> Self {
@@ -1716,6 +1728,23 @@ mod tests {
         assert!(message.ends_with(
             "https://build.opensuse.org/request/show/123\nhttps://freshcrab.lab.example/item?kind=review&ref=obs%3A123&instance=default"
         ));
+    }
+
+    #[test]
+    fn from_env_with_ui_base_attaches_the_base() {
+        // The one env-plus-base wiring: a base passed to the
+        // constructor lands on the sink, so every run entry point
+        // notifies with the UI link line — and None drops it. A
+        // wiring site that re-spelled the pairing (or forgot the
+        // set) would leave the base unset here.
+        let notifier =
+            Notifier::from_env_with_ui_base(Some("https://freshcrab.lab.example".to_string()));
+        assert_eq!(
+            lock_or_recover(&notifier.ui_base_url).as_deref(),
+            Some("https://freshcrab.lab.example")
+        );
+        let none = Notifier::from_env_with_ui_base(None);
+        assert_eq!(lock_or_recover(&none.ui_base_url).as_deref(), None);
     }
 
     #[test]

@@ -1862,8 +1862,7 @@ pub fn run_daemon(
     // config (see below), so this set only covers the reclaim
     // before the loop starts. Same shape as the one-shot runs
     // in main.rs.
-    let notifier = Notifier::from_env();
-    notifier.set_ui_base_url(config.ui_base_url.clone());
+    let notifier = Notifier::from_env_with_ui_base(config.ui_base_url.clone());
     queue.set_notifier(notifier);
     let observer = match Observer::initialize(&config.observer, queue_path, dry_run) {
         Ok(observer) => observer,
