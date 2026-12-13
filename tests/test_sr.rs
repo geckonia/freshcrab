@@ -93,8 +93,9 @@ fn with_validator_views(http: FakeHttpClient) -> FakeHttpClient {
 /// The same views at the given spec versions: the clean upgrade
 /// is source 2.0 over target 1.0; the downgrade variant files
 /// source 1.0 over target 2.0, which the version-downgrade guard
-/// refuses. The listings and `.changes` files are the same in
-/// both: only the spec versions move.
+/// refuses. The listings are the same in both; the source
+/// `.changes` top entry tracks the source spec version, so the
+/// source side of the downgrade variant reads 1.0 throughout.
 fn with_validator_views_versions(
     http: FakeHttpClient,
     source_version: &str,
@@ -105,7 +106,9 @@ fn with_validator_views_versions(
             "<directory name=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"{spec_md5}\" size=\"40\"/><entry name=\"foo.changes\" md5=\"{changes_md5}\" size=\"400\"/></directory>"
         )
     };
-    let source_changes = "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n  * No user-visible changes.\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n";
+    let source_changes = format!(
+        "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to version {source_version}.\n  * No user-visible changes.\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n"
+    );
     let target_changes = "-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n";
     with_spec_bodies_versions(http, source_version, target_version)
         .with(
@@ -117,7 +120,7 @@ fn with_validator_views_versions(
         )
         .with(
             "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.changes",
-            source_changes,
+            &source_changes,
         )
         .with(
             "https://api.opensuse.org/source/devel:languages:python/foo",
