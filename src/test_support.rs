@@ -210,6 +210,11 @@ pub struct FakeObsGateway {
     /// the real gateway's `default_alias`: None in most tests,
     /// where an empty label takes the literal "default" view.
     pub default_alias: Option<String>,
+    /// The instance this fake resolves to, when it IS a
+    /// per-instance view: mirrors `GeectlObsGateway::resolved`.
+    /// Tests building a view set it directly; `None` resolves
+    /// labels through `by_instance` like the root gateway.
+    pub resolved: Option<crate::obs_gateway::ResolvedInstance>,
 }
 
 impl FakeObsGateway {
@@ -267,6 +272,7 @@ impl FakeObsGateway {
             acting_login: None,
             by_instance: BTreeMap::new(),
             default_alias: None,
+            resolved: None,
         }
     }
 }
@@ -365,12 +371,7 @@ impl ObsGateway for FakeObsGateway {
             {
                 return Ok(self);
             }
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                format!(
-                    "no OBS client for instance {instance:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
-                ),
-            ));
+            return Err(crate::obs_gateway::no_obs_client_error(instance));
         }
         if instance.is_empty() {
             if let Some(alias) = &self.default_alias {
@@ -386,13 +387,71 @@ impl ObsGateway for FakeObsGateway {
         match self.by_instance.get(instance) {
             Some(view) => Ok(view),
             None if Some(instance) == self.default_alias.as_deref() => Ok(self),
-            None => Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                format!(
-                    "no OBS client for instance {instance:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
-                ),
-            )),
+            None => Err(crate::obs_gateway::no_obs_client_error(instance)),
         }
+    }
+    fn resolve_instance(
+        &self,
+        instance: &str,
+    ) -> Result<crate::obs_gateway::ResolvedInstance, GeectlError> {
+        use crate::obs_gateway::ResolvedInstance;
+        // A view answers with the instance it was resolved for.
+        if let Some(resolved) = &self.resolved {
+            return Ok(resolved.clone());
+        }
+        // Mirrors `for_instance`'s routing, answered as data.
+        let default_alias = self
+            .default_alias
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        if self.by_instance.is_empty() {
+            if instance.is_empty()
+                || instance == "default"
+                || Some(instance) == self.default_alias.as_deref()
+            {
+                return Ok(ResolvedInstance {
+                    alias: default_alias,
+                    is_default: true,
+                });
+            }
+            return Err(crate::obs_gateway::no_obs_client_error(instance));
+        }
+        if instance.is_empty() {
+            if let Some(alias) = &self.default_alias {
+                if self.by_instance.contains_key(alias) {
+                    return Ok(ResolvedInstance {
+                        alias: alias.clone(),
+                        is_default: true,
+                    });
+                }
+            }
+            if self.by_instance.contains_key("default") {
+                return Ok(ResolvedInstance {
+                    alias: "default".to_string(),
+                    is_default: self
+                        .default_alias
+                        .as_deref()
+                        .is_none_or(|alias| alias == "default"),
+                });
+            }
+            return Ok(ResolvedInstance {
+                alias: default_alias,
+                is_default: true,
+            });
+        }
+        if self.by_instance.contains_key(instance) {
+            return Ok(ResolvedInstance {
+                alias: instance.to_string(),
+                is_default: Some(instance) == self.default_alias.as_deref(),
+            });
+        }
+        if Some(instance) == self.default_alias.as_deref() {
+            return Ok(ResolvedInstance {
+                alias: instance.to_string(),
+                is_default: true,
+            });
+        }
+        Err(crate::obs_gateway::no_obs_client_error(instance))
     }
     fn acting_login(&self) -> Option<String> {
         self.acting_login.clone()
@@ -1774,5 +1833,79 @@ mod tests {
             Some("default-user")
         );
         assert!(gateway.for_instance("missing").is_err());
+    }
+
+    #[test]
+    fn fake_resolve_instance_reports_the_routed_alias_and_defaultness() {
+        // The fake mirrors the real gateway's routing answer: the
+        // filing alias resolves to itself and is the default, a
+        // view literally named `default` on another URL is not.
+        use crate::obs_gateway::ResolvedInstance;
+        let mut gateway = FakeObsGateway::new();
+        gateway
+            .by_instance
+            .insert("suse".to_string(), FakeObsGateway::new());
+        gateway
+            .by_instance
+            .insert("default".to_string(), FakeObsGateway::new());
+        gateway.default_alias = Some("suse".to_string());
+        assert_eq!(
+            gateway.resolve_instance("").unwrap(),
+            ResolvedInstance {
+                alias: "suse".to_string(),
+                is_default: true,
+            }
+        );
+        assert_eq!(
+            gateway.resolve_instance("suse").unwrap(),
+            ResolvedInstance {
+                alias: "suse".to_string(),
+                is_default: true,
+            }
+        );
+        assert_eq!(
+            gateway.resolve_instance("default").unwrap(),
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: false,
+            }
+        );
+        assert!(gateway.resolve_instance("missing").is_err());
+        // A stamped view answers with its own resolution,
+        // whatever label it is asked about — mirroring the
+        // resolution `from_instance_clients` stamps on real views.
+        let mut view = FakeObsGateway::new();
+        view.resolved = Some(ResolvedInstance {
+            alias: "suse".to_string(),
+            is_default: true,
+        });
+        assert_eq!(
+            view.resolve_instance("default").unwrap(),
+            ResolvedInstance {
+                alias: "suse".to_string(),
+                is_default: true,
+            }
+        );
+    }
+
+    #[test]
+    fn fake_resolve_instance_on_a_single_fake() {
+        use crate::obs_gateway::ResolvedInstance;
+        let gateway = FakeObsGateway::new();
+        assert_eq!(
+            gateway.resolve_instance("").unwrap(),
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: true,
+            }
+        );
+        assert_eq!(
+            gateway.resolve_instance("default").unwrap(),
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: true,
+            }
+        );
+        assert!(gateway.resolve_instance("suse").is_err());
     }
 }

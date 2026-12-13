@@ -21,7 +21,7 @@ use crate::atomic::atomic_write;
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
 use crate::handover::{new_run_id_with_prefix, strip_muse_variant_appendix};
-use crate::obs_gateway::ObsGateway;
+use crate::obs_gateway::{ObsGateway, ResolvedInstance};
 use crate::observer::TokenUsage;
 use crate::queue::{
     HandoffDecision, HandoffProgress, HandoffRecord, PendingFiling, QueueEntry, SpawnRecord,
@@ -95,6 +95,14 @@ pub const MAX_LOG_TAIL_BYTES: usize = 524_288;
 pub struct WorkerContext {
     pub run_id: String,
     pub package: String,
+    /// The RESOLVED instance alias: the alias the worker URL and
+    /// credentials select by (see `ObsGateway::resolve_instance`),
+    /// never the raw entry label — an unlabeled entry's worker
+    /// reads the filing alias here, and a `default` alias on
+    /// another URL reads `default` without the default's plain
+    /// credentials. The in-container geectl resolves this alias
+    /// to the same URL the daemon's gateway view uses, so the
+    /// worker URL and its credentials come from one resolution.
     pub instance: String,
     pub plan: UpdatePlan,
     #[serde(default)]
@@ -668,22 +676,21 @@ fn per_host_token_names(env_names: &[String]) -> Vec<String> {
 /// instance only: the `GEECTL_OBS_USERNAME_<ALIAS>` /
 /// `GEECTL_OBS_PASSWORD_<ALIAS>` / `GEECTL_OBS_APIKEY_<ALIAS>`
 /// names in `env_names` whose `<ALIAS>` is the uppercased alias
-/// of the instance the worker runs for. The default instance
-/// takes the `_DEFAULT` suffix; a legacy default-only entry (no
-/// alias at all) takes the same set. Every other alias's
-/// variables are withheld: a worker never receives another
-/// instance's credentials. `_FILE` variants are host paths,
-/// meaningless inside the container, so they are never passed:
-/// a suffix of exactly `FILE` or starting with `FILE_` is
-/// excluded. Sorted, deduplicated: the passthrough order is
-/// deterministic. The plain pair is already in
-/// [`CREDENTIAL_ENV`], so it never appears here.
-fn per_instance_obs_names(env_names: &[String], instance: &str) -> Vec<String> {
-    let alias = if instance.is_empty() || instance == "default" {
-        "DEFAULT".to_string()
-    } else {
-        instance.to_ascii_uppercase()
-    };
+/// of the instance the worker runs for. `alias` is the RESOLVED
+/// alias (see `ObsGateway::resolve_instance`): the filing alias
+/// for an unlabeled entry, the label itself for a tagged one —
+/// never the raw entry label, so a worker for a named filing
+/// alias receives that alias's variables instead of the
+/// `_DEFAULT` set. Every other alias's variables are withheld:
+/// a worker never receives another instance's credentials.
+/// `_FILE` variants are host paths, meaningless inside the
+/// container, so they are never passed: a suffix of exactly
+/// `FILE` or starting with `FILE_` is excluded. Sorted,
+/// deduplicated: the passthrough order is deterministic. The
+/// plain pair is already in [`CREDENTIAL_ENV`], so it never
+/// appears here.
+fn per_instance_obs_names(env_names: &[String], alias: &str) -> Vec<String> {
+    let alias = alias.to_ascii_uppercase();
     let mut names: Vec<String> = env_names
         .iter()
         .filter(|name| {
@@ -722,16 +729,19 @@ fn is_obs_credential_name(name: &str) -> bool {
     )
 }
 
-/// The fixed credential env names for one instance: the whole
-/// [`CREDENTIAL_ENV`] list for the default instance; for a named
-/// instance the forge tokens only — the plain OBS vars are the
-/// default instance's credentials and never pass to another
-/// instance's worker.
-fn fixed_credential_names(instance: &str) -> Vec<String> {
-    let default = instance.is_empty() || instance == "default";
+/// The fixed credential env names for one resolved instance:
+/// the whole [`CREDENTIAL_ENV`] list for the default instance;
+/// for any other instance the forge tokens only — the plain OBS
+/// vars are the default instance's credentials and never pass
+/// to another instance's worker. The test is
+/// `resolved.is_default`, never the alias string: a view
+/// literally named `default` on another URL is not the default
+/// instance, so its worker receives the alias's own variables
+/// and never the plain pair.
+fn fixed_credential_names(resolved: &ResolvedInstance) -> Vec<String> {
     CREDENTIAL_ENV
         .iter()
-        .filter(|name| default || !is_obs_credential_name(name))
+        .filter(|name| resolved.is_default || !is_obs_credential_name(name))
         .map(|n| n.to_string())
         .collect()
 }
@@ -788,33 +798,40 @@ fn env_present_and_nonblank(name: &str) -> bool {
 }
 
 /// Every credential env name the spawner passes through for a
-/// model and one OBS instance: the fixed list for that instance,
-/// the per-host forge tokens and the selected instance's OBS
-/// credential variables present in the daemon's environment,
-/// plus the provider key. A worker receives only its own
-/// instance's OBS credentials — never the plain default pair
-/// for a named instance, never another alias's variables.
+/// model and one resolved OBS instance: the fixed list for that
+/// instance, the per-host forge tokens and the selected
+/// instance's OBS credential variables present in the daemon's
+/// environment, plus the provider key. A worker receives only
+/// its own instance's OBS credentials — never the plain default
+/// pair for a named instance, never another alias's variables.
+/// `resolved` is the gateway resolution for the entry (see
+/// `ObsGateway::resolve_instance`), never the raw entry label:
+/// the worker URL and its credentials select together from it.
 /// Names, never values — the spawner hands podman `-e NAME` and
 /// podman reads the value from the daemon's environment at
 /// spawn time.
-pub fn credential_env_names(model: &str, instance: &str) -> Vec<String> {
+pub fn credential_env_names(model: &str, resolved: &ResolvedInstance) -> Vec<String> {
     let env_names: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
         .collect();
-    credential_env_names_in(model, &env_names, instance)
+    credential_env_names_in(model, &env_names, resolved)
 }
 
 /// The pure form of [`credential_env_names`], over an explicit
 /// environment-name list: tests pass a canned list, so the
 /// covered path never depends on ambient environment.
-fn credential_env_names_in(model: &str, env_names: &[String], instance: &str) -> Vec<String> {
-    let mut names: Vec<String> = fixed_credential_names(instance);
+fn credential_env_names_in(
+    model: &str,
+    env_names: &[String],
+    resolved: &ResolvedInstance,
+) -> Vec<String> {
+    let mut names: Vec<String> = fixed_credential_names(resolved);
     for per_host in per_host_token_names(env_names) {
         if !names.contains(&per_host) {
             names.push(per_host);
         }
     }
-    for per_instance in per_instance_obs_names(env_names, instance) {
+    for per_instance in per_instance_obs_names(env_names, &resolved.alias) {
         if !names.contains(&per_instance) {
             names.push(per_instance);
         }
@@ -1048,9 +1065,9 @@ impl LiveExecutor {
         agent: &AgentSettings,
         run_id: &str,
         workdir: &Path,
-        instance: &str,
+        resolved: &ResolvedInstance,
     ) -> Result<ContainerSpec, String> {
-        let env_passthrough: Vec<String> = credential_env_names(&agent.model, instance)
+        let env_passthrough: Vec<String> = credential_env_names(&agent.model, resolved)
             .into_iter()
             .filter(|name| env_present_and_nonblank(name))
             .collect();
@@ -1085,9 +1102,6 @@ impl UpdateExecutor for LiveExecutor {
         handoff: Option<&HandoffRecord>,
         handoff_decision: Option<&HandoffDecision>,
     ) -> Result<Execution, String> {
-        // The opencode spawn needs no OBS reads: the plan already
-        // carries the versions, the target, and the branch project.
-        let _ = gateway;
         if !dry_run.live() {
             let handoff_note = handoff.map_or(String::new(), |h| {
                 format!(" (re-spawn with handoff {})", h.fingerprint)
@@ -1161,6 +1175,19 @@ impl UpdateExecutor for LiveExecutor {
                 agent.workdir_root
             ));
         }
+        // Resolve the entry's instance through the gateway before
+        // reporting or writing anything: the worker URL and its
+        // credentials select together from the resolved client,
+        // never from the raw entry label. A label with no client
+        // fails the spawn here, so the entry escalates instead of
+        // running on another instance's credentials — and nothing
+        // is written for a run that never spawns.
+        let resolved = gateway.resolve_instance(&plan.instance).map_err(|e| {
+            format!(
+                "cannot resolve the worker instance for {}: {e}",
+                plan.package
+            )
+        })?;
         let run_id = new_run_id_with_prefix("opencode");
         // Report before writing: a failed report fails the
         // execution, and no brief, context, or container must
@@ -1182,7 +1209,7 @@ impl UpdateExecutor for LiveExecutor {
         let context = WorkerContext {
             run_id: run_id.clone(),
             package: plan.package.clone(),
-            instance: plan.instance.clone(),
+            instance: resolved.alias.clone(),
             plan: plan.clone(),
             handoff: handoff.cloned(),
             handoff_decision: handoff_decision.cloned(),
@@ -1198,7 +1225,7 @@ impl UpdateExecutor for LiveExecutor {
         let text = serde_json::to_string_pretty(&context)
             .map_err(|e| format!("cannot serialize worker context for {run_id}: {e}"))?;
         atomic_write(&workdir.join(CONTEXT_FILE), &text)?;
-        let spec = self.build_spec(agent, &run_id, &workdir, plan.instance.as_str())?;
+        let spec = self.build_spec(agent, &run_id, &workdir, &resolved)?;
         // Name the run and the workdir in a spawn failure: the
         // bare podman error omits both, while the neighboring
         // wrappers name theirs.
@@ -1409,7 +1436,14 @@ mod tests {
         // A named instance receives only its own OBS vars: the
         // plain default pair and every other alias's vars stay
         // out; the forge tokens and the provider key still pass.
-        let names = credential_env_names_in("anthropic/claude-opus-4-1", &[], "suse");
+        let names = credential_env_names_in(
+            "anthropic/claude-opus-4-1",
+            &[],
+            &ResolvedInstance {
+                alias: "suse".to_string(),
+                is_default: false,
+            },
+        );
         assert_eq!(
             names,
             vec!["GITHUB_TOKEN", "GITLAB_TOKEN", "ANTHROPIC_API_KEY",]
@@ -1432,7 +1466,14 @@ mod tests {
             "GEECTL_OBS_USERNAME_TW".to_string(),
         ];
         assert_eq!(
-            credential_env_names_in("anthropic/claude-opus-4-1", &env, ""),
+            credential_env_names_in(
+                "anthropic/claude-opus-4-1",
+                &env,
+                &ResolvedInstance {
+                    alias: "default".to_string(),
+                    is_default: true,
+                },
+            ),
             vec![
                 "GEECTL_OBS_USERNAME",
                 "GEECTL_OBS_PASSWORD",
@@ -1448,11 +1489,81 @@ mod tests {
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
         );
-        // A legacy default-only entry (no alias at all) takes the
-        // same set: the empty instance is the default instance.
+    }
+
+    #[test]
+    fn credential_env_names_default_alias_on_another_url_gets_no_plain_pair() {
+        // A view literally named `default` on another URL is not
+        // the default instance: its worker receives the alias's
+        // own `_DEFAULT` variables and the forge tokens, never
+        // the plain default pair.
+        let env = [
+            "GEECTL_OBS_USERNAME_DEFAULT".to_string(),
+            "GEECTL_OBS_PASSWORD_DEFAULT".to_string(),
+            "GEECTL_OBS_APIKEY_DEFAULT".to_string(),
+            "GEECTL_OBS_USERNAME".to_string(),
+            "GEECTL_OBS_PASSWORD".to_string(),
+            "GEECTL_OBS_APIKEY".to_string(),
+        ];
         assert_eq!(
-            credential_env_names_in("anthropic/claude-opus-4-1", &env, "default"),
-            credential_env_names_in("anthropic/claude-opus-4-1", &env, ""),
+            credential_env_names_in(
+                "anthropic/claude-opus-4-1",
+                &env,
+                &ResolvedInstance {
+                    alias: "default".to_string(),
+                    is_default: false,
+                },
+            ),
+            vec![
+                "GITHUB_TOKEN",
+                "GITLAB_TOKEN",
+                "GEECTL_OBS_APIKEY_DEFAULT",
+                "GEECTL_OBS_PASSWORD_DEFAULT",
+                "GEECTL_OBS_USERNAME_DEFAULT",
+                "ANTHROPIC_API_KEY",
+            ]
+            .into_iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn credential_env_names_unlabeled_entry_on_a_named_filing_alias() {
+        // An unlabeled entry routed through a named filing alias
+        // receives that alias's variables plus the plain pair
+        // (the filing URL IS the default URL), never the
+        // `_DEFAULT` set.
+        let env = [
+            "GEECTL_OBS_USERNAME_SUSE".to_string(),
+            "GEECTL_OBS_PASSWORD_SUSE".to_string(),
+            "GEECTL_OBS_APIKEY_SUSE".to_string(),
+            "GEECTL_OBS_USERNAME_DEFAULT".to_string(),
+            "GEECTL_OBS_PASSWORD_DEFAULT".to_string(),
+        ];
+        assert_eq!(
+            credential_env_names_in(
+                "anthropic/claude-opus-4-1",
+                &env,
+                &ResolvedInstance {
+                    alias: "suse".to_string(),
+                    is_default: true,
+                },
+            ),
+            vec![
+                "GEECTL_OBS_USERNAME",
+                "GEECTL_OBS_PASSWORD",
+                "GEECTL_OBS_APIKEY",
+                "GITHUB_TOKEN",
+                "GITLAB_TOKEN",
+                "GEECTL_OBS_APIKEY_SUSE",
+                "GEECTL_OBS_PASSWORD_SUSE",
+                "GEECTL_OBS_USERNAME_SUSE",
+                "ANTHROPIC_API_KEY",
+            ]
+            .into_iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
         );
     }
 
@@ -1491,7 +1602,14 @@ mod tests {
         // A named instance still gets the per-host forge tokens
         // and the provider key, but not the plain OBS pair.
         assert_eq!(
-            credential_env_names_in("anthropic/claude-opus-4-1", &env, "suse"),
+            credential_env_names_in(
+                "anthropic/claude-opus-4-1",
+                &env,
+                &ResolvedInstance {
+                    alias: "suse".to_string(),
+                    is_default: false,
+                },
+            ),
             vec![
                 "GITHUB_TOKEN",
                 "GITLAB_TOKEN",
@@ -1521,7 +1639,14 @@ mod tests {
         // the other aliases' vars stay out: a suse worker gets
         // only suse's credentials.
         assert_eq!(
-            credential_env_names_in("anthropic/claude-opus-4-1", &env, "suse"),
+            credential_env_names_in(
+                "anthropic/claude-opus-4-1",
+                &env,
+                &ResolvedInstance {
+                    alias: "suse".to_string(),
+                    is_default: false,
+                },
+            ),
             vec![
                 "GITHUB_TOKEN",
                 "GITLAB_TOKEN",
@@ -1911,8 +2036,137 @@ mod tests {
         // only names present in this process's environment.
         // The test plan is a default-instance plan (see
         // `factory_plan`): the candidates are the default set.
-        let candidates = credential_env_names("anthropic/claude-opus-4-1", "default");
+        let candidates = credential_env_names(
+            "anthropic/claude-opus-4-1",
+            &ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: true,
+            },
+        );
         assert!(spec.env_passthrough.iter().all(|n| candidates.contains(n)));
+    }
+
+    #[test]
+    fn execute_live_resolves_the_worker_instance_from_the_gateway() {
+        // An unlabeled entry on a named filing alias spawns with
+        // the filing alias in the worker context, so the
+        // in-container geectl resolves the same instance the
+        // daemon's gateway view uses — never the literal
+        // `default`.
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = opencode_agent(dir.path());
+        let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
+        let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        let mut plan = factory_plan();
+        plan.instance = String::new();
+        let mut gateway = FakeObsGateway::new();
+        gateway
+            .by_instance
+            .insert("suse".to_string(), FakeObsGateway::new());
+        gateway
+            .by_instance
+            .insert("default".to_string(), FakeObsGateway::new());
+        gateway.default_alias = Some("suse".to_string());
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        let workdir = Path::new(&spawn.workdir);
+        let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
+        let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
+        assert_eq!(context.instance, "suse");
+        assert_eq!(spawned.borrow().len(), 1);
+    }
+
+    #[test]
+    fn execute_live_resolves_through_a_gateway_view() {
+        // The worker passes the entry's resolved view: the view
+        // answers with the instance it was resolved for, so the
+        // worker context carries that alias. The view's resolution
+        // is stamped the way `from_instance_clients` stamps real
+        // views.
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = opencode_agent(dir.path());
+        let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
+        let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        let mut plan = factory_plan();
+        plan.instance = "suse".to_string();
+        let mut gateway = FakeObsGateway::new();
+        let mut suse = FakeObsGateway::new();
+        suse.resolved = Some(ResolvedInstance {
+            alias: "suse".to_string(),
+            is_default: true,
+        });
+        gateway.by_instance.insert("suse".to_string(), suse);
+        gateway.default_alias = Some("suse".to_string());
+        let view = gateway.for_instance("suse").unwrap();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, view, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        let workdir = Path::new(&spawn.workdir);
+        let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
+        let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
+        assert_eq!(context.instance, "suse");
+        assert_eq!(spawned.borrow().len(), 1);
+    }
+
+    #[test]
+    fn execute_live_keeps_a_default_alias_on_another_url_out_of_the_default_credentials() {
+        // An entry tagged `default` whose `default` view lives on
+        // another URL spawns with instance `default` — and the
+        // spec's env passthrough carries no plain OBS variables:
+        // the resolved instance is not the default instance.
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = opencode_agent(dir.path());
+        let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
+        let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        let plan = factory_plan();
+        assert_eq!(plan.instance, "default");
+        let mut gateway = FakeObsGateway::new();
+        gateway
+            .by_instance
+            .insert("suse".to_string(), FakeObsGateway::new());
+        gateway
+            .by_instance
+            .insert("default".to_string(), FakeObsGateway::new());
+        gateway.default_alias = Some("suse".to_string());
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        let workdir = Path::new(&spawn.workdir);
+        let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
+        let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
+        assert_eq!(context.instance, "default");
+        let specs = spawned.borrow();
+        assert_eq!(specs.len(), 1);
+        assert!(
+            !specs[0].env_passthrough.iter().any(|name| {
+                matches!(
+                    name.as_str(),
+                    "GEECTL_OBS_USERNAME"
+                        | "GEECTL_OBS_PASSWORD"
+                        | "GEECTL_OBS_APIKEY"
+                        | "OSC_USERNAME"
+                        | "OSC_PASSWORD"
+                )
+            }),
+            "a default alias on another URL must not receive the plain pair: {:?}",
+            specs[0].env_passthrough
+        );
     }
 
     #[test]

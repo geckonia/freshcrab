@@ -72,6 +72,41 @@ pub(crate) fn retry_transient<T>(
 /// forge in the target (OBS incident or Gitea pull request) and the
 /// gateway files it through geectl's unified maintenance submission;
 /// there is no silent fallback between forges.
+/// The instance a label resolves to, for the worker URL and
+/// credentials together: the label the entry carries is not the
+/// key — an unlabeled entry resolves to the filing alias, and a
+/// label naming the default alias on another URL resolves to that
+/// alias without the default's plain credentials. `is_default` is
+/// true only when the resolved instance is the filing (default)
+/// instance: only then do the plain OBS credential names apply
+/// (geectl's own resolver reads the plain variables for the
+/// default URL only — see `resolve_obs_for_url` — so a worker
+/// for another URL must never receive them).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedInstance {
+    /// The alias the worker URL and credential variables select
+    /// by: the filing alias for an unlabeled entry, the label
+    /// itself for a tagged one.
+    pub alias: String,
+    /// True when the resolved instance is the filing (default)
+    /// instance.
+    pub is_default: bool,
+}
+
+/// The refusal for a label with no OBS client: the instance is
+/// not scannable from the configured instances, so the work
+/// escalates instead of filing through another instance's
+/// credentials. One constructor so `for_instance` and
+/// `resolve_instance` can never desync on the wording.
+pub(crate) fn no_obs_client_error(instance: &str) -> GeectlError {
+    GeectlError::new(
+        ErrorKind::ConfigError,
+        format!(
+            "no OBS client for instance {instance:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
+        ),
+    )
+}
+
 pub trait ObsGateway {
     /// The gateway view for one instance alias: filings and
     /// reads for work tagged with that instance go through its
@@ -89,6 +124,19 @@ pub trait ObsGateway {
     /// empty scan never silently routes tagged work through the
     /// default client.
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError>;
+    /// Resolve `instance` to the alias the worker URL and
+    /// credentials select by, with whether the plain default
+    /// credentials apply: the same routing as [`for_instance`],
+    /// answered as data. An empty label resolves to the filing
+    /// alias (or the default client when none is known); a label
+    /// naming the default alias on another URL resolves to that
+    /// alias with `is_default` false, so the worker receives the
+    /// alias's own variables and never the plain pair. A view
+    /// answers with the instance it was resolved for. A label
+    /// with no client is an error, like [`for_instance`]: the
+    /// caller fails closed instead of routing through another
+    /// instance's credentials.
+    fn resolve_instance(&self, instance: &str) -> Result<ResolvedInstance, GeectlError>;
     /// The acting OBS login on this view's client: the Basic
     /// username the view authenticates as, for the branch project
     /// and the forward self-check. None when the view carries no
@@ -342,6 +390,15 @@ pub struct GeectlObsGateway<'a> {
     /// gateway's own (default) client, which is the default
     /// instance's client by construction.
     default_alias: Option<String>,
+    /// The instance this gateway resolves to, when it IS a
+    /// per-instance view: the alias and default-ness
+    /// [`from_instance_clients`] stamped at construction. None
+    /// on the root gateway, which resolves labels through
+    /// `by_instance` instead. A view answers
+    /// [`resolve_instance`] from this field: it holds no alias
+    /// map of its own, so without it the view could not say
+    /// which instance it is.
+    resolved: Option<ResolvedInstance>,
 }
 
 impl<'a> GeectlObsGateway<'a> {
@@ -351,6 +408,7 @@ impl<'a> GeectlObsGateway<'a> {
             gitea: None,
             by_instance: BTreeMap::new(),
             default_alias: None,
+            resolved: None,
         }
     }
 
@@ -371,6 +429,17 @@ impl<'a> GeectlObsGateway<'a> {
         let mut by_instance = BTreeMap::new();
         for (alias, client) in clients {
             let mut view = GeectlObsGateway::new(client);
+            // The view IS this alias: stamp the resolution it
+            // answers with, so the worker URL and credentials
+            // select together from the resolved client. Only
+            // the filing alias's view is the default instance —
+            // a view literally named `default` on another URL
+            // is not, so its worker never receives the plain
+            // default credentials.
+            view.resolved = Some(ResolvedInstance {
+                alias: alias.clone(),
+                is_default: Some(alias.as_str()) == default_alias.as_deref(),
+            });
             if Some(alias.as_str()) == default_alias.as_deref() {
                 if let Some(gitea) = gitea {
                     view = view.with_gitea(gitea);
@@ -383,6 +452,7 @@ impl<'a> GeectlObsGateway<'a> {
             gitea,
             by_instance,
             default_alias,
+            resolved: None,
         }
     }
 
@@ -513,12 +583,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
             {
                 return Ok(self);
             }
-            return Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                format!(
-                    "no OBS client for instance {instance:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
-                ),
-            ));
+            return Err(no_obs_client_error(instance));
         }
         if instance.is_empty() {
             // Explicitly default work: the default view when one
@@ -538,13 +603,71 @@ impl ObsGateway for GeectlObsGateway<'_> {
             // default work too: it takes the default client when
             // no view exists for it.
             None if Some(instance) == self.default_alias.as_deref() => Ok(self),
-            None => Err(GeectlError::new(
-                ErrorKind::ConfigError,
-                format!(
-                    "no OBS client for instance {instance:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
-                ),
-            )),
+            None => Err(no_obs_client_error(instance)),
         }
+    }
+    fn resolve_instance(&self, instance: &str) -> Result<ResolvedInstance, GeectlError> {
+        // A view answers with the instance it was resolved for:
+        // the worker it was resolved for selects its URL and
+        // credentials from this, never from the raw entry label.
+        if let Some(resolved) = &self.resolved {
+            return Ok(resolved.clone());
+        }
+        // The root gateway: the same routing as `for_instance`,
+        // answered as data. The default alias is the filing
+        // alias when one is known, else the default client
+        // itself — the plain credentials belong to that URL
+        // only, so `is_default` is true exactly for it.
+        let default_alias = self
+            .default_alias
+            .clone()
+            .unwrap_or_else(|| "default".to_string());
+        if self.by_instance.is_empty() {
+            // One client only: it IS the default client.
+            if instance.is_empty()
+                || instance == "default"
+                || Some(instance) == self.default_alias.as_deref()
+            {
+                return Ok(ResolvedInstance {
+                    alias: default_alias,
+                    is_default: true,
+                });
+            }
+            return Err(no_obs_client_error(instance));
+        }
+        if instance.is_empty() {
+            // Explicitly default work: the filing alias's view
+            // when one exists, else the gateway's own (default)
+            // client.
+            if let Some(alias) = &self.default_alias {
+                if self.by_instance.contains_key(alias) {
+                    return Ok(ResolvedInstance {
+                        alias: alias.clone(),
+                        is_default: true,
+                    });
+                }
+            }
+            return Ok(ResolvedInstance {
+                alias: default_alias,
+                is_default: true,
+            });
+        }
+        if self.by_instance.contains_key(instance) {
+            return Ok(ResolvedInstance {
+                alias: instance.to_string(),
+                is_default: Some(instance) == self.default_alias.as_deref(),
+            });
+        }
+        // A label naming the default alias is explicitly default
+        // work too: it takes the default client when no view
+        // exists for it.
+        if Some(instance) == self.default_alias.as_deref() {
+            return Ok(ResolvedInstance {
+                alias: instance.to_string(),
+                is_default: true,
+            });
+        }
+        Err(no_obs_client_error(instance))
     }
     fn acting_login(&self) -> Option<String> {
         match self.obs.credentials() {
@@ -948,6 +1071,185 @@ mod tests {
                 .source_file("openSUSE:Factory", "foo", "foo.spec", None)
                 .unwrap(),
             "default spec"
+        );
+    }
+
+    #[test]
+    fn resolve_instance_reports_the_routed_alias_and_defaultness() {
+        // The routing answer, not just the read through it: a
+        // named alias resolves to itself and is not the default,
+        // the filing alias resolves to itself and is, an unlabeled
+        // entry resolves to the filing alias, and a view answers
+        // with the instance it was resolved for, whatever label it
+        // is asked about.
+        let http = FakeHttpClient::new();
+        let default_obs = ObsClient::new(&http);
+        let mut clients = std::collections::HashMap::new();
+        clients.insert("default".to_string(), ObsClient::new(&http));
+        clients.insert(
+            "suse".to_string(),
+            ObsClient::with_base_and_credentials(
+                &http,
+                "https://api.suse.example",
+                geectl::auth::Credentials::None,
+            )
+            .unwrap(),
+        );
+        let gateway = GeectlObsGateway::from_instance_clients(
+            &default_obs,
+            clients
+                .iter()
+                .map(|(alias, client)| (alias.clone(), client)),
+            Some("default".to_string()),
+            None,
+        );
+        assert_eq!(
+            gateway.resolve_instance("suse").unwrap(),
+            ResolvedInstance {
+                alias: "suse".to_string(),
+                is_default: false,
+            }
+        );
+        assert_eq!(
+            gateway.resolve_instance("default").unwrap(),
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: true,
+            }
+        );
+        assert_eq!(
+            gateway.resolve_instance("").unwrap(),
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: true,
+            }
+        );
+        assert_eq!(
+            gateway
+                .for_instance("suse")
+                .unwrap()
+                .resolve_instance("default")
+                .unwrap(),
+            ResolvedInstance {
+                alias: "suse".to_string(),
+                is_default: false,
+            }
+        );
+        assert_eq!(
+            gateway
+                .for_instance("")
+                .unwrap()
+                .resolve_instance("suse")
+                .unwrap(),
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: true,
+            }
+        );
+        let err = match gateway.resolve_instance("missing") {
+            Ok(resolved) => panic!("resolve_instance routed an alias with no client: {resolved:?}"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string()
+                .contains("no OBS client for instance \"missing\""),
+            "wrong refusal: {err}"
+        );
+    }
+
+    #[test]
+    fn resolve_instance_on_a_named_filing_alias() {
+        // The filing alias is `suse`: an unlabeled entry resolves
+        // to it, and a view literally named `default` on another
+        // URL is not the default instance.
+        let http = FakeHttpClient::new();
+        let default_obs = ObsClient::new(&http);
+        let mut clients = std::collections::HashMap::new();
+        clients.insert("default".to_string(), ObsClient::new(&http));
+        clients.insert(
+            "suse".to_string(),
+            ObsClient::with_base_and_credentials(
+                &http,
+                "https://api.suse.example",
+                geectl::auth::Credentials::None,
+            )
+            .unwrap(),
+        );
+        let gateway = GeectlObsGateway::from_instance_clients(
+            &default_obs,
+            clients
+                .iter()
+                .map(|(alias, client)| (alias.clone(), client)),
+            Some("suse".to_string()),
+            None,
+        );
+        assert_eq!(
+            gateway.resolve_instance("").unwrap(),
+            ResolvedInstance {
+                alias: "suse".to_string(),
+                is_default: true,
+            }
+        );
+        assert_eq!(
+            gateway.resolve_instance("default").unwrap(),
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: false,
+            }
+        );
+        assert_eq!(
+            gateway.resolve_instance("suse").unwrap(),
+            ResolvedInstance {
+                alias: "suse".to_string(),
+                is_default: true,
+            }
+        );
+        assert_eq!(
+            gateway
+                .for_instance("default")
+                .unwrap()
+                .resolve_instance("")
+                .unwrap(),
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: false,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_instance_on_a_single_client_gateway() {
+        let http = FakeHttpClient::new();
+        let obs = ObsClient::new(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        // One client only: it IS the default client, so the empty
+        // label and the `default` label both resolve to it.
+        assert_eq!(
+            gateway.resolve_instance("").unwrap(),
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: true,
+            }
+        );
+        assert_eq!(
+            gateway.resolve_instance("default").unwrap(),
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: true,
+            }
+        );
+        let err = match gateway.resolve_instance("suse") {
+            Ok(resolved) => panic!(
+                "resolve_instance routed a tagged entry through the single client: {resolved:?}"
+            ),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string()
+                .contains("no OBS client for instance \"suse\""),
+            "wrong refusal: {err}"
         );
     }
 
