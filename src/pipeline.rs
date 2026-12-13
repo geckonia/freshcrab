@@ -1777,32 +1777,46 @@ fn muse_backend_down(queue: &Queue, now: u64) -> bool {
 /// failure tripping the flag would misdirect the `auto`
 /// fallback at the next cycle; per-backend outage state is a
 /// separate design question, not this leaf.
-fn executor_for_dispatch(config: &Config, queue: &Queue, now: u64) -> Box<dyn UpdateExecutor> {
+/// A `current_dir()` failure (bare queue filename, deleted cwd)
+/// returns an error instead of an executor: the pipeline refuses
+/// this dispatch and the daemon continues next cycle, instead of
+/// the daemon unwinding out of the dispatch (see `Queue::data_dir`).
+fn executor_for_dispatch(
+    config: &Config,
+    queue: &Queue,
+    now: u64,
+) -> Result<Box<dyn UpdateExecutor>, String> {
     let Some(agent) = &config.agent else {
-        return Box::new(DryRunExecutor);
+        return Ok(Box::new(DryRunExecutor));
     };
     // The Muse check reads handover files, so it runs only when
     // the selected backend can fall back to or from Muse.
     let muse_down = || muse_backend_down(queue, now);
     let opencode_down = queue.llm_backend_outage().is_some();
     match agent.backend {
-        AgentBackend::Opencode => opencode_executor(agent),
+        AgentBackend::Opencode => Ok(opencode_executor(agent)),
         AgentBackend::Muse => {
             if !muse_down() {
-                Box::new(MuseExecutor::new(queue.data_dir(), Some(agent.clone())))
+                let data_dir = queue
+                    .data_dir()
+                    .map_err(|e| format!("cannot resolve queue data dir for Muse dispatch: {e}"))?;
+                Ok(Box::new(MuseExecutor::new(data_dir, Some(agent.clone()))))
             } else if agent.opencode_configured() && !opencode_down {
-                opencode_executor(agent)
+                Ok(opencode_executor(agent))
             } else {
-                Box::new(DryRunExecutor)
+                Ok(Box::new(DryRunExecutor))
             }
         }
         AgentBackend::Auto => {
             if !opencode_down {
-                opencode_executor(agent)
+                Ok(opencode_executor(agent))
             } else if !muse_down() {
-                Box::new(MuseExecutor::new(queue.data_dir(), Some(agent.clone())))
+                let data_dir = queue
+                    .data_dir()
+                    .map_err(|e| format!("cannot resolve queue data dir for Muse dispatch: {e}"))?;
+                Ok(Box::new(MuseExecutor::new(data_dir, Some(agent.clone()))))
             } else {
-                Box::new(DryRunExecutor)
+                Ok(Box::new(DryRunExecutor))
             }
         }
     }
@@ -2847,7 +2861,7 @@ pub fn run_pipeline_once(
     // mode without an `agent:` section, or with both backends down,
     // the entries refuse and escalate instead of filing (see
     // `executor_for_dispatch`).
-    let executor = executor_for_dispatch(config, queue, now);
+    let executor = executor_for_dispatch(config, queue, now)?;
     // The worker drives OBS through the gateway (geectl behind it);
     // the Factory collector keeps the raw ObsClient (its public
     // reads are geectl calls, not freshcrab OBS logic). The gateway
@@ -11958,7 +11972,8 @@ mod tests {
             agent: None,
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now_unix());
+        let executor = executor_for_dispatch(&config, &queue, now_unix())
+            .expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -11977,7 +11992,8 @@ mod tests {
             agent: None,
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now_unix());
+        let executor = executor_for_dispatch(&config, &queue, now_unix())
+            .expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
@@ -12000,7 +12016,8 @@ mod tests {
             agent: Some(dispatch_agent(&dir)),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now_unix());
+        let executor = executor_for_dispatch(&config, &queue, now_unix())
+            .expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
@@ -12051,7 +12068,8 @@ mod tests {
             agent: Some(agent),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now_unix());
+        let executor = executor_for_dispatch(&config, &queue, now_unix())
+            .expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -12232,7 +12250,8 @@ mod tests {
             agent: Some(muse_agent()),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now_unix());
+        let executor = executor_for_dispatch(&config, &queue, now_unix())
+            .expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -12257,6 +12276,59 @@ mod tests {
     }
 
     #[test]
+    fn executor_for_dispatch_muse_backend_deleted_cwd_refuses() {
+        // A cwd lookup failure refuses this dispatch instead of
+        // aborting the daemon: `data_dir()` errors, the error
+        // propagates through `executor_for_dispatch`'s `Result`,
+        // and `run_pipeline_once` returns it (the daemon logs it
+        // and continues next cycle). cwd is process-global and
+        // the test binary runs tests in parallel, so the
+        // deleted-cwd half runs in a subprocess: this test
+        // re-invokes itself with FRESHCRAB_TEST_DELETED_CWD set.
+        // The child output must show exactly one passed test —
+        // a filter miss would exit 0 with zero tests run.
+        if std::env::var_os("FRESHCRAB_TEST_DELETED_CWD").is_none() {
+            let exe = std::env::current_exe().expect("test binary path");
+            let output = std::process::Command::new(exe)
+                .arg("--exact")
+                .arg("pipeline::tests::executor_for_dispatch_muse_backend_deleted_cwd_refuses")
+                .env("FRESHCRAB_TEST_DELETED_CWD", "1")
+                .output()
+                .expect("spawn test subprocess");
+            assert!(
+                output.status.success(),
+                "subprocess exit: {}",
+                output.status
+            );
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                stdout.contains("1 passed"),
+                "subprocess must run exactly one test: {stdout}"
+            );
+            return;
+        }
+        // Child: build the queue with a bare filename while the
+        // cwd exists, then delete the cwd — `data_dir()` must
+        // read it and fail.
+        let dir = test_dir("m7-deleted-cwd");
+        std::env::set_current_dir(&dir).unwrap();
+        let queue = Queue::open_read("queue.json").unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let config = Config {
+            agent: Some(muse_agent()),
+            ..Config::default()
+        };
+        let err = match executor_for_dispatch(&config, &queue, now_unix()) {
+            Ok(_) => panic!("deleted cwd must refuse the dispatch"),
+            Err(err) => err,
+        };
+        assert!(
+            err.contains("cannot resolve queue data dir"),
+            "refusal names the data dir: {err}"
+        );
+    }
+
+    #[test]
     fn executor_for_dispatch_muse_backend_plans_in_dry_run() {
         // Dry-run logs the would-hand-over plan — never the live
         // executor's "would spawn the worker container" note with
@@ -12267,7 +12339,8 @@ mod tests {
             agent: Some(muse_agent()),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now_unix());
+        let executor = executor_for_dispatch(&config, &queue, now_unix())
+            .expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
@@ -12306,7 +12379,8 @@ mod tests {
             agent: Some(agent),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now);
+        let executor =
+            executor_for_dispatch(&config, &queue, now).expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
@@ -12357,7 +12431,8 @@ mod tests {
                 .contains_key("anthropic/claude-opus-4-1"),
             "the fallback model is unpriced in this config"
         );
-        let executor = executor_for_dispatch(&config, &queue, now);
+        let executor =
+            executor_for_dispatch(&config, &queue, now).expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -12380,7 +12455,8 @@ mod tests {
             agent: Some(muse_agent()),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now);
+        let executor =
+            executor_for_dispatch(&config, &queue, now).expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -12406,7 +12482,8 @@ mod tests {
             agent: Some(agent),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now);
+        let executor =
+            executor_for_dispatch(&config, &queue, now).expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -12434,7 +12511,8 @@ mod tests {
             agent: Some(agent),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now_unix());
+        let executor = executor_for_dispatch(&config, &queue, now_unix())
+            .expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -12461,7 +12539,8 @@ mod tests {
             agent: Some(agent),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now_unix());
+        let executor = executor_for_dispatch(&config, &queue, now_unix())
+            .expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
@@ -12500,7 +12579,8 @@ mod tests {
             agent: Some(agent),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now_unix());
+        let executor = executor_for_dispatch(&config, &queue, now_unix())
+            .expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
@@ -12539,7 +12619,8 @@ mod tests {
             agent: Some(agent),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config, &queue, now);
+        let executor =
+            executor_for_dispatch(&config, &queue, now).expect("dispatch resolves an executor");
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
