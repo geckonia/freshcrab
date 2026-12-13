@@ -8,6 +8,12 @@
 //! reads it read-only except for the claim rename and state
 //! transitions. A handover file is written atomically, so the
 //! watcher never reads a half-written one.
+//!
+//! The revoke protocol (see `revoke_handover_file`): the daemon
+//! publishes `revoked` once and never rewrites it; after
+//! publishing it defers to whatever terminal state the watcher
+//! wrote since, and the watcher marks a `revoked` run with a
+//! completion file `completed` instead of dropping it.
 
 use crate::atomic::{atomic_write, atomic_write_if_unchanged, hash_bytes};
 use crate::config::{AgentBackend, AgentSettings};
@@ -42,7 +48,12 @@ pub const HANDOVER_STATE_COLLECTED: &str = "collected";
 
 /// The handover state the daemon writes on reclaim: the run
 /// is revoked, so the watcher closes the worker on sight instead
-/// of spawning or collecting it.
+/// of spawning or collecting it. The watcher-side half of the
+/// revoke protocol: a run whose completion file is present when
+/// the watcher sees `revoked` finished before the revoke landed,
+/// so the watcher marks the pair `completed` instead of dropping
+/// it — the work is done, and closing the worker is a no-op on
+/// a finished worker.
 pub const HANDOVER_STATE_REVOKED: &str = "revoked";
 
 /// The handover state the watcher writes on a terminal stop
@@ -811,13 +822,15 @@ impl UpdateExecutor for MuseExecutor {
 /// watcher; a file the watcher never claimed names no worker,
 /// so it is removed instead; a file already gone needs nothing;
 /// a file whose run already finished stays parked for collect,
-/// never revoked.
+/// never revoked; a file the watcher already terminal-stopped
+/// stays parked too, so collect can route its failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevokeOutcome {
     Revoked,
     Removed,
     Gone,
     Completed,
+    Failed,
 }
 
 /// The claimed variant of a handover path: the watcher claims
@@ -906,31 +919,57 @@ fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::i
 /// completion file present) is left in place, never revoked:
 /// there is no worker left to close, and collect is a separate
 /// step — only the routed tail marks a finished run collected.
-/// The guard lives here, not only at the call site: reclaim can
-/// reach a finished run when the run finishes after reclaim's
-/// filter ran, or when reclaim reaches a run that finished long
-/// before. A malformed file errors: it stays for human triage,
-/// never silently deleted.
+/// A file the watcher already terminal-stopped (`failed`) is
+/// left in place too: the failure is collect's crash path, and
+/// revoking it would drop the report. The guard lives here, not
+/// only at the call site: reclaim can reach a finished run when
+/// the run finishes after reclaim's filter ran, or when reclaim
+/// reaches a run that finished long before. A malformed file
+/// errors: it stays for human triage, never silently deleted.
+///
+/// The protocol, not a compensating rewrite: `revoked` is
+/// published once and never taken back — the watcher closes the
+/// worker on sight of it, and restoring the old bytes cannot
+/// undo that close. So the revoke decides completion before
+/// publishing, and after publishing it re-reads the handover
+/// and defers to whatever the watcher wrote since: a `completed`
+/// or `failed` state the watcher wrote after the revoke stands,
+/// and the outcome reports it, so reclaim preserves the spawn
+/// for collect. When the completion file appeared after the
+/// revoke write but the watcher has not marked `completed` yet,
+/// the outcome still reports completed and the spawn is
+/// preserved: the watcher-side half of the protocol marks the
+/// pair `completed` on seeing `revoked` with a completion file
+/// present (the work finished before the revoke landed; closing
+/// the worker is a no-op on a finished worker), so the run is
+/// collected, not dropped. The `revoked` bytes stay as published
+/// in that case — the daemon never rewrites history it already
+/// showed the watcher.
 /// The completed guard is re-checked on a fresh read immediately
 /// before any mutation, so a completion or claim landing after
 /// the first read is observed instead of clobbered — and the
 /// revoke write is conditional on the file still being the one
 /// just read, so a completion landing between the fresh read and
-/// the write refuses instead of overwriting it. The check and
-/// the rename are still two separate operations, so a transition
-/// landing in that last instant is not caught — the guard only
-/// narrows the window to one read plus one rename.
+/// the write refuses instead of overwriting it. A completion can
+/// still land in the separate sidecar while the handover bytes
+/// and mtime stay unchanged, which the hash guard cannot see:
+/// the post-write re-read catches it, and the outcome reports
+/// completed with the `revoked` bytes left standing. A
+/// completion landing after that last check is not caught — the
+/// check and the caller's spawn clear are still two separate
+/// operations.
 const REVOKE_RECHECK_ATTEMPTS: usize = 3;
 
 /// The outcome of re-checking the revoke target on a fresh read
-/// immediately before mutating it: the file finished since the
-/// first read, vanished, or is still revocable with the fresh
-/// live path, file, and the raw text and mtime the guarded write
+/// immediately before mutating it: the file finished or failed
+/// since the first read (parked, with the outcome reclaim
+/// reports), vanished, or is still revocable with the fresh live
+/// path, file, and the raw text and mtime the guarded write
 /// compares against — the write serializes the fresh file, never
 /// the stale first read.
 #[derive(Debug)]
 enum RecheckedRevoke {
-    Park,
+    Park(RevokeOutcome),
     Gone,
     Proceed(RecheckedFile),
 }
@@ -946,25 +985,108 @@ struct RecheckedFile {
     mtime: Option<std::time::SystemTime>,
 }
 
-/// Re-read the live handover file and re-run the completed guard
+/// Whether a revoke failure can heal on its own: a permanently
+/// unreadable file (malformed, over the size cap, not a regular
+/// file, or left inconsistent by a removal the daemon could not
+/// verify) fails the same way every cycle and pins the entry, so
+/// reclaim escalates it for triage; a transient failure (an I/O
+/// error, or the file changing under the revoke) is retried next
+/// cycle. The distinction is by error source, never by matching
+/// on a message: a parse failure is permanent, a guard-read
+/// failure is permanent only when the guard names a size or
+/// shape refusal, and every other I/O failure is transient.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RevokeError {
+    Permanent(String),
+    Transient(String),
+}
+
+impl std::fmt::Display for RevokeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for RevokeError {}
+
+impl RevokeError {
+    /// The failure's message, without the permanent/transient
+    /// classification: the text the caller logs.
+    pub fn message(&self) -> &str {
+        match self {
+            RevokeError::Permanent(message) | RevokeError::Transient(message) => message,
+        }
+    }
+
+    /// True when the failure is permanent: the file will fail
+    /// the same way on the next cycle, so the caller escalates
+    /// instead of retrying.
+    pub fn is_permanent(&self) -> bool {
+        matches!(self, RevokeError::Permanent(_))
+    }
+}
+
+/// Whether a read or guard failure names a permanently unreadable
+/// file: the bounded reader and the guard read refuse an over-cap
+/// or non-regular file in those words, and a file in that shape
+/// never becomes readable by waiting. Any other I/O failure is
+/// transient — a permission or disk error the next cycle may not
+/// see. The wording is pinned by the reader's and the guard's
+/// tests, so a rewording there must update this match.
+fn permanent_read_failure(message: &str) -> bool {
+    message.contains("not a regular file") || message.contains("-byte cap")
+}
+
+/// The terminal outcome for a handover file as it stands: a
+/// finished run reports completed (the `completed` state, or its
+/// completion file present — the watcher marks `completed` only
+/// once the verdict sidecar lands too, so a run awaiting its
+/// delegate still shows a completion file with a pre-completed
+/// state), a watcher-stopped run reports failed. Anything else
+/// is still revocable.
+fn terminal_revoke_outcome(file: &HandoverFile, live: &Path) -> Option<RevokeOutcome> {
+    if file.state == HANDOVER_STATE_COMPLETED || completion_file_present(file, live) {
+        return Some(RevokeOutcome::Completed);
+    }
+    if file.state == HANDOVER_STATE_FAILED {
+        return Some(RevokeOutcome::Failed);
+    }
+    None
+}
+
+/// Re-read the live handover file and re-run the terminal guard
 /// on the fresh read: a completion landing between the first read
 /// and the revoke mutation must park the file, not be clobbered
 /// to revoked, and a claim landing in the same window must be
 /// observed — a claimed file is revoked, never removed as
-/// unclaimed. A vanished file is already gone; any other read or
-/// parse failure errors, so the file stays for human triage.
-fn recheck_revoke_target(path: &Path) -> Result<RecheckedRevoke, String> {
+/// unclaimed. A watcher `failed` landing in the same window
+/// parks too: the failure is collect's crash path, not a revoke.
+/// A vanished file is already gone; a parse failure is permanent
+/// (the file will not un-malform itself), any other read failure
+/// is transient, so the file stays for the next cycle.
+fn recheck_revoke_target(path: &Path) -> Result<RecheckedRevoke, RevokeError> {
     let (live, text) = match read_live_handover(path) {
         Ok(found) => found,
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(RecheckedRevoke::Gone);
         }
-        Err((_, e)) => return Err(e.to_string()),
+        Err((_, e)) => {
+            let message = e.to_string();
+            return Err(if permanent_read_failure(&message) {
+                RevokeError::Permanent(message)
+            } else {
+                RevokeError::Transient(message)
+            });
+        }
     };
-    let file: HandoverFile = serde_json::from_str(&text)
-        .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
-    if file.state == HANDOVER_STATE_COMPLETED || completion_file_present(&file, &live) {
-        return Ok(RecheckedRevoke::Park);
+    let file: HandoverFile = serde_json::from_str(&text).map_err(|e| {
+        RevokeError::Permanent(format!(
+            "cannot parse handover file {}: {e}",
+            live.display()
+        ))
+    })?;
+    if let Some(outcome) = terminal_revoke_outcome(&file, &live) {
+        return Ok(RecheckedRevoke::Park(outcome));
     }
     let mtime = std::fs::metadata(&live).and_then(|m| m.modified()).ok();
     Ok(RecheckedRevoke::Proceed(RecheckedFile {
@@ -975,7 +1097,7 @@ fn recheck_revoke_target(path: &Path) -> Result<RecheckedRevoke, String> {
     }))
 }
 
-pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, String> {
+pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, RevokeError> {
     let (live, text) = match read_live_handover(path) {
         Ok(found) => found,
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -984,64 +1106,351 @@ pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, 
         Err((_, e)) => {
             // The bounded reader's error already names the file
             // and the failure; re-adding the prefix would double it.
-            return Err(e.to_string());
+            let message = e.to_string();
+            return Err(if permanent_read_failure(&message) {
+                RevokeError::Permanent(message)
+            } else {
+                RevokeError::Transient(message)
+            });
         }
     };
-    let file: HandoverFile = serde_json::from_str(&text)
-        .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
-    if file.state == HANDOVER_STATE_COMPLETED || completion_file_present(&file, &live) {
-        return Ok(RevokeOutcome::Completed);
+    let file: HandoverFile = serde_json::from_str(&text).map_err(|e| {
+        RevokeError::Permanent(format!(
+            "cannot parse handover file {}: {e}",
+            live.display()
+        ))
+    })?;
+    if let Some(outcome) = terminal_revoke_outcome(&file, &live) {
+        return Ok(outcome);
     }
     // The guard above was checked on the first read; re-check it
     // on a fresh read before mutating anything, and retry the
     // whole re-check when the file moves under us — a claim
     // landing between the re-check and the removal is observed on
     // the next pass instead of removing a claimed file, and a
-    // completion landing between the re-check and the write is
-    // refused by the guarded write instead of being clobbered.
+    // completion landing between the re-check and the mutation is
+    // caught by the post-write re-read, which reports the
+    // watcher's outcome instead of restoring pre-revoke bytes.
     for _ in 0..REVOKE_RECHECK_ATTEMPTS {
         match recheck_revoke_target(path)? {
-            RecheckedRevoke::Park => return Ok(RevokeOutcome::Completed),
+            RecheckedRevoke::Park(outcome) => return Ok(outcome),
             RecheckedRevoke::Gone => return Ok(RevokeOutcome::Gone),
-            RecheckedRevoke::Proceed(fresh) => {
-                if fresh.live.as_path() == path && fresh.file.state == HANDOVER_STATE_REQUESTED {
-                    match std::fs::remove_file(&fresh.live) {
-                        Ok(()) => return Ok(RevokeOutcome::Removed),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(e) => {
-                            return Err(format!(
-                                "cannot remove unclaimed handover file {}: {e}",
-                                fresh.live.display()
-                            ));
-                        }
-                    }
-                }
-                let mut file = *fresh.file;
-                file.revoked = Some(reason.to_string());
-                file.state = HANDOVER_STATE_REVOKED.to_string();
-                let new_text = serde_json::to_string_pretty(&file).map_err(|e| {
-                    format!(
-                        "cannot serialize handover file {}: {e}",
-                        fresh.live.display()
-                    )
-                })?;
-                let written = atomic_write_if_unchanged(
-                    &fresh.live,
-                    &new_text,
-                    fresh.mtime,
-                    Some(hash_bytes(fresh.text.as_bytes())),
-                    MAX_COMPLETION_FILE_BYTES,
-                )?;
-                if written {
-                    return Ok(RevokeOutcome::Revoked);
-                }
-            }
+            RecheckedRevoke::Proceed(fresh) => match revoke_fresh_file(path, fresh, reason)? {
+                RevokeAttempt::Done(outcome) => return Ok(outcome),
+                RevokeAttempt::Changed => continue,
+            },
         }
     }
-    Err(format!(
-        "handover file {} kept changing while revoking; left for human triage",
+    Err(RevokeError::Transient(format!(
+        "handover file {} kept changing while revoking; retrying next cycle",
         path.display()
-    ))
+    )))
+}
+
+/// The outcome of one revoke attempt on a freshly re-checked file: the
+/// revoke is done, or the file changed under the attempt and the caller
+/// re-checks and retries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RevokeAttempt {
+    Done(RevokeOutcome),
+    Changed,
+}
+
+/// Classify a guarded-write failure: a guard refusal naming an
+/// over-cap or non-regular target is permanent (the file will
+/// not become readable by waiting); any other failure — the tmp
+/// file, the rename, a transient read — is transient.
+fn classify_guard_error(result: Result<bool, String>) -> Result<bool, RevokeError> {
+    result.map_err(|message| {
+        if permanent_read_failure(&message) {
+            RevokeError::Permanent(message)
+        } else {
+            RevokeError::Transient(message)
+        }
+    })
+}
+
+/// Mutate the freshly re-checked file: remove it when it is still
+/// `requested` at its recorded path (no worker exists to close), or
+/// write `revoked` into it through the guarded write. The decision
+/// the mutation publishes is final: the write arm re-reads the
+/// handover after the write lands and reports what the watcher
+/// wrote since — `completed` or `failed` stands as the watcher
+/// left it, a completion file that appeared since stands as
+/// completed with the `revoked` bytes left in place for the
+/// watcher to attest — and nothing is ever restored. A restore
+/// would rewrite history the watcher may already have acted on
+/// (it closes the worker on sight of `revoked`).
+fn revoke_fresh_file(
+    path: &Path,
+    mut fresh: RecheckedFile,
+    reason: &str,
+) -> Result<RevokeAttempt, RevokeError> {
+    if fresh.live.as_path() == path && fresh.file.state == HANDOVER_STATE_REQUESTED {
+        return remove_unclaimed_handover(fresh);
+    }
+    // Mutate through the box, not out of it: the post-write
+    // re-read below still borrows the parsed file for its path.
+    let new_text = {
+        let file = &mut *fresh.file;
+        file.revoked = Some(reason.to_string());
+        file.state = HANDOVER_STATE_REVOKED.to_string();
+        serde_json::to_string_pretty(&*file).map_err(|e| {
+            RevokeError::Transient(format!(
+                "cannot serialize handover file {}: {e}",
+                fresh.live.display()
+            ))
+        })?
+    };
+    let written = classify_guard_error(atomic_write_if_unchanged(
+        &fresh.live,
+        &new_text,
+        fresh.mtime,
+        Some(hash_bytes(fresh.text.as_bytes())),
+        Some(MAX_COMPLETION_FILE_BYTES),
+    ))?;
+    if !written {
+        return Ok(RevokeAttempt::Changed);
+    }
+    recheck_after_revoke(path)
+}
+
+/// Re-read the handover after the `revoked` write landed and
+/// settle the outcome from what the watcher wrote since: a
+/// `completed` or `failed` state stands as the watcher left it,
+/// a completion file that appeared since reports completed with
+/// the `revoked` bytes left standing for the watcher to attest,
+/// and a `revoked` file with no completion evidence is a clean
+/// revoke. A non-terminal state the watcher wrote over the
+/// revoked bytes is a change: the caller re-checks and retries.
+/// A file that vanished since the write is already gone.
+fn recheck_after_revoke(path: &Path) -> Result<RevokeAttempt, RevokeError> {
+    match read_live_handover(path) {
+        Ok((live, text)) => {
+            let file: HandoverFile = serde_json::from_str(&text).map_err(|e| {
+                RevokeError::Transient(format!(
+                    "cannot parse handover file {} after revoking it: {e}",
+                    live.display()
+                ))
+            })?;
+            if let Some(outcome) = terminal_revoke_outcome(&file, &live) {
+                return Ok(RevokeAttempt::Done(outcome));
+            }
+            if file.state == HANDOVER_STATE_REVOKED {
+                return Ok(RevokeAttempt::Done(RevokeOutcome::Revoked));
+            }
+            Ok(RevokeAttempt::Changed)
+        }
+        Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            Ok(RevokeAttempt::Done(RevokeOutcome::Gone))
+        }
+        Err((_, e)) => {
+            let message = e.to_string();
+            Err(if permanent_read_failure(&message) {
+                RevokeError::Permanent(message)
+            } else {
+                RevokeError::Transient(message)
+            })
+        }
+    }
+}
+
+/// Open a handover file for the removal validation without
+/// following symlinks: a symlink at the path proves nothing
+/// about the file the fresh read parsed, and a FIFO would block
+/// forever on read. The nonblocking flag is for the FIFO case:
+/// the open itself must not hang waiting for a writer.
+#[cfg(unix)]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+/// The non-Unix open has no no-follow flag: the moved-aside
+/// read-back still validates the removed bytes, so a same-path
+/// replacement is caught after the move instead of before it.
+#[cfg(not(unix))]
+fn open_no_follow(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+/// The aside path a validated removal moves the handover to
+/// before unlinking it: in the same directory (the move stays
+/// atomic), unique per attempt, and without a `.json` suffix so
+/// no handover scan ever mistakes it for a live file.
+fn revoke_trash_path(live: &Path) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let stem = live
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("handover");
+    live.with_file_name(format!("{stem}.revoke-trash-{pid}-{nanos}"))
+}
+
+/// Put a moved-aside handover file back at its recorded path:
+/// the moved bytes were not the validated ones (the watcher
+/// replaced the path before the move), so the file belongs back.
+/// The link lands only while the recorded path is still absent:
+/// `hard_link` fails when the destination exists, so a file the
+/// watcher wrote there since the move stands, and the moved file
+/// is left for human triage instead of overwriting it — a rename
+/// would clobber it. The trash name is unlinked after the link
+/// lands; the file then lives only at its recorded path.
+fn restore_removed_handover(trash: &Path, live: &Path) -> Result<RevokeAttempt, RevokeError> {
+    match std::fs::symlink_metadata(live) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        _ => {
+            eprintln!(
+                "handover file {} replaced while revoking; moved-aside copy {} left for human triage",
+                live.display(),
+                trash.display()
+            );
+            return Err(RevokeError::Permanent(format!(
+                "handover file {} changed while revoking and the recorded path is taken again; moved-aside copy {} left for human triage",
+                live.display(),
+                trash.display()
+            )));
+        }
+    }
+    if let Err(e) = std::fs::hard_link(trash, live) {
+        return Err(RevokeError::Permanent(format!(
+            "cannot put moved-aside handover file {} back at {}: {e}; left for human triage",
+            trash.display(),
+            live.display()
+        )));
+    }
+    if let Err(e) = std::fs::remove_file(trash) {
+        // The file is back at its recorded path; only the trash
+        // name litters, so say so loudly and retry the revoke
+        // next cycle instead of escalating a restored file.
+        eprintln!(
+            "handover file {} put back at {} but the moved-aside copy could not be removed: {e}; the moved-aside copy is left behind",
+            trash.display(),
+            live.display()
+        );
+    }
+    Ok(RevokeAttempt::Changed)
+}
+
+/// Remove a freshly re-checked `requested` file at its recorded
+/// path: no worker exists to close, so the file goes instead of
+/// carrying `revoked`. The removal is validated, not blind: the
+/// file is opened without following symlinks and its mtime and
+/// content hash are compared against the fresh read, so a claim
+/// or watcher rewrite landing between the re-check and the
+/// removal is observed instead of deleting the watcher's file.
+/// The validated bytes are then moved aside by rename — the one
+/// atomic step — and the moved file is read back and compared
+/// before it is unlinked, so a replacement landing between the
+/// validation and the move is caught after the fact: the moved
+/// file is put back when the recorded path is still absent, and
+/// left for triage when the path is taken again. A completion
+/// file that appeared since the re-check reports completed: the
+/// run finished, so reclaim preserves the spawn — the file stays
+/// gone, and the next cycle requeues the entry once the revoke
+/// reads the handover as gone.
+fn remove_unclaimed_handover(fresh: RecheckedFile) -> Result<RevokeAttempt, RevokeError> {
+    // Validate the opened file against the fresh read: the
+    // claim rename moves the recorded path away, and a watcher
+    // rewrite replaces its bytes — either must read as a change,
+    // never as a removal of the watcher's file.
+    let opened = match open_no_follow(&fresh.live) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RevokeAttempt::Changed);
+        }
+        Err(e) => {
+            return Err(RevokeError::Transient(format!(
+                "cannot open handover file {} for removal: {e}",
+                fresh.live.display()
+            )));
+        }
+    };
+    let opened_meta = opened.metadata().map_err(|e| {
+        RevokeError::Transient(format!(
+            "cannot read metadata for handover file {}: {e}",
+            fresh.live.display()
+        ))
+    })?;
+    if !opened_meta.is_file() {
+        return Err(RevokeError::Permanent(format!(
+            "cannot remove handover file {}: not a regular file",
+            fresh.live.display()
+        )));
+    }
+    if fresh.mtime != opened_meta.modified().ok() {
+        return Ok(RevokeAttempt::Changed);
+    }
+    let mut bytes = Vec::new();
+    {
+        use std::io::Read as _;
+        opened
+            .take(MAX_COMPLETION_FILE_BYTES.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|e| {
+                RevokeError::Transient(format!(
+                    "cannot read handover file {} for removal: {e}",
+                    fresh.live.display()
+                ))
+            })?;
+    }
+    if hash_bytes(&bytes) != hash_bytes(fresh.text.as_bytes()) {
+        return Ok(RevokeAttempt::Changed);
+    }
+    // Move the validated bytes aside by rename — the one atomic
+    // step — then read the moved file back before unlinking it:
+    // a replacement landing between the validation and the move
+    // is caught here, after the fact, and put back.
+    let trash = revoke_trash_path(&fresh.live);
+    if let Err(e) = std::fs::rename(&fresh.live, &trash) {
+        return Err(RevokeError::Transient(format!(
+            "cannot move handover file {} aside for removal: {e}",
+            fresh.live.display()
+        )));
+    }
+    match read_bounded_handover(&trash) {
+        Ok(trash_text) => {
+            if hash_bytes(trash_text.as_bytes()) != hash_bytes(fresh.text.as_bytes()) {
+                return restore_removed_handover(&trash, &fresh.live);
+            }
+            if let Err(e) = std::fs::remove_file(&trash) {
+                return Err(RevokeError::Transient(format!(
+                    "cannot remove moved-aside handover file {}: {e}; left for human triage",
+                    trash.display()
+                )));
+            }
+            // The sidecar is a separate file: a completion
+            // landing between the re-check and this removal
+            // leaves a finished run with no handover file at
+            // all. The file stays gone — the bytes are never
+            // rewritten after a visible removal — but the
+            // outcome reports completed, so reclaim preserves
+            // the spawn for one cycle and the next cycle
+            // requeues the entry once the revoke reads the
+            // handover as gone.
+            if completion_file_present(&fresh.file, &fresh.live) {
+                return Ok(RevokeAttempt::Done(RevokeOutcome::Completed));
+            }
+            Ok(RevokeAttempt::Done(RevokeOutcome::Removed))
+        }
+        Err((_, e)) => {
+            // The moved file cannot be read back: put it back
+            // when the recorded path is still absent; when the
+            // path is taken again the trash is left for triage.
+            eprintln!(
+                "cannot read moved-aside handover file {}: {e}; putting it back",
+                trash.display()
+            );
+            restore_removed_handover(&trash, &fresh.live)
+        }
+    }
 }
 
 /// What marking a handover file `collected` does: the run
@@ -1879,7 +2288,11 @@ mod tests {
         let path = dir.path().join("run-1.json");
         std::fs::write(&path, "{not json").unwrap();
         let err = revoke_handover_file(&path, "reclaimed stale lock").unwrap_err();
-        assert!(err.contains("cannot parse handover file"), "{err}");
+        assert!(err.is_permanent(), "{err}");
+        assert!(
+            err.message().contains("cannot parse handover file"),
+            "{err}"
+        );
         assert!(path.exists());
     }
 
@@ -1902,7 +2315,8 @@ mod tests {
         std::os::unix::fs::symlink("run-1.claimed.json", dir.path().join("run-1.claimed.json"))
             .unwrap();
         let err = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap_err();
-        assert!(err.contains("is not a regular file"), "{err}");
+        assert!(err.is_permanent(), "{err}");
+        assert!(err.message().contains("is not a regular file"), "{err}");
         let untouched = read_handover_file(&recorded);
         assert_eq!(untouched.state, HANDOVER_STATE_REQUESTED);
         assert_eq!(untouched.revoked, None);
@@ -2036,6 +2450,280 @@ mod tests {
     }
 
     #[test]
+    fn revoke_parks_when_completion_lands_between_recheck_and_write() {
+        // The sidecar lands after the re-check read the file as
+        // live and before the revoke mutation writes: the
+        // hash/mtime guard cannot see it, so the post-write
+        // re-read must report completed instead of Revoked —
+        // Revoked would clear the only collect pointer to the
+        // finished run. The `revoked` bytes stay as published:
+        // the watcher saw them, so restoring the pre-revoke
+        // bytes would rewrite history it already acted on. The
+        // file is `working` at its recorded path so the
+        // attempt takes the write path, not the removal path.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let fresh = match recheck_revoke_target(&recorded).unwrap() {
+            RecheckedRevoke::Proceed(fresh) => fresh,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let attempt = revoke_fresh_file(&recorded, fresh, "reclaimed stale lock").unwrap();
+        assert!(matches!(
+            attempt,
+            RevokeAttempt::Done(RevokeOutcome::Completed)
+        ));
+        let parked = read_handover_file(&recorded);
+        assert_eq!(parked.revoked.as_deref(), Some("reclaimed stale lock"));
+        assert_eq!(parked.state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    fn revoke_parks_when_completion_lands_between_recheck_and_remove() {
+        // The same window on the removal path: the sidecar lands
+        // after the re-check and before the removal of an
+        // unclaimed `requested` file. The file stays gone — the
+        // bytes are never rewritten after a visible removal — but
+        // the outcome reports completed, so reclaim preserves the
+        // spawn for one cycle and the next cycle requeues the
+        // entry once the revoke reads the handover as gone.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let fresh = match recheck_revoke_target(&recorded).unwrap() {
+            RecheckedRevoke::Proceed(fresh) => fresh,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let attempt = revoke_fresh_file(&recorded, fresh, "reclaimed stale lock").unwrap();
+        assert!(matches!(
+            attempt,
+            RevokeAttempt::Done(RevokeOutcome::Completed)
+        ));
+        assert!(!recorded.exists());
+    }
+
+    #[test]
+    fn revoke_parks_a_failed_file() {
+        // A watcher terminal stop is collect's crash path, not a
+        // revoke: revoking it would drop the failure report.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_FAILED);
+        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Failed);
+        let parked = read_handover_file(&recorded);
+        assert_eq!(parked.revoked, None);
+        assert_eq!(parked.state, HANDOVER_STATE_FAILED);
+    }
+
+    #[test]
+    fn recheck_parks_a_failed_file() {
+        // The re-check parks a failure landing after the first
+        // read, with the failed outcome reclaim reports.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_FAILED);
+        assert!(matches!(
+            recheck_revoke_target(&recorded).unwrap(),
+            RecheckedRevoke::Park(RevokeOutcome::Failed)
+        ));
+    }
+
+    #[test]
+    fn recheck_after_revoke_reports_the_watchers_completed() {
+        // The watcher writes `completed` after the revoke write
+        // lands: the watcher's write stands, the outcome reports
+        // completed, and the bytes are never restored.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let mut revoked = read_handover_file(&recorded);
+        revoked.state = HANDOVER_STATE_REVOKED.to_string();
+        revoked.revoked = Some("reclaimed stale lock".to_string());
+        std::fs::write(&recorded, serde_json::to_string_pretty(&revoked).unwrap()).unwrap();
+        let mut completed = read_handover_file(&recorded);
+        completed.state = HANDOVER_STATE_COMPLETED.to_string();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&completed).unwrap()).unwrap();
+        let attempt = recheck_after_revoke(&recorded).unwrap();
+        assert!(matches!(
+            attempt,
+            RevokeAttempt::Done(RevokeOutcome::Completed)
+        ));
+        assert_eq!(
+            read_handover_file(&recorded).state,
+            HANDOVER_STATE_COMPLETED
+        );
+    }
+
+    #[test]
+    fn recheck_after_revoke_reports_completed_when_the_sidecar_appears() {
+        // The completion file appears after the revoke write: the
+        // outcome reports completed, but the `revoked` bytes stay
+        // as published for the watcher to attest.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let mut revoked = read_handover_file(&recorded);
+        revoked.state = HANDOVER_STATE_REVOKED.to_string();
+        revoked.revoked = Some("reclaimed stale lock".to_string());
+        std::fs::write(&recorded, serde_json::to_string_pretty(&revoked).unwrap()).unwrap();
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let attempt = recheck_after_revoke(&recorded).unwrap();
+        assert!(matches!(
+            attempt,
+            RevokeAttempt::Done(RevokeOutcome::Completed)
+        ));
+        let parked = read_handover_file(&recorded);
+        assert_eq!(parked.revoked.as_deref(), Some("reclaimed stale lock"));
+        assert_eq!(parked.state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    fn recheck_after_revoke_reports_revoked_when_nothing_changed() {
+        // The clean revoke: the write stands, no completion
+        // evidence appeared since, so the outcome is revoked.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let mut revoked = read_handover_file(&recorded);
+        revoked.state = HANDOVER_STATE_REVOKED.to_string();
+        revoked.revoked = Some("reclaimed stale lock".to_string());
+        std::fs::write(&recorded, serde_json::to_string_pretty(&revoked).unwrap()).unwrap();
+        let attempt = recheck_after_revoke(&recorded).unwrap();
+        assert!(matches!(
+            attempt,
+            RevokeAttempt::Done(RevokeOutcome::Revoked)
+        ));
+    }
+
+    #[test]
+    fn recheck_after_revoke_retries_when_the_watcher_rewrites() {
+        // The watcher overwrites the revoked bytes with a
+        // non-terminal state after the write: the outcome is a
+        // change, so the caller re-checks instead of reporting
+        // a revoke it no longer owns.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let mut revoked = read_handover_file(&recorded);
+        revoked.state = HANDOVER_STATE_REVOKED.to_string();
+        revoked.revoked = Some("reclaimed stale lock".to_string());
+        std::fs::write(&recorded, serde_json::to_string_pretty(&revoked).unwrap()).unwrap();
+        let mut working = read_handover_file(&recorded);
+        working.state = "working".to_string();
+        working.revoked = None;
+        std::fs::write(&recorded, serde_json::to_string_pretty(&working).unwrap()).unwrap();
+        let attempt = recheck_after_revoke(&recorded).unwrap();
+        assert_eq!(attempt, RevokeAttempt::Changed);
+    }
+
+    #[test]
+    fn restore_removed_handover_links_the_file_back() {
+        // The restore is a hard link, not a rename: the file
+        // returns to its recorded path and the trash name is gone.
+        let dir = tempfile::TempDir::new().unwrap();
+        let live = dir.path().join("run-1.json");
+        let trash = dir.path().join("run-1.revoke-trash-1-1");
+        std::fs::write(&trash, "{}\n").unwrap();
+        assert_eq!(
+            restore_removed_handover(&trash, &live).unwrap(),
+            RevokeAttempt::Changed
+        );
+        assert_eq!(std::fs::read_to_string(&live).unwrap(), "{}\n");
+        assert!(!trash.exists());
+    }
+
+    #[test]
+    fn restore_removed_handover_refuses_a_taken_path() {
+        // A file created at the recorded path since the move
+        // stands: the link fails, the trash is left for triage,
+        // and the existing file is never clobbered.
+        let dir = tempfile::TempDir::new().unwrap();
+        let live = dir.path().join("run-1.json");
+        let trash = dir.path().join("run-1.revoke-trash-1-1");
+        std::fs::write(&trash, "{}\n").unwrap();
+        std::fs::write(&live, "{\"state\":\"completed\"}\n").unwrap();
+        let err = restore_removed_handover(&trash, &live).unwrap_err();
+        assert!(err.is_permanent());
+        assert_eq!(
+            std::fs::read_to_string(&live).unwrap(),
+            "{\"state\":\"completed\"}\n"
+        );
+        assert!(trash.exists());
+    }
+
+    #[test]
+    fn revoke_removal_refuses_a_replaced_file() {
+        // A watcher rewrite landing between the re-check and the
+        // removal must read as a change: the replaced file is
+        // never deleted, and the attempt reports Changed so the
+        // caller re-checks it.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let fresh = match recheck_revoke_target(&recorded).unwrap() {
+            RecheckedRevoke::Proceed(fresh) => fresh,
+            other => panic!("expected Proceed, got {other:?}"),
+        };
+        let mut replaced = read_handover_file(&recorded);
+        replaced.state = "working".to_string();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&replaced).unwrap()).unwrap();
+        let attempt = revoke_fresh_file(&recorded, fresh, "reclaimed stale lock").unwrap();
+        assert_eq!(attempt, RevokeAttempt::Changed);
+        let kept = read_handover_file(&recorded);
+        assert_eq!(kept.state, "working");
+        assert_eq!(kept.revoked, None);
+    }
+
+    #[test]
+    fn revoke_removal_leaves_no_trash_behind() {
+        // The validated removal moves the file aside and unlinks
+        // it: no moved-aside copy may survive a clean removal.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Removed);
+        assert!(!recorded.exists());
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains("revoke-trash"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revoke_error_is_transient_for_an_unreadable_file() {
+        // A permission failure can heal (the operator fixes the
+        // permissions), so it is transient: the entry stays for
+        // the next cycle instead of escalating for triage.
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        std::fs::set_permissions(&recorded, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let err = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap_err();
+        assert!(!err.is_permanent(), "{err}");
+        std::fs::set_permissions(&recorded, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(recorded.exists());
+    }
+
+    #[test]
     fn recheck_parks_a_completed_file() {
         // The re-check reads the file as it stands at write
         // time: a run that finished after the first read parks
@@ -2044,7 +2732,7 @@ mod tests {
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         assert!(matches!(
             recheck_revoke_target(&recorded).unwrap(),
-            RecheckedRevoke::Park
+            RecheckedRevoke::Park(RevokeOutcome::Completed)
         ));
     }
 
@@ -2062,7 +2750,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             recheck_revoke_target(&recorded).unwrap(),
-            RecheckedRevoke::Park
+            RecheckedRevoke::Park(RevokeOutcome::Completed)
         ));
     }
 
@@ -2085,7 +2773,7 @@ mod tests {
                 assert_eq!(fresh.live, recorded);
                 assert_eq!(fresh.file.state, HANDOVER_STATE_REQUESTED);
             }
-            RecheckedRevoke::Park => panic!("expected Proceed, got Park"),
+            RecheckedRevoke::Park(_) => panic!("expected Proceed, got Park"),
             RecheckedRevoke::Gone => panic!("expected Proceed, got Gone"),
         }
     }
@@ -2100,7 +2788,8 @@ mod tests {
         let path = dir.path().join("run-1.json");
         std::fs::write(&path, " ".repeat((MAX_COMPLETION_FILE_BYTES + 1) as usize)).unwrap();
         let err = revoke_handover_file(&path, "reclaimed stale lock").unwrap_err();
-        assert!(err.contains("over the"), "{err}");
+        assert!(err.is_permanent(), "{err}");
+        assert!(err.message().contains("over the"), "{err}");
         assert!(path.exists());
     }
 
