@@ -424,30 +424,90 @@ impl OcrVerdict {
 /// fixed before collect is built.
 pub type MuseCompletion = CompletionFile;
 
+/// Why a Muse completion is not proven (Muse backend, M4): the
+/// one proof-failure taxonomy `muse_completion_proven` and
+/// `merge_muse_verdict` both read — the four gate conditions,
+/// kind judgment excluded. A NO-GO sidecar on the matching tree
+/// is NOT a failure: its kind refuses the filing, but the pair
+/// is proven.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MuseProofFailure {
+    /// The completion carries its own verdict — the worker never
+    /// writes its own.
+    OwnVerdict,
+    /// The completion does not attest all six steps.
+    UnattestedSteps,
+    /// No verdict sidecar yet — the run stays parked until the
+    /// delegate grades it.
+    MissingSidecar,
+    /// The sidecar graded a different tree than the completion's
+    /// gate-stamp tree.
+    TreeMismatch,
+}
+
+/// The proof failure of a Muse completion and its verdict
+/// sidecar, or `None` when the pair is proven: every step
+/// attested, the completion itself carrying no verdict, a sidecar
+/// present, and the sidecar judging the completion's exact
+/// gate-stamp tree. A missing sidecar is a failure, never a
+/// pass. The verdict KIND is not judged here — a NO-GO sidecar
+/// with a matching tree is a proven completion whose verdict
+/// refuses the filing.
+pub fn muse_completion_proof_failure(
+    completion: &MuseCompletion,
+    verdict_sidecar: Option<&OcrVerdict>,
+) -> Option<MuseProofFailure> {
+    if completion.verdict.is_some() {
+        return Some(MuseProofFailure::OwnVerdict);
+    }
+    if completion.steps != CompletedSteps::all() {
+        return Some(MuseProofFailure::UnattestedSteps);
+    }
+    let Some(verdict) = verdict_sidecar else {
+        return Some(MuseProofFailure::MissingSidecar);
+    };
+    if verdict.tree() != completion.gate_stamp_tree {
+        return Some(MuseProofFailure::TreeMismatch);
+    }
+    None
+}
+
 /// Whether a Muse completion is proven — complete and
-/// consistent, so collect may route it. Proven only when every
-/// step is attested, the completion itself carries no verdict
-/// (the worker never writes its own), a verdict sidecar is
-/// present, and the sidecar judged the completion's exact
-/// gate-stamp tree. A missing sidecar is NOT-PROVEN, never a
-/// pass: the run stays parked until the delegate grades it.
-/// The verdict KIND is not judged here — a NO-GO sidecar with a
+/// consistent, so collect may route it. The proof gate is
+/// [`muse_completion_proof_failure`]: proven is no failure. The
+/// verdict KIND is not judged here — a NO-GO sidecar with a
 /// matching tree is a proven completion whose verdict refuses
 /// the filing; collect routes it to Escalated, not ReadyToFile.
 pub fn muse_completion_proven(
     completion: &MuseCompletion,
     verdict_sidecar: Option<&OcrVerdict>,
 ) -> bool {
-    if completion.verdict.is_some() {
-        return false;
-    }
-    if completion.steps != CompletedSteps::all() {
-        return false;
-    }
-    let Some(verdict) = verdict_sidecar else {
-        return false;
-    };
-    verdict.tree() == completion.gate_stamp_tree
+    muse_completion_proof_failure(completion, verdict_sidecar).is_none()
+}
+
+/// The NO-GO reason: the low findings in plain text, on the
+/// verdict's tree. Shared by the opencode collect and the Muse
+/// merge, so the two backends escalate a NO-GO with the same
+/// reason.
+pub fn no_go_reason(verdict: &OcrVerdict) -> String {
+    let lows: Vec<String> = verdict
+        .findings()
+        .iter()
+        .filter(|f| f.grade == OcrGrade::Low)
+        .map(|f| format!("{}:{} {}", f.file, f.line, f.evidence))
+        .collect();
+    format!("OCR NO-GO on tree {}: {}", verdict.tree(), lows.join("; "))
+}
+
+/// The tree-mismatch reason: the sidecar graded another tree
+/// than the completion's gate-stamp tree. Shared by the opencode
+/// collect and the Muse merge.
+pub fn tree_mismatch_reason(verdict: &OcrVerdict, gate_stamp_tree: &str) -> String {
+    format!(
+        "verdict grades tree {} but the completion's gate_stamp_tree is {}",
+        verdict.tree(),
+        gate_stamp_tree
+    )
 }
 
 /// Read the verdict sidecar (`verdict.json`) from a Muse
@@ -514,40 +574,34 @@ pub fn merge_muse_verdict(
     completion: &MuseCompletion,
     verdict_sidecar: Option<&OcrVerdict>,
 ) -> MuseVerdictMerge {
-    if completion.verdict.is_some() {
-        return MuseVerdictMerge::Escalated {
-            reason: "completion carries its own verdict".to_string(),
-            verdict: None,
+    if let Some(failure) = muse_completion_proof_failure(completion, verdict_sidecar) {
+        return match failure {
+            MuseProofFailure::OwnVerdict => MuseVerdictMerge::Escalated {
+                reason: "completion carries its own verdict".to_string(),
+                verdict: None,
+            },
+            MuseProofFailure::UnattestedSteps => MuseVerdictMerge::Escalated {
+                reason: "completion does not attest all six steps".to_string(),
+                verdict: None,
+            },
+            MuseProofFailure::MissingSidecar => MuseVerdictMerge::Parked,
+            // The sidecar is present here — a missing one is
+            // MissingSidecar — so the tree read is safe.
+            MuseProofFailure::TreeMismatch => MuseVerdictMerge::Escalated {
+                reason: tree_mismatch_reason(
+                    verdict_sidecar.expect("TreeMismatch implies a sidecar"),
+                    &completion.gate_stamp_tree,
+                ),
+                verdict: None,
+            },
         };
     }
-    if completion.steps != CompletedSteps::all() {
-        return MuseVerdictMerge::Escalated {
-            reason: "completion does not attest all six steps".to_string(),
-            verdict: None,
-        };
-    }
-    let Some(verdict) = verdict_sidecar else {
-        return MuseVerdictMerge::Parked;
-    };
-    if verdict.tree() != completion.gate_stamp_tree {
-        return MuseVerdictMerge::Escalated {
-            reason: format!(
-                "verdict grades tree {} but the completion's gate_stamp_tree is {}",
-                verdict.tree(),
-                completion.gate_stamp_tree
-            ),
-            verdict: None,
-        };
-    }
+    // Proven, so the sidecar is present (a missing one is a
+    // failure, handled above).
+    let verdict = verdict_sidecar.expect("proven pair carries a sidecar");
     if verdict.kind() == OcrVerdictKind::NoGo {
-        let lows: Vec<String> = verdict
-            .findings()
-            .iter()
-            .filter(|f| f.grade == OcrGrade::Low)
-            .map(|f| format!("{}:{} {}", f.file, f.line, f.evidence))
-            .collect();
         return MuseVerdictMerge::Escalated {
-            reason: format!("OCR NO-GO on tree {}: {}", verdict.tree(), lows.join("; ")),
+            reason: no_go_reason(verdict),
             verdict: Some(verdict.clone()),
         };
     }
@@ -1207,11 +1261,7 @@ impl<'a> Worker<'a> {
             return self.escalate(
                 entry,
                 "collect",
-                format!(
-                    "verdict grades tree {} but the completion's gate_stamp_tree is {}",
-                    verdict.tree(),
-                    completion.gate_stamp_tree
-                ),
+                tree_mismatch_reason(verdict, &completion.gate_stamp_tree),
                 Some(completion.branch_project.as_str()),
             );
         }
@@ -1242,13 +1292,7 @@ impl<'a> Worker<'a> {
                     Some(completion.branch_project.as_str()),
                 );
             }
-            let lows: Vec<String> = verdict
-                .findings()
-                .iter()
-                .filter(|f| f.grade == OcrGrade::Low)
-                .map(|f| format!("{}:{} {}", f.file, f.line, f.evidence))
-                .collect();
-            let reason = format!("OCR NO-GO on tree {}: {}", verdict.tree(), lows.join("; "));
+            let reason = no_go_reason(verdict);
             return WorkerOutcome::Escalated {
                 reason,
                 handoff: Some(ocr_no_go_handoff(
@@ -6426,6 +6470,113 @@ mod tests {
             "model": null,
             "log_tail": ["done"]
         })
+    }
+
+    #[test]
+    fn muse_proof_failure_and_merge_agree_across_cases() {
+        // The one proof gate: proven ⟺ merge is ReadyToFile or
+        // Escalated-with-verdict; every failure kind maps to the
+        // merge outcome the audit names, and the reasons are the
+        // shared helpers' output — a re-spelled gate or reason in
+        // either reader breaks this.
+        let go = test_verdict();
+        let completion = muse_completion();
+        // Proven GO on the exact tree.
+        assert_eq!(muse_completion_proof_failure(&completion, Some(&go)), None);
+        assert!(muse_completion_proven(&completion, Some(&go)));
+        match merge_muse_verdict(&completion, Some(&go)) {
+            MuseVerdictMerge::ReadyToFile { verdict } => assert_eq!(verdict, go),
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+        // NO-GO on the exact tree: proven, but escalates with the verdict.
+        let no_go = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "src/foo.rs".to_string(),
+                line: 12,
+                evidence: "drops the check".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .expect("NO-GO with a low builds");
+        assert_eq!(
+            muse_completion_proof_failure(&completion, Some(&no_go)),
+            None
+        );
+        assert!(muse_completion_proven(&completion, Some(&no_go)));
+        match merge_muse_verdict(&completion, Some(&no_go)) {
+            MuseVerdictMerge::Escalated { reason, verdict } => {
+                assert_eq!(reason, no_go_reason(&no_go));
+                assert_eq!(verdict, Some(no_go.clone()));
+            }
+            other => panic!("expected Escalated with verdict, got {other:?}"),
+        }
+        // Own verdict.
+        let mut own = muse_completion();
+        own.verdict = Some(go.clone());
+        assert_eq!(
+            muse_completion_proof_failure(&own, Some(&go)),
+            Some(MuseProofFailure::OwnVerdict)
+        );
+        assert!(!muse_completion_proven(&own, Some(&go)));
+        match merge_muse_verdict(&own, Some(&go)) {
+            MuseVerdictMerge::Escalated { reason, verdict } => {
+                assert_eq!(reason, "completion carries its own verdict");
+                assert_eq!(verdict, None);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        // Unattested steps.
+        let mut partial = muse_completion();
+        partial.steps.branch = false;
+        assert_eq!(
+            muse_completion_proof_failure(&partial, Some(&go)),
+            Some(MuseProofFailure::UnattestedSteps)
+        );
+        assert!(!muse_completion_proven(&partial, Some(&go)));
+        match merge_muse_verdict(&partial, Some(&go)) {
+            MuseVerdictMerge::Escalated { reason, verdict } => {
+                assert_eq!(reason, "completion does not attest all six steps");
+                assert_eq!(verdict, None);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        // Missing sidecar: parked.
+        assert_eq!(
+            muse_completion_proof_failure(&completion, None),
+            Some(MuseProofFailure::MissingSidecar)
+        );
+        assert!(!muse_completion_proven(&completion, None));
+        assert_eq!(
+            merge_muse_verdict(&completion, None),
+            MuseVerdictMerge::Parked
+        );
+        // Tree mismatch.
+        let other_tree = OcrVerdict::go(
+            "def456".to_string(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .expect("GO builds");
+        assert_eq!(
+            muse_completion_proof_failure(&completion, Some(&other_tree)),
+            Some(MuseProofFailure::TreeMismatch)
+        );
+        assert!(!muse_completion_proven(&completion, Some(&other_tree)));
+        match merge_muse_verdict(&completion, Some(&other_tree)) {
+            MuseVerdictMerge::Escalated { reason, verdict } => {
+                assert_eq!(
+                    reason,
+                    tree_mismatch_reason(&other_tree, &completion.gate_stamp_tree)
+                );
+                assert_eq!(verdict, None);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
     }
 
     #[test]
