@@ -692,10 +692,17 @@ pub struct FakeSource {
     /// answer) triples: the listings a refresh reads to hold
     /// the OBS stamp-key inputs.
     list_files_answers: Vec<ListFilesAnswer>,
+    /// `list_files` calls served, so a test pins when the
+    /// listings a refresh reads are read once.
+    list_files_calls: std::cell::Cell<u32>,
     /// Canned `source_file` answers, as ((project, package, file,
     /// rev), answer) tuples: the file contents a validator run
     /// reads through the fake.
     source_file_answers: Vec<SourceFileAnswer>,
+    /// Default `source_file` content for files with no canned
+    /// answer, when a test needs every read to succeed (a
+    /// listing too large to answer file by file).
+    source_file_default: Option<String>,
     /// Canned `expand_link` answers, as ((project, package, rev),
     /// answer) triples: the expanded file sets a link read
     /// resolves to through the fake.
@@ -783,7 +790,9 @@ impl FakeSource {
             comments_errors: Vec::new(),
             obs_request_answers: Vec::new(),
             list_files_answers: Vec::new(),
+            list_files_calls: std::cell::Cell::new(0),
             source_file_answers: Vec::new(),
+            source_file_default: None,
             expand_link_answers: Vec::new(),
             whoami_login: "freshcrab".to_string(),
             whoami_calls: std::cell::Cell::new(0),
@@ -892,6 +901,11 @@ impl FakeSource {
             ),
             answer,
         ));
+        self
+    }
+
+    pub fn with_source_file_default(mut self, text: &str) -> Self {
+        self.source_file_default = Some(text.to_string());
         self
     }
 
@@ -1050,6 +1064,10 @@ impl FakeSource {
 
     pub fn whoami_calls(&self) -> u32 {
         self.whoami_calls.get()
+    }
+
+    pub fn list_files_calls(&self) -> u32 {
+        self.list_files_calls.get()
     }
 
     /// The request-changes calls this fake served, as (ref,
@@ -1362,6 +1380,7 @@ impl PullRequestSource for FakeSource {
         package: &str,
         rev: Option<&str>,
     ) -> Result<DirectoryListing, GeectlError> {
+        self.list_files_calls.set(self.list_files_calls.get() + 1);
         for ((stored_project, stored_package, stored_rev), answer) in &self.list_files_answers {
             if stored_project == project
                 && stored_package == package
@@ -1399,6 +1418,9 @@ impl PullRequestSource for FakeSource {
                     Err(e) => Err(GeectlError::new(e.kind(), e.to_string())),
                 };
             }
+        }
+        if let Some(text) = &self.source_file_default {
+            return Ok(text.clone());
         }
         Err(GeectlError::new(
             ErrorKind::NotFound,
