@@ -868,10 +868,14 @@ fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::i
 /// to close: it is removed instead, like the orphan cleanup
 /// before it (issue #496). A file already gone is already gone.
 /// A file whose run already finished (`completed` state, or its
-/// completion file present) is left parked for collect, never
-/// revoked: reclaim's filter races the run finishing, so the
-/// guard lives here, not only at the call site. A malformed
-/// file errors: it stays for human triage, never silently deleted.
+/// completion file present) is left in place, never revoked:
+/// there is no worker left to close, and collect is a separate
+/// step — only the routed tail marks a finished run collected.
+/// The guard lives here, not only at the call site: reclaim can
+/// reach a finished run when the run finishes after reclaim's
+/// filter ran, or when reclaim reaches a run that finished long
+/// before. A malformed file errors: it stays for human triage,
+/// never silently deleted.
 pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, String> {
     let (live, text) = match read_live_handover(path) {
         Ok(found) => found,
