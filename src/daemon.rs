@@ -56,7 +56,6 @@ use crate::sources::{env_token, tokens_for_hosts, ForgeKind, HostTokens, PollSco
 use crate::testing::Testing;
 use crate::watcher::Watcher;
 use crate::webui::{lock_observer, lock_queue, spawn_ui_server, UiState};
-use geectl::auth::Credentials;
 use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
 use geectl::obs::ObsClient;
@@ -1657,7 +1656,6 @@ fn pipeline_by_forge_line(
 fn cycle(
     geectl_http: &UreqClient,
     http: &crate::http::UreqClient,
-    credentials: &Option<Credentials>,
     obs: &ObsClient,
     factory: &FactoryClient,
     watcher: &Watcher,
@@ -1747,7 +1745,6 @@ fn cycle(
     let (pipeline_failed, pipeline_save_failed) = match run_pipeline_once(
         geectl_http,
         http,
-        credentials,
         obs,
         factory,
         watcher,
@@ -1825,7 +1822,6 @@ fn cycle(
 pub fn run_daemon(
     geectl_http: &UreqClient,
     http: &crate::http::UreqClient,
-    credentials: &Option<Credentials>,
     obs: &ObsClient,
     factory: &FactoryClient,
     watcher: &Watcher,
@@ -1979,7 +1975,6 @@ pub fn run_daemon(
             cycle(
                 geectl_http,
                 http,
-                credentials,
                 obs,
                 factory,
                 watcher,
@@ -2420,12 +2415,10 @@ mod tests {
         let factory = FactoryClient::new(&obs);
         let dry_run = live();
         let watcher = Watcher::new(&fake, factory, None, &dry_run);
-        let credentials: Option<Credentials> = None;
         let testing = Testing::new(false);
         let (outcome, clean) = cycle(
             &geectl_http,
             &http,
-            &credentials,
             &obs,
             &factory,
             &watcher,
@@ -2468,12 +2461,10 @@ mod tests {
         let factory = FactoryClient::new(&obs);
         let dry_run = live();
         let watcher = Watcher::new(&fake, factory, None, &dry_run);
-        let credentials: Option<Credentials> = None;
         let testing = Testing::new(false);
         let (outcome, clean) = cycle(
             &geectl_http,
             &http,
-            &credentials,
             &obs,
             &factory,
             &watcher,

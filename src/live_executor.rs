@@ -664,20 +664,26 @@ fn per_host_token_names(env_names: &[String]) -> Vec<String> {
     names
 }
 
-/// The per-instance OBS credential variables present in the
-/// daemon's environment: every `GEECTL_OBS_USERNAME_<ALIAS>` /
+/// The per-instance OBS credential variables for the selected
+/// instance only: the `GEECTL_OBS_USERNAME_<ALIAS>` /
 /// `GEECTL_OBS_PASSWORD_<ALIAS>` / `GEECTL_OBS_APIKEY_<ALIAS>`
-/// name in `env_names`, where `<ALIAS>` is the uppercased alias
-/// geectl's alias variables use. The spawner cannot know the
-/// configured instances — it holds no config — so it passes
-/// what the daemon has, and the worker's geectl resolves per
-/// URL; a variable for an unconfigured alias is inert. `_FILE`
-/// variants are host paths, meaningless inside the container,
-/// so they are never passed: a suffix of exactly `FILE` or
-/// starting with `FILE_` is excluded. Sorted, deduplicated:
-/// the passthrough order is deterministic. The plain pair is
-/// already in [`CREDENTIAL_ENV`], so it never appears here.
-fn per_instance_obs_names(env_names: &[String]) -> Vec<String> {
+/// names in `env_names` whose `<ALIAS>` is the uppercased alias
+/// of the instance the worker runs for. The default instance
+/// takes the `_DEFAULT` suffix; a legacy default-only entry (no
+/// alias at all) takes the same set. Every other alias's
+/// variables are withheld: a worker never receives another
+/// instance's credentials. `_FILE` variants are host paths,
+/// meaningless inside the container, so they are never passed:
+/// a suffix of exactly `FILE` or starting with `FILE_` is
+/// excluded. Sorted, deduplicated: the passthrough order is
+/// deterministic. The plain pair is already in
+/// [`CREDENTIAL_ENV`], so it never appears here.
+fn per_instance_obs_names(env_names: &[String], instance: &str) -> Vec<String> {
+    let alias = if instance.is_empty() || instance == "default" {
+        "DEFAULT".to_string()
+    } else {
+        instance.to_ascii_uppercase()
+    };
     let mut names: Vec<String> = env_names
         .iter()
         .filter(|name| {
@@ -688,7 +694,7 @@ fn per_instance_obs_names(env_names: &[String]) -> Vec<String> {
             else {
                 return false;
             };
-            !suffix.is_empty()
+            suffix == alias
                 && suffix != "FILE"
                 && !suffix.starts_with("FILE_")
                 && suffix
@@ -700,6 +706,34 @@ fn per_instance_obs_names(env_names: &[String]) -> Vec<String> {
     names.sort();
     names.dedup();
     names
+}
+
+/// The plain OBS credential names in [`CREDENTIAL_ENV`]: the
+/// legacy OSC pair and the geectl pair and API key. They are the
+/// default instance's credentials.
+fn is_obs_credential_name(name: &str) -> bool {
+    matches!(
+        name,
+        "OSC_USERNAME"
+            | "OSC_PASSWORD"
+            | "GEECTL_OBS_USERNAME"
+            | "GEECTL_OBS_PASSWORD"
+            | "GEECTL_OBS_APIKEY"
+    )
+}
+
+/// The fixed credential env names for one instance: the whole
+/// [`CREDENTIAL_ENV`] list for the default instance; for a named
+/// instance the forge tokens only — the plain OBS vars are the
+/// default instance's credentials and never pass to another
+/// instance's worker.
+fn fixed_credential_names(instance: &str) -> Vec<String> {
+    let default = instance.is_empty() || instance == "default";
+    CREDENTIAL_ENV
+        .iter()
+        .filter(|name| default || !is_obs_credential_name(name))
+        .map(|n| n.to_string())
+        .collect()
 }
 
 /// The provider credential's env name for a model, on opencode's
@@ -754,29 +788,33 @@ fn env_present_and_nonblank(name: &str) -> bool {
 }
 
 /// Every credential env name the spawner passes through for a
-/// model: the fixed list, the per-host forge tokens and the
-/// per-instance OBS credential variables present in the daemon's
-/// environment, plus the provider key. Names, never values — the
-/// spawner hands podman `-e NAME` and podman reads the value from
-/// the daemon's environment at spawn time.
-pub fn credential_env_names(model: &str) -> Vec<String> {
+/// model and one OBS instance: the fixed list for that instance,
+/// the per-host forge tokens and the selected instance's OBS
+/// credential variables present in the daemon's environment,
+/// plus the provider key. A worker receives only its own
+/// instance's OBS credentials — never the plain default pair
+/// for a named instance, never another alias's variables.
+/// Names, never values — the spawner hands podman `-e NAME` and
+/// podman reads the value from the daemon's environment at
+/// spawn time.
+pub fn credential_env_names(model: &str, instance: &str) -> Vec<String> {
     let env_names: Vec<String> = std::env::vars_os()
         .filter_map(|(k, _)| k.into_string().ok())
         .collect();
-    credential_env_names_in(model, &env_names)
+    credential_env_names_in(model, &env_names, instance)
 }
 
 /// The pure form of [`credential_env_names`], over an explicit
 /// environment-name list: tests pass a canned list, so the
 /// covered path never depends on ambient environment.
-fn credential_env_names_in(model: &str, env_names: &[String]) -> Vec<String> {
-    let mut names: Vec<String> = CREDENTIAL_ENV.iter().map(|n| n.to_string()).collect();
+fn credential_env_names_in(model: &str, env_names: &[String], instance: &str) -> Vec<String> {
+    let mut names: Vec<String> = fixed_credential_names(instance);
     for per_host in per_host_token_names(env_names) {
         if !names.contains(&per_host) {
             names.push(per_host);
         }
     }
-    for per_instance in per_instance_obs_names(env_names) {
+    for per_instance in per_instance_obs_names(env_names, instance) {
         if !names.contains(&per_instance) {
             names.push(per_instance);
         }
@@ -1010,8 +1048,9 @@ impl LiveExecutor {
         agent: &AgentSettings,
         run_id: &str,
         workdir: &Path,
+        instance: &str,
     ) -> Result<ContainerSpec, String> {
-        let env_passthrough: Vec<String> = credential_env_names(&agent.model)
+        let env_passthrough: Vec<String> = credential_env_names(&agent.model, instance)
             .into_iter()
             .filter(|name| env_present_and_nonblank(name))
             .collect();
@@ -1159,7 +1198,7 @@ impl UpdateExecutor for LiveExecutor {
         let text = serde_json::to_string_pretty(&context)
             .map_err(|e| format!("cannot serialize worker context for {run_id}: {e}"))?;
         atomic_write(&workdir.join(CONTEXT_FILE), &text)?;
-        let spec = self.build_spec(agent, &run_id, &workdir)?;
+        let spec = self.build_spec(agent, &run_id, &workdir, plan.instance.as_str())?;
         // Name the run and the workdir in a spawn failure: the
         // bare podman error omits both, while the neighboring
         // wrappers name theirs.
@@ -1367,20 +1406,53 @@ mod tests {
 
     #[test]
     fn credential_env_names_lists_fixed_plus_provider() {
-        let names = credential_env_names_in("anthropic/claude-opus-4-1", &[]);
+        // A named instance receives only its own OBS vars: the
+        // plain default pair and every other alias's vars stay
+        // out; the forge tokens and the provider key still pass.
+        let names = credential_env_names_in("anthropic/claude-opus-4-1", &[], "suse");
         assert_eq!(
             names,
+            vec!["GITHUB_TOKEN", "GITLAB_TOKEN", "ANTHROPIC_API_KEY",]
+                .into_iter()
+                .map(|n| n.to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn credential_env_names_default_keeps_plain_and_default_alias() {
+        // The default instance: the full fixed list, plus only
+        // the `_DEFAULT` alias vars — never another alias's.
+        let env = [
+            "GEECTL_OBS_USERNAME_DEFAULT".to_string(),
+            "GEECTL_OBS_PASSWORD_DEFAULT".to_string(),
+            "GEECTL_OBS_APIKEY_DEFAULT".to_string(),
+            "GEECTL_OBS_USERNAME_SUSE".to_string(),
+            "GEECTL_OBS_PASSWORD_SUSE".to_string(),
+            "GEECTL_OBS_USERNAME_TW".to_string(),
+        ];
+        assert_eq!(
+            credential_env_names_in("anthropic/claude-opus-4-1", &env, ""),
             vec![
                 "GEECTL_OBS_USERNAME",
                 "GEECTL_OBS_PASSWORD",
                 "GEECTL_OBS_APIKEY",
                 "GITHUB_TOKEN",
                 "GITLAB_TOKEN",
+                "GEECTL_OBS_APIKEY_DEFAULT",
+                "GEECTL_OBS_PASSWORD_DEFAULT",
+                "GEECTL_OBS_USERNAME_DEFAULT",
                 "ANTHROPIC_API_KEY",
             ]
             .into_iter()
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
+        );
+        // A legacy default-only entry (no alias at all) takes the
+        // same set: the empty instance is the default instance.
+        assert_eq!(
+            credential_env_names_in("anthropic/claude-opus-4-1", &env, "default"),
+            credential_env_names_in("anthropic/claude-opus-4-1", &env, ""),
         );
     }
 
@@ -1416,12 +1488,11 @@ mod tests {
     #[test]
     fn credential_env_names_includes_per_host_tokens() {
         let env = ["GITHUB_TOKEN_GHE_EXAMPLE_COM".to_string()];
+        // A named instance still gets the per-host forge tokens
+        // and the provider key, but not the plain OBS pair.
         assert_eq!(
-            credential_env_names_in("anthropic/claude-opus-4-1", &env),
+            credential_env_names_in("anthropic/claude-opus-4-1", &env, "suse"),
             vec![
-                "GEECTL_OBS_USERNAME",
-                "GEECTL_OBS_PASSWORD",
-                "GEECTL_OBS_APIKEY",
                 "GITHUB_TOKEN",
                 "GITLAB_TOKEN",
                 "GITHUB_TOKEN_GHE_EXAMPLE_COM",
@@ -1446,13 +1517,12 @@ mod tests {
         ];
         // The three alias variables pass; the `_FILE` variants
         // are host paths and never pass, and neither does an
-        // empty or lowercase suffix.
+        // empty or lowercase suffix. The plain default pair and
+        // the other aliases' vars stay out: a suse worker gets
+        // only suse's credentials.
         assert_eq!(
-            credential_env_names_in("anthropic/claude-opus-4-1", &env),
+            credential_env_names_in("anthropic/claude-opus-4-1", &env, "suse"),
             vec![
-                "GEECTL_OBS_USERNAME",
-                "GEECTL_OBS_PASSWORD",
-                "GEECTL_OBS_APIKEY",
                 "GITHUB_TOKEN",
                 "GITLAB_TOKEN",
                 "GEECTL_OBS_APIKEY_SUSE",
@@ -1839,7 +1909,9 @@ mod tests {
         );
         // Env passthrough is a subset of the candidate names:
         // only names present in this process's environment.
-        let candidates = credential_env_names("anthropic/claude-opus-4-1");
+        // The test plan is a default-instance plan (see
+        // `factory_plan`): the candidates are the default set.
+        let candidates = credential_env_names("anthropic/claude-opus-4-1", "default");
         assert!(spec.env_passthrough.iter().all(|n| candidates.contains(n)));
     }
 

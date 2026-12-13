@@ -75,13 +75,26 @@ pub(crate) fn retry_transient<T>(
 pub trait ObsGateway {
     /// The gateway view for one instance alias: filings and
     /// reads for work tagged with that instance go through its
-    /// own client. An empty label resolves to the default
-    /// instance's view. A gateway built for a single client
-    /// returns itself for every label. An alias with no client
-    /// is an error, never a fallback to the default client: a
-    /// filing routed through another instance's credentials
-    /// would land on the wrong build service.
+    /// own client. An empty label is explicitly default work: it
+    /// resolves to the default instance's view when one exists,
+    /// else to the gateway's own (default) client. A label naming
+    /// the default alias resolves the same way. Any other alias
+    /// with no client is an error, never a fallback to the
+    /// default client: a filing routed through another
+    /// instance's credentials would land on the wrong build
+    /// service. A gateway built for a single client has only
+    /// that client: an empty label routes to it, as does a label
+    /// naming the default alias — the single client IS the
+    /// default client. Any other named alias is an error: an
+    /// empty scan never silently routes tagged work through the
+    /// default client.
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError>;
+    /// The acting OBS login on this view's client: the Basic
+    /// username the view authenticates as, for the branch project
+    /// and the forward self-check. None when the view carries no
+    /// Basic credentials (Bearer-only, or anonymous): the caller
+    /// then has no login to prove, never another instance's.
+    fn acting_login(&self) -> Option<String>;
     fn devel_project(
         &self,
         project: &str,
@@ -325,8 +338,9 @@ pub struct GeectlObsGateway<'a> {
     /// written before the queue carried an instance tag have no
     /// label and file through the default instance's client.
     /// None when the pipeline could not determine a filing
-    /// instance, so an unlabeled entry escalates instead of
-    /// filing through an arbitrary client.
+    /// instance; an unlabeled entry then files through the
+    /// gateway's own (default) client, which is the default
+    /// instance's client by construction.
     default_alias: Option<String>,
 }
 
@@ -488,29 +502,54 @@ fn surface_filing_warnings(
 impl ObsGateway for GeectlObsGateway<'_> {
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
         if self.by_instance.is_empty() {
-            return Ok(self);
+            // One client only: explicitly default work routes to
+            // it, as does a label naming the default alias — the
+            // single client IS the default client. Any other named
+            // alias has no client here, so it errors instead of
+            // silently filing through the default.
+            if instance.is_empty()
+                || instance == "default"
+                || Some(instance) == self.default_alias.as_deref()
+            {
+                return Ok(self);
+            }
+            return Err(GeectlError::new(
+                ErrorKind::ConfigError,
+                format!(
+                    "no OBS client for instance {instance:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
+                ),
+            ));
         }
-        let alias = if instance.is_empty() {
-            match &self.default_alias {
-                Some(alias) => alias.as_str(),
-                None => {
-                    return Err(GeectlError::new(
-                        ErrorKind::ConfigError,
-                        "no default instance configured: a filing with no instance label has no client to file through",
-                    ));
+        if instance.is_empty() {
+            // Explicitly default work: the default view when one
+            // exists, else the gateway's own (default) client —
+            // a default with only legacy credentials has no view
+            // of its own, and its routine work must not strand.
+            if let Some(alias) = &self.default_alias {
+                if let Some(view) = self.by_instance.get(alias) {
+                    return Ok(view);
                 }
             }
-        } else {
-            instance
-        };
-        match self.by_instance.get(alias) {
+            return Ok(self);
+        }
+        match self.by_instance.get(instance) {
             Some(view) => Ok(view),
+            // A label naming the default alias is explicitly
+            // default work too: it takes the default client when
+            // no view exists for it.
+            None if Some(instance) == self.default_alias.as_deref() => Ok(self),
             None => Err(GeectlError::new(
                 ErrorKind::ConfigError,
                 format!(
-                    "no OBS client for instance {alias:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
+                    "no OBS client for instance {instance:?}: the instance is not scannable from the configured instances, so the filing escalates instead of filing through another instance's credentials"
                 ),
             )),
+        }
+    }
+    fn acting_login(&self) -> Option<String> {
+        match self.obs.credentials() {
+            geectl::auth::Credentials::Basic { username, .. } => Some(username.clone()),
+            _ => None,
         }
     }
     fn devel_project(
@@ -939,23 +978,161 @@ mod tests {
     }
 
     #[test]
-    fn for_instance_on_a_single_client_gateway_routes_everything_to_itself() {
+    fn for_instance_on_a_single_client_gateway_refuses_a_named_alias() {
         let http = FakeHttpClient::new().with(
             "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
             "default spec",
         );
         let obs = ObsClient::new(&http);
         let gateway = GeectlObsGateway::new(&obs);
-        // No instance map: every label, known or not, reads
-        // through the one client, as before.
+        // One client only: an empty label routes to it, as
+        // does a label naming the default alias — the single
+        // client IS the default client. Any other named alias has
+        // no client here, so it errors instead of silently
+        // routing through the default.
         assert_eq!(
             gateway
-                .for_instance("suse")
+                .for_instance("")
                 .unwrap()
                 .source_file("openSUSE:Factory", "foo", "foo.spec", None)
                 .unwrap(),
             "default spec"
         );
+        assert_eq!(
+            gateway
+                .for_instance("default")
+                .unwrap()
+                .source_file("openSUSE:Factory", "foo", "foo.spec", None)
+                .unwrap(),
+            "default spec"
+        );
+        let err = match gateway.for_instance("suse") {
+            Ok(_) => panic!("for_instance routed a tagged entry through the single client"),
+            Err(err) => err,
+        };
+        assert_eq!(err.kind(), ErrorKind::ConfigError);
+        assert!(
+            err.to_string()
+                .contains("no OBS client for instance \"suse\""),
+            "wrong refusal: {err}"
+        );
+    }
+
+    #[test]
+    fn for_instance_empty_label_falls_back_to_the_default_client_without_a_default_view() {
+        // A populated scan whose default alias has no view (the
+        // default carries only legacy credentials): explicitly
+        // default work still files through the default client,
+        // while a named alias without a view refuses.
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "default spec",
+        );
+        let default_obs = ObsClient::new(&http);
+        let mut clients = std::collections::HashMap::new();
+        clients.insert(
+            "suse".to_string(),
+            ObsClient::with_base_and_credentials(
+                &http,
+                "https://api.suse.example",
+                geectl::auth::Credentials::None,
+            )
+            .unwrap(),
+        );
+        let gateway = GeectlObsGateway::from_instance_clients(
+            &default_obs,
+            clients
+                .iter()
+                .map(|(alias, client)| (alias.clone(), client)),
+            Some("default".to_string()),
+            None,
+        );
+        assert_eq!(
+            gateway
+                .for_instance("")
+                .unwrap()
+                .source_file("openSUSE:Factory", "foo", "foo.spec", None)
+                .unwrap(),
+            "default spec"
+        );
+        // An entry explicitly tagged with the default alias takes
+        // the same fallback.
+        assert_eq!(
+            gateway
+                .for_instance("default")
+                .unwrap()
+                .source_file("openSUSE:Factory", "foo", "foo.spec", None)
+                .unwrap(),
+            "default spec"
+        );
+        assert!(gateway.for_instance("missing").is_err());
+    }
+
+    #[test]
+    fn acting_login_comes_from_each_instances_own_client() {
+        let http = FakeHttpClient::new();
+        let default_obs = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            geectl::auth::Credentials::Basic {
+                username: "default-user".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let mut clients = std::collections::HashMap::new();
+        clients.insert("default".to_string(), default_obs);
+        clients.insert(
+            "suse".to_string(),
+            ObsClient::with_base_and_credentials(
+                &http,
+                "https://api.suse.example",
+                geectl::auth::Credentials::Basic {
+                    username: "suse-user".to_string(),
+                    password: "secret".to_string(),
+                },
+            )
+            .unwrap(),
+        );
+        let gateway = GeectlObsGateway::from_instance_clients(
+            clients.get("default").unwrap(),
+            clients
+                .iter()
+                .map(|(alias, client)| (alias.clone(), client)),
+            Some("default".to_string()),
+            None,
+        );
+        assert_eq!(
+            gateway
+                .for_instance("default")
+                .unwrap()
+                .acting_login()
+                .as_deref(),
+            Some("default-user")
+        );
+        assert_eq!(
+            gateway
+                .for_instance("suse")
+                .unwrap()
+                .acting_login()
+                .as_deref(),
+            Some("suse-user")
+        );
+        assert_eq!(
+            gateway.for_instance("").unwrap().acting_login().as_deref(),
+            Some("default-user")
+        );
+        // A Bearer-only view names no login.
+        let bearer_obs = ObsClient::with_base_and_credentials(
+            &http,
+            "https://api.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "tok".to_string(),
+            },
+        )
+        .unwrap();
+        let bearer_gateway = GeectlObsGateway::new(&bearer_obs);
+        assert_eq!(bearer_gateway.acting_login(), None);
     }
 
     #[test]
