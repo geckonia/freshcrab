@@ -35,12 +35,12 @@ fn stub_validator_fails_loudly() {
     let validator = NotImplementedValidator;
     let cve = CveId::parse("CVE-2026-12345").unwrap();
     let err = validator.validate("foo", "1.9", &cve).unwrap_err();
-    assert!(err.0.contains("not implemented"));
+    assert!(err.to_string().contains("not implemented"));
     // The regression-test hook fails loudly too.
     let err = validator
         .has_regression_test("foo", "1.9", &cve)
         .unwrap_err();
-    assert!(err.0.contains("not implemented"));
+    assert!(err.to_string().contains("not implemented"));
     // The validation outcome type exists for the Leap step.
     assert_ne!(CveValidation::Fixed, CveValidation::NotFixed);
 }
