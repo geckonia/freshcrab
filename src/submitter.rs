@@ -1216,9 +1216,7 @@ fn file_submit(
             // The check runs before the POST: nothing was
             // attempted, so give back the attempt the lock take
             // spent (see `file_pending_filing`).
-            if lock_fresh {
-                let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
-            }
+            restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::Retryable {
                 reason: format!("cannot check for an open SR for {}: {err}", entry.package),
             };
@@ -1231,27 +1229,20 @@ fn file_submit(
     if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
         // The record runs before the POST: nothing was attempted,
         // so give back the attempt the lock take spent.
-        if lock_fresh {
-            let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
-        }
+        restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
         return FileOutcome::Retryable { reason };
     }
     match gateway.file_submit(&payload, dry_run) {
         Ok(Some(filed)) => FileOutcome::Filed(filed.id),
         Ok(None) => FileOutcome::Planned,
-        Err(err) => {
-            if is_auth_error(&err) {
-                return FileOutcome::AuthFailed { forge: "OBS" };
-            }
-            if is_open_submit_duplicate(&err) {
-                return FileOutcome::Duplicate {
-                    reason: format!("submit request already open for {}: {err}", entry.package),
-                };
-            }
-            FileOutcome::Retryable {
-                reason: format!("filing the submit for {} failed: {err}", entry.package),
-            }
-        }
+        Err(err) => map_filing_error(
+            &err,
+            &entry.package,
+            "OBS",
+            "filing the submit",
+            "submit request",
+            is_open_submit_duplicate,
+        ),
     }
 }
 
@@ -1300,33 +1291,20 @@ fn file_maintenance_obs(
     if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
         // The record runs before the POST: nothing was attempted,
         // so give back the attempt the lock take spent.
-        if lock_fresh {
-            let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
-        }
+        restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
         return FileOutcome::Retryable { reason };
     }
     match gateway.file_maintenance_update(&MaintenanceTarget::Obs(payload), dry_run) {
         Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
         Ok(None) => FileOutcome::Planned,
-        Err(err) => {
-            if is_auth_error(&err) {
-                return FileOutcome::AuthFailed { forge: "OBS" };
-            }
-            if is_open_maintenance_incident_duplicate(&err) {
-                return FileOutcome::Duplicate {
-                    reason: format!(
-                        "maintenance incident already open for {}: {err}",
-                        entry.package
-                    ),
-                };
-            }
-            FileOutcome::Retryable {
-                reason: format!(
-                    "filing the maintenance incident for {} failed: {err}",
-                    entry.package
-                ),
-            }
-        }
+        Err(err) => map_filing_error(
+            &err,
+            &entry.package,
+            "OBS",
+            "filing the maintenance incident",
+            "maintenance incident",
+            is_open_maintenance_incident_duplicate,
+        ),
     }
 }
 
@@ -1460,33 +1438,20 @@ fn file_maintenance_gitea(
     if let Err(reason) = record_filing_intent(queue, entry, filing, dry_run) {
         // The record runs before the POST: nothing was attempted,
         // so give back the attempt the lock take spent.
-        if lock_fresh {
-            let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
-        }
+        restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
         return FileOutcome::Retryable { reason };
     }
     match gateway.file_maintenance_update(&target, dry_run) {
         Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
         Ok(None) => FileOutcome::Planned,
-        Err(err) => {
-            if is_auth_error(&err) {
-                return FileOutcome::AuthFailed { forge: "Gitea" };
-            }
-            if is_open_gitea_pr_duplicate(&err) {
-                return FileOutcome::Duplicate {
-                    reason: format!(
-                        "maintenance pull request already open for {}: {err}",
-                        entry.package
-                    ),
-                };
-            }
-            FileOutcome::Retryable {
-                reason: format!(
-                    "creating the maintenance pull request for {} failed: {err}",
-                    entry.package
-                ),
-            }
-        }
+        Err(err) => map_filing_error(
+            &err,
+            &entry.package,
+            "Gitea",
+            "creating the maintenance pull request",
+            "maintenance pull request",
+            is_open_gitea_pr_duplicate,
+        ),
     }
 }
 
@@ -1496,6 +1461,49 @@ fn submitted_id(submitted: &Submitted) -> String {
     match &submitted.reference {
         PullRequestRef::Obs(id) => id.to_string(),
         PullRequestRef::Gitea { .. } => submitted.reference.to_string(),
+    }
+}
+
+/// Map a filing error to the outcome: the one filing-error rule
+/// the three filing arms read. An auth error stops the whole run;
+/// a duplicate (per the arm's own matcher) is a duplicate;
+/// anything else is retryable. The per-arm duplicate matchers
+/// stay per-arm: the submit 409, the incident wording, and the
+/// Gitea 409 key on different signals.
+fn map_filing_error(
+    err: &GeectlError,
+    package: &str,
+    forge: &'static str,
+    what: &str,
+    duplicate_what: &str,
+    duplicate_matcher: fn(&GeectlError) -> bool,
+) -> FileOutcome {
+    if is_auth_error(err) {
+        return FileOutcome::AuthFailed { forge };
+    }
+    if duplicate_matcher(err) {
+        return FileOutcome::Duplicate {
+            reason: format!("{duplicate_what} already open for {package}: {err}"),
+        };
+    }
+    FileOutcome::Retryable {
+        reason: format!("{what} for {package} failed: {err}"),
+    }
+}
+
+/// Give back the attempt the lock take spent, when the filing
+/// failed before anything was attempted: the one pre-failure
+/// restore the filing arms read. The record (and the open-SR
+/// check) runs before the POST, so a failure there attempted
+/// nothing.
+fn restore_attempt_on_pre_failure(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    lock_fresh: bool,
+    dry_run: &DryRun,
+) {
+    if lock_fresh {
+        let _ = queue.unspend_attempt_for(&entry.package, &entry.instance, dry_run);
     }
 }
 
@@ -3713,6 +3721,122 @@ mod tests {
             "expected Duplicate"
         );
         assert_eq!(gateway.has_open_sr_calls(), vec!["foo-renamed".to_string()]);
+    }
+
+    #[test]
+    fn map_filing_error_maps_auth_duplicate_and_retryable() {
+        // The one filing-error rule: auth stops the run, a
+        // duplicate (per the arm's matcher) is a duplicate with
+        // the arm's wording, anything else is retryable with the
+        // arm's wording. All three arms read this, so a
+        // re-spelled arm breaks its own wording here.
+        let auth = GeectlError::new(ErrorKind::AuthFailed, "bad token");
+        assert!(matches!(
+            map_filing_error(
+                &auth,
+                "foo",
+                "OBS",
+                "filing the submit",
+                "submit request",
+                is_open_submit_duplicate
+            ),
+            FileOutcome::AuthFailed { forge: "OBS" }
+        ));
+        let dup = GeectlError::new(ErrorKind::AlreadyExists, "already exists");
+        match map_filing_error(
+            &dup,
+            "foo",
+            "OBS",
+            "filing the submit",
+            "submit request",
+            is_open_submit_duplicate,
+        ) {
+            FileOutcome::Duplicate { reason } => {
+                assert_eq!(
+                    reason,
+                    "submit request already open for foo: already_exists: the resource already exists (already exists)"
+                )
+            }
+            _ => panic!("expected Duplicate"),
+        }
+        let incident = GeectlError::new(
+            ErrorKind::InvalidInput,
+            "an open maintenance_incident request already targets foo",
+        );
+        match map_filing_error(
+            &incident,
+            "foo",
+            "OBS",
+            "filing the maintenance incident",
+            "maintenance incident",
+            is_open_maintenance_incident_duplicate,
+        ) {
+            FileOutcome::Duplicate { reason } => assert_eq!(
+                reason,
+                "maintenance incident already open for foo: invalid_input: the input is invalid (an open maintenance_incident request already targets foo)"
+            ),
+            _ => panic!("expected Duplicate"),
+        }
+        let other = GeectlError::new(ErrorKind::ServerError, "boom");
+        match map_filing_error(
+            &other,
+            "foo",
+            "Gitea",
+            "creating the maintenance pull request",
+            "maintenance pull request",
+            is_open_gitea_pr_duplicate,
+        ) {
+            FileOutcome::Retryable { reason } => assert_eq!(
+                reason,
+                "creating the maintenance pull request for foo failed: server_error: the server returned an error (boom)"
+            ),
+            _ => panic!("expected Retryable"),
+        }
+        // The matcher stays per-arm: a Gitea 409 that says
+        // "already exists" is a duplicate for the Gitea arm, but
+        // the submit matcher (which wants "already") also matches
+        // it — while an incident wording is a duplicate only for
+        // the incident matcher.
+        assert!(!is_open_gitea_pr_duplicate(&incident));
+        assert!(!is_open_maintenance_incident_duplicate(&dup));
+    }
+
+    #[test]
+    fn restore_attempt_on_pre_failure_gives_back_one_attempt_when_fresh() {
+        // The one pre-failure restore: a fresh lock gives back
+        // the attempt the lock take spent; a stale lock gives
+        // back nothing.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        entry.attempts = 1;
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        restore_attempt_on_pre_failure(&mut queue, &entry, true, &dry);
+        assert_eq!(queue.find("foo").unwrap().attempts, 0);
+        let mut queue = test_queue();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        entry.attempts = 1;
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        restore_attempt_on_pre_failure(&mut queue, &entry, false, &dry);
+        assert_eq!(queue.find("foo").unwrap().attempts, 1);
     }
 
     #[test]
