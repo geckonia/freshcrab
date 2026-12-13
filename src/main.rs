@@ -20,7 +20,6 @@
 use clap::parser::ValueSource;
 use clap::{CommandFactory, FromArgMatches};
 use freshcrab::cli::Cli;
-use freshcrab::collectors::valid_obs_name;
 use freshcrab::config::load_config;
 use freshcrab::dry_run::{parse_env_bool, resolve as resolve_dry_run};
 use freshcrab::factory::FactoryClient;
@@ -36,6 +35,7 @@ use freshcrab::testing::resolve as resolve_testing;
 use freshcrab::watcher::Watcher;
 use geectl::auth::Credentials;
 use geectl::error::GeectlError;
+use geectl::obs_name::valid_obs_name;
 use std::process::ExitCode;
 
 /// The `decide` subcommand's args (package, fingerprint, decision,

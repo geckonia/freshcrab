@@ -873,7 +873,7 @@ pub fn resolve_hygiene_projects(
         // error instead of failing deep in the run at the first OBS
         // call (see issue #60).
         for project in cli_projects {
-            if !crate::collectors::valid_obs_name(project) {
+            if !geectl::obs_name::valid_obs_name(project) {
                 return Err(format!(
                     "invalid --project {project:?}: expected a valid OBS project name"
                 ));
@@ -890,7 +890,7 @@ pub fn resolve_hygiene_projects(
     // name fails here instead of reaching a URL. The value never
     // goes into the error: it is a credential, and the error is
     // logged — a static message keeps the login out of every log.
-    if login.contains(':') || !crate::collectors::valid_obs_name(login) {
+    if login.contains(':') || !geectl::obs_name::valid_obs_name(login) {
         return Err("invalid OSC_USERNAME: expected a valid OBS username".to_string());
     }
     let maintained = maintained_projects(login)?;
