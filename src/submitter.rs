@@ -2955,10 +2955,7 @@ fn file_forward(
             // One save for the streak and the retry: the view
             // carries both, so a failure between two saves cannot
             // persist the streak without its backoff.
-            eprintln!(
-                "submitter: deferring the forward for {}: {reason}",
-                candidate.package
-            );
+            log_deferring_forward(&candidate.package, &reason);
             let until = (now_unix() + RETRY_DELAY_SECS).to_string();
             reviews.set_submitter_retry_after(&candidate.instance, &candidate.reference, &until);
             save_reviews(&mut reviews, dry_run)?;
@@ -3123,16 +3120,20 @@ fn build_forward_payload(
 
 /// Defer a forward's filing by an hour: record the retry on the
 /// review record so the next cycle skips it until then.
+/// Log a forward deferral: the one deferral line the forward paths
+/// share, so the text cannot drift between the two sites. A shared
+/// const cannot carry it: `eprintln!` needs a literal format string.
+fn log_deferring_forward(package: &str, reason: &str) {
+    eprintln!("submitter: deferring the forward for {package}: {reason}");
+}
+
 fn set_submitter_retry(
     queue: &mut Queue,
     candidate: &ForwardCandidate,
     reason: &str,
     dry_run: &DryRun,
 ) -> Result<(), GeectlError> {
-    eprintln!(
-        "submitter: deferring the forward for {}: {reason}",
-        candidate.package
-    );
+    log_deferring_forward(&candidate.package, reason);
     let until = (now_unix() + RETRY_DELAY_SECS).to_string();
     let mut reviews = ReviewQueue::new(queue);
     reviews.set_submitter_retry_after(&candidate.instance, &candidate.reference, &until);
