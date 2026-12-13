@@ -240,7 +240,12 @@ fn own_filings_from_update_queue_entries() {
         UpdateKind::Routine,
     );
     assert_eq!(
-        own_filings(&[foo, bar], "https://api.opensuse.org", ""),
+        own_filings(
+            &[foo, bar],
+            "https://api.opensuse.org",
+            &std::collections::HashMap::new(),
+            "",
+        ),
         vec![OwnFiling::Obs {
             filing_url: "https://api.opensuse.org".to_string(),
             id: 123

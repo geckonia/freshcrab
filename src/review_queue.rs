@@ -288,7 +288,7 @@ use geectl::validators::{target_kind_for, EffectivePackage, ValidationCtx, Valid
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use tempfile::TempDir;
 
@@ -5643,29 +5643,54 @@ impl OwnFiling {
 /// The filings freshcrab filed, from the update queue entries
 /// (their `sr_id`), each keyed by the instance it was filed to.
 /// `filing_url` is the effective OBS URL (the pipeline files to
-/// one OBS); `gitea_url` is the maintenance Gitea instance URL
-/// ("" when no Gitea client is configured — the Gitea arm then
-/// stays unavailable, and an own Gitea filing keyed to "" matches
+/// one OBS); `instance_urls` maps every configured instance alias
+/// to its OBS URL (see `effective_obs_url_and_instances`);
+/// `gitea_url` is the maintenance Gitea instance URL ("" when no
+/// Gitea client is configured — the Gitea arm then stays
+/// unavailable, and an own Gitea filing keyed to "" matches
 /// nothing, as an own OBS filing keyed to an unknown URL would).
-/// An `sr_id` is parsed as a bare OBS number (the form the worker
-/// stores, and the form the base stored), or as geectl's
-/// backend-neutral handle (`obs:<id>`, `gitea:<owner>/<repo>#<n>`,
-/// parsed by geectl's own `PullRequestRef` parser); anything else
-/// is ignored.
-pub fn own_filings(entries: &[QueueEntry], filing_url: &str, gitea_url: &str) -> Vec<OwnFiling> {
+/// A numeric SR (bare or `obs:<id>`) is keyed to the entry's own
+/// instance URL when tagged, to `filing_url` when unlabeled; a
+/// tagged entry whose instance has no known URL emits no OBS
+/// filing at all — keying it to another instance would bind its
+/// cooldown and dedup there. The Gitea arm keys every filing to
+/// the single Gitea instance, as before, whatever the entry's OBS
+/// instance: a Gitea filing never drops on an unknown OBS alias.
+/// An `sr_id` is parsed as
+/// a bare OBS number (the form the worker stores, and the form
+/// the base stored), or as geectl's backend-neutral handle
+/// (`obs:<id>`, `gitea:<owner>/<repo>#<n>`, parsed by geectl's
+/// own `PullRequestRef` parser); anything else is ignored.
+pub fn own_filings(
+    entries: &[QueueEntry],
+    filing_url: &str,
+    instance_urls: &HashMap<String, String>,
+    gitea_url: &str,
+) -> Vec<OwnFiling> {
+    // The OBS URL a numeric filing on an entry was filed to,
+    // resolved lazily and only for OBS filings: a Gitea filing
+    // keys to the single Gitea instance whatever the entry's OBS
+    // instance, so it never drops on an unknown OBS alias.
+    let obs_filing_url = |entry: &QueueEntry| -> Option<String> {
+        if entry.instance.is_empty() {
+            Some(filing_url.to_string())
+        } else {
+            instance_urls.get(&entry.instance).cloned()
+        }
+    };
     entries
         .iter()
-        .filter_map(|e| e.sr_id.as_deref())
-        .filter_map(|s| {
+        .filter_map(|e| e.sr_id.as_deref().map(|sr_id| (e, sr_id)))
+        .filter_map(|(entry, s)| {
             if let Ok(id) = s.parse::<u64>() {
                 Some(OwnFiling::Obs {
-                    filing_url: filing_url.to_string(),
+                    filing_url: obs_filing_url(entry)?,
                     id,
                 })
             } else {
                 match s.parse::<PullRequestRef>() {
                     Ok(PullRequestRef::Obs(id)) => Some(OwnFiling::Obs {
-                        filing_url: filing_url.to_string(),
+                        filing_url: obs_filing_url(entry)?,
                         id,
                     }),
                     Ok(PullRequestRef::Gitea {
@@ -5696,14 +5721,36 @@ pub fn own_filings(entries: &[QueueEntry], filing_url: &str, gitea_url: &str) ->
 /// Used to key freshcrab's own filings by filing instance (see
 /// `own_filings`).
 pub fn effective_obs_url() -> Result<String, GeectlError> {
+    Ok(effective_obs_url_and_instances()?.0)
+}
+
+/// The filing URL plus the instance-URL map, from one config
+/// load: the map holds every configured `[instances]` alias with
+/// its URL, and `default` maps to the filing URL when no
+/// configured alias claims it — mirroring
+/// `enumerate_instances_with`, where configured aliases come
+/// first so a named alias wins the dedup. One load for both, so
+/// the URL and the map can never disagree across two reads (the
+/// pipeline enumerates instances once per run for the same
+/// reason). Used to key freshcrab's own filings by the instance
+/// they were filed to (see `own_filings`).
+pub fn effective_obs_url_and_instances() -> Result<(String, HashMap<String, String>), GeectlError> {
     let file_config = geectl_config::load_config()?;
     let effective = geectl_config::effective_config(&file_config)?;
-    Ok(effective
+    let filing_url = effective
         .config
         .obs_url
         .as_deref()
         .unwrap_or(OBS_API_BASE)
-        .to_string())
+        .to_string();
+    let mut instances: HashMap<String, String> = HashMap::new();
+    for (alias, url) in &file_config.instances {
+        instances.insert(alias.clone(), url.clone());
+    }
+    instances
+        .entry("default".to_string())
+        .or_insert_with(|| filing_url.clone());
+    Ok((filing_url, instances))
 }
 
 /// One scannable instance: a geectl config instance (alias + URL)
@@ -20704,7 +20751,12 @@ mod tests {
         // A bare number, the `obs:` handle, and the `gitea:` handle
         // all parse; anything else is ignored, as is an entry with
         // no `sr_id` at all.
-        let filings = own_filings(&entries, OBS_FILING_URL, GITEA_URL);
+        let filings = own_filings(
+            &entries,
+            OBS_FILING_URL,
+            &std::collections::HashMap::new(),
+            GITEA_URL,
+        );
         assert_eq!(
             filings,
             vec![
@@ -20759,6 +20811,85 @@ mod tests {
         // reference, and vice versa.
         assert!(!filings[0].matches(&gitea_ref, OBS_FILING_URL));
         assert!(!filings[2].matches(&obs_ref, GITEA_URL));
+    }
+
+    #[test]
+    fn own_filings_key_numeric_requests_by_the_entry_instance() {
+        // A numeric SR is keyed to the URL of the instance it was
+        // filed on: the entry's own instance URL when tagged, the
+        // filing URL when unlabeled. A tagged entry whose instance
+        // has no known URL emits no filing at all — its cooldown
+        // and dedup must not bind to another instance.
+        const GITEA_URL: &str = "https://src.opensuse.org";
+        const SUSE_URL: &str = "https://api.suse.example.org";
+        let mut instance_urls = std::collections::HashMap::new();
+        instance_urls.insert("suse".to_string(), SUSE_URL.to_string());
+        let mut suse_entry = QueueEntry::new(
+            "foo",
+            "1.0",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        )
+        .with_sr_id("456");
+        suse_entry.instance = "suse".to_string();
+        let mut unknown_entry = QueueEntry::new(
+            "bar",
+            "1.0",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        )
+        .with_sr_id("789");
+        unknown_entry.instance = "gone".to_string();
+        // A Gitea filing on the same unknown instance: the Gitea
+        // arm keys to the single Gitea instance, so it still emits.
+        let mut unknown_gitea_entry = QueueEntry::new(
+            "baz",
+            "1.0",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        )
+        .with_sr_id("gitea:scarabeus_iv/foo#12");
+        unknown_gitea_entry.instance = "gone".to_string();
+        let entries = vec![
+            QueueEntry::new(
+                "unlabeled",
+                "1.0",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            )
+            .with_sr_id("123"),
+            suse_entry,
+            unknown_entry,
+            unknown_gitea_entry,
+        ];
+        let filings = own_filings(&entries, OBS_FILING_URL, &instance_urls, GITEA_URL);
+        assert_eq!(
+            filings,
+            vec![
+                OwnFiling::Obs {
+                    filing_url: OBS_FILING_URL.to_string(),
+                    id: 123
+                },
+                OwnFiling::Obs {
+                    filing_url: SUSE_URL.to_string(),
+                    id: 456
+                },
+                OwnFiling::Gitea {
+                    instance_url: GITEA_URL.to_string(),
+                    owner: "scarabeus_iv".to_string(),
+                    repo: "foo".to_string(),
+                    number: 12,
+                },
+            ]
+        );
     }
 
     // QueueEntry has no with_sr_id helper; set the field directly.
