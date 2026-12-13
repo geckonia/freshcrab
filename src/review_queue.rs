@@ -12266,6 +12266,120 @@ pub fn recheck_open_binding<'a>(
     })
 }
 
+/// The accept-stage validator freshness guard: the source and
+/// target the validator run graded may have moved between the
+/// step-2 read and the accept write, so the accept re-proves
+/// them before anything posts. OBS only — the validator run
+/// grades OBS submissions; a Gitea record carries no run to
+/// guard. A signal that never ran (`unknown`) has no stamps to
+/// check, so the guard skips it: the ruleset owns the unknown
+/// case, and refusing here would block records the ruleset
+/// already routes. `Ok` means the graded trees are still the
+/// live ones, or the target moved and the fresh run is clean;
+/// `Err` names the refusal, and the caller skips the record so
+/// the next cycle's refresh re-grades it.
+fn check_validator_freshness(
+    source: &dyn PullRequestSource,
+    reference: &PullRequestRef,
+    snapshot: &SignalSnapshot,
+) -> Result<(), String> {
+    let PullRequestRef::Obs(id) = reference else {
+        return Ok(());
+    };
+    let validator = &snapshot.validator;
+    if validator.status == "unknown" {
+        return Ok(());
+    }
+    let request = match source.obs_request(*id) {
+        Ok(request) => request,
+        Err(e) => {
+            return Err(format!(
+                "validator freshness: cannot re-read the OBS request: {e}"
+            ));
+        }
+    };
+    let (source_project, source_package, source_rev, target_project, target_package) =
+        match obs_submit_endpoints(&request) {
+            Ok(endpoints) => endpoints,
+            Err(reason) => {
+                return Err(format!("validator freshness: {reason}"));
+            }
+        };
+    // The source re-lists at the reviewed rev: the binding pins
+    // the rev, not the expanded tree, so a link target moving
+    // under the same rev changes the graded tree without moving
+    // the binding. The srcmd5 is the tree identity — a mismatch,
+    // or a side without one, refuses.
+    let source_listing =
+        match source.list_files(&source_project, &source_package, source_rev.as_deref()) {
+            Ok(listing) => listing,
+            Err(e) => {
+                return Err(format!(
+                    "validator freshness: cannot re-list the source: {e}"
+                ));
+            }
+        };
+    let Some(stamp) = validator.source_srcmd5.as_deref() else {
+        return Err(
+            "validator freshness: the graded run carries no source srcmd5; refusing to accept unverified"
+                .to_string(),
+        );
+    };
+    match source_listing.srcmd5.as_deref() {
+        Some(fresh) if fresh == stamp => {}
+        Some(fresh) => {
+            return Err(format!(
+                "validator freshness: the source moved since the graded run (srcmd5 {stamp} -> {fresh}); refusing accept so the next refresh re-grades it"
+            ));
+        }
+        None => {
+            return Err(
+                "validator freshness: the source listing carries no srcmd5; refusing to accept unverified"
+                    .to_string(),
+            );
+        }
+    }
+    // The target re-lists at current: the binding carries no
+    // target revision, so a target move is invisible to it. An
+    // unchanged target needs nothing more; a moved one re-runs
+    // the registry on the fresh target, and the accept proceeds
+    // only on a clean or warnings re-run — errors refuse, and a
+    // re-run that cannot grade refuses too, never reads as fresh.
+    let target_listing = source.list_files(&target_project, &target_package, None);
+    let moved = match (&target_listing, validator.target_srcmd5.as_deref()) {
+        (Ok(listing), Some(stamp)) => listing.srcmd5.as_deref() != Some(stamp),
+        (Ok(_), None) => true,
+        (Err(e), _) if e.kind() == ErrorKind::NotFound => validator.target_srcmd5.is_some(),
+        (Err(e), _) => {
+            return Err(format!(
+                "validator freshness: cannot re-list the target: {e}"
+            ));
+        }
+    };
+    if !moved {
+        return Ok(());
+    }
+    let mut read_errors = Vec::new();
+    let fresh = read_validator_signal(
+        source,
+        &request,
+        &Ok(source_listing),
+        &target_listing,
+        &mut read_errors,
+    );
+    match fresh.status.as_str() {
+        "clean" | "warnings" => Ok(()),
+        "errors" => Err(format!(
+            "validator freshness: the target moved and the fresh run reports errors ({})",
+            fresh.rules.join(", ")
+        )),
+        _ => Err(format!(
+            "validator freshness: the target moved and the fresh run cannot grade: {}",
+            fresh.reason.as_deref().unwrap_or("no reason recorded")
+        )),
+    }
+}
+
 /// Select the approval authorizing a follow-up write from a fresh
 /// read (M8): the freshest non-self approval whose timestamp binds
 /// to the running grace. With `fallback`, a stale first approval
@@ -14559,6 +14673,19 @@ pub fn accept_trivial_on(
                 continue;
             }
         };
+        // The validator freshness guard: the graded trees may
+        // have moved since the step-2 read, so the accept
+        // re-proves them before anything posts. A refusal
+        // skips the record for this run; the next cycle's
+        // refresh re-grades it.
+        if let Err(reason) = check_validator_freshness(source, &reference, &snapshot) {
+            eprintln!(
+                "warning: refusing accept-trivial on {} on {instance_alias}: {reason}; skipping",
+                record.reference
+            );
+            report.skipped_other += 1;
+            continue;
+        }
         // The grace tier is a read, not a guess. On Gitea no
         // maintainer read covers the arm, so the record is
         // escalated for a human instead of acted on.
@@ -23292,6 +23419,309 @@ mod tests {
         let json = serde_json::to_string(&signal).unwrap();
         let back: ValidatorSignal = serde_json::from_str(&json).unwrap();
         assert_eq!(signal, back);
+    }
+
+    /// A snapshot carrying a graded validator run: clean over the
+    /// source and target the stamps name.
+    fn graded_snapshot(
+        source_srcmd5: Option<String>,
+        target_srcmd5: Option<String>,
+    ) -> SignalSnapshot {
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::clean(source_srcmd5, target_srcmd5);
+        snapshot
+    }
+
+    /// A FakeSource serving the single-submit OBS request with the
+    /// source listing at the reviewed rev and the target listing
+    /// at current, the two reads the freshness guard makes.
+    fn freshness_source(
+        source_listing: Result<DirectoryListing, GeectlError>,
+        target_listing: Result<DirectoryListing, GeectlError>,
+    ) -> FakeSource {
+        FakeSource::new(vec![])
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_list_files("home:alice", "foo", Some("5"), source_listing)
+            .with_list_files("devel:foo", "foo", None, target_listing)
+    }
+
+    /// The freshness guard over a graded snapshot: the source
+    /// listing carries the stamped srcmd5, the target listing
+    /// carries its own, plus the `.spec`/`.changes` contents the
+    /// target-move re-run reads at the listings' pins.
+    fn freshness_source_with_contents(
+        source_srcmd5: &str,
+        target_srcmd5: &str,
+        source_spec: &str,
+        source_changes: &str,
+        target_spec: &str,
+        target_changes: &str,
+    ) -> FakeSource {
+        freshness_source(
+            Ok(test_listing(
+                Some(source_srcmd5),
+                &[
+                    ("foo.spec", &"b".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.1.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(target_srcmd5),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"f".repeat(32)),
+                    ("foo-1.0.tar.gz", &"g".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.spec",
+            Some(source_srcmd5),
+            Ok(source_spec.to_string()),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.changes",
+            Some(source_srcmd5),
+            Ok(source_changes.to_string()),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.spec",
+            Some(target_srcmd5),
+            Ok(target_spec.to_string()),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.changes",
+            Some(target_srcmd5),
+            Ok(target_changes.to_string()),
+        )
+    }
+
+    #[test]
+    fn validator_freshness_guard_passes_when_nothing_moved() {
+        let source = freshness_source(
+            Ok(test_listing(Some(&"a".repeat(32)), &[], None)),
+            Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
+        );
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        assert!(check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot).is_ok());
+    }
+
+    #[test]
+    fn validator_freshness_guard_refuses_a_moved_source() {
+        let source = freshness_source(
+            Ok(test_listing(Some(&"f".repeat(32)), &[], None)),
+            Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
+        );
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a moved source must refuse");
+        };
+        assert!(reason.contains("source moved"), "reason: {reason}");
+    }
+
+    #[test]
+    fn validator_freshness_guard_refuses_when_the_source_listing_read_fails() {
+        let source = freshness_source(
+            Err(err(ErrorKind::ServerError, "boom")),
+            Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
+        );
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a failed source listing read must refuse");
+        };
+        assert!(
+            reason.contains("cannot re-list the source"),
+            "reason: {reason}"
+        );
+    }
+
+    #[test]
+    fn validator_freshness_guard_refuses_without_a_source_stamp() {
+        let source = freshness_source(
+            Ok(test_listing(Some(&"a".repeat(32)), &[], None)),
+            Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
+        );
+        let snapshot = graded_snapshot(None, Some("d".repeat(32)));
+        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a run with no source stamp must refuse");
+        };
+        assert!(reason.contains("no source srcmd5"), "reason: {reason}");
+    }
+
+    #[test]
+    fn validator_freshness_guard_refuses_an_unreadable_request() {
+        let source =
+            FakeSource::new(vec![]).with_obs_request(123, Err(err(ErrorKind::ServerError, "boom")));
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("an unreadable request must refuse");
+        };
+        assert!(
+            reason.contains("cannot re-read the OBS request"),
+            "reason: {reason}"
+        );
+    }
+
+    #[test]
+    fn validator_freshness_guard_refuses_a_multi_action_request() {
+        let source =
+            FakeSource::new(vec![]).with_obs_request(123, Ok(obs_request_multi_action(123)));
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a multi-action request must refuse");
+        };
+        assert!(
+            reason.contains("no single submit action"),
+            "reason: {reason}"
+        );
+    }
+
+    #[test]
+    fn validator_freshness_guard_skips_a_signal_that_never_ran() {
+        // No run, no stamps, nothing to guard: the ruleset owns
+        // the unknown case, and the guard reads nothing at all.
+        // The empty fake answers no read: an `Ok` here proves the
+        // guard read nothing at all.
+        let source = FakeSource::new(vec![]);
+        let snapshot = base_snapshot();
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot).is_ok());
+    }
+
+    #[test]
+    fn validator_freshness_guard_skips_gitea() {
+        let source = FakeSource::new(vec![]);
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let reference = PullRequestRef::Gitea {
+            owner: "openSUSE".to_string(),
+            repo: "foo".to_string(),
+            number: 1,
+        };
+        // The empty fake answers no read: an `Ok` here proves the
+        // guard read nothing at all.
+        assert!(check_validator_freshness(&source, &reference, &snapshot).is_ok());
+    }
+
+    #[test]
+    fn validator_freshness_guard_accepts_a_moved_target_with_a_clean_rerun() {
+        // The target moved (stamped `d`, now `e`) but the fresh
+        // run over the moved target is clean, so the accept is
+        // backed by the fresh run, not the stale stamp.
+        let source = freshness_source_with_contents(
+            &"a".repeat(32),
+            &"e".repeat(32),
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_history("1.1", "1.0"),
+            &validator_spec("1.0", "foo-1.0.tar.gz", false),
+            &validator_changes_on("1.0", "Mon Nov 30 12:00:00 UTC 2026"),
+        );
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        assert!(check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot).is_ok());
+    }
+
+    #[test]
+    fn validator_freshness_guard_refuses_a_moved_target_with_an_error_rerun() {
+        // The target moved and the fresh run errors (a bare
+        // changelog entry with no detail), so the accept refuses
+        // on the fresh evidence, not the stale stamp.
+        let source = freshness_source_with_contents(
+            &"a".repeat(32),
+            &"e".repeat(32),
+            &validator_spec("1.2", "foo-1.2.tar.gz", false),
+            &validator_changes_bare_update("1.2", "1.1"),
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+        );
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a moved target with an error re-run must refuse");
+        };
+        assert!(
+            reason.contains("fresh run reports errors"),
+            "reason: {reason}"
+        );
+        assert!(reason.contains("EntryNeedsDetail"), "reason: {reason}");
+    }
+
+    #[test]
+    fn validator_freshness_guard_refuses_a_moved_target_when_the_rerun_cannot_grade() {
+        // The target moved but the fresh run cannot read the
+        // target spec, so it cannot grade — the refusal is
+        // fail-closed, never a pass on an unread check. The
+        // failing read is served as the only answer for it:
+        // the fake answers first-match-wins, so an override
+        // after a good answer would never take effect.
+        let source = freshness_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("foo.spec", &"b".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.1.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"e".repeat(32)),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"f".repeat(32)),
+                    ("foo-1.0.tar.gz", &"g".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.spec",
+            Some(&"a".repeat(32)),
+            Ok(validator_spec("1.1", "foo-1.1.tar.gz", false)),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.changes",
+            Some(&"a".repeat(32)),
+            Ok(validator_changes_history("1.1", "1.0")),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.spec",
+            Some(&"e".repeat(32)),
+            Err(err(ErrorKind::ServerError, "boom")),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.changes",
+            Some(&"e".repeat(32)),
+            Ok(validator_changes_on("1.0", "Mon Nov 30 12:00:00 UTC 2026")),
+        );
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a moved target with an ungradable re-run must refuse");
+        };
+        assert!(reason.contains("cannot grade"), "reason: {reason}");
     }
 
     #[test]
@@ -35148,6 +35578,122 @@ mod tests {
         assert_eq!(report.skipped_unchanged, 1);
         assert_eq!(source.posted().len(), 1);
         queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A queue file with one record (obs:123) carrying the
+    /// binding `fake_pr` serves, the trivial snapshot with a
+    /// graded validator run over the stamps given, and its
+    /// `accept-trivial` verdict from the shipped ruleset: the
+    /// accept path for a submission the registry graded clean.
+    fn graded_accept_queue(
+        path: &str,
+        source_srcmd5: Option<String>,
+        target_srcmd5: Option<String>,
+    ) {
+        let live_run = live();
+        {
+            let mut store = Queue::open(path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                "obs:123",
+                "default",
+                "obs",
+                "bump foo",
+                "someone",
+                Some(fake_pr_binding()),
+            ));
+            let mut snapshot = trivial_snapshot();
+            snapshot.validator = ValidatorSignal::clean(source_srcmd5, target_srcmd5);
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(snapshot).unwrap(),
+            );
+            queue.save(&live_run).unwrap();
+        }
+        {
+            let mut store = Queue::open(path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+    }
+
+    /// The FakeSource the graded accept tests drive
+    /// `accept_trivial_on` with: the shown PR, the package
+    /// maintainer tier, and the guard's request and listing
+    /// reads for the source stamp given.
+    fn graded_accept_source(source_srcmd5: Option<&str>) -> FakeSource {
+        FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_list_files(
+                "home:alice",
+                "foo",
+                Some("5"),
+                Ok(test_listing(source_srcmd5, &[], None)),
+            )
+            .with_list_files(
+                "devel:foo",
+                "foo",
+                None,
+                Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
+            )
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]))
+    }
+
+    fn run_graded_accept(path: &str, source: &FakeSource) -> AcceptInstanceReport {
+        let live_run = live();
+        let ruleset = shipped_ruleset();
+        let mut store = Queue::open(path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = accept_trivial_on(
+            source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        queue.save(&live_run).unwrap();
+        report
+    }
+
+    #[test]
+    fn accept_trivial_on_refuses_a_moved_source() {
+        // The graded run stamped the source at `a`, but the
+        // live source lists `f`: the accept refuses, posts
+        // nothing, and seeds no grace — the next cycle's
+        // refresh re-grades the moved tree.
+        let path = tmp_path("accept-moved-source");
+        graded_accept_queue(&path, Some("a".repeat(32)), Some("d".repeat(32)));
+        let source = graded_accept_source(Some(&"f".repeat(32)));
+        let report = run_graded_accept(&path, &source);
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.skipped_other, 1);
+        assert!(source.posted().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_accepts_when_the_graded_trees_are_fresh() {
+        // The graded run's stamps match the live listings, so
+        // the guard passes and the accept proceeds exactly as
+        // the ungraded path did.
+        let path = tmp_path("accept-fresh-trees");
+        graded_accept_queue(&path, Some("a".repeat(32)), Some("d".repeat(32)));
+        let source = graded_accept_source(Some(&"a".repeat(32)));
+        let report = run_graded_accept(&path, &source);
+        assert_eq!(report.posted, 1);
+        assert_eq!(report.graces_started, 1);
+        assert_eq!(source.posted().len(), 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
