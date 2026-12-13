@@ -1639,13 +1639,11 @@ fn is_open_submit_duplicate(err: &GeectlError) -> bool {
 
 /// The filing-time foreign-open refusal from geectl's
 /// `SrFiling::file_forward` guard: a foreign forward opened
-/// between the evaluation and the POST. It arrives as InvalidInput
-/// with the guard's wording, so the matcher keys on the wording,
-/// like the maintenance-incident duplicate matcher — any other
-/// InvalidInput is a retryable failure, never this refusal.
+/// between the evaluation and the POST. It arrives as
+/// AlreadyExists; any other kind is a retryable failure, never
+/// this refusal.
 fn is_foreign_open_forward(err: &GeectlError) -> bool {
-    err.kind() == ErrorKind::InvalidInput
-        && err.to_string().contains("already exists for the same hop")
+    err.kind() == ErrorKind::AlreadyExists
 }
 
 /// The geectl validator refusal: `SrFiling` refuses before any
@@ -1705,14 +1703,20 @@ fn is_changelog_rule(rule: &str) -> bool {
     CHANGELOG_RULE_IDS.contains(&rule)
 }
 
-/// The maintenance-incident dedup refusal carries no AlreadyExists
-/// kind — it arrives as InvalidInput with the library's dedup
-/// wording, so the matcher keys on the wording, not the kind: any
-/// other InvalidInput (e.g. payload validation) is a retryable
-/// failure, never a duplicate.
+/// The maintenance-incident dedup refusal arrives as
+/// AlreadyExists with the incident guard's wording ("an open
+/// maintenance_incident request already targets ...; not filing
+/// a duplicate"). The kind alone is not enough: the OBS arm
+/// passes every error from the whole `file_maintenance_update`
+/// call here, so a generic 409 with no evidence of an open
+/// incident would otherwise read as an existing incident and
+/// escalate instead of retrying. The wording anchor reads the
+/// error's context, where the guard wording lives.
 fn is_open_maintenance_incident_duplicate(err: &GeectlError) -> bool {
-    err.to_string()
-        .contains("an open maintenance_incident request already targets")
+    err.kind() == ErrorKind::AlreadyExists
+        && err
+            .context
+            .contains("an open maintenance_incident request already targets")
 }
 
 /// A 409 from the Gitea pull-request create is the open-PR dedup
@@ -4176,7 +4180,7 @@ mod tests {
             _ => panic!("expected Duplicate"),
         }
         let incident = GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::AlreadyExists,
             "an open maintenance_incident request already targets foo",
         );
         match map_filing_error(
@@ -4189,9 +4193,34 @@ mod tests {
         ) {
             FileOutcome::Duplicate { reason } => assert_eq!(
                 reason,
-                "maintenance incident already open for foo: invalid_input: the input is invalid (an open maintenance_incident request already targets foo)"
+                "maintenance incident already open for foo: already_exists: the resource already exists (an open maintenance_incident request already targets foo)"
             ),
             _ => panic!("expected Duplicate"),
+        }
+        // An unrelated 409 on the incident arm is retryable:
+        // the AlreadyExists kind alone carries no evidence of
+        // an open incident.
+        match map_filing_error(
+            post_error::post_once(|| Err::<(), _>(FilingError::from_error(dup.clone())))
+                .unwrap_err(),
+            "foo",
+            "OBS",
+            "filing the maintenance incident",
+            "maintenance incident",
+            is_open_maintenance_incident_duplicate,
+        ) {
+            FileOutcome::Retryable {
+                reason,
+                reached_post,
+                validator_refusal_rule: None,
+            } => {
+                assert!(reached_post, "map_filing_error only maps POST errors");
+                assert_eq!(
+                    reason,
+                    "filing the maintenance incident for foo failed: already_exists: the resource already exists (already exists)"
+                )
+            }
+            _ => panic!("expected Retryable"),
         }
         let other = GeectlError::new(ErrorKind::ServerError, "boom");
         match map_filing_error(
@@ -4214,13 +4243,18 @@ mod tests {
             }
             _ => panic!("expected Retryable"),
         }
-        // The matcher stays per-arm: a Gitea 409 that says
-        // "already exists" is a duplicate for the Gitea arm, but
-        // the submit matcher (which wants "already") also matches
-        // it — while an incident wording is a duplicate only for
-        // the incident matcher.
+        // The incident matcher keys on the kind AND the guard
+        // wording in the context: a generic AlreadyExists with
+        // no evidence of an open incident is retryable, not a
+        // duplicate — the OBS arm passes every error from the
+        // whole file_maintenance_update call here.
         assert!(!is_open_gitea_pr_duplicate(&incident));
         assert!(!is_open_maintenance_incident_duplicate(&dup));
+        let old_wording = GeectlError::new(
+            ErrorKind::InvalidInput,
+            "an open maintenance_incident request already targets foo",
+        );
+        assert!(!is_open_maintenance_incident_duplicate(&old_wording));
     }
 
     #[test]
@@ -7229,7 +7263,7 @@ mod tests {
         let mut gateway = FakeObsGateway::new();
         gateway.source_files = Ok(gate_files());
         gateway.file_maintenance_update = Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::AlreadyExists,
             "an open maintenance_incident request already targets openSUSE:Maintenance for foo.openSUSE_Leap_15.6_Update (1399001); not filing a duplicate",
         ));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
@@ -7254,6 +7288,38 @@ mod tests {
             "escalation names the open incident: {:?}",
             entry.escalation_reason
         );
+    }
+
+    #[test]
+    fn direct_maintenance_obs_unrelated_409_retries() {
+        // A generic 409 with no evidence of an open incident is
+        // a retryable failure, not a duplicate: the filing is
+        // kept and retried after an hour instead of escalated.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", maintenance_obs_filing(tree), &dry)
+            .expect("record filing");
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_maintenance_update = Err(GeectlError::new(
+            ErrorKind::AlreadyExists,
+            "quota exceeded for openSUSE:Maintenance",
+        ));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.escalated, 0);
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        let filing = entry.pending_filing.as_ref().expect("filing kept");
+        assert!(filing.retry_after.is_some());
+        assert_eq!(entry.status, "pending");
     }
 
     #[test]
@@ -7483,7 +7549,7 @@ mod tests {
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
         gateway.file_maintenance_update = Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::AlreadyExists,
             "an open maintenance_incident request already targets openSUSE:Maintenance for foo.openSUSE_Leap_15.6_Update (1399001); not filing a duplicate",
         ));
         let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
@@ -8915,7 +8981,7 @@ mod tests {
                 .to_string(),
         );
         gateway.file_forward = Err(GeectlError::new(
-            ErrorKind::InvalidInput,
+            ErrorKind::AlreadyExists,
             "cannot file a forward from home:alice:branches:devel:languages:python/foo to devel:languages:python/foo: open forward 1002 by bob already exists for the same hop; file against it or wait for it to resolve instead of filing a duplicate",
         ));
         let report = run_submitter(
