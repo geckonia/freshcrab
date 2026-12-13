@@ -1563,6 +1563,14 @@ impl QueueEntry {
     }
 
     /// Whether this entry is exactly the (package, instance) pair:
+    /// the same package and the same instance, no wildcard. The
+    /// dispatcher and submitter act on the entry they hold, so
+    /// their lookups match strictly -- an empty instance matches
+    /// only entries with no instance.
+    pub fn matches_identity(&self, package: &str, instance: &str) -> bool {
+        self.package == package && self.instance == instance
+    }
+
     /// True when this entry's Muse run finished: its handover
     /// file shows a completion (M6 re-attach). Reclaim and
     /// content-silence escalation both leave such a run parked
@@ -1575,14 +1583,6 @@ impl QueueEntry {
                     crate::handover::handover_completion_present(Path::new(path))
                 })
         })
-    }
-
-    /// the same package and the same instance, no wildcard. The
-    /// dispatcher and submitter act on the entry they hold, so
-    /// their lookups match strictly -- an empty instance matches
-    /// only entries with no instance.
-    pub fn matches_identity(&self, package: &str, instance: &str) -> bool {
-        self.package == package && self.instance == instance
     }
 
     /// Attach the CVE ids this entry fixes (security entries).
