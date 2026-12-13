@@ -730,9 +730,12 @@ credentials — without OBS credentials the check fails and the package
 is skipped (fail-closed) instead of being queued on an unchecked
 dedup. Filing a submit request needs credentials too. The credentials
 are read from the `GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD` environment
-variables (the OBS API accepts HTTP Basic auth; `GEECTL_OBS_APIKEY[_FILE]` /
-`GEECTL_OBS_PASSWORD_FILE` are also accepted on the host, and the `_FILE`
-variants are host paths and are not passed into the container). Geectl never
+variables (the OBS API accepts HTTP Basic auth). `GEECTL_OBS_APIKEY[_FILE]` /
+`GEECTL_OBS_PASSWORD_FILE` are also accepted on the host, but only by the
+review queue: the watcher and pipeline read only the plain username/password
+pair, so a deployment that supplies only an API key runs dedup and filing
+with an anonymous client and skips candidates fail-closed. The `_FILE`
+variants are host paths and are not passed into the container. Geectl never
 reads an oscrc file, so no credential file is mounted. Pass them to the
 container with `-e`:
 
