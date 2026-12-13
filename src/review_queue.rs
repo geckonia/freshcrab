@@ -1623,6 +1623,20 @@ fn listing_link_broken(listing: &DirectoryListing) -> bool {
     listing.linkinfo.is_some() || listing.link_error.is_some()
 }
 
+/// Whether an OBS directory listing is a link package: the
+/// `<linkinfo>` names the link target, a `link_error` marks a
+/// link whose expansion failed, and a `_link` entry is the link
+/// file itself. The delta srcmd5 of such a listing is stable
+/// while the expanded tree moves, so the srcmd5 comparison
+/// cannot prove the side unchanged — the freshness guard
+/// re-runs the validator for a linked side instead of passing
+/// on the srcmd5 alone.
+fn listing_is_link(listing: &DirectoryListing) -> bool {
+    listing.linkinfo.is_some()
+        || listing.link_error.is_some()
+        || listing.entries.iter().any(|entry| entry.name == "_link")
+}
+
 /// A request that is not a single submit action: no
 /// endpoints to read, so the validator run fails closed to
 /// unknown. Shared with `read_validator_signal`, which repeats
@@ -12067,34 +12081,56 @@ pub fn recheck_open_binding<'a>(
     })
 }
 
+/// The accept-stage validator freshness guard's answer: the
+/// graded trees are still the live ones, the accept is refused
+/// for this run, or the run never graded and a human must decide.
+enum ValidatorFreshness {
+    /// The graded trees are still the live ones, or the target
+    /// moved and the fresh run is clean.
+    Fresh,
+    /// The graded trees moved, or a re-list or re-run failed:
+    /// refuse the accept for this run; the next cycle's refresh
+    /// re-grades it.
+    Stale(String),
+    /// The run never graded (`unknown`), or the graded tree's
+    /// identity cannot be proven (no srcmd5 on the graded run
+    /// or the fresh listing): refuse and escalate for a human
+    /// — the design routes unknown to the human tier, and the
+    /// ruleset carries no rule for it (the accept rules never
+    /// inspect the validator), so waving an ungraded or
+    /// unprovable submission through would accept evidence
+    /// that was never produced.
+    Ungraded(String),
+}
+
 /// The accept-stage validator freshness guard: the source and
 /// target the validator run graded may have moved between the
 /// step-2 read and the accept write, so the accept re-proves
 /// them before anything posts. OBS only — the validator run
 /// grades OBS submissions; a Gitea record carries no run to
-/// guard. A signal that never ran (`unknown`) has no stamps to
-/// check, so the guard skips it: the ruleset owns the unknown
-/// case, and refusing here would block records the ruleset
-/// already routes. `Ok` means the graded trees are still the
-/// live ones, or the target moved and the fresh run is clean;
-/// `Err` names the refusal, and the caller skips the record so
-/// the next cycle's refresh re-grades it.
+/// guard.
 fn check_validator_freshness(
     source: &dyn PullRequestSource,
     reference: &PullRequestRef,
     snapshot: &SignalSnapshot,
-) -> Result<(), String> {
+) -> ValidatorFreshness {
     let PullRequestRef::Obs(id) = reference else {
-        return Ok(());
+        return ValidatorFreshness::Fresh;
     };
     let validator = &snapshot.validator;
     if validator.status == "unknown" {
-        return Ok(());
+        return ValidatorFreshness::Ungraded(match validator.reason.as_deref() {
+            Some(reason) => format!(
+                "validator freshness: the run never graded this submission (unknown): {reason}; refusing accept for a human decision"
+            ),
+            None => "validator freshness: the run never graded this submission (unknown); refusing accept for a human decision"
+                .to_string(),
+        });
     }
     let request = match source.obs_request(*id) {
         Ok(request) => request,
         Err(e) => {
-            return Err(format!(
+            return ValidatorFreshness::Stale(format!(
                 "validator freshness: cannot re-read the OBS request: {e}"
             ));
         }
@@ -12103,62 +12139,81 @@ fn check_validator_freshness(
         match obs_submit_endpoints(&request) {
             Ok(endpoints) => endpoints,
             Err(reason) => {
-                return Err(format!("validator freshness: {reason}"));
+                return ValidatorFreshness::Stale(format!("validator freshness: {reason}"));
             }
         };
     // The source re-lists at the reviewed rev: the binding pins
     // the rev, not the expanded tree, so a link target moving
     // under the same rev changes the graded tree without moving
-    // the binding. The srcmd5 is the tree identity — a mismatch,
-    // or a side without one, refuses.
+    // the binding. The srcmd5 is the tree identity — a mismatch
+    // refuses for the next refresh, while a side without one
+    // cannot be proven at all, so it escalates for a human.
     let source_listing =
         match source.list_files(&source_project, &source_package, source_rev.as_deref()) {
             Ok(listing) => listing,
             Err(e) => {
-                return Err(format!(
+                return ValidatorFreshness::Stale(format!(
                     "validator freshness: cannot re-list the source: {e}"
                 ));
             }
         };
     let Some(stamp) = validator.source_srcmd5.as_deref() else {
-        return Err(
-            "validator freshness: the graded run carries no source srcmd5; refusing to accept unverified"
+        return ValidatorFreshness::Ungraded(
+            "validator freshness: the graded run carries no source srcmd5, so the graded tree cannot be proven; refusing accept for a human decision"
                 .to_string(),
         );
     };
     match source_listing.srcmd5.as_deref() {
         Some(fresh) if fresh == stamp => {}
         Some(fresh) => {
-            return Err(format!(
+            return ValidatorFreshness::Stale(format!(
                 "validator freshness: the source moved since the graded run (srcmd5 {stamp} -> {fresh}); refusing accept so the next refresh re-grades it"
             ));
         }
         None => {
-            return Err(
-                "validator freshness: the source listing carries no srcmd5; refusing to accept unverified"
+            return ValidatorFreshness::Ungraded(
+                "validator freshness: the source listing carries no srcmd5, so the graded tree cannot be proven; refusing accept for a human decision"
                     .to_string(),
             );
         }
     }
     // The target re-lists at current: the binding carries no
     // target revision, so a target move is invisible to it. An
-    // unchanged target needs nothing more; a moved one re-runs
-    // the registry on the fresh target, and the accept proceeds
-    // only on a clean or warnings re-run — errors refuse, and a
-    // re-run that cannot grade refuses too, never reads as fresh.
+    // unchanged, unlinked target needs nothing more; a moved
+    // one, or a linked one whose delta srcmd5 cannot prove the
+    // expanded tree unchanged, re-runs the registry on the
+    // fresh target, and the accept proceeds only on a clean
+    // re-run — warnings refuse for the next refresh to
+    // re-classify them to a human comment, errors refuse, and
+    // a re-run that cannot grade refuses too, never reads as
+    // fresh.
     let target_listing = source.list_files(&target_project, &target_package, None);
+    // A graded run with no target stamp is target-independent:
+    // either the target was absent at grade time (base `None`)
+    // or the source has no spec (the early return grades
+    // without a target at all) — so a target still absent now
+    // is no change, and the fresh run would grade identically.
     let moved = match (&target_listing, validator.target_srcmd5.as_deref()) {
         (Ok(listing), Some(stamp)) => listing.srcmd5.as_deref() != Some(stamp),
         (Ok(_), None) => true,
         (Err(e), _) if e.kind() == ErrorKind::NotFound => validator.target_srcmd5.is_some(),
         (Err(e), _) => {
-            return Err(format!(
+            return ValidatorFreshness::Stale(format!(
                 "validator freshness: cannot re-list the target: {e}"
             ));
         }
     };
-    if !moved {
-        return Ok(());
+    // A link's delta srcmd5 is stable while the expanded tree
+    // moves, so the srcmd5 comparison cannot prove a linked
+    // side unchanged — and a new link_error with an unchanged
+    // srcmd5 is likewise invisible to it. A linked side forces
+    // the in-cycle re-run below instead of the srcmd5-only
+    // pass — as a re-run, not Stale, since a stable delta would
+    // Stale forever; the re-run grades the expanded tree.
+    let source_link = listing_is_link(&source_listing);
+    let target_link = matches!(&target_listing, Ok(listing) if listing_is_link(listing));
+    if !moved && !source_link && !target_link {
+        return ValidatorFreshness::Fresh;
     }
     let mut read_errors = Vec::new();
     let fresh = read_validator_signal(
@@ -12169,12 +12224,16 @@ fn check_validator_freshness(
         &mut read_errors,
     );
     match fresh.status.as_str() {
-        "clean" | "warnings" => Ok(()),
-        "errors" => Err(format!(
+        "clean" => ValidatorFreshness::Fresh,
+        "warnings" => ValidatorFreshness::Stale(format!(
+            "validator freshness: the target moved and the fresh run reports warnings ({}); the next refresh re-classifies them to a human comment instead of auto-accepting",
+            fresh.rules.join(", ")
+        )),
+        "errors" => ValidatorFreshness::Stale(format!(
             "validator freshness: the target moved and the fresh run reports errors ({})",
             fresh.rules.join(", ")
         )),
-        _ => Err(format!(
+        _ => ValidatorFreshness::Stale(format!(
             "validator freshness: the target moved and the fresh run cannot grade: {}",
             fresh.reason.as_deref().unwrap_or("no reason recorded")
         )),
@@ -14476,16 +14535,36 @@ pub fn accept_trivial_on(
         };
         // The validator freshness guard: the graded trees may
         // have moved since the step-2 read, so the accept
-        // re-proves them before anything posts. A refusal
+        // re-proves them before anything posts. A stale refusal
         // skips the record for this run; the next cycle's
-        // refresh re-grades it.
-        if let Err(reason) = check_validator_freshness(source, &reference, &snapshot) {
-            eprintln!(
-                "warning: refusing accept-trivial on {} on {instance_alias}: {reason}; skipping",
-                record.reference
-            );
-            report.skipped_other += 1;
-            continue;
+        // refresh re-grades it. An ungraded run escalates for
+        // a human instead: the design routes unknown to the
+        // human tier, and no graded evidence exists to act on.
+        match check_validator_freshness(source, &reference, &snapshot) {
+            ValidatorFreshness::Fresh => {}
+            ValidatorFreshness::Stale(reason) => {
+                eprintln!(
+                    "warning: refusing accept-trivial on {} on {instance_alias}: {reason}; skipping",
+                    record.reference
+                );
+                report.skipped_other += 1;
+                continue;
+            }
+            ValidatorFreshness::Ungraded(reason) => {
+                eprintln!(
+                    "warning: refusing accept-trivial on {} on {instance_alias}: {reason}; escalating",
+                    record.reference
+                );
+                queue.escalate(
+                    instance_alias,
+                    &record.reference,
+                    &reason,
+                    verdict.question.as_deref(),
+                    &fingerprint,
+                );
+                report.escalated += 1;
+                continue;
+            }
         }
         // The grace tier is a read, not a guess. On Gitea no
         // maintainer read covers the arm, so the record is
@@ -23282,7 +23361,10 @@ mod tests {
             Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
-        assert!(check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot).is_ok());
+        assert!(matches!(
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot),
+            ValidatorFreshness::Fresh
+        ));
     }
 
     #[test]
@@ -23292,7 +23374,8 @@ mod tests {
             Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
-        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        let ValidatorFreshness::Stale(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
         else {
             panic!("a moved source must refuse");
         };
@@ -23306,7 +23389,8 @@ mod tests {
             Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
-        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        let ValidatorFreshness::Stale(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
         else {
             panic!("a failed source listing read must refuse");
         };
@@ -23317,25 +23401,350 @@ mod tests {
     }
 
     #[test]
-    fn validator_freshness_guard_refuses_without_a_source_stamp() {
+    fn validator_freshness_guard_escalates_without_a_source_stamp() {
+        // The graded run carries no source srcmd5, so the
+        // graded tree cannot be proven — and the next refresh
+        // would re-grade identically and refuse again, an
+        // unbounded skip that never surfaces to a human. The
+        // guard escalates for a human decision instead.
         let source = freshness_source(
             Ok(test_listing(Some(&"a".repeat(32)), &[], None)),
             Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
         );
         let snapshot = graded_snapshot(None, Some("d".repeat(32)));
-        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        let ValidatorFreshness::Ungraded(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
         else {
-            panic!("a run with no source stamp must refuse");
+            panic!("a run with no source stamp must escalate");
         };
         assert!(reason.contains("no source srcmd5"), "reason: {reason}");
+        assert!(reason.contains("cannot be proven"), "reason: {reason}");
     }
 
+    #[test]
+    fn validator_freshness_guard_escalates_when_the_source_listing_carries_no_srcmd5() {
+        // The fresh source listing carries no srcmd5, so the
+        // graded tree cannot be proven against it — and the
+        // next refresh would re-list identically and refuse
+        // again, an unbounded skip that never surfaces to a
+        // human. The guard escalates for a human decision
+        // instead.
+        let source = freshness_source(
+            Ok(test_listing(None, &[], None)),
+            Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
+        );
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let ValidatorFreshness::Ungraded(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a source listing with no srcmd5 must escalate");
+        };
+        assert!(reason.contains("cannot be proven"), "reason: {reason}");
+        assert!(
+            reason.contains("source listing carries no srcmd5"),
+            "reason: {reason}"
+        );
+    }
+
+    #[test]
+    fn validator_freshness_guard_carries_the_ungraded_reason() {
+        // The Ungraded escalation names the specific cause for
+        // triage instead of discarding the run's reason.
+        let source = FakeSource::new(vec![]);
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::unknown(Some(
+            "validator: source listing read failed: boom".to_string(),
+        ));
+        let ValidatorFreshness::Ungraded(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a signal that never ran must escalate");
+        };
+        assert!(reason.contains("never graded"), "reason: {reason}");
+        assert!(
+            reason.contains("validator: source listing read failed: boom"),
+            "reason: {reason}"
+        );
+    }
+
+    #[test]
+    fn validator_freshness_guard_refuses_a_moved_target_with_a_warnings_rerun() {
+        // The target moved and the fresh run warns (the source
+        // spec drops a holder the target spec carries), so the
+        // accept refuses: the ruleset orders validator-warnings
+        // before trivial-changelog-only precisely so stored
+        // warnings go to a human comment instead of auto-accept,
+        // and a Fresh here would post comment+grace on a stale
+        // clean verdict. The next refresh re-classifies the
+        // warnings to a comment.
+        let source = freshness_source_with_contents(
+            &"a".repeat(32),
+            &"e".repeat(32),
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_history("1.1", "1.0"),
+            &validator_spec("1.0", "foo-1.0.tar.gz", true),
+            &validator_changes_on("1.0", "Mon Nov 30 12:00:00 UTC 2026"),
+        );
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let ValidatorFreshness::Stale(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a moved target with a warnings re-run must refuse");
+        };
+        assert!(
+            reason.contains("fresh run reports warnings"),
+            "reason: {reason}"
+        );
+        assert!(
+            reason.contains("copyright-holder-removed"),
+            "reason: {reason}"
+        );
+    }
+
+    #[test]
+    fn validator_freshness_guard_reruns_a_link_target_with_a_new_link_error() {
+        // The target is a link whose expansion newly fails, but
+        // its delta srcmd5 is unchanged, so the srcmd5
+        // comparison passes without re-running — and the
+        // validator would grade unknown on the broken link. The
+        // guard forces the in-cycle re-run for the linked
+        // target instead, which cannot grade, so the accept
+        // refuses on the fresh evidence.
+        let source = freshness_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("foo.spec", &"b".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.1.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(DirectoryListing {
+                entries: vec![
+                    SourceFile {
+                        name: "foo.spec".to_string(),
+                        size: Some(1),
+                        mtime: None,
+                        md5: Some("e".repeat(32)),
+                    },
+                    SourceFile {
+                        name: "foo.changes".to_string(),
+                        size: Some(1),
+                        mtime: None,
+                        md5: Some("f".repeat(32)),
+                    },
+                    SourceFile {
+                        name: "foo-1.0.tar.gz".to_string(),
+                        size: Some(1),
+                        mtime: None,
+                        md5: Some("g".repeat(32)),
+                    },
+                ],
+                linkinfo: None,
+                link_error: Some("link target gone".to_string()),
+                serviceinfo: None,
+                srcmd5: Some("d".repeat(32)),
+            }),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.spec",
+            Some(&"a".repeat(32)),
+            Ok(validator_spec("1.1", "foo-1.1.tar.gz", false)),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.changes",
+            Some(&"a".repeat(32)),
+            Ok(validator_changes_history("1.1", "1.0")),
+        );
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let ValidatorFreshness::Stale(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a link target with a new link_error must refuse");
+        };
+        assert!(reason.contains("cannot grade"), "reason: {reason}");
+    }
+
+    /// A FakeSource serving the single-submit OBS request whose
+    /// source is a `_link` to `home:alice/base` with a stable
+    /// delta srcmd5, and a plain target at its stamped srcmd5:
+    /// the freshness guard's link-source shape. `target_holder`
+    /// sets whether the target spec carries the copyright
+    /// holder the expanded source spec drops.
+    fn freshness_link_source(target_holder: bool) -> FakeSource {
+        freshness_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("_link", &"f".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                Some(("home:alice", "base")),
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"g".repeat(32)),
+                    ("foo-1.1.tar.gz", &"h".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_list_files(
+            "home:alice",
+            "base",
+            Some(&"b".repeat(32)),
+            Ok(test_listing(
+                Some(&"b".repeat(32)),
+                &[
+                    ("foo.spec", &"s".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_expand_link(
+            "home:alice",
+            "foo",
+            Some(&"a".repeat(32)),
+            Ok(ExpandedLink {
+                files: vec![
+                    SourceFile {
+                        name: "foo-1.2.tar.gz".to_string(),
+                        size: None,
+                        mtime: None,
+                        md5: Some("t".repeat(32)),
+                    },
+                    SourceFile {
+                        name: "foo.changes".to_string(),
+                        size: None,
+                        mtime: None,
+                        md5: Some("c".repeat(32)),
+                    },
+                    SourceFile {
+                        name: "foo.spec".to_string(),
+                        size: None,
+                        mtime: None,
+                        md5: Some("s".repeat(32)),
+                    },
+                ],
+                target: Some(("home:alice".to_string(), "base".to_string())),
+                baserev: None,
+                branch: false,
+                levels: vec![
+                    ExpandedLinkLevel {
+                        project: "home:alice".to_string(),
+                        package: "foo".to_string(),
+                        rev: Some(RevisionSpec::Md5("a".repeat(32))),
+                        files: [
+                            ("_link".to_string(), Some("f".repeat(32))),
+                            ("foo.changes".to_string(), Some("c".repeat(32))),
+                            ("foo-1.2.tar.gz".to_string(), Some("t".repeat(32))),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    },
+                    ExpandedLinkLevel {
+                        project: "home:alice".to_string(),
+                        package: "base".to_string(),
+                        rev: Some(RevisionSpec::Md5("b".repeat(32))),
+                        files: [
+                            ("foo.spec".to_string(), Some("s".repeat(32))),
+                            ("foo.changes".to_string(), Some("c".repeat(32))),
+                            ("foo-1.2.tar.gz".to_string(), Some("t".repeat(32))),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    },
+                ],
+            }),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.changes",
+            Some(&"a".repeat(32)),
+            Ok(validator_changes_history("1.2", "1.1")),
+        )
+        .with_source_file(
+            "home:alice",
+            "base",
+            "foo.spec",
+            Some(&"b".repeat(32)),
+            Ok(validator_spec("1.2", "foo-1.2.tar.gz", false)),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.spec",
+            Some(&"d".repeat(32)),
+            Ok(validator_spec("1.1", "foo-1.1.tar.gz", target_holder)),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.changes",
+            Some(&"d".repeat(32)),
+            Ok(validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026")),
+        )
+    }
+
+    #[test]
+    fn validator_freshness_guard_reruns_a_link_source_with_a_clean_expanded_tree() {
+        // The source is a `_link` whose delta srcmd5 is
+        // unchanged, so the srcmd5 comparison passes — but the
+        // delta cannot prove the expanded tree unchanged, so
+        // the guard re-runs the validator on the expanded tree
+        // instead of passing on the delta alone. The expanded
+        // tree grades clean, so the accept proceeds on the
+        // fresh run — as a re-run, not Stale, since a stable
+        // delta would Stale forever.
+        let source = freshness_link_source(false);
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        assert!(matches!(
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot),
+            ValidatorFreshness::Fresh
+        ));
+    }
+
+    #[test]
+    fn validator_freshness_guard_reruns_a_link_source_with_a_warnings_expanded_tree() {
+        // The same linked source, but the expanded tree warns
+        // (it drops a holder the target spec carries): the
+        // re-run the link forces surfaces the warnings, so the
+        // accept refuses instead of passing on the stable
+        // delta. Without the re-run this would read Fresh.
+        let source = freshness_link_source(true);
+        let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
+        let ValidatorFreshness::Stale(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a link source with a warnings expanded tree must refuse");
+        };
+        assert!(
+            reason.contains("fresh run reports warnings"),
+            "reason: {reason}"
+        );
+        assert!(
+            reason.contains("copyright-holder-removed"),
+            "reason: {reason}"
+        );
+    }
     #[test]
     fn validator_freshness_guard_refuses_an_unreadable_request() {
         let source =
             FakeSource::new(vec![]).with_obs_request(123, Err(err(ErrorKind::ServerError, "boom")));
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
-        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        let ValidatorFreshness::Stale(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
         else {
             panic!("an unreadable request must refuse");
         };
@@ -23350,7 +23759,8 @@ mod tests {
         let source =
             FakeSource::new(vec![]).with_obs_request(123, Ok(obs_request_multi_action(123)));
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
-        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        let ValidatorFreshness::Stale(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
         else {
             panic!("a multi-action request must refuse");
         };
@@ -23361,15 +23771,22 @@ mod tests {
     }
 
     #[test]
-    fn validator_freshness_guard_skips_a_signal_that_never_ran() {
-        // No run, no stamps, nothing to guard: the ruleset owns
-        // the unknown case, and the guard reads nothing at all.
-        // The empty fake answers no read: an `Ok` here proves the
-        // guard read nothing at all.
+    fn validator_freshness_guard_escalates_a_signal_that_never_ran() {
+        // No run, no stamps, nothing to guard on: the design
+        // routes unknown to the human tier, so the guard
+        // escalates instead of waving an ungraded submission
+        // through. The empty fake answers no read: an
+        // `Ungraded` here proves the guard decided before any
+        // read.
         let source = FakeSource::new(vec![]);
         let snapshot = base_snapshot();
         assert_eq!(snapshot.validator.status, "unknown");
-        assert!(check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot).is_ok());
+        let ValidatorFreshness::Ungraded(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        else {
+            panic!("a signal that never ran must escalate");
+        };
+        assert!(reason.contains("never graded"), "reason: {reason}");
     }
 
     #[test]
@@ -23383,7 +23800,10 @@ mod tests {
         };
         // The empty fake answers no read: an `Ok` here proves the
         // guard read nothing at all.
-        assert!(check_validator_freshness(&source, &reference, &snapshot).is_ok());
+        assert!(matches!(
+            check_validator_freshness(&source, &reference, &snapshot),
+            ValidatorFreshness::Fresh
+        ));
     }
 
     #[test]
@@ -23400,7 +23820,10 @@ mod tests {
             &validator_changes_on("1.0", "Mon Nov 30 12:00:00 UTC 2026"),
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
-        assert!(check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot).is_ok());
+        assert!(matches!(
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot),
+            ValidatorFreshness::Fresh
+        ));
     }
 
     #[test]
@@ -23417,7 +23840,8 @@ mod tests {
             &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
-        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        let ValidatorFreshness::Stale(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
         else {
             panic!("a moved target with an error re-run must refuse");
         };
@@ -23485,7 +23909,8 @@ mod tests {
             Ok(validator_changes_on("1.0", "Mon Nov 30 12:00:00 UTC 2026")),
         );
         let snapshot = graded_snapshot(Some("a".repeat(32)), Some("d".repeat(32)));
-        let Err(reason) = check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
+        let ValidatorFreshness::Stale(reason) =
+            check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
         else {
             panic!("a moved target with an ungradable re-run must refuse");
         };
@@ -31892,7 +32317,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
@@ -33900,6 +34325,36 @@ mod tests {
         snapshot
     }
 
+    /// The trivial snapshot with a graded validator run over the
+    /// standard stamps (`a` source, `d` target): the snapshot
+    /// the accept tests grade on, so the freshness guard passes
+    /// them — an ungraded snapshot escalates instead of acting.
+    fn graded_trivial_snapshot() -> SignalSnapshot {
+        let mut snapshot = trivial_snapshot();
+        snapshot.validator = ValidatorSignal::clean(Some("a".repeat(32)), Some("d".repeat(32)));
+        snapshot
+    }
+
+    /// Serve the freshness guard's reads for the standard graded
+    /// accept fixture: the single-submit OBS request and the
+    /// source/target listings at the graded stamps.
+    fn with_guard_answers(source: FakeSource) -> FakeSource {
+        source
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_list_files(
+                "home:alice",
+                "foo",
+                Some("5"),
+                Ok(test_listing(Some(&"a".repeat(32)), &[], None)),
+            )
+            .with_list_files(
+                "devel:foo",
+                "foo",
+                None,
+                Ok(test_listing(Some(&"d".repeat(32)), &[], None)),
+            )
+    }
+
     /// A queue file with one record (obs:123) carrying the
     /// binding `fake_pr` serves, the trivial snapshot, and its
     /// `accept-trivial` verdict from the shipped ruleset.
@@ -33924,7 +34379,7 @@ mod tests {
             queue.set_signal_snapshot(
                 "default",
                 "obs:123",
-                serde_json::to_value(trivial_snapshot()).unwrap(),
+                serde_json::to_value(graded_trivial_snapshot()).unwrap(),
             );
             queue.save(&live_run).unwrap();
         }
@@ -33953,7 +34408,7 @@ mod tests {
     fn follow_up_fingerprint() -> String {
         content_fingerprint(
             &shipped_ruleset().version,
-            &trivial_snapshot(),
+            &graded_trivial_snapshot(),
             &Some(fake_pr_binding()),
         )
     }
@@ -34502,7 +34957,7 @@ mod tests {
             queue.set_signal_snapshot(
                 "default",
                 "obs:123",
-                serde_json::to_value(trivial_snapshot()).unwrap(),
+                serde_json::to_value(graded_trivial_snapshot()).unwrap(),
             );
             queue.save(&live_run).unwrap();
         }
@@ -34511,7 +34966,7 @@ mod tests {
             classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
         }
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
@@ -34563,7 +35018,7 @@ mod tests {
             // `/foo` names no project: the tier guard must skip
             // with a clear reason, never read maintainers for an
             // empty project.
-            let mut snapshot = trivial_snapshot();
+            let mut snapshot = graded_trivial_snapshot();
             snapshot.target_repository = "/foo".to_string();
             queue.set_signal_snapshot(
                 "default",
@@ -34577,7 +35032,8 @@ mod tests {
             classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
         }
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = accept_trivial_on(
@@ -34619,7 +35075,7 @@ mod tests {
             "/foo",
             None,
         );
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(pr))
             .with_obs_request(123, Ok(obs_request_single_submit(123)))
             .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
@@ -34813,7 +35269,7 @@ mod tests {
                 queue.set_signal_snapshot(
                     "default",
                     reference,
-                    serde_json::to_value(trivial_snapshot()).unwrap(),
+                    serde_json::to_value(graded_trivial_snapshot()).unwrap(),
                 );
             }
             queue.save(&live_run).unwrap();
@@ -34823,7 +35279,7 @@ mod tests {
             classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
         }
         let ruleset = shipped_ruleset();
-        let snapshot = trivial_snapshot();
+        let snapshot = graded_trivial_snapshot();
         let verdict = classify(&ruleset, &snapshot);
         let body = format!(
             "{}\ngrace: the owner has 7 days (package maintainer) to fix the trivial finding.",
@@ -34845,7 +35301,10 @@ mod tests {
         // two: if the grace plan spent, the comment plan would
         // not fit — and in the reverse order, if the grace plan
         // gated on the budget, it would not be planned.
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            // obs:124 shares the binding, so the guard needs
+            // its request served too; the listings are shared.
+            .with_obs_request(124, Ok(obs_request_single_submit(124)))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_show("obs:124", Ok(obs_pr_with_reviews(vec![])))
             .with_comments("obs:123", vec![server_comment])
@@ -34910,7 +35369,7 @@ mod tests {
             diff_file: None,
             diff_line: None,
         };
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_comments("obs:123", vec![server_comment])
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
@@ -34950,7 +35409,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
@@ -35130,12 +35589,58 @@ mod tests {
     }
 
     #[test]
+    fn accept_trivial_on_escalates_an_ungraded_submission() {
+        // The snapshot's validator never ran, so the guard
+        // escalates for a human instead of posting on
+        // ungraded evidence. This test builds its own queue
+        // with the plain trivial snapshot: `accept_queue`
+        // stores the graded one. The fake serves no guard
+        // reads at all, proving the decision precedes them.
+        let path = tmp_path("accept-ungraded");
+        {
+            let live_run = live();
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                "obs:123",
+                "default",
+                "obs",
+                "bump foo",
+                "someone",
+                Some(fake_pr_binding()),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(trivial_snapshot()).unwrap(),
+            );
+            queue.save(&live_run).unwrap();
+        }
+        {
+            let live_run = live();
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
+        let report = run_graded_accept(&path, &source);
+        assert_eq!(report.posted, 0);
+        assert_eq!(report.graces_started, 0);
+        assert_eq!(report.escalated, 1);
+        assert!(source.posted().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn accept_trivial_on_starts_factory_grace_when_no_maintainers() {
         let path = tmp_path("accept-factory");
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
@@ -35173,7 +35678,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![]))
             .with_project_maintainers("devel:foo", Ok(vec![named_role("alice")]));
@@ -35211,7 +35716,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![named_role("alice")]));
@@ -35249,7 +35754,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers(
                 "devel:foo",
@@ -35298,7 +35803,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_person("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![named_role("alice")]))
@@ -35339,7 +35844,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![named_role("team")]))
@@ -35382,7 +35887,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![]))
             .with_project_maintainers("devel:foo", Ok(vec![]))
@@ -35428,7 +35933,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![named_role("team")]))
@@ -35474,7 +35979,7 @@ mod tests {
         let dry_run = dry();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -35562,7 +36067,7 @@ mod tests {
         )]);
         shown.source.commit = Some(source_rev.to_string());
         shown.target.commit = Some(target_rev.to_string());
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(shown))
             .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
         let http = FakeHttpClient::new();
@@ -35614,7 +36119,7 @@ mod tests {
         let dry_run = dry();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -35677,7 +36182,7 @@ mod tests {
             queue.save(&live_run).unwrap();
         }
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -35721,7 +36226,7 @@ mod tests {
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
         let http = FakeHttpClient::new();
@@ -35758,7 +36263,7 @@ mod tests {
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_FUTURE);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion(
@@ -35802,7 +36307,7 @@ mod tests {
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -35846,7 +36351,7 @@ mod tests {
         // Recorded under the content fingerprint: the dedup key
         // is the content fingerprint, like the grace.
         let fingerprint = follow_up_fingerprint();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion(
@@ -35888,7 +36393,7 @@ mod tests {
         let dry_run = dry();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion(
@@ -35910,7 +36415,7 @@ mod tests {
         // The review signal moves after the write: the stored
         // snapshot now carries the approval, so the full
         // fingerprint moved while the content fingerprint stands.
-        let mut approved = trivial_snapshot();
+        let mut approved = graded_trivial_snapshot();
         approved.review.state = "approved".to_string();
         approved.review.reviews = vec![ReviewEntry {
             reviewer: "alice".to_string(),
@@ -35954,7 +36459,7 @@ mod tests {
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion(
@@ -35996,7 +36501,7 @@ mod tests {
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion(
@@ -36040,7 +36545,7 @@ mod tests {
         let dry_run = dry();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -36099,7 +36604,7 @@ mod tests {
             queue.set_signal_snapshot(
                 "default",
                 &reference.to_string(),
-                serde_json::to_value(trivial_snapshot()).unwrap(),
+                serde_json::to_value(graded_trivial_snapshot()).unwrap(),
             );
             assert!(queue.set_classification(
                 "default",
@@ -36127,7 +36632,8 @@ mod tests {
             "devel:foo/foo",
             None,
         );
-        let source = FakeSource::new(vec![]).with_show(&reference.to_string(), Ok(pr));
+        let source =
+            with_guard_answers(FakeSource::new(vec![])).with_show(&reference.to_string(), Ok(pr));
         let http = FakeHttpClient::new();
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
@@ -36180,7 +36686,7 @@ mod tests {
             queue.save(&live_run).unwrap();
         }
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -36234,7 +36740,7 @@ mod tests {
             queue.save(&live_run).unwrap();
         }
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -36275,7 +36781,7 @@ mod tests {
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -36319,7 +36825,7 @@ mod tests {
         let dry_run = dry();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![
@@ -36360,7 +36866,7 @@ mod tests {
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion(
@@ -36413,7 +36919,7 @@ mod tests {
             queue.save(&live_run).unwrap();
         }
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -36456,7 +36962,7 @@ mod tests {
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -36515,7 +37021,7 @@ mod tests {
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -36581,7 +37087,7 @@ mod tests {
             queue.save(&live_run).unwrap();
         }
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]);
+        let source = with_guard_answers(FakeSource::new(vec![]));
         let http = FakeHttpClient::new();
         let mut store = Queue::open(&path).unwrap();
         // The reclaim runs in the pipeline before the stages (see
@@ -36637,7 +37143,7 @@ mod tests {
             FOLLOW_UP_APPROVED_AT,
         )]);
         moved.source.commit = Some("movedmd5".to_string());
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -36684,7 +37190,7 @@ mod tests {
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -36732,7 +37238,7 @@ mod tests {
         let dry_run = dry();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -36773,7 +37279,7 @@ mod tests {
         let live_run = live();
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -37402,7 +37908,8 @@ mod tests {
             "devel:foo/foo",
             None,
         );
-        let source = FakeSource::new(vec![]).with_show(&reference.to_string(), Ok(pr));
+        let source =
+            with_guard_answers(FakeSource::new(vec![])).with_show(&reference.to_string(), Ok(pr));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = accept_trivial_on(
@@ -37440,7 +37947,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers(
                 "devel:foo",
@@ -37482,7 +37989,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![]))
             .with_project_maintainers(
@@ -37523,7 +38030,7 @@ mod tests {
         let path = tmp_path("accept-dry");
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
@@ -37574,7 +38081,7 @@ mod tests {
             diff_file: None,
             diff_line: None,
         };
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_comments("obs:123", vec![server_comment])
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
@@ -37616,7 +38123,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
@@ -37644,7 +38151,7 @@ mod tests {
         // snapshot): the verdict is still accept-trivial, but the
         // fingerprint moves, so the comment posts again and the
         // grace restarts instead of being skipped as unchanged.
-        let mut moved = trivial_snapshot();
+        let mut moved = graded_trivial_snapshot();
         moved.diff.new_version = Some("1.0".to_string());
         queue.set_signal_snapshot("default", "obs:123", serde_json::to_value(moved).unwrap());
         let second = accept_trivial_on(
@@ -37684,7 +38191,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
@@ -37712,7 +38219,7 @@ mod tests {
                 .as_deref(),
             Some("1000")
         );
-        let mut approved = trivial_snapshot();
+        let mut approved = graded_trivial_snapshot();
         approved.review.state = "approved".to_string();
         approved.review.reviews = vec![ReviewEntry {
             reviewer: "alice".to_string(),
@@ -37759,7 +38266,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
@@ -37817,7 +38324,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
@@ -37868,7 +38375,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]))
@@ -37905,7 +38412,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
         let mut store = Queue::open(&path).unwrap();
@@ -37954,7 +38461,7 @@ mod tests {
             "devel:foo/foo",
             None,
         );
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(pr))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
         let mut store = Queue::open(&path).unwrap();
@@ -37986,7 +38493,7 @@ mod tests {
         let live_run = live();
         accept_queue(&path);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]));
         let mut store = Queue::open(&path).unwrap();
@@ -38020,7 +38527,7 @@ mod tests {
         let ruleset = test_reject_ruleset();
         // The review is asked of freshcrab, so freshcrab has the
         // authority to request changes.
-        let source = FakeSource::new(vec![]).with_show(
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show(
             "obs:123",
             Ok(obs_pr_with_reviews(vec![review_opinion(
                 "user freshcrab",
@@ -38126,7 +38633,7 @@ mod tests {
         let ruleset = test_reject_ruleset();
         // The review is asked of freshcrab, so freshcrab has the
         // authority to request changes on both.
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion(
@@ -38178,7 +38685,7 @@ mod tests {
         let ruleset = test_reject_ruleset();
         // The review is asked of freshcrab, so freshcrab has the
         // authority to request changes.
-        let source = FakeSource::new(vec![]).with_show(
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show(
             "obs:123",
             Ok(obs_pr_with_reviews(vec![review_opinion(
                 "user freshcrab",
@@ -38222,7 +38729,7 @@ mod tests {
         let ruleset = test_reject_ruleset();
         // The review is asked of freshcrab, so freshcrab has the
         // authority to request changes.
-        let source = FakeSource::new(vec![]).with_show(
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show(
             "obs:123",
             Ok(obs_pr_with_reviews(vec![review_opinion(
                 "user freshcrab",
@@ -38281,7 +38788,7 @@ mod tests {
         let ruleset = test_reject_ruleset();
         let mut changed = obs_pr_with_reviews(vec![]);
         changed.source.commit = Some("other-rev".to_string());
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(changed));
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show("obs:123", Ok(changed));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -38313,7 +38820,7 @@ mod tests {
             "alice",
             OpinionState::ChangesRequested,
         )]);
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show("obs:123", Ok(pr));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -38364,7 +38871,7 @@ mod tests {
             queue.save(&live_run).unwrap();
         }
         let ruleset = test_reject_ruleset();
-        let source = FakeSource::new(vec![]);
+        let source = with_guard_answers(FakeSource::new(vec![]));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -38392,8 +38899,8 @@ mod tests {
         let live_run = live();
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        let source =
-            FakeSource::new(vec![]).with_show("obs:123", Err(err(ErrorKind::NotFound, "gone")));
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show("obs:123", Err(err(ErrorKind::NotFound, "gone")));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -38426,7 +38933,7 @@ mod tests {
         // pull request without reviews. Fail closed instead of
         // acting without knowing whether changes were already
         // requested.
-        let source = FakeSource::new(vec![]).with_show(
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show(
             "obs:123",
             Err(err(ErrorKind::ServerError, "reviews unavailable")),
         );
@@ -38456,7 +38963,7 @@ mod tests {
         let path = tmp_path("request-dry");
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        let source = FakeSource::new(vec![]).with_show(
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show(
             "obs:123",
             Ok(obs_pr_with_reviews(vec![review_opinion(
                 "user freshcrab",
@@ -38495,7 +39002,7 @@ mod tests {
         let path = tmp_path("request-dry-budget");
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        let source = FakeSource::new(vec![]).with_show(
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show(
             "obs:123",
             Ok(obs_pr_with_reviews(vec![review_opinion(
                 "user freshcrab",
@@ -38553,7 +39060,8 @@ mod tests {
         // the clean bump, so the stored `request-changes` verdict
         // is stale and skipped.
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -38630,7 +39138,8 @@ mod tests {
         // changes.
         pr.reviews = vec![review_opinion("freshcrab", OpinionState::Asked)];
         pr.source.commit = Some(head.clone());
-        let source = FakeSource::new(vec![]).with_show(&reference.to_string(), Ok(pr));
+        let source =
+            with_guard_answers(FakeSource::new(vec![])).with_show(&reference.to_string(), Ok(pr));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -38700,7 +39209,7 @@ mod tests {
             None,
         );
         pr.reviews = vec![review_opinion("freshcrab", OpinionState::Asked)];
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(&reference.to_string(), Ok(pr))
             .with_whoami("other");
         let mut store = Queue::open(&path).unwrap();
@@ -38733,7 +39242,7 @@ mod tests {
         let live_run = live();
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        let source = FakeSource::new(vec![]).with_show(
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show(
             "obs:123",
             Ok(obs_pr_with_reviews(vec![review_opinion(
                 "user freshcrab",
@@ -38796,7 +39305,7 @@ mod tests {
         let live_run = live();
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion(
@@ -38877,7 +39386,7 @@ mod tests {
         let mut team_ask = review_opinion("@reviewers", OpinionState::Asked);
         team_ask.team_id = Some(3);
         pr.reviews = vec![team_ask];
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(&reference.to_string(), Ok(pr))
             .with_team_member(3, "freshcrab", Ok(false));
         let mut store = Queue::open(&path).unwrap();
@@ -38952,7 +39461,7 @@ mod tests {
         team_ask.team_id = Some(3);
         pr.reviews = vec![team_ask];
         pr.source.commit = Some(head.clone());
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(&reference.to_string(), Ok(pr))
             .with_team_member(3, "freshcrab", Ok(true));
         let mut store = Queue::open(&path).unwrap();
@@ -39024,7 +39533,7 @@ mod tests {
         let mut team_ask = review_opinion("@reviewers", OpinionState::Asked);
         team_ask.team_id = Some(3);
         pr.reviews = vec![team_ask];
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(&reference.to_string(), Ok(pr))
             .with_team_member(
                 3,
@@ -39100,7 +39609,7 @@ mod tests {
             when: None,
         }]);
         pr.source.commit = None;
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show("obs:123", Ok(pr));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -39135,7 +39644,7 @@ mod tests {
         request_queue(&path);
         let ruleset = test_reject_ruleset();
         let pr = obs_pr_with_reviews(vec![review_opinion("alice", OpinionState::Approved)]);
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show("obs:123", Ok(pr));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -39173,7 +39682,7 @@ mod tests {
             "user freshcrab, group foo",
             OpinionState::Asked,
         )]);
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show("obs:123", Ok(pr));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -39210,7 +39719,7 @@ mod tests {
             "user alice, user freshcrab2",
             OpinionState::Asked,
         )]);
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show("obs:123", Ok(pr));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -39248,7 +39757,7 @@ mod tests {
             review_opinion("user freshcrab, group foo", OpinionState::ChangesRequested);
         declined.comment = body;
         let pr = obs_pr_with_reviews(vec![declined]);
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show("obs:123", Ok(pr));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -39286,7 +39795,7 @@ mod tests {
         let mut group_ask = review_opinion("group reviewers", OpinionState::Asked);
         group_ask.group = Some("reviewers".to_string());
         let pr = obs_pr_with_reviews(vec![group_ask]);
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(pr))
             .with_group_members("reviewers", Ok(vec!["alice".to_string()]));
         let mut store = Queue::open(&path).unwrap();
@@ -39321,7 +39830,7 @@ mod tests {
         let mut group_ask = review_opinion("group reviewers", OpinionState::Asked);
         group_ask.group = Some("reviewers".to_string());
         let pr = obs_pr_with_reviews(vec![group_ask]);
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(pr))
             .with_group_members(
                 "reviewers",
@@ -39361,7 +39870,7 @@ mod tests {
         let mut group_ask = review_opinion("group reviewers", OpinionState::Asked);
         group_ask.group = Some("reviewers".to_string());
         let pr = obs_pr_with_reviews(vec![group_ask]);
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(pr))
             .with_group_members(
                 "reviewers",
@@ -39408,7 +39917,7 @@ mod tests {
             comment: body,
             when: None,
         }]);
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(pr));
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show("obs:123", Ok(pr));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = request_changes_on(
@@ -39443,7 +39952,7 @@ mod tests {
         let live_run = live();
         request_queue(&path);
         let ruleset = test_reject_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion(
@@ -40285,7 +40794,8 @@ mod tests {
         comment_queue(&path);
         spend_day_cap(&path, "obs:123", "comment", 60);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
@@ -40320,7 +40830,7 @@ mod tests {
         request_queue(&path);
         spend_day_cap(&path, "obs:123", "request-changes", 40);
         let ruleset = test_reject_ruleset();
-        let source = FakeSource::new(vec![]).with_show(
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show(
             "obs:123",
             Ok(obs_pr_with_reviews(vec![review_opinion(
                 "user freshcrab",
@@ -40362,7 +40872,7 @@ mod tests {
         accept_queue(&path);
         spend_day_cap(&path, "obs:123", "accept", 60);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
@@ -40401,7 +40911,7 @@ mod tests {
         follow_up_queue(&path, FOLLOW_UP_GRACE_UNTIL);
         spend_day_cap(&path, "obs:123", "follow-up", 20);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -40449,7 +40959,8 @@ mod tests {
         comment_queue(&path);
         spend_day_cap(&path, "obs:123", "comment", 3);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])));
         let mut store = Queue::open(&path).unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
@@ -40486,7 +40997,7 @@ mod tests {
         request_queue(&path);
         spend_day_cap(&path, "obs:123", "request-changes", 3);
         let ruleset = test_reject_ruleset();
-        let source = FakeSource::new(vec![]).with_show(
+        let source = with_guard_answers(FakeSource::new(vec![])).with_show(
             "obs:123",
             Ok(obs_pr_with_reviews(vec![review_opinion(
                 "user freshcrab",
@@ -40529,7 +41040,7 @@ mod tests {
         accept_queue(&path);
         spend_day_cap(&path, "obs:123", "accept", 3);
         let ruleset = shipped_ruleset();
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
             .with_project_maintainers("devel:foo", Ok(vec![]));
@@ -40575,7 +41086,7 @@ mod tests {
         // self-verifies on a readable PR (its check is the
         // recorded fingerprint), so without the failed read the
         // pause would clear before the loop runs.
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show(
                 "obs:123",
                 Ok(obs_pr_with_reviews(vec![review_opinion_at(
@@ -40686,7 +41197,7 @@ mod tests {
             diff_file: None,
             diff_line: None,
         };
-        let source = FakeSource::new(vec![])
+        let source = with_guard_answers(FakeSource::new(vec![]))
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
             .with_comments("obs:123", vec![comment(200), comment(201)]);
         let acting = Some("freshcrab".to_string());
