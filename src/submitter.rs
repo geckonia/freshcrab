@@ -2672,15 +2672,15 @@ fn build_forward_input_with_role(
     }
     let mut declined_own = false;
     let mut declined_foreign = false;
-    let mut declined_own_source_rev: Option<Option<String>> = None;
+    let mut declined_own_source_rev: Option<String> = None;
     for request in &declined {
         if !is_forward_to_factory(request, &candidate.devel_project) {
             continue;
         }
         if request.creator == acting_login {
-            if declined_own_source_rev.is_none() {
+            if !declined_own {
                 declined_own_source_rev =
-                    Some(forward_submit_source_rev(request, &candidate.devel_project));
+                    forward_submit_source_rev(request, &candidate.devel_project);
             }
             declined_own = true;
         } else {
@@ -2707,10 +2707,7 @@ fn build_forward_input_with_role(
         Some(accepted_forward)
     };
     let declined_fixed = if declined_own && !accepted_forward && !open_own {
-        match declined_own_source_rev.as_deref() {
-            Some(Some(rev)) => declined_own_fixed(gateway, candidate, Some(rev)),
-            _ => false,
-        }
+        declined_own_fixed(gateway, candidate, declined_own_source_rev.as_deref())
     } else {
         false
     };
