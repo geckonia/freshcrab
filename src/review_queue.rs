@@ -1600,6 +1600,17 @@ fn listing_file_map(listing: &DirectoryListing) -> Option<BTreeMap<String, Strin
     Some(files)
 }
 
+/// Whether an OBS directory listing is a link or a broken one:
+/// the one broken-link rule `capture_obs_stamp_inputs` reads for
+/// the source and the target alike. A listing with a `<linkinfo>`
+/// is a link; one with a `link_error` is broken even when the
+/// `<linkinfo>` names no target (`<linkinfo error="..."/>`
+/// without a project parses to `linkinfo: None`) — its files are
+/// the link's own, not the expanded tree the key covers.
+fn listing_link_broken(listing: &DirectoryListing) -> bool {
+    listing.linkinfo.is_some() || listing.link_error.is_some()
+}
+
 /// The OBS stamp-key inputs the current forge state holds for
 /// `request`, or `None` when they cannot be held exactly (see
 /// `ObsStampInputs`): a request that is not a single submit, a
@@ -1648,7 +1659,7 @@ fn capture_obs_stamp_inputs(
     // without a project parses to `linkinfo: None`), so a broken
     // link defers on the error too — its files are the link's own,
     // not the expanded tree the key covers.
-    if source_listing.linkinfo.is_some() || source_listing.link_error.is_some() {
+    if listing_link_broken(&source_listing) {
         return None;
     }
     let source_srcmd5 = source_listing.srcmd5.clone()?;
@@ -1662,7 +1673,7 @@ fn capture_obs_stamp_inputs(
                 // Same broken-link rule as the source above: a
                 // `link_error` with no target is still a broken
                 // link, so the target defers too.
-                if listing.linkinfo.is_some() || listing.link_error.is_some() {
+                if listing_link_broken(&listing) {
                     return None;
                 }
                 (true, listing_file_map(&listing)?)
@@ -15618,6 +15629,47 @@ mod tests {
             serviceinfo: None,
             srcmd5: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
         }
+    }
+
+    #[test]
+    fn listing_link_broken_covers_linkinfo_and_link_error() {
+        // The one broken-link rule: a listing is broken when it
+        // carries a linkinfo or a link error — either alone, or
+        // both — and sound when it carries neither. Both stamp
+        // sites read this, so a site that re-spelled the rule
+        // breaks the shared behaviour here.
+        let sound = DirectoryListing {
+            entries: vec![],
+            linkinfo: None,
+            link_error: None,
+            serviceinfo: None,
+            srcmd5: None,
+        };
+        assert!(!listing_link_broken(&sound));
+        let linked = DirectoryListing {
+            entries: vec![],
+            linkinfo: Some(("home:alice".to_string(), "foo".to_string())),
+            link_error: None,
+            serviceinfo: None,
+            srcmd5: None,
+        };
+        assert!(listing_link_broken(&linked));
+        let broken = DirectoryListing {
+            entries: vec![],
+            linkinfo: None,
+            link_error: Some("expansion failed".to_string()),
+            serviceinfo: None,
+            srcmd5: None,
+        };
+        assert!(listing_link_broken(&broken));
+        let both = DirectoryListing {
+            entries: vec![],
+            linkinfo: linked.linkinfo.clone(),
+            link_error: Some("expansion failed".to_string()),
+            serviceinfo: None,
+            srcmd5: None,
+        };
+        assert!(listing_link_broken(&both));
     }
 
     #[test]
