@@ -1281,40 +1281,128 @@ fn require_targets(map: &serde_yaml::Mapping) -> Result<Vec<Target>, ConfigError
 /// is load-bearing: callers cast the result to `u32` / `u64`, and
 /// without it a value above the target width wraps silently (`as`
 /// truncates) instead of failing the load.
+/// The shared integer rule: absent means `default`, a number is
+/// range-checked, anything else errors. The label is the name the
+/// errors carry: the top-level keys use the bare key name, the
+/// section keys carry their section prefix (`agent max_run_secs`).
+fn require_int_labelled(
+    map: &serde_yaml::Mapping,
+    name: &str,
+    label: &str,
+    default: i64,
+    minimum: i64,
+    maximum: i64,
+) -> Result<i64, ConfigError> {
+    match map.get(name) {
+        None => Ok(default),
+        Some(serde_yaml::Value::Number(n)) => {
+            let Some(n) = n.as_i64() else {
+                return Err(ConfigError(format!("{label}: expected an integer")));
+            };
+            if n < minimum {
+                return Err(ConfigError(format!(
+                    "{label}: must be >= {minimum}, got {n}"
+                )));
+            }
+            if n > maximum {
+                return Err(ConfigError(format!(
+                    "{label}: must be <= {maximum}, got {n}"
+                )));
+            }
+            Ok(n)
+        }
+        Some(_) => Err(ConfigError(format!("{label}: expected an integer"))),
+    }
+}
+
+/// The section integer rule: like `require_int_labelled`, with
+/// the label built from the section prefix — an empty prefix
+/// reads as the bare name (`poll_interval_seconds`), a prefix
+/// reads as `prefix name` (`agent max_run_secs`).
+fn require_section_int(
+    section: &serde_yaml::Mapping,
+    name: &str,
+    prefix: &str,
+    default: i64,
+    minimum: i64,
+    maximum: i64,
+) -> Result<i64, ConfigError> {
+    let label = if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix} {name}")
+    };
+    require_int_labelled(section, name, &label, default, minimum, maximum)
+}
+
+/// The unknown-keys rule, shared by the top-level validator and
+/// the three section validators: every key must be known, or start
+/// with one of the allowed prefixes (the top level allows
+/// `github_repos_<HOST>`; the sections allow none). The label is
+/// the section the errors name (`config`, `observer`, `planner`,
+/// `agent`).
+fn check_unknown_keys(
+    map: &serde_yaml::Mapping,
+    known: &[&str],
+    label: &str,
+    allowed_prefixes: &[&str],
+) -> Result<(), ConfigError> {
+    let unknown: Vec<String> = map
+        .keys()
+        .map(|k| key_as_str(k))
+        .filter(|k| {
+            !known.contains(&k.as_str()) && !allowed_prefixes.iter().any(|p| k.starts_with(p))
+        })
+        .collect();
+    if !unknown.is_empty() {
+        return Err(ConfigError(format!(
+            "unknown {label} keys: {}",
+            unknown.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+/// The section string rule: absent reads as empty, a string is
+/// the value, anything else errors with the section prefix
+/// (`observer budget_file`, `agent model`). An empty prefix reads
+/// as the bare name — the top-level `require_string` delegates
+/// here with `""`.
+fn require_section_string(
+    section: &serde_yaml::Mapping,
+    name: &str,
+    prefix: &str,
+) -> Result<String, ConfigError> {
+    match section.get(name) {
+        None => Ok(String::new()),
+        Some(serde_yaml::Value::String(s)) => Ok(s.clone()),
+        Some(_) => {
+            let label = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix} {name}")
+            };
+            Err(ConfigError(format!("{label}: expected a string")))
+        }
+    }
+}
+
 fn require_int(
     map: &serde_yaml::Mapping,
     name: &str,
     minimum: i64,
     maximum: i64,
 ) -> Result<i64, ConfigError> {
-    match map.get(name) {
-        None => Ok(match name {
-            "concurrency" => 3,
-            "review_canary_size" => DEFAULT_REVIEW_CANARY_SIZE as i64,
-            "handoff_max_respawns" => 1,
-            "llm_outage_packages" => crate::dispatcher::LLM_OUTAGE_PACKAGES as i64,
-            "cleanup_interval_hours" => 168,
-            "ui_port" => DEFAULT_UI_PORT as i64,
-            _ => 0,
-        }),
-        Some(serde_yaml::Value::Number(n)) => {
-            let Some(n) = n.as_i64() else {
-                return Err(ConfigError(format!("{name}: expected an integer")));
-            };
-            if n < minimum {
-                return Err(ConfigError(format!(
-                    "{name}: must be >= {minimum}, got {n}"
-                )));
-            }
-            if n > maximum {
-                return Err(ConfigError(format!(
-                    "{name}: must be <= {maximum}, got {n}"
-                )));
-            }
-            Ok(n)
-        }
-        Some(_) => Err(ConfigError(format!("{name}: expected an integer"))),
-    }
+    let default = match name {
+        "concurrency" => 3,
+        "review_canary_size" => DEFAULT_REVIEW_CANARY_SIZE as i64,
+        "handoff_max_respawns" => 1,
+        "llm_outage_packages" => crate::dispatcher::LLM_OUTAGE_PACKAGES as i64,
+        "cleanup_interval_hours" => 168,
+        "ui_port" => DEFAULT_UI_PORT as i64,
+        _ => 0,
+    };
+    require_int_labelled(map, name, name, default, minimum, maximum)
 }
 
 /// An optional count: absent or 0 means unset (None), a positive
@@ -1368,11 +1456,7 @@ fn require_bool(map: &serde_yaml::Mapping, name: &str, default: bool) -> Result<
 }
 
 fn require_string(map: &serde_yaml::Mapping, name: &str) -> Result<String, ConfigError> {
-    match map.get(name) {
-        None => Ok(String::new()),
-        Some(serde_yaml::Value::String(s)) => Ok(s.clone()),
-        Some(_) => Err(ConfigError(format!("{name}: expected a string"))),
-    }
+    require_section_string(map, name, "")
 }
 
 /// Validate a parsed mapping into a Config.
@@ -1380,17 +1464,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     // Per-host `github_repos_<HOST>` keys pass this filter: they
     // are validated against the configured GitHub hosts below, where
     // a key for an unconfigured host fails.
-    let unknown: Vec<String> = map
-        .keys()
-        .map(|k| key_as_str(k))
-        .filter(|k| !KNOWN_KEYS.contains(&k.as_str()) && !k.starts_with("github_repos_"))
-        .collect();
-    if !unknown.is_empty() {
-        return Err(ConfigError(format!(
-            "unknown config keys: {}",
-            unknown.join(", ")
-        )));
-    }
+    check_unknown_keys(map, KNOWN_KEYS, "config", &["github_repos_"])?;
 
     let forges = validate_forges(require_list(map, "forges")?)?;
     let github_repos_by_host = validate_github_repos_by_host(map, &forges)?;
@@ -1972,17 +2046,7 @@ fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSettings, Confi
     let serde_yaml::Value::Mapping(section) = section else {
         return Err(ConfigError("observer: expected a section".to_string()));
     };
-    let unknown: Vec<String> = section
-        .keys()
-        .map(|k| key_as_str(k))
-        .filter(|k| !OBSERVER_KEYS.contains(&k.as_str()))
-        .collect();
-    if !unknown.is_empty() {
-        return Err(ConfigError(format!(
-            "unknown observer keys: {}",
-            unknown.join(", ")
-        )));
-    }
+    check_unknown_keys(section, OBSERVER_KEYS, "observer", &[])?;
     let cap = |name: &str| -> Result<Option<u64>, ConfigError> {
         match section.get(name) {
             None => Ok(None),
@@ -2000,15 +2064,7 @@ fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSettings, Confi
     };
     let token_cap = cap("token_cap")?;
     let money_cap_micros = cap("money_cap_micros")?;
-    let budget_file = match section.get("budget_file") {
-        None => String::new(),
-        Some(serde_yaml::Value::String(s)) => s.clone(),
-        Some(_) => {
-            return Err(ConfigError(
-                "observer budget_file: expected a string".to_string(),
-            ));
-        }
-    };
+    let budget_file = require_section_string(section, "budget_file", "observer")?;
     let mut model_prices = BTreeMap::new();
     if let Some(prices) = section.get("prices") {
         // `prices:` with no entries is an empty price list (a Null
@@ -2032,15 +2088,7 @@ fn require_observer(map: &serde_yaml::Mapping) -> Result<ObserverSettings, Confi
             return Err(ConfigError("observer prices: expected a list".to_string()));
         }
     }
-    let action_unit_model = match section.get("action_unit_model") {
-        None => String::new(),
-        Some(serde_yaml::Value::String(s)) => s.clone(),
-        Some(_) => {
-            return Err(ConfigError(
-                "observer action_unit_model: expected a string".to_string(),
-            ));
-        }
-    };
+    let action_unit_model = require_section_string(section, "action_unit_model", "observer")?;
     if !action_unit_model.is_empty() && !valid_model_name(&action_unit_model) {
         return Err(ConfigError(format!(
             "observer action_unit_model: invalid model {action_unit_model:?}"
@@ -2104,38 +2152,15 @@ fn require_planner(map: &serde_yaml::Mapping) -> Result<PlannerSettings, ConfigE
     let serde_yaml::Value::Mapping(section) = section else {
         return Err(ConfigError("planner: expected a section".to_string()));
     };
-    let unknown: Vec<String> = section
-        .keys()
-        .map(|k| key_as_str(k))
-        .filter(|k| !PLANNER_KEYS.contains(&k.as_str()))
-        .collect();
-    if !unknown.is_empty() {
-        return Err(ConfigError(format!(
-            "unknown planner keys: {}",
-            unknown.join(", ")
-        )));
-    }
-    let poll_interval_seconds = match section.get("poll_interval_seconds") {
-        None => PlannerSettings::default().poll_interval_seconds,
-        Some(serde_yaml::Value::Number(n)) => {
-            let Some(n) = n.as_i64() else {
-                return Err(ConfigError(
-                    "poll_interval_seconds: expected an integer".to_string(),
-                ));
-            };
-            if n < 1 {
-                return Err(ConfigError(format!(
-                    "poll_interval_seconds: must be >= 1, got {n}"
-                )));
-            }
-            n as u64
-        }
-        Some(_) => {
-            return Err(ConfigError(
-                "poll_interval_seconds: expected an integer".to_string(),
-            ));
-        }
-    };
+    check_unknown_keys(section, PLANNER_KEYS, "planner", &[])?;
+    let poll_interval_seconds = require_section_int(
+        section,
+        "poll_interval_seconds",
+        "",
+        PlannerSettings::default().poll_interval_seconds as i64,
+        1,
+        i64::MAX,
+    )? as u64;
     Ok(PlannerSettings {
         poll_interval_seconds,
     })
@@ -2185,55 +2210,32 @@ fn require_agent(
     let serde_yaml::Value::Mapping(section) = section else {
         return Err(ConfigError("agent: expected a section".to_string()));
     };
-    let unknown: Vec<String> = section
-        .keys()
-        .map(|k| key_as_str(k))
-        .filter(|k| !AGENT_KEYS.contains(&k.as_str()))
-        .collect();
-    if !unknown.is_empty() {
-        return Err(ConfigError(format!(
-            "unknown agent keys: {}",
-            unknown.join(", ")
-        )));
-    }
-    let section_string = |name: &str| -> Result<String, ConfigError> {
-        match section.get(name) {
-            None => Ok(String::new()),
-            Some(serde_yaml::Value::String(s)) => Ok(s.clone()),
-            Some(_) => Err(ConfigError(format!("agent {name}: expected a string"))),
-        }
-    };
+    check_unknown_keys(section, AGENT_KEYS, "agent", &[])?;
     // Blank (whitespace-only) reads as empty, like `ui_bind`: a
     // blank command means the default, not a command of spaces
     // the spawner would fail on late.
-    let command = section_string("command")?;
+    let command = require_section_string(section, "command", "agent")?;
     let command = command.trim().to_string();
     let command = if command.is_empty() {
         DEFAULT_AGENT_COMMAND.to_string()
     } else {
         command
     };
-    let backend = match section.get("backend") {
-        None => AgentBackend::Opencode,
-        Some(serde_yaml::Value::String(s)) if s.is_empty() => AgentBackend::Opencode,
-        Some(serde_yaml::Value::String(s)) => match s.as_str() {
-            "opencode" => AgentBackend::Opencode,
-            "muse" => AgentBackend::Muse,
-            "auto" => AgentBackend::Auto,
-            other => {
-                return Err(ConfigError(format!(
-                    "agent backend: unknown backend {other:?} (opencode | muse | auto)"
-                )));
-            }
-        },
-        Some(_) => {
-            return Err(ConfigError("agent backend: expected a string".to_string()));
+    let backend = match require_section_string(section, "backend", "agent")?.as_str() {
+        "" => AgentBackend::Opencode,
+        "opencode" => AgentBackend::Opencode,
+        "muse" => AgentBackend::Muse,
+        "auto" => AgentBackend::Auto,
+        other => {
+            return Err(ConfigError(format!(
+                "agent backend: unknown backend {other:?} (opencode | muse | auto)"
+            )));
         }
     };
     // The opencode agent name (design §3): blank reads as
     // absent, like a blank command reads as the default — the
     // flag is omitted and the default agent runs.
-    let agent = section_string("agent")?;
+    let agent = require_section_string(section, "agent", "agent")?;
     let agent = agent.trim().to_string();
     let agent = if agent.is_empty() {
         None
@@ -2246,12 +2248,16 @@ fn require_agent(
     // The opencode path needs a priced model, a container image,
     // and a workdir root; the Muse backend needs none of the
     // three (no container, no priced model) and ignores them.
-    let model = section_string("model")?;
+    let model = require_section_string(section, "model", "agent")?;
     // Trimmed before the required checks below: a whitespace-only
     // image or workdir is blank and rejected at load, instead of
     // failing late in the spawner.
-    let container_image = section_string("container_image")?.trim().to_string();
-    let workdir_root = section_string("workdir_root")?.trim().to_string();
+    let container_image = require_section_string(section, "container_image", "agent")?
+        .trim()
+        .to_string();
+    let workdir_root = require_section_string(section, "workdir_root", "agent")?
+        .trim()
+        .to_string();
     if backend != AgentBackend::Muse {
         if model.is_empty() {
             return Err(ConfigError(
@@ -2277,27 +2283,14 @@ fn require_agent(
             ));
         }
     }
-    let max_run_secs = match section.get("max_run_secs") {
-        None => DEFAULT_AGENT_MAX_RUN_SECS,
-        Some(serde_yaml::Value::Number(n)) => {
-            let Some(n) = n.as_i64() else {
-                return Err(ConfigError(
-                    "agent max_run_secs: expected an integer".to_string(),
-                ));
-            };
-            if n < 1 {
-                return Err(ConfigError(format!(
-                    "agent max_run_secs: must be >= 1, got {n}"
-                )));
-            }
-            n as u64
-        }
-        Some(_) => {
-            return Err(ConfigError(
-                "agent max_run_secs: expected an integer".to_string(),
-            ));
-        }
-    };
+    let max_run_secs = require_section_int(
+        section,
+        "max_run_secs",
+        "agent",
+        DEFAULT_AGENT_MAX_RUN_SECS as i64,
+        1,
+        i64::MAX,
+    )? as u64;
     Ok(Some(AgentSettings {
         command,
         model,
@@ -2831,6 +2824,71 @@ mod tests {
                 "unexpected error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected_in_every_section() {
+        // The one unknown-keys rule, read by the top-level
+        // validator and all three section validators: an unknown
+        // key fails in each section with that section's label.
+        // A validator that re-spelled the rule lets its key
+        // through here.
+        for (text, label) in [
+            ("bogus: 1\n", "unknown config keys: bogus"),
+            ("observer:\n  bogus: 1\n", "unknown observer keys: bogus"),
+            ("planner:\n  bogus: 1\n", "unknown planner keys: bogus"),
+            ("agent:\n  bogus: 1\n", "unknown agent keys: bogus"),
+        ] {
+            let err = load_config_text(text).unwrap_err();
+            assert!(err.0.contains(label), "unexpected error: {err}");
+        }
+    }
+
+    #[test]
+    fn section_int_bounds_are_shared_between_planner_and_agent() {
+        // The one section-int rule: both section integers reject
+        // 0 with `>= 1` and a non-integer with `expected an
+        // integer`, each under its own label. The agent case
+        // carries a valid model, price, image and workdir so the
+        // validator reaches the max_run_secs check.
+        let err = load_config_text("planner:\n  poll_interval_seconds: 0\n").unwrap_err();
+        assert!(
+            err.0.contains("poll_interval_seconds: must be >= 1, got 0"),
+            "unexpected error: {err}"
+        );
+        let err = load_config_text("planner:\n  poll_interval_seconds: fast\n").unwrap_err();
+        assert!(
+            err.0.contains("poll_interval_seconds: expected an integer"),
+            "unexpected error: {err}"
+        );
+        let agent_prefix = "observer:\n  prices:\n    - \"test-model=1:2\"\nagent:\n  model: test-model\n  container_image: img\n  workdir_root: /tmp/wd\n";
+        let err = load_config_text(&format!("{agent_prefix}  max_run_secs: 0\n")).unwrap_err();
+        assert!(
+            err.0.contains("agent max_run_secs: must be >= 1, got 0"),
+            "unexpected error: {err}"
+        );
+        let err = load_config_text(&format!("{agent_prefix}  max_run_secs: fast\n")).unwrap_err();
+        assert!(
+            err.0.contains("agent max_run_secs: expected an integer"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn section_string_type_errors_carry_the_section_prefix() {
+        // The one section-string rule: a non-string value fails
+        // with the section prefix at the observer and agent
+        // sites alike.
+        let err = load_config_text("observer:\n  budget_file: 5\n").unwrap_err();
+        assert!(
+            err.0.contains("observer budget_file: expected a string"),
+            "unexpected error: {err}"
+        );
+        let err = load_config_text("agent:\n  model: 5\n").unwrap_err();
+        assert!(
+            err.0.contains("agent model: expected a string"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
