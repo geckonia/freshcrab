@@ -292,15 +292,14 @@ impl AgentSettings {
         // gates on trim().is_empty(), so a whitespace-only field
         // must not select the opencode path here only to fail
         // fast there. The model must also have the load-time
-        // shape (no whitespace, `:`, or `=`): under `muse` the
-        // three fields pass load unvalidated, so a
-        // muse-configured model like `test model` or `a:b` would
-        // select the opencode fallback here only to die in the
-        // spawner instead of refusing cleanly.
+        // shape, spelled once in `valid_model_name` (no
+        // whitespace, `:`, or `=`): under `muse` the three
+        // fields pass load unvalidated, so a muse-configured
+        // model like `test model` or `a:b` would select the
+        // opencode fallback here only to die in the spawner
+        // instead of refusing cleanly.
         !self.model.trim().is_empty()
-            && !self.model.contains(char::is_whitespace)
-            && !self.model.contains(':')
-            && !self.model.contains('=')
+            && valid_model_name(&self.model)
             && !self.container_image.trim().is_empty()
             && !self.workdir_root.trim().is_empty()
     }
