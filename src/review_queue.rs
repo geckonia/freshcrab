@@ -25659,6 +25659,24 @@ mod tests {
         )
     }
 
+    /// The `read_signals` run over the single-submit OBS request
+    /// with the canned validator reads on `source`, for a record
+    /// our own pipeline filed: the own-filing list the daemon
+    /// passes in. The own-filing test uses it to prove the
+    /// validator re-reads the file sets from OBS on our own
+    /// filing, instead of trusting any claim the filing side made.
+    fn validator_snapshot_own(source: &FakeSource, own_filings: &[OwnFiling]) -> SignalSnapshot {
+        let record = signal_record("obs:123", "obs");
+        read_signals(
+            source,
+            &record,
+            &test_config(),
+            own_filings,
+            "test-token",
+            &mut GroupDirectory::new(source),
+        )
+    }
+
     /// The validator source for the both-sides tests: the source
     /// and target listings, plus the `.spec`/`.changes` contents
     /// the run reads at the listings' srcmd5 pins.
@@ -25792,6 +25810,46 @@ mod tests {
                 .all(|f| f.severity == "error"),
             "findings: {:?}",
             snapshot.validator.findings
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_errors_on_own_filing_broken_file_set() {
+        // An own filing with a broken file set still errors: the
+        // review-side run re-reads the file sets from OBS instead
+        // of trusting any completion claim from the filing side.
+        // The test models no attestation — no attestation reaches
+        // the validator signal (`own_filings` feeds only
+        // `is_own_filing`) — so the name states only what the run
+        // proves: a re-read on our own filing.
+        let source = validator_both_sides_files(
+            &validator_spec("1.2", "foo-1.2.tar.gz", false),
+            &validator_changes_bare_update("1.2", "1.1"),
+            &[
+                ("foo.spec", &"b".repeat(32)),
+                ("foo.changes", &"c".repeat(32)),
+                ("foo-1.2.tar.gz", &"t".repeat(32)),
+            ],
+            &validator_spec("1.1", "foo-1.1.tar.gz", false),
+            &validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026"),
+            &[
+                ("foo.spec", &"e".repeat(32)),
+                ("foo.changes", &"f".repeat(32)),
+                ("foo-1.1.tar.gz", &"g".repeat(32)),
+            ],
+        );
+        let snapshot = validator_snapshot_own(
+            &source,
+            &[OwnFiling::Obs {
+                filing_url: OBS_FILING_URL.to_string(),
+                id: 123,
+            }],
+        );
+        assert_eq!(snapshot.author.is_own_filing, Some(true));
+        assert_eq!(snapshot.validator.status, "errors");
+        assert_eq!(
+            snapshot.validator.rules,
+            vec!["EntryNeedsDetail".to_string()]
         );
     }
 
@@ -29067,7 +29125,7 @@ mod tests {
     #[test]
     fn ruleset_shipped_file_loads() {
         let ruleset = shipped_ruleset();
-        assert_eq!(ruleset.version, "4");
+        assert_eq!(ruleset.version, "5");
         assert!(
             ruleset.rules.iter().any(|r| r.name == "clean-bump"),
             "shipped ruleset carries the clean-bump rule"
@@ -29265,6 +29323,121 @@ mod tests {
         assert!(verdict.reason.contains("Human accept"));
         assert!(verdict.reason.contains("a triage comment is posted"));
         assert!(!verdict.reason.contains("names them"));
+    }
+
+    #[test]
+    fn classify_validator_errors_beats_a_pending_review_ask() {
+        let ruleset = shipped_ruleset();
+        // Every live Factory SR carries a pending review-team
+        // ask, so a validator error that waited behind
+        // review-asked-pending could never fire on a real SR:
+        // the validator verdict precedes the ask hold. The build
+        // is unknown here on purpose: the verdict does not wait
+        // on builds either — except a submit-side build failure,
+        // which keeps its human escalation above the validator
+        // (see classify_failed_build_submit_beats_validator_errors).
+        let mut snapshot = base_snapshot();
+        snapshot.review.state = "asked_pending".to_string();
+        snapshot.build.status = "unknown".to_string();
+        snapshot.validator = ValidatorSignal::from_findings(
+            vec![ValidatorFinding {
+                rule: "EntryNeedsDetail".to_string(),
+                severity: "error".to_string(),
+                message: "foo.changes:4: bare update line with no summary of the changes"
+                    .to_string(),
+            }],
+            Vec::new(),
+            Some("srcmd5".to_string()),
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "auto");
+        assert_eq!(verdict.action, "request-changes");
+        assert_eq!(verdict.rule.as_deref(), Some("validator-errors"));
+    }
+
+    #[test]
+    fn classify_validator_warnings_beats_a_pending_review_ask() {
+        let ruleset = shipped_ruleset();
+        // Warnings likewise precede the pending-review hold: a
+        // triage comment helps the reviewer the ask is waiting
+        // on, so it posts instead of parking behind them.
+        let mut snapshot = base_snapshot();
+        snapshot.review.state = "asked_pending".to_string();
+        snapshot.build.status = "building".to_string();
+        snapshot.validator = ValidatorSignal::from_findings(
+            vec![ValidatorFinding {
+                rule: "copyright-holder-removed".to_string(),
+                severity: "warning".to_string(),
+                message: "foo.spec: base copyright holder has no line in the new spec".to_string(),
+            }],
+            Vec::new(),
+            Some("srcmd5".to_string()),
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "auto");
+        assert_eq!(verdict.action, "comment");
+        assert_eq!(verdict.rule.as_deref(), Some("validator-warnings"));
+    }
+
+    #[test]
+    fn classify_failed_build_submit_beats_validator_errors() {
+        let ruleset = shipped_ruleset();
+        // A submit-side build failure keeps its human escalation
+        // above the validator: the failure is the submitter's to
+        // fix, and a request-changes on the validator error would
+        // replace that escalation with a stage that dies at the
+        // authority gate. The validator still precedes the holds
+        // — the pending ask, the building/unknown builds, and a
+        // target-side failure.
+        let mut snapshot = base_snapshot();
+        snapshot.review.state = "asked_pending".to_string();
+        snapshot.build.status = "any_failed".to_string();
+        snapshot.build.target_status = "all_green".to_string();
+        snapshot.validator = ValidatorSignal::from_findings(
+            vec![ValidatorFinding {
+                rule: "EntryNeedsDetail".to_string(),
+                severity: "error".to_string(),
+                message: "foo.changes:4: bare update line with no summary of the changes"
+                    .to_string(),
+            }],
+            Vec::new(),
+            Some("srcmd5".to_string()),
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "human");
+        assert_eq!(verdict.action, "escalate-human");
+        assert_eq!(verdict.rule.as_deref(), Some("failed-build-submit"));
+        assert!(verdict.question.is_some());
+    }
+
+    #[test]
+    fn classify_failed_build_submit_beats_validator_warnings() {
+        let ruleset = shipped_ruleset();
+        // Warnings likewise wait behind a submit-side build
+        // failure: the triage comment must not replace the human
+        // escalation for a build the submitter broke.
+        let mut snapshot = base_snapshot();
+        snapshot.review.state = "asked_pending".to_string();
+        snapshot.build.status = "any_failed".to_string();
+        snapshot.build.target_status = "all_green".to_string();
+        snapshot.validator = ValidatorSignal::from_findings(
+            vec![ValidatorFinding {
+                rule: "copyright-holder-removed".to_string(),
+                severity: "warning".to_string(),
+                message: "foo.spec: base copyright holder has no line in the new spec".to_string(),
+            }],
+            Vec::new(),
+            Some("srcmd5".to_string()),
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "human");
+        assert_eq!(verdict.action, "escalate-human");
+        assert_eq!(verdict.rule.as_deref(), Some("failed-build-submit"));
+        assert!(verdict.question.is_some());
     }
 
     #[test]
@@ -29474,7 +29647,7 @@ mod tests {
         assert_eq!(clean_record.tier, "auto");
         assert_eq!(clean_record.action.as_deref(), Some("comment"));
         assert_eq!(clean_record.matched_rule.as_deref(), Some("clean-bump"));
-        assert_eq!(clean_record.ruleset_version.as_deref(), Some("4"));
+        assert_eq!(clean_record.ruleset_version.as_deref(), Some("5"));
         assert_eq!(clean_record.status, "triaged");
         let failed_record = queue.find("default", "obs:124").unwrap();
         assert_eq!(failed_record.tier, "human");
@@ -30297,7 +30470,7 @@ mod tests {
         assert_eq!(item.reference, "obs:124");
         assert_eq!(item.instance, "default");
         assert_eq!(item.tier, "human");
-        assert_eq!(item.ruleset_version.as_deref(), Some("4"));
+        assert_eq!(item.ruleset_version.as_deref(), Some("5"));
         assert!(item.signal_snapshot.is_some());
         assert!(item.question.contains("signal read failed"));
 
@@ -43229,7 +43402,7 @@ mod tests {
                     .unwrap()
                     .ruleset_version
                     .as_deref(),
-                Some("4")
+                Some("5")
             );
             q.lock_record("default", "obs:123", "worker-1", 1000, &live_run)
                 .unwrap();
@@ -43286,7 +43459,7 @@ mod tests {
                     .unwrap()
                     .ruleset_version
                     .as_deref(),
-                Some("4")
+                Some("5")
             );
             // Park it again, now classified: the park carries the
             // real fingerprint and survives the next classify.
