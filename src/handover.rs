@@ -1757,17 +1757,28 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn revoke_errors_when_claimed_is_unreadable() {
         // Resolution is by read attempts: only `NotFound`
         // falls back to the recorded path. A claimed path
         // that exists but cannot be read errors instead of
         // silently revoking the superseded recorded file.
+        // The claimed path is a symlink loop: a probe-based
+        // resolution stats it, fails, and falls through to
+        // the recorded file (removing it), while read attempts
+        // surface the loop as an error — so this test fails on
+        // the pre-fix code and passes on the fix. A directory
+        // at the claimed path would not discriminate: the old
+        // code errored on it too.
         let dir = tempfile::TempDir::new().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
-        std::fs::create_dir(dir.path().join("run-1.claimed.json")).unwrap();
+        std::os::unix::fs::symlink("run-1.claimed.json", dir.path().join("run-1.claimed.json"))
+            .unwrap();
         let err = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap_err();
-        assert!(err.contains("cannot read handover file"), "{err}");
-        assert!(recorded.exists());
+        assert!(err.contains("is not a regular file"), "{err}");
+        let untouched = read_handover_file(&recorded);
+        assert_eq!(untouched.state, HANDOVER_STATE_REQUESTED);
+        assert_eq!(untouched.revoked, None);
     }
 
     #[test]
