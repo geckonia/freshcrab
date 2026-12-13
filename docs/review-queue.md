@@ -277,14 +277,14 @@ incomplete instead of reporting nothing pending.
   multi-action request escalates whole to the human tier; the queue
   never acts on the first-action view. A real fix needs a geectl
   surface change (all actions' endpoints), not freshcrab-side
-  parsing. The action count is exposed, and the queue refuses to
+  parsing. The action count is exposed (https://github.com/geckonia/geectl/issues/527), and the queue refuses to
   check multi-action requests; what still blocks auto-acts is the
   per-action target revision and per-action diff — the target
   endpoints carry no revision, so an act cannot be bound to the
   exact reviewed target. Fail-closed rule: a multi-action OBS
   request escalates whole to the human tier for auto-act purposes.
   Auto-acts on OBS resume only once geectl exposes the per-action
-  target revision and per-action diff (https://github.com/geckonia/geectl/issues/527). Gitea pull requests are
+  target revision and per-action diff. Gitea pull requests are
   single-action by construction, so the rule does not gate Gitea acts.
 
 ## Confidence signals
