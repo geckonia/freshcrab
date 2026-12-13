@@ -164,83 +164,94 @@ pub struct CompletionFile {
     pub log_tail: Vec<String>,
 }
 
+/// Read one agent-written file from a per-run workdir, bounded
+/// and symlink-safe: the read `CompletionFile::read_from` uses,
+/// shared (Muse backend, M4) so the Muse completion and
+/// verdict-sidecar readers do not re-derive it. A missing file,
+/// a non-regular file, or a file over the cap fails here; the
+/// caller parses the returned text. `what` names the file in
+/// errors (`completion file`, `verdict file`).
+pub(crate) fn read_workdir_file(
+    workdir: &Path,
+    filename: &str,
+    what: &str,
+) -> Result<String, String> {
+    let path = workdir.join(filename);
+    // The file is agent-written: bound the read itself, not
+    // just the checks around it. A metadata pre-check catches
+    // the steady-state over-cap file, but the file can grow
+    // between the check and the read — and a FIFO reports
+    // length 0 yet blocks forever on read — so non-regular
+    // files are refused before opening, and the read goes
+    // through Read::take so the allocation itself is bounded
+    // to the cap plus one byte (the extra byte proves the
+    // over-cap case instead of truncating silently). The
+    // pre-check uses symlink_metadata, not metadata: a
+    // symlink to a file outside the workdir must be refused,
+    // not followed. The open itself carries O_NOFOLLOW and
+    // O_NONBLOCK, and the opened fd is re-validated with
+    // fstat, so a path swapped between the check and the open
+    // cannot hang the open or smuggle an out-of-workdir read
+    // past the checks — the checks apply to the opened file,
+    // not the path that named it.
+    if let Ok(metadata) = std::fs::symlink_metadata(&path) {
+        if metadata.len() > MAX_COMPLETION_FILE_BYTES {
+            return Err(format!(
+                "{what} {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
+                path.display(),
+                metadata.len()
+            ));
+        }
+        if !metadata.is_file() {
+            return Err(format!("{what} {} is not a regular file", path.display()));
+        }
+    }
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&path)
+    }
+    .map_err(|e| format!("cannot read {what} {}: {e}", path.display()))?;
+    // Validate the opened fd, not the path: the fd is the
+    // file the read sees, whatever the path names now.
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("cannot read {what} {}: {e}", path.display()))?;
+    if !opened.is_file() {
+        return Err(format!("{what} {} is not a regular file", path.display()));
+    }
+    if opened.len() > MAX_COMPLETION_FILE_BYTES {
+        return Err(format!(
+            "{what} {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
+            path.display(),
+            opened.len()
+        ));
+    }
+    let mut text = String::new();
+    use std::io::Read as _;
+    file.take(MAX_COMPLETION_FILE_BYTES + 1)
+        .read_to_string(&mut text)
+        .map_err(|e| format!("cannot read {what} {}: {e}", path.display()))?;
+    if text.len() as u64 > MAX_COMPLETION_FILE_BYTES {
+        return Err(format!(
+            "{what} {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
+            path.display(),
+            text.len()
+        ));
+    }
+    Ok(text)
+}
+
 impl CompletionFile {
     /// Read and parse the completion file from the per-run
     /// workdir: a missing file, an unparsable file, or a file
     /// whose shape contradicts the contract fails here — the
     /// caller escalates the entry instead of filing on it.
     pub fn read_from(workdir: &Path) -> Result<Self, String> {
+        let text = read_workdir_file(workdir, COMPLETION_FILE, "completion file")?;
         let path = workdir.join(COMPLETION_FILE);
-        // The file is agent-written: bound the read itself, not
-        // just the checks around it. A metadata pre-check catches
-        // the steady-state over-cap file, but the file can grow
-        // between the check and the read — and a FIFO reports
-        // length 0 yet blocks forever on read — so non-regular
-        // files are refused before opening, and the read goes
-        // through Read::take so the allocation itself is bounded
-        // to the cap plus one byte (the extra byte proves the
-        // over-cap case instead of truncating silently). The
-        // pre-check uses symlink_metadata, not metadata: a
-        // symlink to a file outside the workdir must be refused,
-        // not followed. The open itself carries O_NOFOLLOW and
-        // O_NONBLOCK, and the opened fd is re-validated with
-        // fstat, so a path swapped between the check and the open
-        // cannot hang the open or smuggle an out-of-workdir read
-        // past the checks — the checks apply to the opened file,
-        // not the path that named it.
-        if let Ok(metadata) = std::fs::symlink_metadata(&path) {
-            if metadata.len() > MAX_COMPLETION_FILE_BYTES {
-                return Err(format!(
-                    "completion file {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
-                    path.display(),
-                    metadata.len()
-                ));
-            }
-            if !metadata.is_file() {
-                return Err(format!(
-                    "completion file {} is not a regular file",
-                    path.display()
-                ));
-            }
-        }
-        let file = {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            std::fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&path)
-        }
-        .map_err(|e| format!("cannot read completion file {}: {e}", path.display()))?;
-        // Validate the opened fd, not the path: the fd is the
-        // file the read sees, whatever the path names now.
-        let opened = file
-            .metadata()
-            .map_err(|e| format!("cannot read completion file {}: {e}", path.display()))?;
-        if !opened.is_file() {
-            return Err(format!(
-                "completion file {} is not a regular file",
-                path.display()
-            ));
-        }
-        if opened.len() > MAX_COMPLETION_FILE_BYTES {
-            return Err(format!(
-                "completion file {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
-                path.display(),
-                opened.len()
-            ));
-        }
-        let mut text = String::new();
-        use std::io::Read as _;
-        file.take(MAX_COMPLETION_FILE_BYTES + 1)
-            .read_to_string(&mut text)
-            .map_err(|e| format!("cannot read completion file {}: {e}", path.display()))?;
-        if text.len() as u64 > MAX_COMPLETION_FILE_BYTES {
-            return Err(format!(
-                "completion file {} is {} bytes, over the {MAX_COMPLETION_FILE_BYTES}-byte cap",
-                path.display(),
-                text.len()
-            ));
-        }
         serde_json::from_str(&text)
             .map_err(|e| format!("cannot parse completion file {}: {e}", path.display()))
     }

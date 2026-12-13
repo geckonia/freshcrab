@@ -316,6 +316,44 @@ const SPAWN_PLACEHOLDERS: [&str; 15] = [
     "data_dir",
 ];
 
+/// The watcher OCR-delegate template (Muse backend, M4): the
+/// wrapper the watcher passes to the OCR delegate subagent, with
+/// the run's paths and the completion's tree embedded. Loaded
+/// from `worker/muse-ocr-delegate-template.md` so the text is
+/// reviewed as a file, not buried in a cron body.
+const DELEGATE_TEMPLATE_MD: &str = include_str!("../worker/muse-ocr-delegate-template.md");
+
+/// Placeholders the OCR-delegate template may use. The renderer
+/// fills every one; an unknown placeholder is a template bug,
+/// not a missing field.
+const DELEGATE_PLACEHOLDERS: [&str; 9] = [
+    "run_id",
+    "package",
+    "branch_project",
+    "gate_stamp_tree",
+    "workdir",
+    "completion_path",
+    "verdict_path",
+    "handover_path",
+    "data_dir",
+];
+
+/// The values the watcher fills into the OCR delegate template
+/// (Muse backend, M4): the run's identity and paths from the
+/// handover file, plus the tree and branch project from the
+/// completion file the worker wrote.
+pub struct OcrDelegateBrief {
+    pub run_id: String,
+    pub package: String,
+    pub branch_project: String,
+    pub gate_stamp_tree: String,
+    pub workdir: String,
+    pub completion_path: String,
+    pub verdict_path: String,
+    pub handover_path: String,
+    pub data_dir: String,
+}
+
 /// Render the watcher spawn brief for one handover item: fill
 /// every `{{placeholder}}` from the item plus the handover path
 /// and data dir the watcher knows. Single pass over the template,
@@ -331,6 +369,86 @@ pub fn render_spawn_brief(
     data_dir: &Path,
 ) -> Result<String, String> {
     render_spawn_brief_template(SPAWN_TEMPLATE_MD, item, handover_path, data_dir)
+}
+
+/// Render one `{{placeholder}}` template in a single pass
+/// (Muse backend, M4): literal text and substituted values are
+/// pushed verbatim, never rescanned, so a value containing
+/// marker-like text passes through untouched. `deferred` names
+/// the one placeholder whose occurrences are recorded by
+/// position and filled only after the check, so prose in it can
+/// never be mistaken for a placeholder (the spawn brief's
+/// `brief_text`; the delegate template has none). An unknown or
+/// unterminated placeholder fails closed instead of spawning
+/// with a half-filled brief.
+fn render_template(
+    template: &str,
+    values: &[(&str, String)],
+    deferred: Option<(&str, &str)>,
+    placeholders: &[&str],
+    run_id: &str,
+) -> Result<String, String> {
+    // One scan: literal text and substituted values are pushed
+    // verbatim, never rescanned, so a value containing
+    // marker-like text passes through untouched. Deferred slots
+    // are recorded by position and filled only after the check,
+    // so the deferred value is spliced at template positions
+    // alone — never into a value that happens to contain the
+    // marker. `literal` tracks the template's own text, so the
+    // sweep below sees no substituted value at all.
+    let mut rendered = String::with_capacity(template.len());
+    let mut literal = String::with_capacity(template.len());
+    let mut deferred_slots: Vec<usize> = Vec::new();
+    let mut rest = template;
+    while let Some(start) = rest.find("{{") {
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            return Err(format!(
+                "template has an unterminated placeholder for {run_id}"
+            ));
+        };
+        let name = &after_open[..end];
+        rendered.push_str(&rest[..start]);
+        literal.push_str(&rest[..start]);
+        if let Some((deferred_name, _)) = deferred {
+            if name == deferred_name {
+                deferred_slots.push(rendered.len());
+                rendered.push_str(&format!("{{{{{deferred_name}}}}}"));
+                rest = &after_open[end + 2..];
+                continue;
+            }
+        }
+        if let Some((_, value)) = values.iter().find(|(n, _)| *n == name) {
+            rendered.push_str(value);
+        } else {
+            return Err(format!(
+                "template placeholder {{{{{name}}}}} is not in the allowlist for {run_id}"
+            ));
+        }
+        rest = &after_open[end + 2..];
+    }
+    rendered.push_str(rest);
+    literal.push_str(rest);
+    // The sweep runs on the template's own text only, before the
+    // deferred value is inserted: a substituted value containing
+    // marker-like text is verbatim data, not an unfilled marker,
+    // and deferred prose can never trip it because it is not in
+    // yet. It can never fire through this path: the single pass
+    // above consumes every `{{` in the template — known names
+    // are substituted, the deferred name is slotted, anything
+    // else fails closed — so `literal` can never hold a known
+    // marker. The sweep stays as defense-in-depth against a
+    // future renderer change. Pinned by
+    // `render_spawn_brief_sweep_never_fires_via_template`.
+    check_no_unfilled_markers(&literal, placeholders, deferred.map(|(n, _)| n), run_id)?;
+    let mut out = rendered;
+    if let Some((deferred_name, deferred_value)) = deferred {
+        let marker = format!("{{{{{deferred_name}}}}}");
+        for slot in deferred_slots.iter().rev() {
+            out.replace_range(*slot..*slot + marker.len(), deferred_value);
+        }
+    }
+    Ok(out)
 }
 
 /// The template-parameterised render, so tests can drive the
@@ -360,77 +478,68 @@ fn render_spawn_brief_template(
         ),
         ("data_dir", data_dir.to_string_lossy().into_owned()),
     ];
-    // One scan: literal text and substituted values are pushed
-    // verbatim, never rescanned, so a value containing
-    // marker-like text passes through untouched. `brief_text`
-    // slots are recorded by position and filled only after the
-    // check, so the brief is spliced at template positions
-    // alone — never into a value that happens to contain the
-    // marker. `literal` tracks the template's own text, so the
-    // sweep below sees no substituted value at all.
-    let mut rendered = String::with_capacity(template.len());
-    let mut literal = String::with_capacity(template.len());
-    let mut brief_slots: Vec<usize> = Vec::new();
-    let mut rest = template;
-    while let Some(start) = rest.find("{{") {
-        let after_open = &rest[start + 2..];
-        let Some(end) = after_open.find("}}") else {
-            return Err(format!(
-                "spawn template has an unterminated placeholder for {}",
-                item.run_id
-            ));
-        };
-        let name = &after_open[..end];
-        rendered.push_str(&rest[..start]);
-        literal.push_str(&rest[..start]);
-        if name == "brief_text" {
-            brief_slots.push(rendered.len());
-            rendered.push_str("{{brief_text}}");
-        } else if let Some((_, value)) = values.iter().find(|(n, _)| *n == name) {
-            rendered.push_str(value);
-        } else {
-            return Err(format!(
-                "spawn template placeholder {{{{{name}}}}} is not in the allowlist for {}",
-                item.run_id
-            ));
-        }
-        rest = &after_open[end + 2..];
-    }
-    rendered.push_str(rest);
-    literal.push_str(rest);
-    // The sweep runs on the template's own text only, before the
-    // brief is inserted: a substituted value containing
-    // marker-like text is verbatim data, not an unfilled marker,
-    // and brief prose can never trip it because it is not in
-    // yet. It can never fire through this path: the single pass
-    // above consumes every `{{` in the template — known names
-    // are substituted, `brief_text` is slotted, anything else
-    // fails closed — so `literal` can never hold a known marker.
-    // The sweep stays as defense-in-depth against a future
-    // renderer change. Pinned by
-    // `render_spawn_brief_sweep_never_fires_via_template`.
-    check_no_unfilled_markers(&literal, &item.run_id)?;
-    let mut out = rendered;
-    for slot in brief_slots.iter().rev() {
-        out.replace_range(*slot..*slot + "{{brief_text}}".len(), &item.brief_text);
-    }
-    Ok(out)
+    render_template(
+        template,
+        &values,
+        Some(("brief_text", &item.brief_text)),
+        &SPAWN_PLACEHOLDERS,
+        &item.run_id,
+    )
+}
+
+/// Render the OCR delegate brief for one completed Muse run
+/// (Muse backend, M4): fill every `{{placeholder}}` from the
+/// brief values — the run's identity and paths, plus the tree
+/// and branch project from the completion the worker wrote.
+pub fn render_ocr_delegate_brief(brief: &OcrDelegateBrief) -> Result<String, String> {
+    render_ocr_delegate_brief_template(DELEGATE_TEMPLATE_MD, brief)
+}
+
+/// The template-parameterised render, so tests can drive the
+/// fail-closed paths without touching the shipped template.
+fn render_ocr_delegate_brief_template(
+    template: &str,
+    brief: &OcrDelegateBrief,
+) -> Result<String, String> {
+    let values: [(&str, String); 9] = [
+        ("run_id", brief.run_id.clone()),
+        ("package", brief.package.clone()),
+        ("branch_project", brief.branch_project.clone()),
+        ("gate_stamp_tree", brief.gate_stamp_tree.clone()),
+        ("workdir", brief.workdir.clone()),
+        ("completion_path", brief.completion_path.clone()),
+        ("verdict_path", brief.verdict_path.clone()),
+        ("handover_path", brief.handover_path.clone()),
+        ("data_dir", brief.data_dir.clone()),
+    ];
+    render_template(
+        template,
+        &values,
+        None,
+        &DELEGATE_PLACEHOLDERS,
+        &brief.run_id,
+    )
 }
 
 /// The unfilled-marker sweep: any known placeholder still
-/// present — other than `brief_text`, which the caller inserts
-/// next — is a renderer bug, not a field the template forgot.
-/// Fail closed with the placeholder and the run, never spawn a
-/// worker with a half-filled brief.
-fn check_no_unfilled_markers(rendered: &str, run_id: &str) -> Result<(), String> {
-    for name in SPAWN_PLACEHOLDERS {
-        if name == "brief_text" {
+/// present — other than the deferred one, which the caller
+/// inserts next — is a renderer bug, not a field the template
+/// forgot. Fail closed with the placeholder and the run, never
+/// spawn with a half-filled brief.
+fn check_no_unfilled_markers(
+    rendered: &str,
+    placeholders: &[&str],
+    deferred: Option<&str>,
+    run_id: &str,
+) -> Result<(), String> {
+    for name in placeholders {
+        if Some(*name) == deferred {
             continue;
         }
         let marker = format!("{{{{{name}}}}}");
         if rendered.contains(&marker) {
             return Err(format!(
-                "spawn template placeholder {marker} has no value for {run_id}"
+                "template placeholder {marker} has no value for {run_id}"
             ));
         }
     }
@@ -778,12 +887,30 @@ mod tests {
 
     #[test]
     fn render_spawn_brief_unfilled_marker_fails_closed() {
-        let err = check_no_unfilled_markers("run {{run_id}} left", "run-1").unwrap_err();
+        let err = check_no_unfilled_markers(
+            "run {{run_id}} left",
+            &SPAWN_PLACEHOLDERS,
+            Some("brief_text"),
+            "run-1",
+        )
+        .unwrap_err();
         assert!(err.contains("{{run_id}}"), "{err}");
         assert!(err.contains("run-1"), "{err}");
         // The brief slot is exempt: it is filled after the check.
-        assert!(check_no_unfilled_markers("brief {{brief_text}} here", "run-1").is_ok());
-        assert!(check_no_unfilled_markers("nothing to fill", "run-1").is_ok());
+        assert!(check_no_unfilled_markers(
+            "brief {{brief_text}} here",
+            &SPAWN_PLACEHOLDERS,
+            Some("brief_text"),
+            "run-1",
+        )
+        .is_ok());
+        assert!(check_no_unfilled_markers(
+            "nothing to fill",
+            &SPAWN_PLACEHOLDERS,
+            Some("brief_text"),
+            "run-1",
+        )
+        .is_ok());
     }
 
     #[test]
@@ -855,6 +982,48 @@ mod tests {
         )
         .unwrap();
         assert!(brief.contains("kind hotfix"));
+    }
+
+    fn delegate_fixture() -> OcrDelegateBrief {
+        OcrDelegateBrief {
+            run_id: "muse-run-1".to_string(),
+            package: "foo".to_string(),
+            branch_project: "home:scarabeus_iv".to_string(),
+            gate_stamp_tree: "abc123".to_string(),
+            workdir: "/srv/freshcrab/handover/work/muse-run-1".to_string(),
+            completion_path: "/srv/freshcrab/handover/work/muse-run-1/completion.json".to_string(),
+            verdict_path: "/srv/freshcrab/handover/work/muse-run-1/verdict.json".to_string(),
+            handover_path: "/srv/freshcrab/handover/muse-run-1.claimed.json".to_string(),
+            data_dir: "/srv/freshcrab".to_string(),
+        }
+    }
+
+    #[test]
+    fn render_ocr_delegate_brief_fills_every_placeholder() {
+        let brief = render_ocr_delegate_brief(&delegate_fixture()).unwrap();
+        assert!(brief.contains("muse-run-1"));
+        assert!(brief.contains("home:scarabeus_iv"));
+        assert!(brief.contains("abc123"));
+        assert!(brief.contains("/srv/freshcrab/handover/work/muse-run-1/verdict.json"));
+        assert!(brief.contains("muse-ocr-delegate:muse-run-1"));
+        assert!(brief.contains("OcrVerdictShape"));
+        for name in DELEGATE_PLACEHOLDERS {
+            assert!(
+                !brief.contains(&format!("{{{{{name}}}}}")),
+                "placeholder {name} left unfilled"
+            );
+        }
+    }
+
+    #[test]
+    fn render_ocr_delegate_brief_rejects_unknown_placeholders() {
+        let brief = delegate_fixture();
+        let err =
+            render_ocr_delegate_brief_template("run {{run_id}} typo {{typo}}", &brief).unwrap_err();
+        assert!(err.contains("{{typo}}"), "{err}");
+        assert!(err.contains("allowlist"), "{err}");
+        let err = render_ocr_delegate_brief_template("run {{run_id", &brief).unwrap_err();
+        assert!(err.contains("unterminated"), "{err}");
     }
 
     #[test]
