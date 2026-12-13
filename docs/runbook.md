@@ -740,7 +740,7 @@ oscrc file, so no credential file is mounted. Pass both pairs to the
 container with `-e`:
 
 ```sh
-podman run --rm -e OSC_USERNAME=scarabeus_iv -e OSC_PASSWORD=... -e GEECTL_OBS_USERNAME=scarabeus_iv -e GEECTL_OBS_PASSWORD=... \
+podman run --rm -e OSC_USERNAME=<username> -e OSC_PASSWORD=... -e GEECTL_OBS_USERNAME=<username> -e GEECTL_OBS_PASSWORD=... \
   -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo
 ```
 
