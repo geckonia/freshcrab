@@ -1024,12 +1024,12 @@ impl<'a> Worker<'a> {
     /// completion's run and package against the spawn record
     /// (`CompletionFile::validate_for`); this method checks the
     /// rest: every step attested, a filing and a verdict
-    /// present, the verdict a GO on the completion's tree — a
-    /// NO-GO escalates with the verdict as the handoff unknown
-    /// (fingerprint `ocr-review:<tree>`, live executor leaf 9)
-    /// instead of filing — the branch the plan resolves, and
-    /// the rebuilt filing equal to the completion's, field for
-    /// field.
+    /// present, the verdict a GO on the completion's tree, the
+    /// branch the plan resolves, and the rebuilt filing equal to
+    /// the completion's, field for field. A NO-GO verdict
+    /// escalates instead of filing, with the verdict as the
+    /// handoff unknown (fingerprint `ocr-review:<tree>`, live
+    /// executor leaf 9).
     pub fn collect(
         &self,
         entry: &QueueEntry,
