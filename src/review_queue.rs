@@ -26673,8 +26673,9 @@ mod tests {
     fn read_signals_validator_no_spec_linked_reads_no_content() {
         // The source is a `_link` whose expansion names no
         // `.spec`: the skip happens after the expansion — the
-        // delta alone carries no spec, so a run on the delta
-        // would have skipped wrongly — and before any content
+        // delta's own names cannot decide spec presence, since
+        // a spec could arrive through the link — and before any
+        // content
         // read. No content read or provider listing is canned
         // on purpose: an uncanned read fails into unknown, so
         // the clean outcome proves neither happened. The
