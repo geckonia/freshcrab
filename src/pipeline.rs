@@ -12928,7 +12928,7 @@ mod tests {
             steps: CompletedSteps::all(),
             gate_stamp_tree: filing.tree.clone(),
             branch_project: filing.source_project.clone(),
-            pending_filing: Some(filing),
+            pending_filing: Some(*filing),
             verdict: None,
             tokens_input: None,
             tokens_cache_read: None,
