@@ -951,6 +951,26 @@ pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, Stri
     Ok(MarkCollectedOutcome::Marked)
 }
 
+/// Whether the completion file the handover file names exists:
+/// an empty `completion_path` proves nothing — resolving it
+/// against the handover dir yields the dir itself, which always
+/// exists — so it reads as absent, never as present.
+fn completion_file_present(file: &HandoverFile, live: &Path) -> bool {
+    if file.completion_path.is_empty() {
+        return false;
+    }
+    let completion = Path::new(&file.completion_path);
+    let completion = if completion.is_absolute() {
+        completion.to_path_buf()
+    } else {
+        match live.parent() {
+            Some(parent) => parent.join(completion),
+            None => completion.to_path_buf(),
+        }
+    };
+    completion.exists()
+}
+
 /// True when the Muse run behind the handover file at `path`
 /// finished: the watcher marked it `completed`, or its
 /// completion file exists (M6 re-attach — the watcher marks
@@ -969,16 +989,7 @@ pub fn handover_completion_present(path: &Path) -> bool {
     if file.state == HANDOVER_STATE_COMPLETED {
         return true;
     }
-    let completion = Path::new(&file.completion_path);
-    let completion = if completion.is_absolute() {
-        completion.to_path_buf()
-    } else {
-        match live.parent() {
-            Some(parent) => parent.join(completion),
-            None => completion.to_path_buf(),
-        }
-    };
-    completion.exists()
+    completion_file_present(&file, &live)
 }
 
 #[cfg(test)]
@@ -1834,5 +1845,43 @@ mod tests {
         let path = dir.path().join("run-1.json");
         std::fs::write(&path, "{not json").unwrap();
         assert!(!handover_completion_present(&path));
+    }
+
+    #[test]
+    fn completion_present_is_false_for_empty_completion_path() {
+        // An empty path resolves against the handover dir to
+        // the dir itself, which always exists: without the
+        // guard the run reads as finished with no completion
+        // file at all.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = String::new();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert!(!handover_completion_present(&recorded));
+        // A completion file at the usual location changes
+        // nothing: the empty path names no file.
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        assert!(!handover_completion_present(&recorded));
+    }
+
+    #[test]
+    fn completion_present_reads_completed_state_with_empty_path() {
+        // The state alone proves the run finished even when
+        // the path is empty: the watcher marks `completed`
+        // only after the completion landed.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = String::new();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert!(handover_completion_present(&recorded));
     }
 }
