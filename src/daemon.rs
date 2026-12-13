@@ -1854,8 +1854,8 @@ pub fn run_daemon(
     // and the dispatcher notify it when an item needs human
     // attention. The webhooks come from the environment; without
     // them the sink is a no-op and the run behaves exactly as before.
-    // The UI base travels with the notifier from the start
-    // The startup reclaim below flushes
+    // The UI base travels with the notifier from the start:
+    // the startup reclaim below flushes
     // escalations, and without the base those notifications go out
     // without the UI link line even when ui_base_url is configured
     // -- the loop sets it again on every cycle from the reloaded
