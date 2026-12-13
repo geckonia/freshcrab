@@ -480,11 +480,7 @@ fn kill_reclaimable_spawns(
         if spawn.backend != AgentBackend::Opencode {
             continue;
         }
-        let Some(container) = spawn
-            .container_id
-            .as_deref()
-            .or(spawn.container_name.as_deref())
-        else {
+        let Some(container) = spawn.container() else {
             continue;
         };
         let running = match inspector.inspect(container) {
@@ -794,11 +790,7 @@ pub(crate) fn collect_finished_runs(
             }
             continue;
         }
-        let Some(container) = spawn
-            .container_id
-            .as_deref()
-            .or(spawn.container_name.as_deref())
-        else {
+        let Some(container) = spawn.container() else {
             eprintln!(
                 "collect: {}: spawn record carries no container id or name, leaving parked",
                 entry.package
