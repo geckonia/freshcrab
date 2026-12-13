@@ -24592,7 +24592,7 @@ mod tests {
     #[test]
     fn ruleset_shipped_file_loads() {
         let ruleset = shipped_ruleset();
-        assert_eq!(ruleset.version, "3");
+        assert_eq!(ruleset.version, "4");
         assert!(
             ruleset.rules.iter().any(|r| r.name == "clean-bump"),
             "shipped ruleset carries the clean-bump rule"
@@ -24700,6 +24700,10 @@ mod tests {
         assert_eq!(verdict.tier, "auto");
         assert_eq!(verdict.action, "request-changes");
         assert_eq!(verdict.rule.as_deref(), Some("validator-errors"));
+        // The message is status-only: it promises no rule names,
+        // the posted body renders none.
+        assert!(verdict.reason.contains("changes are requested"));
+        assert!(!verdict.reason.contains("naming the failing rules"));
         // It wins over accept-trivial too: a trivial diff with
         // validator errors is request-changes, not an accept.
         let mut snapshot = base_snapshot();
@@ -24744,6 +24748,36 @@ mod tests {
         assert_eq!(verdict.tier, "auto");
         assert_eq!(verdict.action, "comment");
         assert_eq!(verdict.rule.as_deref(), Some("validator-warnings"));
+    }
+
+    #[test]
+    fn classify_validator_warnings_suppress_auto_accept_trivial() {
+        let ruleset = shipped_ruleset();
+        // Warnings precede trivial-changelog-only in file order, so
+        // a trivial diff with warnings gets a triage comment, never
+        // auto accept-trivial; only a human accept stays eligible.
+        let mut snapshot = base_snapshot();
+        snapshot.diff.files = vec!["foo.changes".to_string()];
+        snapshot.diff.spec_changed = false;
+        snapshot.diff.version_bump_only = false;
+        snapshot.diff.trivial_only = true;
+        snapshot.diff.new_version = None;
+        snapshot.validator = ValidatorSignal::from_findings(
+            vec![ValidatorFinding {
+                rule: "copyright-holder-removed".to_string(),
+                severity: "warning".to_string(),
+                message: "foo.spec: base copyright holder has no line in the new spec".to_string(),
+            }],
+            vec!["source-urls".to_string()],
+            Some("srcmd5".to_string()),
+            None,
+        );
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "auto");
+        assert_eq!(verdict.action, "comment");
+        assert_eq!(verdict.rule.as_deref(), Some("validator-warnings"));
+        assert!(verdict.reason.contains("Human accept"));
+        assert!(!verdict.reason.contains("names them"));
     }
 
     #[test]
@@ -24953,7 +24987,7 @@ mod tests {
         assert_eq!(clean_record.tier, "auto");
         assert_eq!(clean_record.action.as_deref(), Some("comment"));
         assert_eq!(clean_record.matched_rule.as_deref(), Some("clean-bump"));
-        assert_eq!(clean_record.ruleset_version.as_deref(), Some("3"));
+        assert_eq!(clean_record.ruleset_version.as_deref(), Some("4"));
         assert_eq!(clean_record.status, "triaged");
         let failed_record = queue.find("default", "obs:124").unwrap();
         assert_eq!(failed_record.tier, "human");
@@ -25776,7 +25810,7 @@ mod tests {
         assert_eq!(item.reference, "obs:124");
         assert_eq!(item.instance, "default");
         assert_eq!(item.tier, "human");
-        assert_eq!(item.ruleset_version.as_deref(), Some("3"));
+        assert_eq!(item.ruleset_version.as_deref(), Some("4"));
         assert!(item.signal_snapshot.is_some());
         assert!(item.question.contains("signal read failed"));
 
@@ -38148,7 +38182,7 @@ mod tests {
                     .unwrap()
                     .ruleset_version
                     .as_deref(),
-                Some("3")
+                Some("4")
             );
             q.lock_record("default", "obs:123", "worker-1", 1000, &live_run)
                 .unwrap();
@@ -38205,7 +38239,7 @@ mod tests {
                     .unwrap()
                     .ruleset_version
                     .as_deref(),
-                Some("3")
+                Some("4")
             );
             // Park it again, now classified: the park carries the
             // real fingerprint and survives the next classify.

@@ -1,5 +1,5 @@
 {
-  "version": "3",
+  "version": "4",
   "rules": [
     {
       "name": "failed-read",
@@ -227,7 +227,7 @@
         }
       ],
       "action": "request-changes",
-      "message": "The validator registry reports errors for this submission; changes are requested naming the failing rules."
+      "message": "The validator registry reports errors for this submission; changes are requested."
     },
     {
       "name": "validator-warnings",
@@ -239,7 +239,7 @@
         }
       ],
       "action": "comment",
-      "message": "The validator registry reports warnings for this submission; a triage comment names them. Accept stays eligible."
+      "message": "The validator registry reports warnings for this submission; a triage comment is posted. Human accept stays eligible."
     },
     {
       "name": "clean-bump",
