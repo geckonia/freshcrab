@@ -20,7 +20,7 @@
 //! exits 1. The pipeline's own progress logging stays on stderr
 //! in both paths, so stdout stays machine-readable JSON.
 
-use crate::config::{AgentBackend, Config, DEFAULT_AGENT_MAX_RUN_SECS};
+use crate::config::{AgentBackend, AgentSettings, Config, DEFAULT_AGENT_MAX_RUN_SECS};
 use crate::discovery::{
     classify_github, classify_gitlab, discover_leg, fetch_final_states, reviewer_discovery_split,
     GateError, GateInput, LegOutcome, ProjectMetaRead, ReviewRow, ReviewerDiscovery,
@@ -37,13 +37,13 @@ use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardVerdict;
 use crate::handover::{
     mark_handover_collected, revoke_handover_file, HandoverFile, HandoverReadError,
-    MarkCollectedOutcome, HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED,
-    HANDOVER_STATE_FAILED, HANDOVER_STATE_REVOKED,
+    MarkCollectedOutcome, MuseExecutor, HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED,
+    HANDOVER_STATE_FAILED, HANDOVER_STATE_REQUESTED, HANDOVER_STATE_REVOKED,
 };
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::live_executor::{
     reports_missing_container, CompletionFile, ContainerInspector, ContainerState, LiveExecutor,
-    PodmanInspector, LOG_FILE,
+    PodmanInspector, WorkdirReadError, LOG_FILE,
 };
 use crate::notify::strip_newlines;
 use crate::observer::Observer;
@@ -1671,26 +1671,144 @@ fn fold_collect_report(
     report.outcomes.extend(collect.outcomes);
 }
 
-/// The executor the dispatcher drives (live executor, leaf 10):
-/// the live executor only when the `agent:` section selects the
-/// opencode backend — the opencode spawner serves `backend:
-/// opencode` alone. `muse` and `auto` (and no `agent:` section)
-/// keep the dry-run executor: live mode keeps refusing, dry-run
-/// logs the detailed would-do plan, until M7 wires the Muse
-/// backend (the `MuseExecutor` exists but is never constructed
-/// outside tests). The choice is by backend, never by dry-run:
-/// in dry-run the live executor logs the would-spawn plan and
-/// returns Planned, like the dry-run executor. The collect
-/// worker keeps its own dry-run executor (see
-/// `run_pipeline_once`): collect routes finished runs, it never
-/// executes update steps.
-fn executor_for_dispatch(config: &Config) -> Box<dyn UpdateExecutor> {
-    match &config.agent {
-        Some(agent) if agent.backend == AgentBackend::Opencode => {
-            Box::new(LiveExecutor::with_podman(Some(agent.clone())))
+/// The claim window for a Muse handover (Muse backend, M7):
+/// 2 watcher cycles at the 10-minute watcher cadence (design
+/// §1e/§6). A handover still `requested` past it means the
+/// watcher never claimed it — the Muse backend is down.
+const MUSE_CLAIM_WINDOW_SECS: u64 = 20 * 60;
+
+/// Whether the Muse backend is down for this run (M7): a live
+/// Muse spawn whose handover file is still `requested` past the
+/// claim window — the watcher never claimed it. Only live spawns
+/// count (an entry parked `in_progress`/`pending` with a Muse
+/// spawn record): an orphan file with no parked entry behind it
+/// is reclaim/watcher cleanup's business, not a backend signal.
+/// A claimed run reads as nothing: the watcher renames the file
+/// to `.claimed.json` on claim, so the recorded path is gone —
+/// the missing file is skipped silently. A file that exists but
+/// is unreadable, or a `created_at` that does not parse, is not
+/// evidence either — the run itself is handled by the
+/// reclaim/escalation paths — so it is skipped (loudly) instead
+/// of declaring the backend down.
+fn muse_backend_down(queue: &Queue, now: u64) -> bool {
+    for entry in queue.entries() {
+        if entry.status != "in_progress" && entry.status != "pending" {
+            continue;
         }
-        _ => Box::new(DryRunExecutor),
+        let Some(spawn) = &entry.spawn_record else {
+            continue;
+        };
+        if spawn.backend != AgentBackend::Muse {
+            continue;
+        }
+        let Some(path) = spawn.handover_path.as_deref() else {
+            continue;
+        };
+        let handover = match HandoverFile::read_from(std::path::Path::new(path)) {
+            Ok(handover) => handover,
+            // Claimed, archived, or removed: the watcher is working
+            // (or reclaim cleaned up) — not a down signal. No
+            // `exists()` probe first: a rename landing between the
+            // probe and the read would log a spurious unreadable
+            // line for a file that is simply gone.
+            Err(WorkdirReadError::NotFound(_)) => continue,
+            Err(e) => {
+                eprintln!(
+                    "muse backend check: handover file {path} unreadable ({e}); not outage evidence"
+                );
+                continue;
+            }
+        };
+        if handover.state != HANDOVER_STATE_REQUESTED {
+            continue;
+        }
+        let created = match crate::version::parse_rfc3339_to_epoch(&handover.created_at) {
+            Some(created) => created,
+            None => {
+                eprintln!(
+                    "muse backend check: handover file {path} has unparseable created_at; not outage evidence"
+                );
+                continue;
+            }
+        };
+        let age = now.saturating_sub(created.max(0) as u64);
+        if age >= MUSE_CLAIM_WINDOW_SECS {
+            return true;
+        }
     }
+    false
+}
+
+/// The executor the dispatcher drives (live executor, leaf 10;
+/// backend selection, Muse M7): the `agent:` section's backend
+/// picks it, with fallback on backend-down (design §1e/§8).
+/// `opencode` (the default) runs the worker container, as
+/// before; a declared LLM outage never reroutes it — the
+/// dispatcher's probe mode is the established outage path.
+/// `muse` hands the item to the Muse backend through a handover
+/// file; when the Muse backend is down (a live handover still
+/// `requested` past the claim window) it falls back to opencode
+/// when that path is configured and not itself down, and
+/// otherwise keeps the dry-run executor: live mode refuses and
+/// the entry escalates instead of piling another handover onto
+/// a dead backend. `auto` prefers the configured primary,
+/// opencode, and falls back to Muse when the opencode backend
+/// is down (a declared LLM outage); when Muse is down too it
+/// refuses like the unconfigured case. No `agent:` section keeps
+/// the dry-run executor: live mode keeps refusing, dry-run logs
+/// the detailed would-do plan.
+/// The choice is by backend, never by dry-run: in dry-run the
+/// live executors log their would-do plan and return Planned,
+/// like the dry-run executor. The collect worker keeps its own
+/// dry-run executor (see `run_pipeline_once`): collect routes
+/// finished runs, it never executes update steps.
+/// The outage flag is backend-agnostic today: a declared outage
+/// is read as "the opencode primary is down" under `auto`, and
+/// as "do not fall back to opencode" under `muse`. A Muse-side
+/// failure tripping the flag would misdirect the `auto`
+/// fallback at the next cycle; per-backend outage state is a
+/// separate design question, not this leaf.
+fn executor_for_dispatch(config: &Config, queue: &Queue, now: u64) -> Box<dyn UpdateExecutor> {
+    let Some(agent) = &config.agent else {
+        return Box::new(DryRunExecutor);
+    };
+    // The Muse check reads handover files, so it runs only when
+    // the selected backend can fall back to or from Muse.
+    let muse_down = || muse_backend_down(queue, now);
+    let opencode_down = queue.llm_backend_outage().is_some();
+    match agent.backend {
+        AgentBackend::Opencode => opencode_executor(agent),
+        AgentBackend::Muse => {
+            if !muse_down() {
+                Box::new(MuseExecutor::new(queue.data_dir(), Some(agent.clone())))
+            } else if agent.opencode_configured() && !opencode_down {
+                opencode_executor(agent)
+            } else {
+                Box::new(DryRunExecutor)
+            }
+        }
+        AgentBackend::Auto => {
+            if !opencode_down {
+                opencode_executor(agent)
+            } else if !muse_down() {
+                Box::new(MuseExecutor::new(queue.data_dir(), Some(agent.clone())))
+            } else {
+                Box::new(DryRunExecutor)
+            }
+        }
+    }
+}
+
+/// The opencode executor for a resolved backend (M7): the
+/// opencode spawner serves `backend: opencode` alone (issue
+/// #509), so it is handed the resolved backend, not the
+/// configured one — `auto` (or a `muse` fallback) resolves to
+/// opencode here, and the clone carries Opencode. For a
+/// configured `opencode` the clone is identical.
+fn opencode_executor(agent: &AgentSettings) -> Box<dyn UpdateExecutor> {
+    let mut agent = agent.clone();
+    agent.backend = AgentBackend::Opencode;
+    Box::new(LiveExecutor::with_podman(Some(agent)))
 }
 
 /// Run one full pipeline pass over `queue` with `config`.
@@ -2713,12 +2831,14 @@ pub fn run_pipeline_once(
     // The dispatcher drives the queued entries through the worker and
     // files submit requests to the devel projects. Dry-run (default
     // true) still applies: the worker logs the plan and the exact SR
-    // payload and files nothing. The executor is the live one when
-    // the `agent:` section selects the opencode backend, else the
-    // dry-run executor — and in live mode without an opencode
-    // `agent:` section the entries refuse and escalate instead of
-    // filing (see `executor_for_dispatch`).
-    let executor = executor_for_dispatch(config);
+    // payload and files nothing. The executor is the backend the
+    // `agent:` section selects (M7: `opencode` runs the worker
+    // container, `muse` hands over through a handover file, `auto`
+    // prefers opencode with fallback on backend-down) — and in live
+    // mode without an `agent:` section, or with both backends down,
+    // the entries refuse and escalate instead of filing (see
+    // `executor_for_dispatch`).
+    let executor = executor_for_dispatch(config, queue, now);
     // The worker drives OBS through the gateway (geectl behind it);
     // the Factory collector keeps the raw ObsClient (its public
     // reads are geectl calls, not freshcrab OBS logic). The gateway
@@ -11823,11 +11943,13 @@ mod tests {
         // Live mode without an `agent:` section keeps refusing:
         // the dispatcher still drives the dry-run executor, so
         // an unexecuted plan escalates instead of filing.
+        let dir = test_dir("m7-no-agent-live");
+        let queue = tmp_queue(&dir);
         let config = Config {
             agent: None,
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config);
+        let executor = executor_for_dispatch(&config, &queue, now_unix());
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -11835,15 +11957,18 @@ mod tests {
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("not configured"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn executor_for_dispatch_without_agent_plans_in_dry_run() {
+        let dir = test_dir("m7-no-agent-dry-run");
+        let queue = tmp_queue(&dir);
         let config = Config {
             agent: None,
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config);
+        let executor = executor_for_dispatch(&config, &queue, now_unix());
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
@@ -11851,6 +11976,7 @@ mod tests {
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
         assert_eq!(execution, Execution::Planned);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -11860,11 +11986,12 @@ mod tests {
         // names the configured workdir root) instead of the
         // dry-run executor's would-do steps.
         let dir = test_dir("leaf10-dry-run");
+        let queue = tmp_queue(&dir);
         let config = Config {
             agent: Some(dispatch_agent(&dir)),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config);
+        let executor = executor_for_dispatch(&config, &queue, now_unix());
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
@@ -11885,7 +12012,15 @@ mod tests {
                 .any(|l| l.contains(&dir.to_string_lossy().into_owned())),
             "dry-run plan names the workdir root: {plan_lines:?}"
         );
-        assert!(dir.read_dir().unwrap().next().is_none());
+        // Only the queue files exist: no run workdir was created
+        // (`Queue::open` also holds a `queue.json.lock`).
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "queue.json" && n != "queue.json.lock")
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11896,10 +12031,9 @@ mod tests {
         // workdir root before anything is written or spawned —
         // only the live executor emits that refusal, so the error
         // names it, never "not configured" and never podman. No
-        // container runs, no podman is invoked, and no run workdir
-        // is created: the test is deterministic and needs no
-        // cleanup beyond the tempdir itself.
+        // container runs and no podman is invoked.
         let dir = test_dir("leaf10-live");
+        let queue = tmp_queue(&dir);
         let agent = AgentSettings {
             workdir_root: "leaf10-live-relative".to_string(),
             ..dispatch_agent(&dir)
@@ -11908,7 +12042,7 @@ mod tests {
             agent: Some(agent),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config);
+        let executor = executor_for_dispatch(&config, &queue, now_unix());
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -11918,7 +12052,122 @@ mod tests {
         assert!(err.contains("workdir_root must be absolute"), "{err}");
         assert!(!err.contains("not configured"), "{err}");
         assert!(!err.contains("podman"), "{err}");
-        assert!(dir.read_dir().unwrap().next().is_none());
+        // Only the queue files exist: no run workdir was created
+        // (`Queue::open` also holds a `queue.json.lock`).
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n != "queue.json" && n != "queue.json.lock")
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected files: {leftovers:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A queue with one live Muse spawn whose handover file is
+    /// still `requested`, `age_secs` old: the Muse backend's
+    /// claim-window signal (M7). Returns the temp dir, the queue,
+    /// and the `now` the file's age is measured against.
+    fn stale_muse_setup(tag: &str, age_secs: u64) -> (std::path::PathBuf, Queue, u64) {
+        let dir = test_dir(tag);
+        let handover_dir = dir.join("handover");
+        std::fs::create_dir_all(&handover_dir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("queue add");
+        let now = now_unix();
+        let handover_path = handover_dir.join("run-1.json");
+        let spawn = SpawnRecord::new_muse(
+            "run-1",
+            handover_path.to_str().unwrap(),
+            dir.join("run-1").to_str().unwrap(),
+        );
+        queue
+            .record_spawn_for("foo", "", spawn, &dry)
+            .expect("record Muse spawn");
+        let handover = HandoverFile {
+            run_id: "run-1".to_string(),
+            backend: AgentBackend::Muse,
+            package: "foo".to_string(),
+            instance: String::new(),
+            factory_version: "1.9".to_string(),
+            upstream_version: "2.0".to_string(),
+            target: Target::Factory,
+            kind: UpdateKind::Routine,
+            brief_text: "brief".to_string(),
+            plan: factory_plan(),
+            handoff: None,
+            handoff_decision: None,
+            workdir: dir.join("run-1").to_str().unwrap().to_string(),
+            worktree: None,
+            completion_path: dir
+                .join("run-1")
+                .join("completion.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            verdict_path: dir
+                .join("run-1")
+                .join("verdict.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            log_path: dir
+                .join("run-1")
+                .join("agent-log.txt")
+                .to_str()
+                .unwrap()
+                .to_string(),
+            heartbeat: HandoverHeartbeat {
+                package: "foo".to_string(),
+                instance: String::new(),
+            },
+            max_run_secs: 6 * 60 * 60,
+            observer_reservation: None,
+            state: HANDOVER_STATE_REQUESTED.to_string(),
+            created_at: crate::handover::rfc3339_from_unix(now - age_secs),
+            revoked: None,
+        };
+        std::fs::write(&handover_path, serde_json::to_string(&handover).unwrap()).unwrap();
+        (dir, queue, now)
+    }
+
+    #[test]
+    fn muse_backend_down_stale_unclaimed_handover() {
+        // Exactly at the claim window: still `requested` past it
+        // means the watcher never claimed it.
+        let (dir, queue, now) = stale_muse_setup("m7-down-stale", MUSE_CLAIM_WINDOW_SECS);
+        assert!(muse_backend_down(&queue, now));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_backend_down_fresh_handover() {
+        // Just written: the watcher has had no chance to claim it
+        // yet, so it is not a down signal.
+        let (dir, queue, now) = stale_muse_setup("m7-down-fresh", 0);
+        assert!(!muse_backend_down(&queue, now));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_backend_down_ignores_claimed_handover() {
+        // Claimed: the recorded path is gone (the watcher renamed
+        // it to `.claimed.json`) — a missing file is not a down
+        // signal.
+        let (dir, queue, now) = stale_muse_setup("m7-down-claimed", MUSE_CLAIM_WINDOW_SECS);
+        std::fs::remove_file(dir.join("handover").join("run-1.json")).unwrap();
+        assert!(!muse_backend_down(&queue, now));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11938,35 +12187,78 @@ mod tests {
     }
 
     #[test]
-    fn executor_for_dispatch_muse_backend_refuses_live() {
-        // `backend: muse` keeps the dry-run executor until M7:
-        // live mode refuses like no `agent:` section — the
-        // refusal is the dry-run executor's, not the live
-        // executor's mismatch error.
+    fn muse_backend_down_ignores_unreadable_handover() {
+        // A handover file that exists but does not parse is not
+        // outage evidence: the run itself is handled by the
+        // reclaim/escalation paths.
+        let (dir, queue, now) = stale_muse_setup("m7-down-unreadable", MUSE_CLAIM_WINDOW_SECS);
+        std::fs::write(dir.join("handover").join("run-1.json"), "{not json").unwrap();
+        assert!(!muse_backend_down(&queue, now));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_backend_down_ignores_unparseable_created_at() {
+        // A `requested` handover with an unparseable `created_at`
+        // carries no age, so it cannot prove the claim window
+        // passed — not outage evidence.
+        let (dir, queue, now) = stale_muse_setup("m7-down-bad-date", MUSE_CLAIM_WINDOW_SECS);
+        let path = dir.join("handover").join("run-1.json");
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        value["created_at"] = serde_json::Value::String("not-a-date".to_string());
+        std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+        assert!(!muse_backend_down(&queue, now));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executor_for_dispatch_muse_backend_engages_live() {
+        // `backend: muse` now constructs the Muse executor: live
+        // mode writes the handover file under the queue's data
+        // dir and returns Started with a Muse spawn record.
+        let dir = test_dir("m7-muse-live");
+        let queue = tmp_queue(&dir);
         let config = Config {
             agent: Some(muse_agent()),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config);
+        let executor = executor_for_dispatch(&config, &queue, now_unix());
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
-        let err = executor
+        let execution = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
-            .unwrap_err();
-        assert!(err.contains("the agent/CI step"), "{err}");
+            .unwrap();
+        let Execution::Started { spawn } = execution else {
+            panic!("expected Started, got {execution:?}");
+        };
+        assert_eq!(spawn.backend, AgentBackend::Muse);
+        let handover_dir = dir.join("handover");
+        let files: Vec<_> = std::fs::read_dir(&handover_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
+            .collect();
+        assert_eq!(files.len(), 1, "one handover file: {files:?}");
+        let handover = HandoverFile::read_from(&files[0].path()).expect("handover file reads");
+        assert_eq!(handover.run_id, spawn.run_id);
+        assert_eq!(handover.state, HANDOVER_STATE_REQUESTED);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn executor_for_dispatch_muse_backend_plans_in_dry_run() {
-        // Dry-run logs the detailed would-do plan — never the
-        // live executor's "would spawn the worker container"
-        // note with its empty workdir root.
+        // Dry-run logs the would-hand-over plan — never the live
+        // executor's "would spawn the worker container" note with
+        // its empty workdir root.
+        let dir = test_dir("m7-muse-dry-run");
+        let queue = tmp_queue(&dir);
         let config = Config {
             agent: Some(muse_agent()),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config);
+        let executor = executor_for_dispatch(&config, &queue, now_unix());
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
@@ -11978,7 +12270,7 @@ mod tests {
         assert!(
             plan_lines
                 .iter()
-                .any(|l| l.contains("would branch foo from devel:languages:python")),
+                .any(|l| l.contains("would hand foo 1.9 -> 2.0 to the Muse backend")),
             "dry-run plan: {plan_lines:?}"
         );
         assert!(
@@ -11987,23 +12279,60 @@ mod tests {
                 .any(|l| l.contains("would spawn the worker container")),
             "dry-run plan must not carry the live executor note: {plan_lines:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn executor_for_dispatch_auto_backend_refuses_live() {
-        // `backend: auto` keeps the dry-run executor until M7
-        // selects it: live mode refuses like no `agent:` section,
-        // instead of the live executor's mismatch refusal.
-        let dir = test_dir("leaf10-auto");
+    fn executor_for_dispatch_muse_backend_down_falls_back_to_opencode() {
+        // Muse down (a handover still `requested` past the claim
+        // window) with the opencode path configured: the run
+        // falls back to the worker container instead of piling
+        // another handover onto a dead backend.
+        let (dir, queue, now) = stale_muse_setup("m7-muse-down-fallback", MUSE_CLAIM_WINDOW_SECS);
         let agent = AgentSettings {
-            backend: AgentBackend::Auto,
+            backend: AgentBackend::Muse,
             ..dispatch_agent(&dir)
         };
         let config = Config {
             agent: Some(agent),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config);
+        let executor = executor_for_dispatch(&config, &queue, now);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(true);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        assert_eq!(execution, Execution::Planned);
+        let plan_lines = dry.plan();
+        assert!(
+            plan_lines
+                .iter()
+                .any(|l| l.contains("would spawn the worker container for foo 1.9 -> 2.0")),
+            "dry-run plan: {plan_lines:?}"
+        );
+        assert!(
+            !plan_lines
+                .iter()
+                .any(|l| l.contains("would hand foo 1.9 -> 2.0 to the Muse backend")),
+            "dry-run plan must not carry the Muse handover note: {plan_lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executor_for_dispatch_muse_backend_down_without_opencode_refuses_live() {
+        // Muse down with no opencode path configured (blank model,
+        // image, workdir by design): live mode refuses like no
+        // `agent:` section — the refusal is the dry-run
+        // executor's, not a spawn into an unconfigured backend.
+        let (dir, queue, now) = stale_muse_setup("m7-muse-down-refuses", MUSE_CLAIM_WINDOW_SECS);
+        let config = Config {
+            agent: Some(muse_agent()),
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config, &queue, now);
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -12015,10 +12344,67 @@ mod tests {
     }
 
     #[test]
-    fn executor_for_dispatch_auto_backend_plans_in_dry_run() {
-        // Dry-run logs the detailed would-do plan — never the
-        // live executor's "would spawn the worker container" note.
-        let dir = test_dir("leaf10-auto-dry-run");
+    fn executor_for_dispatch_muse_backend_down_and_opencode_down_refuses_live() {
+        // Muse down and the opencode fallback itself down (a
+        // declared outage): live mode refuses instead of
+        // spawning opencode containers into a declared outage.
+        let (dir, mut queue, now) = stale_muse_setup("m7-muse-down-outage", MUSE_CLAIM_WINDOW_SECS);
+        queue.declare_llm_outage(now_iso(), 3, &DryRun::new(false));
+        let agent = AgentSettings {
+            backend: AgentBackend::Muse,
+            ..dispatch_agent(&dir)
+        };
+        let config = Config {
+            agent: Some(agent),
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config, &queue, now);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap_err();
+        assert!(err.contains("the agent/CI step"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executor_for_dispatch_auto_backend_engages_opencode_live() {
+        // `backend: auto` prefers the configured primary,
+        // opencode, while it is healthy: live mode engages the
+        // live executor, failing fast on the relative workdir
+        // root before anything is written or spawned.
+        let dir = test_dir("m7-auto-live");
+        let queue = tmp_queue(&dir);
+        let agent = AgentSettings {
+            workdir_root: "m7-auto-live-relative".to_string(),
+            backend: AgentBackend::Auto,
+            ..dispatch_agent(&dir)
+        };
+        let config = Config {
+            agent: Some(agent),
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config, &queue, now_unix());
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap_err();
+        assert!(err.contains("workdir_root must be absolute"), "{err}");
+        assert!(!err.contains("not configured"), "{err}");
+        assert!(!err.contains("podman"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executor_for_dispatch_auto_backend_plans_spawn_in_dry_run() {
+        // `auto` plans the opencode spawn in dry-run — never the
+        // Muse handover note — while the primary is healthy.
+        let dir = test_dir("m7-auto-dry-run");
+        let queue = tmp_queue(&dir);
         let agent = AgentSettings {
             backend: AgentBackend::Auto,
             ..dispatch_agent(&dir)
@@ -12027,7 +12413,7 @@ mod tests {
             agent: Some(agent),
             ..Config::default()
         };
-        let executor = executor_for_dispatch(&config);
+        let executor = executor_for_dispatch(&config, &queue, now_unix());
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
@@ -12039,7 +12425,46 @@ mod tests {
         assert!(
             plan_lines
                 .iter()
-                .any(|l| l.contains("would branch foo from devel:languages:python")),
+                .any(|l| l.contains("would spawn the worker container for foo 1.9 -> 2.0")),
+            "dry-run plan: {plan_lines:?}"
+        );
+        assert!(
+            !plan_lines
+                .iter()
+                .any(|l| l.contains("would hand foo 1.9 -> 2.0 to the Muse backend")),
+            "dry-run plan must not carry the Muse handover note: {plan_lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executor_for_dispatch_auto_backend_outage_falls_back_to_muse() {
+        // `auto` with a declared LLM outage (the opencode primary
+        // down) falls back to the Muse backend.
+        let dir = test_dir("m7-auto-outage");
+        let mut queue = tmp_queue(&dir);
+        queue.declare_llm_outage(now_iso(), 3, &DryRun::new(false));
+        let agent = AgentSettings {
+            backend: AgentBackend::Auto,
+            ..dispatch_agent(&dir)
+        };
+        let config = Config {
+            agent: Some(agent),
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config, &queue, now_unix());
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(true);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        assert_eq!(execution, Execution::Planned);
+        let plan_lines = dry.plan();
+        assert!(
+            plan_lines
+                .iter()
+                .any(|l| l.contains("would hand foo 1.9 -> 2.0 to the Muse backend")),
             "dry-run plan: {plan_lines:?}"
         );
         assert!(
@@ -12048,6 +12473,32 @@ mod tests {
                 .any(|l| l.contains("would spawn the worker container")),
             "dry-run plan must not carry the live executor note: {plan_lines:?}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executor_for_dispatch_auto_backend_outage_and_muse_down_refuses_live() {
+        // Both backends down (declared outage and a handover
+        // still `requested` past the claim window): live mode
+        // refuses instead of piling work onto either dead backend.
+        let (dir, mut queue, now) = stale_muse_setup("m7-auto-both-down", MUSE_CLAIM_WINDOW_SECS);
+        queue.declare_llm_outage(now_iso(), 3, &DryRun::new(false));
+        let agent = AgentSettings {
+            backend: AgentBackend::Auto,
+            ..dispatch_agent(&dir)
+        };
+        let config = Config {
+            agent: Some(agent),
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config, &queue, now);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap_err();
+        assert!(err.contains("the agent/CI step"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

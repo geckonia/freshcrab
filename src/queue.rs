@@ -3517,6 +3517,17 @@ impl Queue {
         self.llm_outage_packages.clear();
     }
 
+    /// The daemon's data dir: the parent of the queue file (Muse
+    /// backend, M7) — the handover dir lives under it. The queue
+    /// file always has a parent: `Queue::open` takes a file path,
+    /// so a bare filename reads as the current directory.
+    pub fn data_dir(&self) -> std::path::PathBuf {
+        Path::new(&self.path)
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default()
+    }
+
     /// All entries, in queue order.
     pub fn entries(&self) -> &[QueueEntry] {
         &self.entries
