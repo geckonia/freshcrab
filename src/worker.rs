@@ -60,7 +60,7 @@ use crate::live_executor::CompletionFile;
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{
     now_unix, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue, QueueEntry,
-    SpawnRecord, UpdateKind,
+    SpawnRecord, UpdateKind, OCR_REVIEW_STEP,
 };
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
@@ -492,6 +492,34 @@ impl TryFrom<OcrVerdictShape> for OcrVerdict {
         verdict.validate()?;
         Ok(verdict)
     }
+}
+
+/// Render a NO-GO verdict as the handoff evidence for the OCR
+/// fix loop (live executor, leaf 9): the grader identity plus
+/// every finding, lows and nits, so the re-spawned agent receives
+/// the full verdict as context. Text, not JSON: the record caps
+/// the field at `HANDOFF_TEXT_CAP`, and a text rendering degrades
+/// gracefully under the cap where JSON would truncate
+/// mid-structure.
+fn ocr_no_go_evidence(verdict: &OcrVerdict) -> String {
+    let mut out = format!(
+        "OCR NO-GO on tree {} (grader {}, model {}, at {}):",
+        verdict.tree(),
+        verdict.grader(),
+        verdict.model().unwrap_or("-"),
+        verdict.at()
+    );
+    for finding in verdict.findings() {
+        let grade = match finding.grade {
+            OcrGrade::Low => "low",
+            OcrGrade::Nit => "nit",
+        };
+        out.push_str(&format!(
+            "\n- [{grade}] {}:{} {}",
+            finding.file, finding.line, finding.evidence
+        ));
+    }
+    out
 }
 
 /// Executes the update steps for a plan (branch, bump, spec-cleaner,
@@ -996,9 +1024,12 @@ impl<'a> Worker<'a> {
     /// completion's run and package against the spawn record
     /// (`CompletionFile::validate_for`); this method checks the
     /// rest: every step attested, a filing and a verdict
-    /// present, the verdict a GO on the completion's tree, the
-    /// branch the plan resolves, and the rebuilt filing equal
-    /// to the completion's, field for field.
+    /// present, the verdict a GO on the completion's tree — a
+    /// NO-GO escalates with the verdict as the handoff unknown
+    /// (fingerprint `ocr-review:<tree>`, live executor leaf 9)
+    /// instead of filing — the branch the plan resolves, and
+    /// the rebuilt filing equal to the completion's, field for
+    /// field.
     pub fn collect(
         &self,
         entry: &QueueEntry,
@@ -1048,22 +1079,52 @@ impl<'a> Worker<'a> {
                 Some(completion.branch_project.as_str()),
             );
         }
-        // A NO-GO is not a filing: escalate with the low
-        // findings, so the dispatcher routes the run's failure
-        // with its evidence instead of filing over it.
+        // A NO-GO is not a filing: record the verdict on the
+        // entry first — a NO-GO resets the graduation streak
+        // (testing-operation leaf 5) and clears a stale approve
+        // for the tree — then escalate with the verdict as the
+        // handoff unknown: the `ocr-review` step with the tree
+        // as the question, so the fingerprint is
+        // `ocr-review:<tree>` and the re-spawned agent receives
+        // the verdict as context (live executor leaf 9, §1d).
+        // The per-fingerprint cap counts re-spawns on this tree:
+        // a NO-GO on a new tree is a new unknown with a fresh
+        // budget. The reason keeps the low findings in plain
+        // text, like before — the record carries the full verdict.
         if verdict.kind() == OcrVerdictKind::NoGo {
+            if let Err(e) = queue.record_ocr_verdict(
+                &entry.package,
+                &entry.instance,
+                verdict.clone(),
+                verdict.tree(),
+                self.dry_run,
+            ) {
+                return self.escalate(
+                    entry,
+                    "collect",
+                    format!("cannot record OCR verdict for {}: {e}", entry.package),
+                    Some(completion.branch_project.as_str()),
+                );
+            }
             let lows: Vec<String> = verdict
                 .findings()
                 .iter()
                 .filter(|f| f.grade == OcrGrade::Low)
                 .map(|f| format!("{}:{} {}", f.file, f.line, f.evidence))
                 .collect();
-            return self.escalate(
-                entry,
-                "collect",
-                format!("OCR NO-GO on tree {}: {}", verdict.tree(), lows.join("; ")),
-                Some(completion.branch_project.as_str()),
-            );
+            let reason = format!("OCR NO-GO on tree {}: {}", verdict.tree(), lows.join("; "));
+            return WorkerOutcome::Escalated {
+                reason,
+                handoff: Some(HandoffRecord::from_entry(
+                    entry,
+                    HandoffKind::Llm,
+                    OCR_REVIEW_STEP,
+                    Vec::new(),
+                    verdict.tree(),
+                    &ocr_no_go_evidence(verdict),
+                    Some(completion.branch_project.as_str()),
+                )),
+            };
         }
         if entry.target.is_leap() {
             let maint = match self.resolve_maintenance_plan(entry) {
@@ -5738,12 +5799,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn collect_rejects_no_go_verdict() {
-        let gateway = gateway_for_foo("1.9", false);
-        let dry = DryRun::new(false);
-        let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+    /// A completion carrying a NO-GO verdict on tree "tree-abc"
+    /// for the "foo" filing, for the collect NO-GO tests: the
+    /// filing is the one the rejects tests use.
+    fn no_go_completion() -> CompletionFile {
         let verdict = OcrVerdict::no_go(
             "tree-abc".to_string(),
             "ocr-run-1".to_string(),
@@ -5757,7 +5816,7 @@ mod tests {
             }],
         )
         .unwrap();
-        let completion = collect_completion(
+        collect_completion(
             PendingFiling {
                 kind: "submit".to_string(),
                 source_project: "home:scarabeus_iv:branches:foo".to_string(),
@@ -5778,9 +5837,24 @@ mod tests {
             verdict,
             "tree-abc".to_string(),
             "home:scarabeus_iv:branches:foo".to_string(),
-        );
-        match worker.collect(&entry("foo"), &mut test_queue(), &completion) {
-            WorkerOutcome::Escalated { reason, .. } => {
+        )
+    }
+
+    #[test]
+    fn collect_rejects_no_go_verdict() {
+        let gateway = gateway_for_foo("1.9", false);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let mut entry = entry("foo");
+        entry.testing_graduation_streak = 2;
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let completion = no_go_completion();
+        match worker.collect(&entry, &mut queue, &completion) {
+            WorkerOutcome::Escalated { reason, handoff } => {
                 assert!(
                     reason.contains("OCR NO-GO"),
                     "collect must escalate on an OCR NO-GO"
@@ -5789,9 +5863,84 @@ mod tests {
                     reason.contains("foo.spec:3"),
                     "collect must carry the low finding in the NO-GO reason"
                 );
+                // The verdict is the handoff unknown: the
+                // `ocr-review` step with the tree as the
+                // question, so the fingerprint is
+                // `ocr-review:<tree>` and the re-spawned agent
+                // receives the verdict as context.
+                let record = handoff.expect("a NO-GO escalation carries a handoff record");
+                assert_eq!(record.kind, HandoffKind::Llm);
+                assert_eq!(record.step, "ocr-review");
+                assert_eq!(record.fingerprint, "ocr-review:tree-abc");
+                assert_eq!(record.unknown, "tree-abc");
+                assert_eq!(record.attempt, 1);
+                assert!(
+                    record.evidence.contains("foo.spec:3"),
+                    "the handoff evidence must carry the low finding: {}",
+                    record.evidence
+                );
+                assert!(
+                    record.evidence.contains("the spec still says 1.9"),
+                    "the handoff evidence must carry the finding text: {}",
+                    record.evidence
+                );
+                assert!(
+                    record.evidence.contains("ocr-run-1"),
+                    "the handoff evidence must name the grader: {}",
+                    record.evidence
+                );
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
+        // The verdict is recorded on the entry, and the NO-GO
+        // breaks the graduation streak (testing-operation leaf 5).
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(
+            stored.ocr_verdict.as_ref().unwrap().kind(),
+            OcrVerdictKind::NoGo
+        );
+        assert_eq!(stored.testing_graduation_streak, 0);
+    }
+
+    #[test]
+    fn collect_no_go_on_same_tree_bumps_attempt() {
+        let gateway = gateway_for_foo("1.9", false);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let entry = entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let completion = no_go_completion();
+        let first = match worker.collect(&entry, &mut queue, &completion) {
+            WorkerOutcome::Escalated {
+                handoff: Some(record),
+                ..
+            } => record,
+            other => panic!("expected Escalated with a handoff, got {other:?}"),
+        };
+        assert_eq!(first.attempt, 1, "first NO-GO on a tree is attempt 1");
+        assert_eq!(first.fingerprint, "ocr-review:tree-abc");
+        // A second NO-GO on the same tree is the same unknown
+        // again: the attempt bumps, so the per-fingerprint
+        // re-spawn cap trips instead of the fix loop running
+        // forever on one tree.
+        let mut again = entry.clone();
+        again.handoff = Some(first);
+        let second = match worker.collect(&again, &mut queue, &completion) {
+            WorkerOutcome::Escalated {
+                handoff: Some(record),
+                ..
+            } => record,
+            other => panic!("expected Escalated with a handoff, got {other:?}"),
+        };
+        assert_eq!(
+            second.attempt, 2,
+            "second NO-GO on the same tree is attempt 2"
+        );
+        assert_eq!(second.fingerprint, "ocr-review:tree-abc");
     }
 
     #[test]
@@ -5920,6 +6069,92 @@ mod tests {
             WorkerOutcome::ReadyToFile {
                 filing: collected, ..
             } => assert_eq!(collected, filing),
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn collect_go_with_nits_files() {
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.source_files = Ok(gate_tree_files());
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes_from_plan(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, None, "home:scarabeus_iv", &dry);
+        let entry = entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let run_outcome = worker.run(&entry, &mut queue);
+        let WorkerOutcome::ReadyToFile { filing, .. } = run_outcome else {
+            panic!("expected run() to reach ReadyToFile, got {run_outcome:?}");
+        };
+        // A GO carrying only nits is still a GO: collect files
+        // it with the verdict attached (the waiver, if one is
+        // needed, is the submitter's `ocr_nits_waived` check —
+        // collect does not hold a GO for its nits).
+        let verdict = OcrVerdict::go_with_nits(
+            filing.tree.clone(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 3,
+                evidence: "trailing whitespace".to_string(),
+                grade: OcrGrade::Nit,
+            }],
+        )
+        .unwrap();
+        let completion = collect_completion(
+            filing.clone(),
+            verdict,
+            filing.tree.clone(),
+            filing.source_project.clone(),
+        );
+        match worker.collect(&entry, &mut queue, &completion) {
+            WorkerOutcome::ReadyToFile {
+                filing: collected,
+                ocr_verdict,
+                ..
+            } => {
+                assert_eq!(collected, filing);
+                assert_eq!(ocr_verdict.kind(), OcrVerdictKind::Go);
+                assert_eq!(ocr_verdict.findings().len(), 1);
+                assert_eq!(ocr_verdict.findings()[0].grade, OcrGrade::Nit);
+            }
             other => panic!("expected ReadyToFile, got {other:?}"),
         }
     }
