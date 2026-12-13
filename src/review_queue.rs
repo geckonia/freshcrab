@@ -27604,6 +27604,53 @@ mod tests {
     }
 
     #[test]
+    fn read_signals_validator_no_spec_over_cap_is_clean_with_skipped() {
+        // A spec-less source side naming more than
+        // MAX_DIFF_FILES content files is skipped clean, not
+        // unknown: the spec-less early return runs before the
+        // count check, so the over-cap refusal never fires.
+        // No content read is canned on purpose: an uncanned
+        // read fails into unknown, so the clean outcome proves
+        // no file was read. The target is never read.
+        let mut entries = Vec::with_capacity(MAX_DIFF_FILES + 1);
+        for i in 0..=MAX_DIFF_FILES {
+            entries.push(SourceFile {
+                name: format!("changes{i:05}.changes"),
+                size: Some(1),
+                mtime: None,
+                md5: Some("c".repeat(32)),
+            });
+        }
+        let listing = DirectoryListing {
+            entries,
+            linkinfo: None,
+            link_error: None,
+            serviceinfo: None,
+            srcmd5: Some("a".repeat(32)),
+        };
+        let source = capture_source(
+            Ok(listing),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "clean");
+        assert_eq!(
+            snapshot.validator.skipped,
+            vec!["skipped: source-vs-base validators: no .spec file in home:alice/foo".to_string()]
+        );
+        assert_eq!(snapshot.validator.target_srcmd5, None);
+        assert_eq!(
+            source.source_file_calls(),
+            0,
+            "the spec-less early return runs before any file is read"
+        );
+    }
+
+    #[test]
     fn read_signals_validator_no_spec_linked_reads_no_content() {
         // The source is a `_link` whose expansion names no
         // `.spec`: the skip happens after the expansion — the
