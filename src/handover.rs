@@ -838,6 +838,39 @@ fn live_handover_path(path: &Path) -> PathBuf {
     }
 }
 
+/// One bounded, symlink-safe read of a handover file, in the
+/// shape `read_live_handover` reports: the path travels with the
+/// error, and absence keeps the `NotFound` kind so the caller
+/// tells a gone run from a corrupt one.
+fn read_bounded_handover(path: &Path) -> Result<String, (PathBuf, std::io::Error)> {
+    let map_err = |e: WorkdirReadError| -> (PathBuf, std::io::Error) {
+        let kind = match e {
+            WorkdirReadError::NotFound(_) => std::io::ErrorKind::NotFound,
+            WorkdirReadError::Other(_) => std::io::ErrorKind::Other,
+        };
+        (path.to_path_buf(), std::io::Error::new(kind, e.to_string()))
+    };
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            (
+                path.to_path_buf(),
+                std::io::Error::other(format!(
+                    "handover file {} has no parent directory",
+                    path.display()
+                )),
+            )
+        })?;
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+        (
+            path.to_path_buf(),
+            std::io::Error::other(format!("handover file {} has no file name", path.display())),
+        )
+    })?;
+    read_workdir_file(parent, name, "handover file").map_err(map_err)
+}
+
 /// Read the live handover file at `path`: the watcher claims by
 /// renaming `<run_id>.json` to `<run_id>.claimed.json`, so the
 /// daemon's recorded path names a file that moved. Resolution is
@@ -846,16 +879,20 @@ fn live_handover_path(path: &Path) -> PathBuf {
 /// recorded path, and any failure other than `NotFound` (a
 /// claimed file that exists but cannot be read) propagates
 /// instead of silently reading a superseded recorded file.
-/// Returns the path actually read alongside its text; the
-/// failing path travels with the error so the caller names it.
+/// The reads go through the bounded, symlink-safe reader, like
+/// `HandoverFile::read_from` — an unbounded read would let a
+/// watcher-written file of any size (or a symlink out of the
+/// handover dir) into the daemon. Returns the path actually read
+/// alongside its text; the failing path travels with the error
+/// so the caller names it.
 fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::io::Error)> {
     let claimed = claimed_handover_path(path);
-    match std::fs::read_to_string(&claimed) {
+    match read_bounded_handover(&claimed) {
         Ok(text) => Ok((claimed, text)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::read_to_string(path)
-            .map(|text| (path.to_path_buf(), text))
-            .map_err(|e| (path.to_path_buf(), e)),
-        Err(e) => Err((claimed, e)),
+        Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            read_bounded_handover(path).map(|text| (path.to_path_buf(), text))
+        }
+        Err((failed, e)) => Err((failed, e)),
     }
 }
 
@@ -882,11 +919,10 @@ pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, 
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(RevokeOutcome::Gone);
         }
-        Err((failed, e)) => {
-            return Err(format!(
-                "cannot read handover file {}: {e}",
-                failed.display()
-            ));
+        Err((_, e)) => {
+            // The bounded reader's error already names the file
+            // and the failure; re-adding the prefix would double it.
+            return Err(e.to_string());
         }
     };
     let mut file: HandoverFile = serde_json::from_str(&text)
