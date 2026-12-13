@@ -4199,7 +4199,7 @@ mod tests {
         let auth = GeectlError::new(ErrorKind::AuthFailed, "bad token");
         assert!(matches!(
             map_filing_error(
-                post_error::post_once(|| Err::<(), _>(auth)).unwrap_err(),
+                post_error::post_once(|| Err::<(), _>(FilingError::from_error(auth))).unwrap_err(),
                 "foo",
                 "OBS",
                 "filing the submit",
@@ -4210,7 +4210,7 @@ mod tests {
         ));
         let dup = GeectlError::new(ErrorKind::AlreadyExists, "already exists");
         match map_filing_error(
-            post_error::post_once(|| Err::<(), _>(dup.clone())).unwrap_err(),
+            post_error::post_once(|| Err::<(), _>(FilingError::from_error(dup.clone()))).unwrap_err(),
             "foo",
             "OBS",
             "filing the submit",
@@ -4230,7 +4230,7 @@ mod tests {
             "an open maintenance_incident request already targets foo",
         );
         match map_filing_error(
-            post_error::post_once(|| Err::<(), _>(incident.clone())).unwrap_err(),
+            post_error::post_once(|| Err::<(), _>(FilingError::from_error(incident.clone()))).unwrap_err(),
             "foo",
             "OBS",
             "filing the maintenance incident",
@@ -4270,7 +4270,7 @@ mod tests {
         }
         let other = GeectlError::new(ErrorKind::ServerError, "boom");
         match map_filing_error(
-            post_error::post_once(|| Err::<(), _>(other)).unwrap_err(),
+            post_error::post_once(|| Err::<(), _>(FilingError::from_error(other))).unwrap_err(),
             "foo",
             "Gitea",
             "creating the maintenance pull request",
