@@ -52,12 +52,12 @@ use crate::queue::{
     ReviewerDiscoveryRecord, SpawnRecord, SubmissionBaseline, DAILY_SR_CAP_REASON,
 };
 use crate::review_queue::{
-    act_accept_trivial, act_follow_up, acting_login, classify_records, discover, effective_obs_url,
-    enumerate_instances, format_cap, freshness_token, human_handoff_report, instance_clients,
-    is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
-    post_comments, reconcile_parked, record_pending_verdicts, refresh_signals, request_changes,
-    review_stage_ready, route_hotfix_fix_work, ActionBudget, Instance, InstanceScan,
-    PullRequestSource, ReviewActionKind, ReviewQueue, ReviewStage,
+    act_accept_trivial, act_follow_up, acting_login, classify_records, discover,
+    effective_obs_url_and_instances, enumerate_instances, format_cap, freshness_token,
+    human_handoff_report, instance_clients, is_maintenance_target, notify_expired_cooldowns,
+    notify_hotfix_arrivals, own_filings, post_comments, reconcile_parked, record_pending_verdicts,
+    refresh_signals, request_changes, review_stage_ready, route_hotfix_fix_work, ActionBudget,
+    Instance, InstanceScan, PullRequestSource, ReviewActionKind, ReviewQueue, ReviewStage,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
@@ -2173,13 +2173,16 @@ pub fn run_pipeline_once(
         .as_ref()
         .map(|c| c.base_url().to_string())
         .unwrap_or_default();
-    let filing_url = effective_obs_url().unwrap_or_else(|e| {
+    // The filing URL and the instance-URL map load together,
+    // so the map can never disagree with the URL across two
+    // reads; a failed load keys nothing (see `own_filings`).
+    let (filing_url, instance_urls) = effective_obs_url_and_instances().unwrap_or_else(|e| {
         eprintln!(
             "review queue: cannot read the effective OBS URL ({e}); own filings will not match"
         );
-        String::new()
+        (String::new(), Default::default())
     });
-    let own_filings = own_filings(queue.entries(), &filing_url, &gitea_url);
+    let own_filings = own_filings(queue.entries(), &filing_url, &instance_urls, &gitea_url);
     // One freshness token for this run, shared by the signal
     // refresh and the classification: only snapshots this run
     // refreshed are classified, so a failed refresh never hands
