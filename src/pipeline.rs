@@ -1243,9 +1243,13 @@ fn fold_collect_report(
 }
 
 /// The executor the dispatcher drives (live executor, leaf 10):
-/// the live executor when the `agent:` section is present, else
-/// the dry-run executor — and live mode keeps refusing without
-/// one. The choice is by config presence only, never by dry-run:
+/// the live executor only when the `agent:` section selects the
+/// opencode backend — the opencode spawner serves `backend:
+/// opencode` alone. `muse` and `auto` (and no `agent:` section)
+/// keep the dry-run executor: live mode keeps refusing, dry-run
+/// logs the detailed would-do plan, until M7 wires the Muse
+/// backend (the `MuseExecutor` exists but is never constructed
+/// outside tests). The choice is by backend, never by dry-run:
 /// in dry-run the live executor logs the would-spawn plan and
 /// returns Planned, like the dry-run executor. The collect
 /// worker keeps its own dry-run executor (see
@@ -1253,8 +1257,10 @@ fn fold_collect_report(
 /// executes update steps.
 fn executor_for_dispatch(config: &Config) -> Box<dyn UpdateExecutor> {
     match &config.agent {
-        Some(agent) => Box::new(LiveExecutor::with_podman(Some(agent.clone()))),
-        None => Box::new(DryRunExecutor),
+        Some(agent) if agent.backend == AgentBackend::Opencode => {
+            Box::new(LiveExecutor::with_podman(Some(agent.clone())))
+        }
+        _ => Box::new(DryRunExecutor),
     }
 }
 
@@ -2279,9 +2285,10 @@ pub fn run_pipeline_once(
     // files submit requests to the devel projects. Dry-run (default
     // true) still applies: the worker logs the plan and the exact SR
     // payload and files nothing. The executor is the live one when
-    // the `agent:` section is present, else the dry-run executor —
-    // and in live mode without one the entries refuse and escalate
-    // instead of filing (see `executor_for_dispatch`).
+    // the `agent:` section selects the opencode backend, else the
+    // dry-run executor — and in live mode without an opencode
+    // `agent:` section the entries refuse and escalate instead of
+    // filing (see `executor_for_dispatch`).
     let executor = executor_for_dispatch(config);
     // The worker drives OBS through the gateway (geectl behind it);
     // the Factory collector keeps the raw ObsClient (its public
@@ -11283,7 +11290,6 @@ mod gate_tests {
 mod tests {
     use super::*;
     use crate::config::{AgentSettings, ModelPrice, ObserverSettings};
-    use crate::live_executor::{BRIEF_FILE, CONTEXT_FILE};
     use crate::obs_gateway::ObsGateway;
     use crate::queue::{HandoffProgress, ItemLock, PendingFiling, SpawnRecord, UpdateKind};
     use crate::target::Target;
@@ -11451,16 +11457,21 @@ mod tests {
 
     #[test]
     fn executor_for_dispatch_with_agent_engages_spawn_in_live() {
-        // With an `agent:` section live mode engages the spawn
-        // path with a fake agent command: the run workdir is
-        // created and the brief + context written, and the spawn
-        // itself fails at podman — the image is deliberately
-        // absent (`localhost/…` fails fast, no registry contact),
-        // so no container ever runs. The failure names podman,
-        // never "not configured": the refusal is gone.
+        // With an opencode `agent:` section live mode engages the
+        // live executor: the spawn path fails fast on the relative
+        // workdir root before anything is written or spawned —
+        // only the live executor emits that refusal, so the error
+        // names it, never "not configured" and never podman. No
+        // container runs, no podman is invoked, and no run workdir
+        // is created: the test is deterministic and needs no
+        // cleanup beyond the tempdir itself.
         let dir = test_dir("leaf10-live");
+        let agent = AgentSettings {
+            workdir_root: "leaf10-live-relative".to_string(),
+            ..dispatch_agent(&dir)
+        };
         let config = Config {
-            agent: Some(dispatch_agent(&dir)),
+            agent: Some(agent),
             ..Config::default()
         };
         let executor = executor_for_dispatch(&config);
@@ -11470,13 +11481,140 @@ mod tests {
         let err = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
             .unwrap_err();
-        assert!(err.contains("podman"), "{err}");
+        assert!(err.contains("workdir_root must be absolute"), "{err}");
         assert!(!err.contains("not configured"), "{err}");
-        let mut children = dir.read_dir().unwrap();
-        let run_dir = children.next().unwrap().unwrap();
-        assert!(children.next().is_none(), "one run workdir");
-        assert!(run_dir.path().join(BRIEF_FILE).is_file());
-        assert!(run_dir.path().join(CONTEXT_FILE).is_file());
+        assert!(!err.contains("podman"), "{err}");
+        assert!(dir.read_dir().unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A valid `backend: muse` section (M1): blank model, image
+    /// and workdir by design — the Muse backend runs no container
+    /// and prices nothing.
+    fn muse_agent() -> AgentSettings {
+        AgentSettings {
+            command: "fake-agent".to_string(),
+            model: String::new(),
+            container_image: String::new(),
+            workdir_root: String::new(),
+            max_run_secs: 6 * 60 * 60,
+            backend: AgentBackend::Muse,
+            agent: None,
+        }
+    }
+
+    #[test]
+    fn executor_for_dispatch_muse_backend_refuses_live() {
+        // `backend: muse` keeps the dry-run executor until M7:
+        // live mode refuses like no `agent:` section — the
+        // refusal is the dry-run executor's, not the live
+        // executor's mismatch error.
+        let config = Config {
+            agent: Some(muse_agent()),
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.contains("the agent/CI step"), "{err}");
+    }
+
+    #[test]
+    fn executor_for_dispatch_muse_backend_plans_in_dry_run() {
+        // Dry-run logs the detailed would-do plan — never the
+        // live executor's "would spawn the worker container"
+        // note with its empty workdir root.
+        let config = Config {
+            agent: Some(muse_agent()),
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(true);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(execution, Execution::Planned);
+        let plan_lines = dry.plan();
+        assert!(
+            plan_lines
+                .iter()
+                .any(|l| l.contains("would branch foo from devel:languages:python")),
+            "dry-run plan: {plan_lines:?}"
+        );
+        assert!(
+            !plan_lines
+                .iter()
+                .any(|l| l.contains("would spawn the worker container")),
+            "dry-run plan must not carry the live executor note: {plan_lines:?}"
+        );
+    }
+
+    #[test]
+    fn executor_for_dispatch_auto_backend_refuses_live() {
+        // `backend: auto` keeps the dry-run executor until M7
+        // selects it: live mode refuses like no `agent:` section,
+        // instead of the live executor's mismatch refusal.
+        let dir = test_dir("leaf10-auto");
+        let agent = AgentSettings {
+            backend: AgentBackend::Auto,
+            ..dispatch_agent(&dir)
+        };
+        let config = Config {
+            agent: Some(agent),
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap_err();
+        assert!(err.contains("the agent/CI step"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executor_for_dispatch_auto_backend_plans_in_dry_run() {
+        // Dry-run logs the detailed would-do plan — never the
+        // live executor's "would spawn the worker container" note.
+        let dir = test_dir("leaf10-auto-dry-run");
+        let agent = AgentSettings {
+            backend: AgentBackend::Auto,
+            ..dispatch_agent(&dir)
+        };
+        let config = Config {
+            agent: Some(agent),
+            ..Config::default()
+        };
+        let executor = executor_for_dispatch(&config);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(true);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()))
+            .unwrap();
+        assert_eq!(execution, Execution::Planned);
+        let plan_lines = dry.plan();
+        assert!(
+            plan_lines
+                .iter()
+                .any(|l| l.contains("would branch foo from devel:languages:python")),
+            "dry-run plan: {plan_lines:?}"
+        );
+        assert!(
+            !plan_lines
+                .iter()
+                .any(|l| l.contains("would spawn the worker container")),
+            "dry-run plan must not carry the live executor note: {plan_lines:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     struct CompletedExecutor;
