@@ -7478,7 +7478,12 @@ pub fn read_signals(
             // No endpoints, so no listings were read: the reason
             // is the one the endpoint derivation gave — a
             // multi-action or non-submit request is not a
-            // targetless submit.
+            // targetless submit. The fallback never fires: the
+            // request is present in this arm, so the endpoints
+            // were derived, and the listings are `None` only
+            // when that derivation errored — the error is always
+            // present. It names the targetless case as the
+            // defensive value.
             let reason = submit_endpoints
                 .as_ref()
                 .and_then(|endpoints| endpoints.as_ref().err().copied())
