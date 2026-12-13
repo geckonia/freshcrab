@@ -7963,19 +7963,20 @@ enum BuildCodeKind {
 }
 
 /// The kind of one OBS package build code. The in-progress set
-/// mirrors geectl's waiting set (and hygiene's `WAITING_BUILD_CODES`):
-/// a `scheduling` cell still carries the previous build's statuses
+/// is geectl's waiting set (`geectl::obs::is_pending_code`): a
+/// `scheduling` cell still carries the previous build's statuses
 /// and a `finished` cell is built but not yet published, so both are
 /// a build in flight. `finishing` is not an OBS code — it appears in
 /// no authoritative enumeration — so it earns no signal. `disabled`,
 /// `excluded`, and `locked` carry no evidence either way: the package
 /// is not built in that cell, which is neither green nor failed.
 fn build_code_kind(code: &str) -> BuildCodeKind {
+    if geectl::obs::is_pending_code(code) {
+        return BuildCodeKind::Building;
+    }
     match code {
         "succeeded" => BuildCodeKind::Green,
         "failed" | "unresolvable" | "broken" => BuildCodeKind::Failed,
-        "building" | "scheduled" | "scheduling" | "dispatching" | "signing" | "finished"
-        | "blocked" => BuildCodeKind::Building,
         _ => BuildCodeKind::NoEvidence,
     }
 }

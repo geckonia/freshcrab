@@ -81,21 +81,6 @@ pub fn is_success_code(code: &str) -> bool {
     code == "succeeded"
 }
 
-/// Build states that are still in flight: a cell or a package in one
-/// of these states — or a cell marked dirty — means the build has not
-/// settled yet. The set mirrors geectl's waiting set, the states the
-/// reference client's `--watch` loop polls on. A `scheduling` cell still
-/// carries the previous build's statuses, so it counts as waiting.
-const WAITING_BUILD_CODES: [&str; 7] = [
-    "blocked",
-    "scheduled",
-    "scheduling",
-    "dispatching",
-    "building",
-    "signing",
-    "finished",
-];
-
 /// The base package of a status name: multibuild flavors travel as
 /// `pkg:flavor`, and the status belongs to `pkg`. Plain package names
 /// carry no `:`, so the split is exact.
@@ -108,7 +93,7 @@ fn base_package(name: &str) -> &str {
 /// is not a waiting state. A cell from another project is not
 /// evidence about this project at all.
 fn cell_is_settled(cell: &BuildResult, project: &str) -> bool {
-    cell.project == project && !cell.dirty && !WAITING_BUILD_CODES.contains(&cell.code.as_str())
+    cell.project == project && !cell.dirty && !geectl::obs::is_pending_code(&cell.code)
 }
 
 /// One build-matrix entry: the architecture, whether the cell
