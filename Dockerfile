@@ -4,7 +4,7 @@
 #   1. builder: build the static Rust binary (cargo build --release).
 #   2. skill: fetch the opensuse-packaging-skill docs at a tagged release.
 #   3. runtime: a minimal openSUSE image with the binary plus the distro
-#      worker tools (rpmcrab, spec-cleaner, osc, bugwarden, opencode,
+#      worker tools (rpmcrab, spec-cleaner, geectl, bugwarden, opencode,
 #      open-code-review) installed with zypper from the openSUSE repos.
 #      Nothing is built from source in the runtime stage.
 #
@@ -24,9 +24,8 @@
 # The commit SHA is pinned alongside the tag and the build verifies the
 # clone matches it, so a mutable tag that moves fails the build.
 #
-# Secrets stay outside the image. OBS credentials (oscrc) and the
-# GitHub token are injected at run time via environment variables or a
-# mounted file.
+# Secrets stay outside the image. OBS credentials and the
+# GitHub token are injected at run time via environment variables.
 
 # --- Stage 1: build the static binary -------------------------------------
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS builder
@@ -87,7 +86,7 @@ LABEL org.opencontainers.image.description="Automatic updater and validator for 
 # Worker tooling: the distro versions, from the openSUSE repos.
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --no-recommends \
-        rpmcrab spec-cleaner osc bugwarden opencode open-code-review \
+        rpmcrab spec-cleaner geectl bugwarden opencode open-code-review \
     && zypper clean --all
 
 # The binary.
@@ -95,15 +94,15 @@ COPY --from=builder /src/target/release/freshcrab /usr/local/bin/freshcrab
 
 # Tool inventory (live executor): every tool the agent brief names
 # must be present in the worker image (smoke tests only — no tool is
-# pinned to a version), and five of them must answer --version
-# (opencode, ocr, freshcrab, rpmcrab, spec-cleaner). Otherwise
+# pinned to a version), and six of them must answer --version
+# (opencode, ocr, freshcrab, rpmcrab, spec-cleaner, geectl). Otherwise
 # the build fails. The --version output alone lands in the build log
 # but is not an explicit record, so the resolved opencode and ocr
 # versions are also written to
 # /usr/share/doc/freshcrab/worker-tool-versions.txt in the image —
 # a later regression is traceable without rebuilding to inspect.
 RUN set -euo pipefail; \
-    for tool in rpmcrab spec-cleaner osc bugwarden ocr opencode freshcrab; do \
+    for tool in rpmcrab spec-cleaner geectl bugwarden ocr opencode freshcrab; do \
         command -v "${tool}" >/dev/null || { echo "worker image: ${tool} missing" >&2; exit 1; }; \
     done; \
     opencode --version || { echo "worker image: opencode --version failed" >&2; exit 1; }; \
@@ -111,6 +110,7 @@ RUN set -euo pipefail; \
     freshcrab --version || { echo "worker image: freshcrab --version failed" >&2; exit 1; }; \
     rpmcrab --version || { echo "worker image: rpmcrab --version failed" >&2; exit 1; }; \
     spec-cleaner --version || { echo "worker image: spec-cleaner --version failed" >&2; exit 1; }; \
+    geectl --version || { echo "worker image: geectl --version failed" >&2; exit 1; }; \
     mkdir -p /usr/share/doc/freshcrab && \
     OPENCODE_VERSION="$(opencode --version 2>&1 | head -n 1)"; \
     OCR_VERSION="$(ocr --version 2>&1 | head -n 1)"; \

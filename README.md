@@ -81,7 +81,7 @@ public equivalent — without OBS credentials the check fails and the
 package is skipped (fail-closed) instead of being queued on an
 unchecked dedup. The credentials are read from the `OSC_USERNAME` /
 `OSC_PASSWORD` environment variables; filing a submit request needs
-them too (the OBS API accepts HTTP Basic auth with oscrc credentials).
+them too (the OBS API accepts HTTP Basic auth).
 
 ## Tools in the container
 
@@ -91,7 +91,7 @@ openSUSE repos — nothing is built from source:
 - `rpmcrab` — the linter (`rpmcrab <rpm>`).
 - `spec-cleaner` — the spec cleaner
   (`spec-cleaner -i --remove-groups --suse-copyright <spec>`).
-- `osc` — the OBS client.
+- `geectl` — the OBS client.
 - `bugwarden` — the Bugzilla helper.
 - opensuse-packaging-skill docs — at
   `/usr/share/doc/freshcrab/opensuse-packaging-skill/` (fetched at
