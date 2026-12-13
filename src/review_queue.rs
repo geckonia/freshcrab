@@ -12433,27 +12433,37 @@ fn check_validator_freshness(
         &target_listing,
         &mut read_errors,
     );
+    // The re-run below is forced either by a target move or by a
+    // linked side whose delta cannot prove the expanded tree
+    // unchanged, so the stale reasons name the cause that forced
+    // it instead of saying "the target moved" in both cases.
+    let cause = if moved {
+        "the target moved"
+    } else {
+        "a linked side forced a fresh re-run"
+    };
     match fresh.status.as_str() {
         "clean" => match source.diff(reference) {
             Ok(text) if parse_diff(&text).trivial_only => ValidatorFreshness::Fresh,
             Ok(_) => ValidatorFreshness::Stale(
-                "validator freshness: the target moved and the fresh run is clean, but the live diff is no longer trivial-only; refusing accept so the next refresh re-grades it"
-                    .to_string(),
+                format!(
+                    "validator freshness: {cause} and the fresh run is clean, but the live diff is no longer trivial-only; refusing accept so the next refresh re-grades it"
+                ),
             ),
             Err(e) => ValidatorFreshness::Stale(format!(
-                "validator freshness: the target moved and the fresh run is clean, but the live diff cannot be re-read: {e}; refusing accept"
+                "validator freshness: {cause} and the fresh run is clean, but the live diff cannot be re-read: {e}; refusing accept"
             )),
         },
         "warnings" => ValidatorFreshness::Stale(format!(
-            "validator freshness: the target moved and the fresh run reports warnings ({}); the next refresh re-classifies them to a human comment instead of auto-accepting",
+            "validator freshness: {cause} and the fresh run reports warnings ({}); the next refresh re-classifies them to a human comment instead of auto-accepting",
             fresh.rules.join(", ")
         )),
         "errors" => ValidatorFreshness::Stale(format!(
-            "validator freshness: the target moved and the fresh run reports errors ({})",
+            "validator freshness: {cause} and the fresh run reports errors ({})",
             fresh.rules.join(", ")
         )),
         _ => ValidatorFreshness::Stale(format!(
-            "validator freshness: the target moved and the fresh run cannot grade: {}",
+            "validator freshness: {cause} and the fresh run cannot grade: {}",
             fresh.reason.as_deref().unwrap_or("no reason recorded")
         )),
     }
@@ -23746,6 +23756,7 @@ mod tests {
             reason.contains("fresh run reports warnings"),
             "reason: {reason}"
         );
+        assert!(reason.contains("the target moved"), "reason: {reason}");
         assert!(
             reason.contains("copyright-holder-removed"),
             "reason: {reason}"
@@ -23988,6 +23999,11 @@ mod tests {
             reason.contains("no longer trivial-only"),
             "reason: {reason}"
         );
+        assert!(
+            reason.contains("linked side forced a fresh re-run"),
+            "reason: {reason}"
+        );
+        assert!(!reason.contains("the target moved"), "reason: {reason}");
     }
 
     #[test]
@@ -24006,6 +24022,10 @@ mod tests {
         };
         assert!(
             reason.contains("fresh run reports warnings"),
+            "reason: {reason}"
+        );
+        assert!(
+            reason.contains("linked side forced a fresh re-run"),
             "reason: {reason}"
         );
         assert!(
