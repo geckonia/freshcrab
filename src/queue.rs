@@ -1536,6 +1536,20 @@ impl QueueEntry {
     }
 
     /// Whether this entry is exactly the (package, instance) pair:
+    /// True when this entry's Muse run finished: its handover
+    /// file shows a completion (M6 re-attach). Reclaim and
+    /// content-silence escalation both leave such a run parked
+    /// for collect, which owns it — reclaiming or escalating it
+    /// would drop the run collect is about to finish.
+    pub(crate) fn muse_spawn_finished(&self) -> bool {
+        self.spawn_record.as_ref().is_some_and(|spawn| {
+            spawn.backend == AgentBackend::Muse
+                && spawn.handover_path.as_deref().is_some_and(|path| {
+                    crate::handover::handover_completion_present(Path::new(path))
+                })
+        })
+    }
+
     /// the same package and the same instance, no wildcard. The
     /// dispatcher and submitter act on the entry they hold, so
     /// their lookups match strictly -- an empty instance matches
@@ -4864,14 +4878,7 @@ impl Queue {
             // re-attach): the worker wrote its completion, so the
             // next cycle collects it instead of reclaiming the
             // spawn and the handover away from under it.
-            .filter(|e| {
-                !e.spawn_record.as_ref().is_some_and(|spawn| {
-                    spawn.backend == AgentBackend::Muse
-                        && spawn.handover_path.as_deref().is_some_and(|path| {
-                            crate::handover::handover_completion_present(Path::new(path))
-                        })
-                })
-            })
+            .filter(|e| !e.muse_spawn_finished())
             .filter_map(|e| {
                 e.lock
                     .as_ref()
@@ -4968,6 +4975,12 @@ impl Queue {
             .entries
             .iter()
             .filter(|e| e.status == "in_progress" || e.status == "pending")
+            // A finished Muse run is not content-silent (Low 2):
+            // its worker is done, so frozen content is the verdict
+            // pending, not a hung worker — collect owns it, and
+            // escalating would park it out of collect's reach
+            // until human triage.
+            .filter(|e| !e.muse_spawn_finished())
             .filter_map(|e| {
                 e.lock
                     .as_ref()
