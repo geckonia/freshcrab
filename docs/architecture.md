@@ -1072,7 +1072,7 @@ every value is labelled store-read.
   graph — over a 7 / 30 / 90-day preset or a custom range,
   default 30 days, capped at 90 days back. Every stat traces to
   a recorded field; nothing is invented.
-- The one mutation: `POST /api/priority {handle, priority}`
+- The priority mutation: `POST /api/priority {handle, priority}`
   stores a priority override through the same
   `config::set_priority_override` the `prioritize` CLI uses
   (validate + atomic write, read-back confirmed), and answers
