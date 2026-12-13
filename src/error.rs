@@ -93,59 +93,6 @@ pub(crate) fn is_rate_limited_geectl(e: &geectl::error::GeectlError) -> bool {
     e.kind() == GeectlErrorKind::RateLimited || e.status() == Some(429)
 }
 
-/// Map a geectl error that names geectl's own credential variables
-/// (`GEECTL_OBS_*`) to freshcrab's (`OSC_*`). Freshcrab users set
-/// `OSC_USERNAME`/`OSC_PASSWORD`; geectl's no-credentials
-/// ConfigError names its own variables, and that text reaches the
-/// user verbatim through the open-SR check's warning. Only the
-/// variable names are rewritten — the kind and the rest of the
-/// message are preserved — and an error that names no
-/// `GEECTL_OBS_*` variable is returned unchanged. The rename is
-/// owned once, here: every seam that consumes geectl's
-/// no-credentials error for display (the open-SR check in `main`,
-/// the worker's OBS failure paths, the hygiene check) calls this
-/// one function.
-///
-/// Coupling: the rename matches geectl's exact no-credentials
-/// wording by string replacement, so if geectl rewords that error
-/// the rename silently stops matching and freshcrab shows
-/// `GEECTL_OBS_*` to its users again. There is no structured form
-/// in-tree — a typed no-credentials error would have to come from
-/// geectl. The coupling is bounded by the pinning tests — the
-/// `obs_credentials_error_names_osc_vars` test in `http.rs` (both
-/// parentheticals) and
-/// `map_failure_to_outcome_maps_geectl_credential_names_and_preserves_kind`
-/// in `worker.rs` (the API-key parenthetical) — so a geectl reword
-/// fails the tests instead of passing silently. Kind preservation
-/// is guaranteed by construction (`GeectlError::new` with the
-/// incoming kind) and pinned by the test below.
-pub fn map_obs_credentials_error(e: &geectl::error::GeectlError) -> geectl::error::GeectlError {
-    use geectl::error::GeectlError;
-    // The parenthetical is geectl's fixed no-credentials wording
-    // (`ObsClient` in geectl's obs.rs): freshcrab has no password-file
-    // variable, so the whole phrase maps to the `OSC_*` pair. geectl
-    // geectl also offers an API-key alternative
-    // (`GEECTL_OBS_APIKEY[_FILE]`); freshcrab reads no API key, so
-    // that alternative is dropped from the phrase instead of named.
-    // The single-name replaces below cover any other `GEECTL_OBS_*`
-    // mention; `GEECTL_OBS_PASSWORD_FILE` goes first because it
-    // contains `GEECTL_OBS_PASSWORD` as a prefix.
-    let context = e
-        .context
-        .replace(
-            "(GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
-            "(OSC_USERNAME + OSC_PASSWORD)",
-        )
-        .replace(
-            "(GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-            "(OSC_USERNAME + OSC_PASSWORD)",
-        )
-        .replace("GEECTL_OBS_PASSWORD_FILE", "OSC_PASSWORD")
-        .replace("GEECTL_OBS_PASSWORD", "OSC_PASSWORD")
-        .replace("GEECTL_OBS_USERNAME", "OSC_USERNAME");
-    GeectlError::new(e.kind(), context)
-}
-
 /// Map a keyed-call failure to a source error with fixed strings:
 /// the error text may echo the request URL, and the token travels
 /// in the header, so no failure carries either. The three strings
@@ -287,26 +234,6 @@ mod tests {
         assert_eq!(auth.kind(), GeectlErrorKind::AuthFailed);
         let missing = http_to_geectl(&HttpError::NotFound("http status: 404".to_string()));
         assert_eq!(missing.kind(), GeectlErrorKind::NotFound);
-    }
-
-    #[test]
-    fn credential_rename_preserves_kind() {
-        // The rename is a display rewrite only: the abort-vs-escalate
-        // decision keys on the kind after it, so every kind must
-        // survive the rename unchanged.
-        for kind in [
-            GeectlErrorKind::AuthFailed,
-            GeectlErrorKind::ConfigError,
-            GeectlErrorKind::NotFound,
-            GeectlErrorKind::ServerError,
-        ] {
-            let renamed = map_obs_credentials_error(&GeectlError::new(
-                kind,
-                "set GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD".to_string(),
-            ));
-            assert_eq!(renamed.kind(), kind);
-            assert!(!renamed.context.contains("GEECTL_OBS_"));
-        }
     }
 
     #[test]

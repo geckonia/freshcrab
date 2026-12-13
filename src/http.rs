@@ -693,9 +693,9 @@ impl geectl::http::HttpClient for FakeHttpClient {
             // geectl's transport, which passes `Credentials::None`
             // through to a plain GET (`apply_auth` and
             // `require_credentials_transport` both accept it); the
-            // no-credentials ConfigError is raised by `ObsClient`
-            // methods (`has_open_sr`, `create_request`) before any
-            // HTTP call, so the fake leaves it unproduced.
+            // no-credentials MissingCredentials refusal is raised by
+            // `ObsClient` methods (`has_open_sr`, `create_request`)
+            // before any HTTP call, so the fake leaves it unproduced.
             _ => <Self as HttpClient>::get(self, url).map_err(|e| crate::error::http_to_geectl(&e)),
         }
     }
@@ -1292,37 +1292,6 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "http error (rate limited): http status: 429"
-        );
-    }
-
-    #[test]
-    fn obs_credentials_error_names_osc_vars() {
-        use crate::error::map_obs_credentials_error;
-        use geectl::error::{ErrorKind, GeectlError};
-        let err = GeectlError::new(
-            ErrorKind::ConfigError,
-            "checking for open submit requests requires OBS credentials (GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD or GEECTL_OBS_PASSWORD_FILE)",
-        );
-        let mapped = map_obs_credentials_error(&err);
-        assert_eq!(mapped.kind(), ErrorKind::ConfigError);
-        assert_eq!(
-            mapped.context,
-            "checking for open submit requests requires OBS credentials (OSC_USERNAME + OSC_PASSWORD)"
-        );
-        // The wording offers an API-key alternative; freshcrab drops it.
-        let api_key = GeectlError::new(
-            ErrorKind::ConfigError,
-            "checking for open submit requests requires OBS credentials (GEECTL_OBS_APIKEY[_FILE] or GEECTL_OBS_USERNAME + GEECTL_OBS_PASSWORD[_FILE])",
-        );
-        assert_eq!(
-            map_obs_credentials_error(&api_key).context,
-            "checking for open submit requests requires OBS credentials (OSC_USERNAME + OSC_PASSWORD)"
-        );
-        // An error that names no GEECTL_OBS_* variable passes through.
-        let other = GeectlError::new(ErrorKind::ConfigError, "some other config problem");
-        assert_eq!(
-            map_obs_credentials_error(&other).context,
-            "some other config problem"
         );
     }
 

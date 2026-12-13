@@ -31,7 +31,6 @@ use crate::dispatcher::{
     record_dispatch_outcome, CollectRouter, DispatchEntryOutcome, DispatchReport, Dispatcher,
 };
 use crate::dry_run::DryRun;
-use crate::error::map_obs_credentials_error;
 use crate::factory::parse_spec_version;
 use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
@@ -2310,27 +2309,19 @@ pub fn run_pipeline_once(
         // The open-SR check is fail-closed for a non-auth failure:
         // `Queue::add` skips the package instead of queueing it on an
         // unchecked dedup. Without OBS credentials geectl refuses the
-        // check before any request (a ConfigError naming the
-        // `GEECTL_OBS_*` variables), so without them an error here is
-        // the normal no-credentials case, and skipping is the safe
-        // answer until credentials are
+        // check before any request (a MissingCredentials refusal
+        // naming its own `GEECTL_OBS_*` variables, which freshcrab
+        // reads too),
+        // so without them an error here is the normal no-credentials
+        // case, and skipping is the safe answer until credentials are
         // provided. An auth failure (rotated or expired credentials)
         // is different: it would strike every candidate, so
         // `Queue::add` returns it as an error and the run fails
         // loudly below instead of exiting 0 with an empty batch.
-        // Map geectl's no-credentials ConfigError at the seam: geectl
-        // names its own `GEECTL_OBS_*` variables, but freshcrab users
-        // set `OSC_*`. Auth failures and every other error pass
-        // through untouched.
-        let has_open_sr = |pkg: &str| -> Result<bool, GeectlError> {
-            obs.has_open_sr(pkg).map_err(|e| {
-                if e.kind() == ErrorKind::ConfigError {
-                    map_obs_credentials_error(&e)
-                } else {
-                    e
-                }
-            })
-        };
+        // The refusal is `MissingCredentials`; a Bearer token without
+        // a username is still `ConfigError` (geectl
+        // `obs/request.rs:3265`). The error passes through verbatim.
+        let has_open_sr = |pkg: &str| obs.has_open_sr(pkg);
         // The devel-package lookup names the renamed target for the
         // open-SR check: the submit request targets the devel
         // project under the devel name, so the Factory name misses
