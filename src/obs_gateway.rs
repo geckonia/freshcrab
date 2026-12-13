@@ -376,6 +376,31 @@ fn validator_warnings(findings: &[geectl::validators::Finding]) -> Vec<String> {
         .collect()
 }
 
+/// The filing-log lines for a filing's warning-severity findings,
+/// one per warning (`validator warning filing <src>:<pkg> ->
+/// <target>: warning: <rule>: <message>`). Both filing entry
+/// points print these: in dry-run geectl notes the findings on
+/// the plan itself, but live the filing log is the only place a
+/// warning surfaces — a forward that prints nothing drops the
+/// signal the submit path keeps.
+fn filing_warning_lines(
+    payload: &SrPayload,
+    findings: &[geectl::validators::Finding],
+) -> Vec<String> {
+    validator_warnings(findings)
+        .into_iter()
+        .map(|warning| {
+            format!(
+                "validator warning filing {}:{} -> {}: {}",
+                payload.source_project(),
+                payload.source_package(),
+                payload.target_project(),
+                warning
+            )
+        })
+        .collect()
+}
+
 impl ObsGateway for GeectlObsGateway<'_> {
     fn devel_project(
         &self,
@@ -543,14 +568,8 @@ impl ObsGateway for GeectlObsGateway<'_> {
         // geectl, so only warnings can reach here. A failed filing
         // returns its error unchanged; the refusal is the signal.
         if result.is_ok() {
-            for warning in validator_warnings(&filing.validator_report().findings) {
-                eprintln!(
-                    "validator warning filing {}:{} -> {}: {}",
-                    payload.source_project(),
-                    payload.source_package(),
-                    payload.target_project(),
-                    warning
-                );
+            for line in filing_warning_lines(payload, &filing.validator_report().findings) {
+                eprintln!("{line}");
             }
         }
         dry_run.merge_plan(&geectl_dry.plan());
@@ -573,6 +592,16 @@ impl ObsGateway for GeectlObsGateway<'_> {
             geectl::validators::ValidatorRegistry::new(),
         );
         let result = filing.file_forward(payload);
+        // The forward files through the same registry as the
+        // submit: surface its warnings the same way, or the
+        // forward path drops the signal the submit path keeps.
+        // Errors still refuse inside geectl and are never
+        // double-surfaced.
+        if result.is_ok() {
+            for line in filing_warning_lines(payload, &filing.validator_report().findings) {
+                eprintln!("{line}");
+            }
+        }
         dry_run.merge_plan(&geectl_dry.plan());
         result
     }
@@ -821,6 +850,209 @@ mod tests {
                     .to_string(),
                 "warning: changelog-shape: entry lacks a detail line".to_string(),
             ]
+        );
+    }
+
+    /// The shared surfacing lines render the submit path's exact
+    /// format — `file_forward` prints these, so a forward warning
+    /// reads exactly like a submit warning on the filing log, and
+    /// error-severity findings never render (they refuse inside
+    /// geectl).
+    #[test]
+    fn filing_warning_lines_render_like_file_submit() {
+        use geectl::validators::Finding;
+        let payload = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.",
+            &[],
+        )
+        .unwrap();
+        let findings = vec![
+            Finding::warning(
+                "source-url-unreachable",
+                "cannot reach https://example.invalid/x".to_string(),
+            ),
+            Finding::error("copyright-missing", "no copyright holder".to_string()),
+        ];
+        assert_eq!(
+            filing_warning_lines(&payload, &findings),
+            vec![
+                "validator warning filing home:scarabeus_iv:foo -> devel:languages:python: warning: source-url-unreachable: cannot reach https://example.invalid/x"
+                    .to_string(),
+            ]
+        );
+    }
+
+    /// The source and target files for the forward-warning
+    /// fixtures: the source spec drops the Ioda-Net holder the
+    /// target spec carries, so the registry records one warning
+    /// (`copyright-holder-removed`) on the filing — the same shape
+    /// as geectl's own `validator_http` fixture, re-homed to the
+    /// forward hop (home:scarabeus_iv/foo ->
+    /// devel:languages:python/foo). The changes files are
+    /// well-formed on both sides, so the changelog validator stays
+    /// quiet and the warning is the filing's only finding.
+    fn forward_warning_http() -> FakeHttpClient {
+        const CHANGES_NEW: &str = "-------------------------------------------------------------------\nTue Jun  2 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+        const CHANGES_BASE: &str = "-------------------------------------------------------------------\nWed May 27 16:31:48 UTC 2026 - Jane Packager <jane@example.com>\n\n- Update to 2.0\n  * Fix a crash (boo#123456)\n\n-------------------------------------------------------------------\nTue May 26 10:00:00 UTC 2026 - Jane Packager <jane@example.com>\n\n- Initial package\n";
+        const SOURCE_SPEC: &str =
+            "# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n";
+        const TARGET_SPEC: &str = "# Copyright (c) 2016 Ioda-Net S\u{00e0}rl \u{2026} Bruno Friedmann\n# Copyright (c) 2024 SUSE LLC\nName: foo\nVersion: 2.0\n%changelog\n";
+        fn directory_xml(project: &str, package: &str) -> String {
+            format!(
+                "<directory name=\"{project}/{package}\" rev=\"1\" vrev=\"1\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"{package}.spec\" md5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" size=\"100\" mtime=\"1700000000\"/><entry name=\"{package}.changes\" md5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" size=\"100\" mtime=\"1700000000\"/></directory>"
+            )
+        }
+        FakeHttpClient::new()
+            .with(
+                &forward_guard_search_url(),
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                &directory_xml("home:scarabeus_iv", "foo"),
+            )
+            .with(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
+                SOURCE_SPEC,
+            )
+            .with(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.changes",
+                CHANGES_NEW,
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:languages:python/foo",
+                &directory_xml("devel:languages:python", "foo"),
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
+                TARGET_SPEC,
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+                CHANGES_BASE,
+            )
+    }
+
+    /// The request-search URL the forward guard reads: the same
+    /// `RequestSearch` the guard builds, rendered through geectl's
+    /// own `UrlBuilder`, so the stub matches the read byte for
+    /// byte instead of hand-encoding the match expression.
+    fn forward_guard_search_url() -> String {
+        let search = geectl::obs::RequestSearch::new()
+            .source_projects(vec!["home:scarabeus_iv".to_string()])
+            .source_packages(vec!["foo".to_string()])
+            .target_projects(vec!["devel:languages:python".to_string()])
+            .target_packages(vec!["foo".to_string()])
+            .types(vec!["submit".to_string()])
+            .states(geectl::obs::RequestState::OPEN_STATES.to_vec());
+        geectl::url::UrlBuilder::new("https://api.opensuse.org")
+            .unwrap()
+            .segment("search")
+            .segment("request")
+            .query("match", &search.match_expr().unwrap())
+            .build()
+    }
+
+    /// A forward filing whose report carries a real warning
+    /// renders exactly the filing-log line the forward path
+    /// prints: the source drops the Ioda-Net holder the target
+    /// carries, so the registry records `copyright-holder-removed`
+    /// on the filing and the shared helper renders it. This is
+    /// the pin the credential-less dry-run smoke test cannot
+    /// carry — without credentials the validator check is skipped
+    /// and the surfacing loop iterates zero findings, so it proves
+    /// the loop runs over a non-empty report here. The `eprintln!`
+    /// statement itself is the one thing tests cannot observe; the
+    /// loop, the report, and the line are all pinned here.
+    #[test]
+    fn forward_filing_warning_renders_as_filing_log_line() {
+        use geectl::auth::Credentials;
+        let http = forward_warning_http();
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let geectl_dry = geectl::obs::DryRun::new(true);
+        let filing = SrFiling::new(
+            &obs,
+            &geectl_dry,
+            geectl::validators::ValidatorRegistry::new(),
+        );
+        let payload = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(filing.file_forward(&payload).unwrap(), None);
+        assert_eq!(
+            filing_warning_lines(&payload, &filing.validator_findings()),
+            vec![
+                "validator warning filing home:scarabeus_iv:foo -> devel:languages:python: warning: copyright-holder-removed: foo.spec: base copyright holder \"# Copyright (c) 2016 Ioda-Net S\u{00e0}rl \u{2026} Bruno Friedmann\" has no line in the new spec"
+                    .to_string(),
+            ]
+        );
+    }
+
+    /// The production forward path runs the registry over real
+    /// files: the same holder-drop fixture filed through the
+    /// gateway in dry-run files nothing, lands the warning render
+    /// and the supersede note in the plan. This pins the forward
+    /// path's report carries the warning — the surfacing loop's
+    /// real input; the exact filing-log line is pinned by the test
+    /// above.
+    #[test]
+    fn dry_run_forward_filing_reports_warning_in_plan() {
+        use geectl::auth::Credentials;
+        let http = forward_warning_http();
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let gateway = GeectlObsGateway::new(&obs);
+        let dry = DryRun::new(true);
+
+        let payload = SrPayload::new(
+            "home:scarabeus_iv",
+            "foo",
+            "devel:languages:python",
+            "foo",
+            "Update foo to 2.0",
+            "- Update to version 2.0.",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(gateway.file_forward(&payload, &dry).unwrap(), None);
+        assert!(
+            dry.plan()
+                .iter()
+                .any(|l| l.contains("copyright-holder-removed") && l.contains("Ioda-Net")),
+            "forward warning missing from plan: {:?}",
+            dry.plan()
+        );
+        assert!(
+            dry.plan().iter().any(|l| l.contains(
+                "supersede the open forward from home:scarabeus_iv/foo to devel:languages:python/foo"
+            )),
+            "forward supersede note missing from plan: {:?}",
+            dry.plan()
         );
     }
 
