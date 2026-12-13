@@ -615,10 +615,16 @@ pub struct ReclaimReport {
     pub requeued: usize,
     pub parked: usize,
     /// Handover paths of the spawns the reclaim cleared, with the
-    /// revoke reason each carries: the caller writes `revoked`
-    /// into a claimed file — the watcher closes the worker on
-    /// sight — and removes a file still `requested`, which no
-    /// worker was ever spawned for.
+    /// revoke reason each carries: the reclaim resolved the
+    /// revoke against each path before clearing its spawn — a
+    /// claimed file carries `revoked`, so the watcher closes the
+    /// worker on sight, and a file still `requested` was removed,
+    /// no worker having ever been spawned for it (issue #496). A
+    /// permanently unreadable file reaches this list too, with
+    /// the escalation reason: its spawn is cleared for triage
+    /// even though the revoke errored. A path reaches this list
+    /// only when its spawn was cleared; a completed or
+    /// transiently unreadable file keeps its spawn instead.
     pub cleared_handover_paths: Vec<(String, String)>,
 }
 
@@ -3829,6 +3835,17 @@ impl Queue {
         Ok(spawn.handover_path)
     }
 
+    /// The handover path of the live-executor spawn record for the
+    /// (package, instance) pair, if it has one — a peek, not a
+    /// clear: reclaim resolves the revoke against this path
+    /// before clearing the spawn, so a finished or unreadable
+    /// run keeps its record for the next collect.
+    pub fn spawn_handover_path_for(&self, package: &str, instance: &str) -> Option<String> {
+        self.find_for(package, instance)
+            .and_then(|entry| entry.spawn_record.as_ref())
+            .and_then(|spawn| spawn.handover_path.clone())
+    }
+
     /// Record the OCR verdict for the (package, instance) pair,
     /// bound to the tree key the caller passes.
     /// Matches strictly (see `QueueEntry::matches_identity`), so a
@@ -4978,9 +4995,83 @@ impl Queue {
             .collect();
         let mut report = ReclaimReport::default();
         for (package, instance, intent) in reclaimable {
+            let reason = match &intent {
+                Some(intent) => format!("reclaimed with unreconciled action intent: {intent}"),
+                None => "reclaimed stale lock".to_string(),
+            };
+            // Resolve the revoke before clearing the spawn: the
+            // entry passed the finished-run filter, but the run
+            // can finish between the filter and here — and then
+            // the spawn record is the next collect's only pointer
+            // to the finished run. A file already completed keeps
+            // its spawn, and one the revoke cannot read
+            // transiently is left untouched for the next cycle,
+            // which collects the finished run or retries the
+            // revoke; a permanently unreadable file escalates for
+            // triage instead (see the arm below).
+            // A reclaimed Muse spawn leaves its handover file
+            // behind: the watcher closes the worker on a revoked
+            // file, so the revoke writes `revoked` into it
+            // instead of deleting it — deleting would leave the
+            // worker mutating with no signal until its next
+            // heartbeat. A file still `requested` was never
+            // claimed, so no worker exists to close: the revoke
+            // removes it, like the orphan cleanup before it
+            // (issue #496). Best-effort — a missing file is
+            // already gone. In dry-run nothing is revoked and the
+            // report carries none.
+            if dry_run.live() {
+                if let Some(path) = self.spawn_handover_path_for(&package, &instance) {
+                    match crate::handover::revoke_handover_file(
+                        std::path::Path::new(&path),
+                        &reason,
+                    ) {
+                        Ok(crate::handover::RevokeOutcome::Completed) => {
+                            eprintln!(
+                                "reclaim: handover file {path} already completed, left parked"
+                            );
+                            continue;
+                        }
+                        Ok(crate::handover::RevokeOutcome::Failed) => {
+                            eprintln!(
+                                "reclaim: handover file {path} already failed, left parked for collect"
+                            );
+                            continue;
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.is_permanent() => {
+                            // Permanent corruption: the file will fail
+                            // the same way every cycle, so parking it
+                            // for triage instead of pinning the entry
+                            // in_progress with its stale lock forever.
+                            // The unreadable file stays for the human;
+                            // the escalated entry keeps no live spawn.
+                            let escalate_reason = format!(
+                                "handover file {path} permanently unreadable: {}",
+                                e.message()
+                            );
+                            eprintln!("reclaim: {escalate_reason}; escalating for triage");
+                            self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
+                            if let Some(path) =
+                                self.clear_spawn_for(&package, &instance, dry_run)?
+                            {
+                                report.cleared_handover_paths.push((path, escalate_reason));
+                            }
+                            report.parked += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            eprintln!(
+                                "reclaim: cannot revoke handover file {path}: {}",
+                                e.message()
+                            );
+                            continue;
+                        }
+                    }
+                }
+            }
             match intent {
-                Some(intent) => {
-                    let reason = format!("reclaimed with unreconciled action intent: {intent}");
+                Some(_) => {
                     self.escalate_for(&package, &instance, &reason, dry_run)?;
                     // The escalated entry keeps no live spawn: the
                     // stale lock is gone, so a lingering spawn
@@ -4998,9 +5089,7 @@ impl Queue {
                     // The requeued entry keeps no live spawn, for
                     // the same reason as the escalated arm above.
                     if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
-                        report
-                            .cleared_handover_paths
-                            .push((path, "reclaimed stale lock".to_string()));
+                        report.cleared_handover_paths.push((path, reason));
                     }
                     if dry_run.live() {
                         report.requeued += 1;
@@ -14056,6 +14145,87 @@ mod tests {
         assert_eq!(entry.status, "escalated");
         assert!(entry.lock.is_none());
         assert!(entry.spawn_record.is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_escalates_a_permanently_unreadable_handover() {
+        // A malformed handover file fails the revoke the same way
+        // every cycle: escalate it for triage instead of pinning
+        // the entry in_progress with its stale lock forever. The
+        // malformed file stays for the human; the escalated entry
+        // keeps no live spawn.
+        let dir = tempfile::TempDir::new().unwrap();
+        let handover_path = dir.path().join("run-1.json");
+        std::fs::write(&handover_path, "{not json").unwrap();
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/srv/work/run-1"),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.lock.is_none());
+        assert!(entry.spawn_record.is_none());
+        assert!(
+            entry
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("permanently unreadable"),
+            "{:?}",
+            entry.escalation_reason
+        );
+        assert!(handover_path.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn reclaim_preserves_the_spawn_when_the_revoke_fails_transiently() {
+        // A permission failure can heal (the operator fixes the
+        // permissions), so it is transient: the entry stays
+        // in_progress with its stale lock and spawn for the next
+        // cycle instead of escalating.
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let handover_path = dir.path().join("run-1.json");
+        std::fs::write(&handover_path, "{}").unwrap();
+        std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/srv/work/run-1"),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.lock.is_some());
+        assert!(entry.spawn_record.is_some());
+        std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
