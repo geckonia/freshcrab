@@ -719,7 +719,7 @@ Secrets stay outside the image. OBS credentials and the GitHub
 and GitLab tokens are injected at run time:
 
 - **In the container:** pass environment variables,
-  e.g. `podman run --rm -e OSC_USERNAME -e OSC_PASSWORD
+  e.g. `podman run --rm -e OSC_USERNAME -e OSC_PASSWORD -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD
   freshcrab ...`.
 - **In CI:** GitHub Actions secrets.
 
@@ -729,12 +729,18 @@ the Factory and devel-project reads use the OBS public API
 OBS search API, which has no public equivalent and returns 401 without
 credentials — without OBS credentials the check fails and the package
 is skipped (fail-closed) instead of being queued on an unchecked
-dedup. Filing a submit request needs credentials too. The credentials
-are read from the `OSC_USERNAME` / `OSC_PASSWORD` environment
-variables (the OBS API accepts HTTP Basic auth); pass them to the container with `-e`:
+dedup. Filing a submit request needs credentials too. Freshcrab reads
+`OSC_USERNAME` / `OSC_PASSWORD` for its own OBS calls (the dedup
+search, filing); the geectl inside the container — the CLI and the
+library resolver — reads `GEECTL_OBS_USERNAME` /
+`GEECTL_OBS_PASSWORD` (or `GEECTL_OBS_APIKEY[_FILE]` /
+`GEECTL_OBS_PASSWORD_FILE` on the host; the `_FILE` variants are host
+paths and are not passed into the container). Geectl never reads an
+oscrc file, so no credential file is mounted. Pass both pairs to the
+container with `-e`:
 
 ```sh
-podman run --rm -e OSC_USERNAME=scarabeus_iv -e OSC_PASSWORD=... \
+podman run --rm -e OSC_USERNAME=scarabeus_iv -e OSC_PASSWORD=... -e GEECTL_OBS_USERNAME=scarabeus_iv -e GEECTL_OBS_PASSWORD=... \
   -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo
 ```
 
