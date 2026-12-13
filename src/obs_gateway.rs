@@ -408,17 +408,23 @@ fn filing_warning_lines(
 /// nothing else reads — error findings refuse the filing inside
 /// geectl, so only warnings can reach here. A failed filing
 /// returns its error unchanged; the refusal is the signal, and
-/// no warning is surfaced from it.
+/// no warning is surfaced from it. The lines surfaced are
+/// returned (empty on Err), so the Ok/Err split is observable
+/// to tests — the eprintln output itself is not.
 fn surface_filing_warnings(
     filing: &SrFiling<'_>,
     payload: &SrPayload,
     result: &Result<Option<FiledRequest>, GeectlError>,
-) {
-    if result.is_ok() {
-        for line in filing_warning_lines(payload, &filing.validator_report().findings) {
-            eprintln!("{line}");
-        }
+) -> Vec<String> {
+    let lines = if result.is_ok() {
+        filing_warning_lines(payload, &filing.validator_report().findings)
+    } else {
+        Vec::new()
+    };
+    for line in &lines {
+        eprintln!("{line}");
     }
+    lines
 }
 
 impl ObsGateway for GeectlObsGateway<'_> {
@@ -1022,12 +1028,12 @@ mod tests {
     #[test]
     fn surface_filing_warnings_reads_the_filing_on_ok_and_nothing_on_err() {
         // The one surfacing rule: on an Ok filing the helper
-        // surfaces the filing's warning lines (the same lines
-        // `filing_warning_lines` renders); on an Err filing it
-        // surfaces nothing and does not panic. The eprintln
-        // output itself is unobservable in-process — this pins
-        // the helper's input and its Ok/Err split, and the exact
-        // line rendering is pinned by the test above.
+        // returns (and prints) the filing's warning lines; on an
+        // Err filing it returns nothing and does not panic. The
+        // returned lines pin the helper's Ok/Err split — the test
+        // fails if the guard is inverted or the helper body is
+        // emptied — and the exact line rendering is pinned by the
+        // test above.
         use geectl::auth::Credentials;
         let http = forward_warning_http();
         let obs = ObsClient::with_credentials(
@@ -1057,16 +1063,18 @@ mod tests {
         let result = filing.file_forward(&payload);
         assert!(result.is_ok());
         assert_eq!(
-            filing_warning_lines(&payload, &filing.validator_report().findings),
+            surface_filing_warnings(&filing, &payload, &result),
             vec![
                 "validator warning filing home:scarabeus_iv:foo -> devel:languages:python: warning: copyright-holder-removed: foo.spec: base copyright holder \"# Copyright (c) 2016 Ioda-Net S\u{00e0}rl \u{2026} Bruno Friedmann\" has no line in the new spec"
                     .to_string(),
             ]
         );
-        surface_filing_warnings(&filing, &payload, &result);
         let err: Result<Option<FiledRequest>, GeectlError> =
             Err(GeectlError::new(geectl::error::ErrorKind::NotFound, "gone"));
-        surface_filing_warnings(&filing, &payload, &err);
+        assert_eq!(
+            surface_filing_warnings(&filing, &payload, &err),
+            Vec::<String>::new()
+        );
     }
 
     /// The production forward path runs the registry over real
