@@ -59,9 +59,10 @@ fn with_factory_meta(http: FakeHttpClient) -> FakeHttpClient {
     )
 }
 
-/// The spec the live version guard reads: the filed Version
-/// (2.0) against the target's current Version (1.0).
-fn with_spec_versions(http: FakeHttpClient) -> FakeHttpClient {
+/// The two `foo.spec` bodies the live version guard and the
+/// validator registry both read: source 2.0 over target 1.0. One
+/// copy, so a future edit cannot silently diverge the two.
+fn with_spec_bodies(http: FakeHttpClient) -> FakeHttpClient {
     http.with(
         "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
         "Name: foo\nVersion: 2.0\nRelease: 1\n\n%changelog\n",
@@ -86,36 +87,29 @@ fn with_validator_views(http: FakeHttpClient) -> FakeHttpClient {
     };
     let source_changes = "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n  * No user-visible changes.\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n";
     let target_changes = "-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.0.\n";
-    http.with(
-        "https://api.opensuse.org/source/home:scarabeus_iv/foo",
-        &listing(
-            "11111111111111111111111111111111",
-            "22222222222222222222222222222222",
-        ),
-    )
-    .with(
-        "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.spec",
-        "Name: foo\nVersion: 2.0\nRelease: 1\n\n%changelog\n",
-    )
-    .with(
-        "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.changes",
-        source_changes,
-    )
-    .with(
-        "https://api.opensuse.org/source/devel:languages:python/foo",
-        &listing(
-            "33333333333333333333333333333333",
-            "44444444444444444444444444444444",
-        ),
-    )
-    .with(
-        "https://api.opensuse.org/source/devel:languages:python/foo/foo.spec",
-        "Name: foo\nVersion: 1.0\nRelease: 1\n\n%changelog\n",
-    )
-    .with(
-        "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
-        target_changes,
-    )
+    with_spec_bodies(http)
+        .with(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+            &listing(
+                "11111111111111111111111111111111",
+                "22222222222222222222222222222222",
+            ),
+        )
+        .with(
+            "https://api.opensuse.org/source/home:scarabeus_iv/foo/foo.changes",
+            source_changes,
+        )
+        .with(
+            "https://api.opensuse.org/source/devel:languages:python/foo",
+            &listing(
+                "33333333333333333333333333333333",
+                "44444444444444444444444444444444",
+            ),
+        )
+        .with(
+            "https://api.opensuse.org/source/devel:languages:python/foo/foo.changes",
+            target_changes,
+        )
 }
 
 fn obs_with_creds(http: &FakeHttpClient) -> ObsClient<'_> {
@@ -159,7 +153,7 @@ fn dry_run_logs_payload_and_posts_nothing() {
 #[test]
 fn live_posts_xml_and_returns_request_id() {
     let live = DryRun::new(false);
-    let http = with_validator_views(with_spec_versions(with_factory_meta(FakeHttpClient::new())))
+    let http = with_validator_views(with_factory_meta(FakeHttpClient::new()))
         .with(&hop_search_url(), "<collection matches=\"0\"></collection>")
         .with(&sweep_url(), "<collection matches=\"0\"></collection>")
         .with_post(
@@ -213,7 +207,7 @@ fn live_without_credentials_fails_closed() {
 #[test]
 fn create_request_rejects_unexpected_response() {
     let live = DryRun::new(false);
-    let http = with_validator_views(with_spec_versions(with_factory_meta(FakeHttpClient::new())))
+    let http = with_validator_views(with_factory_meta(FakeHttpClient::new()))
         .with(&hop_search_url(), "<collection matches=\"0\"></collection>")
         .with_post(
             "https://api.opensuse.org/request?cmd=create&addrevision=1",
