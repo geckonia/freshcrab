@@ -250,6 +250,19 @@ pub(crate) fn read_workdir_file(
     Ok(text)
 }
 
+/// Whether a workdir-read error is the file being absent
+/// (Muse backend, #565 item 5): `read_workdir_file` reports a
+/// missing file as a string (`cannot read ...: No such file or
+/// directory (os error 2)`), and the Muse collect path maps
+/// that case back to park — a run with no completion file yet
+/// has not finished — instead of escalating it as an unreadable
+/// file. The match is on the io error's stable Display, the
+/// same string-matching the podman missing-container phrases
+/// already use in this file.
+pub(crate) fn error_is_not_found(msg: &str) -> bool {
+    msg.contains("No such file or directory (os error 2)")
+}
+
 impl CompletionFile {
     /// Read and parse the completion file from the per-run
     /// workdir: a missing file, an unparsable file, or a file
@@ -260,6 +273,43 @@ impl CompletionFile {
         let path = workdir.join(COMPLETION_FILE);
         serde_json::from_str(&text)
             .map_err(|e| format!("cannot parse completion file {}: {e}", path.display()))
+    }
+
+    /// Read and parse the completion file, when present (Muse
+    /// backend, M5 / #565 item 5): a missing file is `Ok(None)`,
+    /// not an error — the run has not finished yet, so collect
+    /// parks it instead of escalating a run that is still
+    /// working. A present but unparsable, over-cap, or
+    /// non-regular file still fails: only the absent case maps
+    /// back to park. The inner read's NotFound maps the same
+    /// way, so a file vanishing between the probe and the read
+    /// parks instead of erroring on the race.
+    pub fn read_from_opt(workdir: &Path) -> Result<Option<Self>, String> {
+        let path = workdir.join(COMPLETION_FILE);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(format!(
+                    "cannot read completion file {}: {e}",
+                    path.display()
+                ));
+            }
+            Ok(metadata) if !metadata.is_file() => {
+                return Err(format!(
+                    "completion file {} is not a regular file",
+                    path.display()
+                ));
+            }
+            Ok(_) => {}
+        }
+        let text = match read_workdir_file(workdir, COMPLETION_FILE, "completion file") {
+            Ok(text) => text,
+            Err(e) if error_is_not_found(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        serde_json::from_str(&text)
+            .map_err(|e| format!("cannot parse completion file {}: {e}", path.display()))
+            .map(Some)
     }
 
     /// Whether the completion carries any metered token count:

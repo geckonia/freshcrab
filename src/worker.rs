@@ -56,7 +56,10 @@ use crate::error::map_obs_credentials_error;
 use crate::gates::{
     evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
 };
-use crate::live_executor::{read_workdir_file, CompletionFile, VERDICT_FILE};
+use crate::live_executor::{
+    error_is_not_found, read_workdir_file, CompletionFile, COMPLETION_FILE, MAX_LOG_TAIL_BYTES,
+    VERDICT_FILE,
+};
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{
     now_unix, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue,
@@ -472,6 +475,102 @@ pub fn muse_completion_proof_failure(
     None
 }
 
+/// Validate the Muse deltas of a completion (Muse backend, M5 /
+/// #565 item 4): the shared shape first, then the two Muse
+/// deltas. The shared `CompletionFile::validate_for` pins the
+/// run id, the package, the timestamps, and the log-tail cap —
+/// the same checks it runs for opencode. The Muse deltas are
+/// value-level, not shape-level: the gate-stamp tree and the
+/// branch project must have their shapes, not merely be
+/// non-empty (#565 item 2: both flow into the re-spawn prompt
+/// and the delegate's shell commands), and the metered tokens
+/// and model must be null (a Muse worker cannot meter its own
+/// Hatch usage, so any reported tokens are fabricated and the
+/// observer's estimate stands). A worker-written verdict is NOT
+/// rejected here: the merge routes it to Escalated, where the
+/// reason names it — the run finished and attested its steps,
+/// only the verdict is untrusted.
+pub(crate) fn validate_muse_completion(
+    completion: &MuseCompletion,
+    spawn: &SpawnRecord,
+    entry: &QueueEntry,
+) -> Result<(), String> {
+    completion.validate_for(spawn, entry)?;
+    if !valid_gate_stamp_tree(&completion.gate_stamp_tree) {
+        return Err(format!(
+            "completion gate_stamp_tree {:?} is not a 64-hex gate key",
+            completion.gate_stamp_tree
+        ));
+    }
+    if !valid_branch_project(&completion.branch_project) {
+        return Err(format!(
+            "completion branch_project {:?} is not a valid OBS project name",
+            completion.branch_project
+        ));
+    }
+    if completion.has_tokens() {
+        return Err(
+            "completion reports metered tokens: a Muse worker cannot meter its own usage"
+                .to_string(),
+        );
+    }
+    if completion
+        .model
+        .as_deref()
+        .is_some_and(|m| !m.trim().is_empty())
+    {
+        return Err(
+            "completion reports a model: a Muse worker's model is not metered".to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Whether a string is a valid OBS branch-project name
+/// (Muse backend, #565 item 2): the shape the daemon checks
+/// before the value flows into the re-spawn prompt or the
+/// delegate's shell commands. OBS project names carry letters,
+/// digits, `_`, `:`, `.`, `-`, `+` — no slash, no whitespace,
+/// no shell metacharacter — and start with an alphanumeric, so
+/// a crafted completion cannot smuggle a path or a command
+/// into either use. The 200-char cap is generous: real project
+/// names are far shorter.
+pub(crate) fn valid_branch_project(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 200
+        && name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.' | '-' | '+'))
+}
+
+/// Whether a string is a gate-stamp tree key (Muse backend,
+/// #565 item 2): gate.sh `key()` is sha256 over the
+/// `<md5>  <name>` lines, so a real key is exactly 64
+/// lowercase hex chars. A tree of any other shape never came
+/// from the gate, so collect refuses it before the value
+/// reaches the prompt or the shell.
+pub(crate) fn valid_gate_stamp_tree(tree: &str) -> bool {
+    tree.len() == 64
+        && tree
+            .chars()
+            .all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c))
+}
+
+/// The grader identity the OCR delegate writes for one Muse
+/// run (Muse backend, #565 item 1): the delegate brief
+/// template renders exactly this string, so collect binds the
+/// verdict sidecar to the delegate the watcher spawned for
+/// this run id. A verdict copied from another run, or a
+/// worker-forged verdict with a free-form grader, fails the
+/// binding and escalates instead of filing.
+pub(crate) fn muse_delegate_grader(run_id: &str) -> String {
+    format!("muse-ocr-delegate:{run_id}")
+}
+
 /// Whether a Muse completion is proven — complete and
 /// consistent, so collect may route it. The proof gate is
 /// [`muse_completion_proof_failure`]: proven is no failure. The
@@ -534,7 +633,15 @@ pub fn read_verdict_sidecar(workdir: &Path) -> Result<Option<OcrVerdict>, String
         }
         Ok(_) => {}
     }
-    let text = read_workdir_file(workdir, VERDICT_FILE, "verdict file")?;
+    // The inner read's NotFound maps back to absent, like
+    // the probe above: a sidecar vanishing between the probe
+    // and the read parks the run instead of erroring on the
+    // race (Muse backend, #565 item 5).
+    let text = match read_workdir_file(workdir, VERDICT_FILE, "verdict file") {
+        Ok(text) => text,
+        Err(e) if error_is_not_found(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
     serde_json::from_str(&text)
         .map_err(|e| format!("cannot parse verdict file {}: {e}", path.display()))
 }
@@ -545,7 +652,8 @@ pub fn read_verdict_sidecar(workdir: &Path) -> Result<Option<OcrVerdict>, String
 /// delegate — never a pass. A GO on the completion's exact tree
 /// files; a NO-GO escalates with the verdict attached, so
 /// collect builds the `ocr-review` handoff from it; a tree
-/// mismatch, a worker-written verdict, or unattested steps
+/// mismatch, a worker-written verdict, unattested steps, or a
+/// verdict whose grader is not the delegate for this run
 /// escalate without one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MuseVerdictMerge {
@@ -599,6 +707,29 @@ pub fn merge_muse_verdict(
     // Proven, so the sidecar is present (a missing one is a
     // failure, handled above).
     let verdict = verdict_sidecar.expect("proven pair carries a sidecar");
+    // The verdict must be bound to the delegate for this run:
+    // the grader names `muse-ocr-delegate:<run_id>`, and the
+    // run id is the completion's own — already proved equal to
+    // the spawn record's by `validate_for` before the merge
+    // runs. A sidecar with any other grader is not the
+    // delegate's verdict: it escalates without one, so a worker
+    // forging a GO with a free-form grader cannot file on it.
+    // Residual, stated plainly: a worker that knows the
+    // convention can write the exact grader string too — the
+    // second half of the boundary is collect's handover-state
+    // attestation (the watcher must have marked the pair
+    // complete), and the bar is still strictly above opencode,
+    // where the worker writes its own verdict with no binding
+    // and no attestation at all.
+    if verdict.grader() != muse_delegate_grader(&completion.run_id) {
+        return MuseVerdictMerge::Escalated {
+            reason: format!(
+                "verdict grader {} is not the OCR delegate for this run",
+                verdict.grader()
+            ),
+            verdict: None,
+        };
+    }
     if verdict.kind() == OcrVerdictKind::NoGo {
         return MuseVerdictMerge::Escalated {
             reason: no_go_reason(verdict),
@@ -1119,8 +1250,10 @@ impl<'a> Worker<'a> {
     /// a mechanical unknown for the LLM (kind `Llm`), the reason as
     /// the question. The dispatcher routes the record by kind (the
     /// LLM-side takeover while attempts and allocation allow it, the
-    /// human escalation when they do not).
-    fn escalate(
+    /// human escalation when they do not). `pub(crate)` so the
+    /// Muse collect path can escalate a merge-Escalated outcome
+    /// with the merge's precise reason.
+    pub(crate) fn escalate(
         &self,
         entry: &QueueEntry,
         step: &str,
@@ -6965,6 +7098,238 @@ mod tests {
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
+    }
+
+    const MUSE_GATE_TREE: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// A Muse completion that passes `validate_for`: the fixture
+    /// tree is a real 64-hex gate key, the branch project a valid
+    /// OBS name.
+    fn muse_valid_completion() -> MuseCompletion {
+        let mut completion = muse_completion();
+        completion.gate_stamp_tree = MUSE_GATE_TREE.to_string();
+        completion
+    }
+
+    fn muse_spawn() -> SpawnRecord {
+        SpawnRecord::new_muse(
+            "muse-run-1",
+            "/srv/handover/muse-run-1.json",
+            "/srv/work/muse-run-1",
+        )
+    }
+
+    #[test]
+    fn muse_completion_validate_for_accepts_a_well_formed_pair() {
+        assert!(muse_valid_completion()
+            .validate_for(&muse_spawn(), &entry("foo"))
+            .is_ok());
+    }
+
+    #[test]
+    fn muse_completion_validate_for_rejects_a_wrong_run_id() {
+        let completion = muse_valid_completion();
+        let mut spawn = muse_spawn();
+        spawn.run_id = "muse-run-2".to_string();
+        let err = completion.validate_for(&spawn, &entry("foo")).unwrap_err();
+        assert!(err.contains("run id"), "{err}");
+    }
+
+    #[test]
+    fn muse_completion_validate_for_rejects_a_wrong_package() {
+        let err = muse_valid_completion()
+            .validate_for(&muse_spawn(), &entry("bar"))
+            .unwrap_err();
+        assert!(err.contains("package"), "{err}");
+    }
+
+    #[test]
+    fn muse_completion_validate_for_rejects_a_misshapen_tree() {
+        for tree in [
+            "abc123",
+            &MUSE_GATE_TREE[..63],
+            &MUSE_GATE_TREE.to_uppercase(),
+            &format!("g{}", &MUSE_GATE_TREE[1..]),
+        ] {
+            let mut completion = muse_valid_completion();
+            completion.gate_stamp_tree = tree.to_string();
+            let err = completion
+                .validate_for(&muse_spawn(), &entry("foo"))
+                .unwrap_err();
+            assert!(err.contains("gate_stamp_tree"), "{tree}: {err}");
+        }
+    }
+
+    #[test]
+    fn muse_completion_validate_for_rejects_a_misshapen_branch_project() {
+        for project in [
+            "",
+            "foo/bar",
+            "home:scarabeus_iv; rm -rf /",
+            "home:scarabeus_iv has space",
+            "-leading-dash",
+            "trailing\"quote",
+        ] {
+            let mut completion = muse_valid_completion();
+            completion.branch_project = project.to_string();
+            let err = completion
+                .validate_for(&muse_spawn(), &entry("foo"))
+                .unwrap_err();
+            assert!(err.contains("branch_project"), "{project}: {err}");
+        }
+    }
+
+    #[test]
+    fn muse_completion_validate_for_rejects_reported_tokens_and_model() {
+        let mut completion = muse_valid_completion();
+        completion.tokens_in = Some(1000);
+        let err = completion
+            .validate_for(&muse_spawn(), &entry("foo"))
+            .unwrap_err();
+        assert!(err.contains("metered tokens"), "{err}");
+        let mut completion = muse_valid_completion();
+        completion.model = Some("some-model".to_string());
+        let err = completion
+            .validate_for(&muse_spawn(), &entry("foo"))
+            .unwrap_err();
+        assert!(err.contains("model"), "{err}");
+    }
+
+    #[test]
+    fn muse_completion_validate_for_rejects_bad_timestamps_and_tail() {
+        let mut completion = muse_valid_completion();
+        completion.finished_at = completion.started_at - 1;
+        let err = completion
+            .validate_for(&muse_spawn(), &entry("foo"))
+            .unwrap_err();
+        assert!(err.contains("finished_at"), "{err}");
+        let mut completion = muse_valid_completion();
+        completion.log_tail = vec!["x".to_string(); 101];
+        let err = completion
+            .validate_for(&muse_spawn(), &entry("foo"))
+            .unwrap_err();
+        assert!(err.contains("log_tail"), "{err}");
+    }
+
+    #[test]
+    fn muse_completion_rejects_unknown_field() {
+        let mut value = muse_completion_json();
+        value["surprise"] = serde_json::json!(true);
+        let parsed: Result<MuseCompletion, _> = serde_json::from_value(value);
+        assert!(
+            parsed.is_err(),
+            "unknown field must fail the read: {parsed:?}"
+        );
+    }
+
+    #[test]
+    fn muse_merge_unbound_grader_escalates() {
+        // A GO on the completion's exact tree, graded by a
+        // free-form grader instead of the delegate for this run:
+        // the binding fails and the run escalates without a
+        // verdict — a worker forging a GO cannot file on it.
+        let sidecar = OcrVerdict::go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-13T08:00:00Z".to_string(),
+        )
+        .expect("grader names the OCR run");
+        match merge_muse_verdict(&muse_completion(), Some(&sidecar)) {
+            MuseVerdictMerge::Escalated { reason, verdict } => {
+                assert!(reason.contains("grader"), "unexpected reason: {reason}");
+                assert_eq!(verdict, None);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn muse_merge_cross_run_grader_escalates() {
+        // The grader names another run's delegate: the verdict
+        // was copied across runs, so it escalates.
+        let sidecar = OcrVerdict::go(
+            "abc123".to_string(),
+            "muse-ocr-delegate:other-run".to_string(),
+            None,
+            "2026-12-13T08:00:00Z".to_string(),
+        )
+        .expect("grader names the OCR run");
+        match merge_muse_verdict(&muse_completion(), Some(&sidecar)) {
+            MuseVerdictMerge::Escalated { reason, verdict } => {
+                assert!(reason.contains("grader"), "unexpected reason: {reason}");
+                assert_eq!(verdict, None);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn muse_completion_read_opt_absent_is_none() {
+        let dir = muse_test_workdir();
+        assert_eq!(MuseCompletion::read_from_opt(&dir).unwrap(), None);
+        let err = MuseCompletion::read_from(&dir).unwrap_err();
+        assert!(err.contains("No such file"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_completion_read_opt_present_parses() {
+        let dir = muse_test_workdir();
+        write_muse_run_files(&dir, &muse_completion(), None);
+        assert_eq!(
+            MuseCompletion::read_from_opt(&dir).unwrap(),
+            Some(muse_completion())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_completion_to_completion_file_carries_the_pair() {
+        let verdict = OcrVerdict::go(
+            "abc123".to_string(),
+            "muse-ocr-delegate:muse-run-1".to_string(),
+            None,
+            "2026-12-13T08:00:00Z".to_string(),
+        )
+        .expect("grader names the OCR run");
+        let converted = muse_completion().to_completion_file(verdict.clone());
+        assert_eq!(converted.run_id, "muse-run-1");
+        assert_eq!(converted.package, "foo");
+        assert_eq!(converted.steps, CompletedSteps::all());
+        assert_eq!(converted.gate_stamp_tree, "abc123");
+        assert_eq!(converted.branch_project, "home:scarabeus_iv");
+        assert_eq!(converted.verdict, Some(verdict));
+        assert_eq!(converted.tokens_input, None);
+        assert_eq!(converted.tokens_cache_read, None);
+        assert_eq!(converted.tokens_cache_write, None);
+        assert_eq!(converted.tokens_out, None);
+        assert_eq!(converted.model, None);
+    }
+
+    #[test]
+    fn branch_project_shape_accepts_obs_names_and_refuses_the_rest() {
+        assert!(valid_branch_project("home:scarabeus_iv"));
+        assert!(valid_branch_project("openSUSE:Factory"));
+        assert!(valid_branch_project("home:user:branches:foo-1.2+3"));
+        assert!(!valid_branch_project(""));
+        assert!(!valid_branch_project("foo/bar"));
+        assert!(!valid_branch_project("home:scarabeus_iv; rm -rf /"));
+        assert!(!valid_branch_project("has space"));
+        assert!(!valid_branch_project("-leading-dash"));
+        assert!(!valid_branch_project("trailing\"quote"));
+    }
+
+    #[test]
+    fn gate_stamp_tree_shape_accepts_64_hex_only() {
+        assert!(valid_gate_stamp_tree(MUSE_GATE_TREE));
+        assert!(!valid_gate_stamp_tree("abc123"));
+        assert!(!valid_gate_stamp_tree(&MUSE_GATE_TREE[..63]));
+        assert!(!valid_gate_stamp_tree(&MUSE_GATE_TREE.to_uppercase()));
+        assert!(!valid_gate_stamp_tree(&format!(
+            "g{}",
+            &MUSE_GATE_TREE[1..]
+        )));
     }
 
     fn test_finding() -> OcrFinding {

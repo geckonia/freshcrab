@@ -12,6 +12,7 @@
 use crate::atomic::atomic_write;
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
+use crate::live_executor::read_workdir_file;
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{
     now_unix, HandoffDecision, HandoffProgress, HandoffRecord, SpawnRecord, UpdateKind,
@@ -27,15 +28,26 @@ use std::path::{Path, PathBuf};
 /// `revoked` on reclaim (Muse design §2).
 pub const HANDOVER_STATE_REQUESTED: &str = "requested";
 
+/// The handover state the watcher writes when the completion and
+/// the verdict sidecar are both present: the run finished, so
+/// reclaim must leave it parked for collect (M6 re-attach).
+/// Collect reads it (M5) as the attestation that both files are
+/// present — a sidecar present while the run is still `working`
+/// is not trusted for filing.
+pub const HANDOVER_STATE_COMPLETED: &str = "completed";
+
+/// The handover state the daemon writes on collect (M5): the run
+/// was collected, so reclaim and the watcher leave it parked.
+pub const HANDOVER_STATE_COLLECTED: &str = "collected";
+
 /// The handover state the daemon writes on reclaim (M6): the run
 /// is revoked, so the watcher closes the worker on sight instead
 /// of spawning or collecting it.
 pub const HANDOVER_STATE_REVOKED: &str = "revoked";
 
-/// The handover state the watcher writes when the completion and
-/// the verdict sidecar are both present: the run finished, so
-/// reclaim must leave it parked for collect (M6 re-attach).
-pub const HANDOVER_STATE_COMPLETED: &str = "completed";
+/// The handover state the watcher writes on a terminal stop
+/// without a completion file (M5): collect takes the crash path.
+pub const HANDOVER_STATE_FAILED: &str = "failed";
 
 /// The brief the daemon renders into the handover file.
 /// `include_str!` bakes the repo's brief in: the daemon needs
@@ -86,6 +98,28 @@ pub struct HandoverFile {
     pub created_at: String,
     #[serde(default)]
     pub revoked: Option<String>,
+}
+
+impl HandoverFile {
+    /// Read and parse the handover file at `path` (Muse backend,
+    /// M5): the same bounded, symlink-safe read the completion
+    /// uses — the file is watcher-written, so a missing,
+    /// unparsable, over-cap, or non-regular file fails here and
+    /// collect leaves the entry parked instead of collecting on
+    /// unproven state.
+    pub fn read_from(path: &Path) -> Result<Self, String> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .ok_or_else(|| format!("handover file {} has no parent directory", path.display()))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| format!("handover file {} has no file name", path.display()))?;
+        let text = read_workdir_file(parent, name, "handover file")?;
+        serde_json::from_str(&text)
+            .map_err(|e| format!("cannot parse handover file {}: {e}", path.display()))
+    }
 }
 
 /// Format epoch seconds as RFC 3339 UTC (`2026-12-12T09:58:29Z`).
@@ -1357,6 +1391,41 @@ mod tests {
         );
         // The workdir exists for the worker's completion + verdict.
         assert!(Path::new(&back.workdir).is_dir());
+    }
+
+    #[test]
+    fn handover_read_from_round_trips_the_written_file() {
+        // The collect path reads the handover the daemon wrote:
+        // the read must return the same run id and state.
+        let dir = tempfile::TempDir::new().unwrap();
+        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        let handover_path = spawn.handover_path.clone().unwrap();
+        let back = HandoverFile::read_from(Path::new(&handover_path)).unwrap();
+        assert_eq!(back.run_id, spawn.run_id);
+        assert_eq!(back.state, HANDOVER_STATE_REQUESTED);
+        assert_eq!(back.package, "foo");
+    }
+
+    #[test]
+    fn handover_read_from_refuses_a_missing_or_malformed_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let missing = dir.path().join("handover").join("nope.json");
+        let err = HandoverFile::read_from(&missing).unwrap_err();
+        assert!(err.contains("cannot read handover file"), "{err}");
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, "{\"run_id\": 1}").unwrap();
+        let err = HandoverFile::read_from(&bad).unwrap_err();
+        assert!(err.contains("cannot parse handover file"), "{err}");
     }
 
     #[test]
