@@ -1013,13 +1013,7 @@ fn main() -> ExitCode {
                     // instead of writing over the daemon's mutations.
                     // Bounded: an exhausted retry errors for this report,
                     // and the agent re-heartbeats on its next report.
-                    let mut saved = false;
-                    for _ in 0..HEARTBEAT_SAVE_ATTEMPTS {
-                        // Fresh clock per attempt: a refused save
-                        // reloads and re-applies the report, and the
-                        // re-applied report must carry the retry
-                        // time, not the first attempt's second.
-                        let now = now_unix();
+                    if let Err(code) = guarded_save_retry(&target, &mut store, |store, now| {
                         if let Err(e) = store.heartbeat_entry_for(
                             &target,
                             &updater_instance,
@@ -1029,35 +1023,14 @@ fn main() -> ExitCode {
                             &dry_run,
                         ) {
                             eprintln!("{e}");
-                            return ExitCode::from(1);
+                            return Err(ExitCode::from(1));
                         }
-                        match store.save_if_unmodified(&dry_run) {
-                            Ok(GuardedSave::Written) => {
-                                saved = true;
-                                break;
-                            }
-                            Ok(GuardedSave::Changed) => {
-                                if let Err(e) = store.load() {
-                                    eprintln!("{e}");
-                                    return ExitCode::from(1);
-                                }
-                                // Back off before retrying: the daemon
-                                // save that moved the file is still in
-                                // flight, and a tight spin burns the
-                                // attempts before it lands.
-                                std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
-                            }
-                            Err(e) => {
-                                eprintln!("{e}");
-                                return ExitCode::from(1);
-                            }
-                        }
-                    }
-                    if !saved {
-                        eprintln!(
-                            "heartbeat {target}: queue changed concurrently, retries exhausted"
-                        );
-                        return ExitCode::from(1);
+                        store.save_if_unmodified(&dry_run).map_err(|e| {
+                            eprintln!("{e}");
+                            ExitCode::from(1)
+                        })
+                    }) {
+                        return code;
                     }
                     print_heartbeat_report(
                         &target,
@@ -1078,23 +1051,19 @@ fn main() -> ExitCode {
                 // view is rebuilt from the store on every attempt, so a
                 // refused save reloads the store and re-applies the
                 // report instead of writing over the daemon's mutations.
-                let mut saved = false;
-                for _ in 0..HEARTBEAT_SAVE_ATTEMPTS {
-                    // Fresh clock per attempt, as in the updater arm
-                    // above: a re-applied report carries the retry time.
-                    let now = now_unix();
-                    let mut queue = ReviewQueue::new(&mut store);
+                if let Err(code) = guarded_save_retry(&target, &mut store, |store, now| {
+                    let mut queue = ReviewQueue::new(store);
                     let reported = match &instance {
                         Some(instance) => match queue.record(instance, &target) {
                             None => {
                                 eprintln!("no review record for {target} on {instance}");
-                                return ExitCode::from(1);
+                                return Err(ExitCode::from(1));
                             }
                             Some(record) if record.lock.is_none() => {
                                 eprintln!(
                                     "cannot heartbeat {target} on {instance}: record is not locked"
                                 );
-                                return ExitCode::from(1);
+                                return Err(ExitCode::from(1));
                             }
                             Some(_) => {
                                 queue.heartbeat_record(
@@ -1118,38 +1087,20 @@ fn main() -> ExitCode {
                             Ok(reported) => reported,
                             Err(e) => {
                                 eprintln!("{e}");
-                                return ExitCode::from(1);
+                                return Err(ExitCode::from(1));
                             }
                         },
                     };
                     if !reported {
                         eprintln!("no queue entry or review record for {target}");
-                        return ExitCode::from(1);
+                        return Err(ExitCode::from(1));
                     }
-                    match queue.save_if_unmodified(&dry_run) {
-                        Ok(GuardedSave::Written) => {
-                            saved = true;
-                            break;
-                        }
-                        Ok(GuardedSave::Changed) => {
-                            drop(queue);
-                            if let Err(e) = store.load() {
-                                eprintln!("{e}");
-                                return ExitCode::from(1);
-                            }
-                            // Back off before retrying, as in the
-                            // updater arm above.
-                            std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
-                        }
-                        Err(e) => {
-                            eprintln!("{e}");
-                            return ExitCode::from(1);
-                        }
-                    }
-                }
-                if !saved {
-                    eprintln!("heartbeat {target}: queue changed concurrently, retries exhausted");
-                    return ExitCode::from(1);
+                    queue.save_if_unmodified(&dry_run).map_err(|e| {
+                        eprintln!("{e}");
+                        ExitCode::from(1)
+                    })
+                }) {
+                    return code;
                 }
                 print_heartbeat_report(&target, "review", &step, &dry_run, None);
                 return ExitCode::from(0);
@@ -1336,6 +1287,42 @@ fn main() -> ExitCode {
 /// so its failure still fails the run.
 fn save_failure_fails_run(final_save_succeeded: bool, save_failed: bool) -> bool {
     save_failed && !final_save_succeeded
+}
+
+/// The guarded heartbeat save: one attempt applies the report
+/// and saves guarded; a refused save reloads and retries, bounded
+/// by `HEARTBEAT_SAVE_ATTEMPTS`, with a fresh clock per attempt.
+/// The one retry rule the updater and review-record heartbeat legs
+/// both read — a change to the bound or the backoff lands once.
+/// The attempt closure maps act/save errors to `Err(ExitCode)`
+/// after printing them; the helper owns the loop, the reload, the
+/// backoff, and the exhausted error.
+fn guarded_save_retry(
+    target: &str,
+    store: &mut Queue,
+    mut attempt: impl FnMut(&mut Queue, u64) -> Result<GuardedSave, ExitCode>,
+) -> Result<(), ExitCode> {
+    for _ in 0..HEARTBEAT_SAVE_ATTEMPTS {
+        // Fresh clock per attempt: a refused save reloads and
+        // re-applies the report, and the re-applied report must
+        // carry the retry time, not the first attempt's second.
+        let now = now_unix();
+        match attempt(store, now)? {
+            GuardedSave::Written => return Ok(()),
+            GuardedSave::Changed => {
+                if let Err(e) = store.load() {
+                    eprintln!("{e}");
+                    return Err(ExitCode::from(1));
+                }
+                // Back off before retrying: the daemon save that
+                // moved the file is still in flight, and a tight
+                // spin burns the attempts before it lands.
+                std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+            }
+        }
+    }
+    eprintln!("heartbeat {target}: queue changed concurrently, retries exhausted");
+    Err(ExitCode::from(1))
 }
 
 fn print_heartbeat_report(
@@ -1888,6 +1875,40 @@ mod tests {
         assert_eq!(rest.len(), 2);
         assert_eq!(rest[0].to_str(), Some("foo"));
         assert_eq!(rest[1].to_str(), Some("security"));
+    }
+
+    #[test]
+    fn guarded_save_retry_retries_a_changed_save_and_exhausts() {
+        // The one retry rule: a save that keeps reporting Changed
+        // is attempted exactly HEARTBEAT_SAVE_ATTEMPTS times and
+        // then errors; a save that lands on the second attempt
+        // succeeds after two attempts. Both heartbeat legs read
+        // this, so a change to the bound lands once.
+        use std::cell::Cell;
+        let path = freshcrab::test_support::tmp_path("guarded");
+        let mut queue = freshcrab::queue::Queue::open(&path).unwrap();
+        // The file must exist for the Changed reload to succeed.
+        queue.save(&freshcrab::dry_run::DryRun::new(false)).unwrap();
+        let attempts = Cell::new(0u32);
+        let result = guarded_save_retry("foo", &mut queue, |_, _| {
+            attempts.set(attempts.get() + 1);
+            Ok(GuardedSave::Changed)
+        });
+        assert!(result.is_err());
+        assert_eq!(attempts.get(), HEARTBEAT_SAVE_ATTEMPTS);
+        let attempts = Cell::new(0u32);
+        let result = guarded_save_retry("foo", &mut queue, |_, _| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() < 2 {
+                Ok(GuardedSave::Changed)
+            } else {
+                Ok(GuardedSave::Written)
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(attempts.get(), 2);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
