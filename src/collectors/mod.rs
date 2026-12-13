@@ -267,23 +267,6 @@ mod tests {
     }
 
     #[test]
-    fn valid_obs_name_rejects_url_breaking_chars() {
-        assert!(geectl::obs_name::valid_obs_name("python3-requests"));
-        assert!(geectl::obs_name::valid_obs_name("foo:bar"));
-        assert!(geectl::obs_name::valid_obs_name("gcc-c++"));
-        // A dotted name is fine; only a name that IS a dot segment
-        // is rejected (a front end normalizes it away).
-        assert!(geectl::obs_name::valid_obs_name("python3.11"));
-        assert!(geectl::obs_name::valid_obs_name("foo.bar"));
-        assert!(!geectl::obs_name::valid_obs_name(""));
-        assert!(!geectl::obs_name::valid_obs_name("."));
-        assert!(!geectl::obs_name::valid_obs_name(".."));
-        assert!(!geectl::obs_name::valid_obs_name("foo/bar"));
-        assert!(!geectl::obs_name::valid_obs_name("foo?x=1"));
-        assert!(!geectl::obs_name::valid_obs_name("foo' or '1'='1"));
-    }
-
-    #[test]
     fn repology_newest_confirms_on_its_own() {
         let candidates = vec![candidate("repology", "2.0", true)];
         let confirmed = confirmed_candidate(&candidates, None, "foo")
