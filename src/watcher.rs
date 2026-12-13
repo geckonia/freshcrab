@@ -849,8 +849,8 @@ mod tests {
             &self,
             _package: &str,
             _version: &str,
-            _cve: &crate::cve::CveId,
-        ) -> Result<crate::cve::CveValidation, crate::cve::CveError> {
+            _cve: &geectl::obs::CveId,
+        ) -> Result<crate::cve::CveValidation, GeectlError> {
             panic!("CVE validator must not be called on the Factory path")
         }
 
@@ -858,8 +858,8 @@ mod tests {
             &self,
             _package: &str,
             _version: &str,
-            _cve: &crate::cve::CveId,
-        ) -> Result<bool, crate::cve::CveError> {
+            _cve: &geectl::obs::CveId,
+        ) -> Result<bool, GeectlError> {
             panic!("CVE validator must not be called on the Factory path")
         }
     }
