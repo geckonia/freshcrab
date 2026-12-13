@@ -11453,6 +11453,7 @@ mod tests {
             "dry-run plan names the workdir root: {plan_lines:?}"
         );
         assert!(dir.read_dir().unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
