@@ -27,7 +27,6 @@
 //! old parser; the pre-pass refuses it now. They fail fast like any
 //! other invalid value.
 
-use crate::collectors::valid_obs_name;
 use crate::ident::last_segment_package;
 use crate::sources::ForgeKind;
 use crate::target::Target;
@@ -35,6 +34,7 @@ use crate::url::{validate_https_base, HttpsBaseError};
 use crate::validate::{
     is_email_like, is_owner_repo, is_project_key, no_whitespace, trimmed_nonempty,
 };
+use geectl::obs_name::valid_obs_name;
 use noyalib::compat::serde_yaml;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};

@@ -77,23 +77,6 @@ pub(crate) fn encode_query(value: &str) -> String {
     utf8_percent_encode(value, QUERY_ENCODE_SET).to_string()
 }
 
-/// True when `name` is a valid OBS package or project name
-/// (`[A-Za-z0-9_.+-:]`). Anything else is rejected rather than quoted
-/// into a URL or an XPath literal, where a `/`, `?`, or quote would
-/// rewrite the request. The dot segments `.` and `..` are rejected
-/// too, matching geectl's `valid_obs_name`: a front end normalizes a
-/// dot segment away even when it is percent-encoded, so a name that
-/// is only a dot segment would resolve to a different resource than
-/// the one requested.
-pub fn valid_obs_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '+' | ':'))
-}
-
 /// A version collector. `latest_version` returns the newest version the
 /// collector knows for `package`, or None for an unknown package.
 pub trait Collector {
@@ -285,19 +268,19 @@ mod tests {
 
     #[test]
     fn valid_obs_name_rejects_url_breaking_chars() {
-        assert!(valid_obs_name("python3-requests"));
-        assert!(valid_obs_name("foo:bar"));
-        assert!(valid_obs_name("gcc-c++"));
+        assert!(geectl::obs_name::valid_obs_name("python3-requests"));
+        assert!(geectl::obs_name::valid_obs_name("foo:bar"));
+        assert!(geectl::obs_name::valid_obs_name("gcc-c++"));
         // A dotted name is fine; only a name that IS a dot segment
         // is rejected (a front end normalizes it away).
-        assert!(valid_obs_name("python3.11"));
-        assert!(valid_obs_name("foo.bar"));
-        assert!(!valid_obs_name(""));
-        assert!(!valid_obs_name("."));
-        assert!(!valid_obs_name(".."));
-        assert!(!valid_obs_name("foo/bar"));
-        assert!(!valid_obs_name("foo?x=1"));
-        assert!(!valid_obs_name("foo' or '1'='1"));
+        assert!(geectl::obs_name::valid_obs_name("python3.11"));
+        assert!(geectl::obs_name::valid_obs_name("foo.bar"));
+        assert!(!geectl::obs_name::valid_obs_name(""));
+        assert!(!geectl::obs_name::valid_obs_name("."));
+        assert!(!geectl::obs_name::valid_obs_name(".."));
+        assert!(!geectl::obs_name::valid_obs_name("foo/bar"));
+        assert!(!geectl::obs_name::valid_obs_name("foo?x=1"));
+        assert!(!geectl::obs_name::valid_obs_name("foo' or '1'='1"));
     }
 
     #[test]
