@@ -1726,7 +1726,7 @@ fn muse_backend_down(queue: &Queue, now: u64) -> bool {
             Some(created) => created,
             None => {
                 eprintln!(
-                    "muse backend check: handover file {path} has unparseable created_at; not outage evidence"
+                    "muse backend check: handover file {path} has unparsable created_at; not outage evidence"
                 );
                 continue;
             }
@@ -12198,8 +12198,8 @@ mod tests {
     }
 
     #[test]
-    fn muse_backend_down_ignores_unparseable_created_at() {
-        // A `requested` handover with an unparseable `created_at`
+    fn muse_backend_down_ignores_unparsable_created_at() {
+        // A `requested` handover with an unparsable `created_at`
         // carries no age, so it cannot prove the claim window
         // passed — not outage evidence.
         let (dir, queue, now) = stale_muse_setup("m7-down-bad-date", MUSE_CLAIM_WINDOW_SECS);
