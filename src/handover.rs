@@ -100,6 +100,25 @@ pub struct HandoverFile {
     pub revoked: Option<String>,
 }
 
+/// Split a handover path into the parent directory and file
+/// name the bounded reader needs (`read_workdir_file` takes the
+/// two separately): the one place that derivation lives, shared
+/// by `HandoverFile::read_from` and `read_bounded_handover` so
+/// the two readers cannot drift on what counts as a usable path.
+/// The failure travels as plain text; each caller wraps it in
+/// its own error shape.
+fn handover_parent_and_name(path: &Path) -> Result<(&Path, &str), String> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| format!("handover file {} has no parent directory", path.display()))?;
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| format!("handover file {} has no file name", path.display()))?;
+    Ok((parent, name))
+}
+
 impl HandoverFile {
     /// Read and parse the handover file at `path`:
     /// the same bounded, symlink-safe read the completion
@@ -110,18 +129,7 @@ impl HandoverFile {
     /// classifies it structurally — collect parks only on
     /// absence (see `read_live`); mark propagates any failure.
     pub fn read_from(path: &Path) -> Result<Self, WorkdirReadError> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| {
-                WorkdirReadError::Other(format!(
-                    "handover file {} has no parent directory",
-                    path.display()
-                ))
-            })?;
-        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-            WorkdirReadError::Other(format!("handover file {} has no file name", path.display()))
-        })?;
+        let (parent, name) = handover_parent_and_name(path).map_err(WorkdirReadError::Other)?;
         let text = read_workdir_file(parent, name, "handover file")?;
         serde_json::from_str(&text).map_err(|e| {
             WorkdirReadError::Other(format!(
@@ -143,7 +151,13 @@ impl HandoverFile {
     /// between the two reads parks one cycle — the next cycle
     /// reads the claimed variant — instead of stranding the run.
     /// Only absence of both variants is `NotFound`; any other
-    /// read or parse failure is `Other`.
+    /// read or parse failure is `Other`. No second attempt at
+    /// the claimed path, unlike `read_live_handover`: a
+    /// both-miss here parks one cycle and the next cycle reads
+    /// the claimed variant, so the race costs a cycle, never a
+    /// run — while `read_live_handover`'s callers treat
+    /// `NotFound` as gone, so the re-attempt there closes the
+    /// window instead of parking.
     pub fn read_live(path: &Path) -> Result<Self, HandoverReadError> {
         let claimed = claimed_handover_path(path);
         match Self::read_from(&claimed) {
@@ -850,24 +864,10 @@ fn read_bounded_handover(path: &Path) -> Result<String, (PathBuf, std::io::Error
         };
         (path.to_path_buf(), std::io::Error::new(kind, e.to_string()))
     };
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| {
-            (
-                path.to_path_buf(),
-                std::io::Error::other(format!(
-                    "handover file {} has no parent directory",
-                    path.display()
-                )),
-            )
-        })?;
-    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
-        (
-            path.to_path_buf(),
-            std::io::Error::other(format!("handover file {} has no file name", path.display())),
-        )
-    })?;
+    let (parent, name) = match handover_parent_and_name(path) {
+        Ok(pair) => pair,
+        Err(msg) => return Err((path.to_path_buf(), std::io::Error::other(msg))),
+    };
     read_workdir_file(parent, name, "handover file").map_err(map_err)
 }
 
@@ -1651,6 +1651,18 @@ mod tests {
             err.to_string().contains("cannot parse handover file"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn handover_path_split_is_shared_by_both_readers() {
+        // Both readers derive the parent/name split through
+        // handover_parent_and_name, so a path with no parent —
+        // or no file name — fails the same way on either reader.
+        for path in [Path::new("x.json"), Path::new("/"), Path::new("foo/..")] {
+            let from_err = HandoverFile::read_from(path).unwrap_err();
+            let (_, bounded_err) = read_bounded_handover(path).unwrap_err();
+            assert_eq!(from_err.to_string(), bounded_err.to_string(), "{path:?}");
+        }
     }
 
     #[test]
