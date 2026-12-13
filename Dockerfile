@@ -94,8 +94,9 @@ RUN zypper --non-interactive refresh && \
 COPY --from=builder /src/target/release/freshcrab /usr/local/bin/freshcrab
 
 # Tool inventory (live executor): every tool the agent brief names
-# must be present in the worker image with a working --version
-# (smoke tests only — no tool is pinned to a version). Otherwise
+# must be present in the worker image (smoke tests only — no tool is
+# pinned to a version), and five of them must answer --version
+# (opencode, ocr, freshcrab, rpmcrab, spec-cleaner). Otherwise
 # the build fails. The --version output alone lands in the build log
 # but is not an explicit record, so the resolved opencode and ocr
 # versions are also written to
@@ -111,9 +112,12 @@ RUN set -euo pipefail; \
     rpmcrab --version || { echo "worker image: rpmcrab --version failed" >&2; exit 1; }; \
     spec-cleaner --version || { echo "worker image: spec-cleaner --version failed" >&2; exit 1; }; \
     mkdir -p /usr/share/doc/freshcrab && \
-    { echo "opencode: $(opencode --version | head -n 1)"; echo "ocr: $(ocr --version | head -n 1)"; } \
-        | tee /usr/share/doc/freshcrab/worker-tool-versions.txt; \
-    test -s /usr/share/doc/freshcrab/worker-tool-versions.txt || { echo "worker image: worker-tool-versions.txt empty" >&2; exit 1; }
+    OPENCODE_VERSION="$(opencode --version 2>&1 | head -n 1)"; \
+    OCR_VERSION="$(ocr --version 2>&1 | head -n 1)"; \
+    [ -n "${OPENCODE_VERSION}" ] || { echo "worker image: opencode --version empty" >&2; exit 1; }; \
+    [ -n "${OCR_VERSION}" ] || { echo "worker image: ocr --version empty" >&2; exit 1; }; \
+    { printf '%s\n' "${OPENCODE_VERSION}" "${OCR_VERSION}"; } \
+        | tee /usr/share/doc/freshcrab/worker-tool-versions.txt
 
 # The opensuse-packaging-skill docs (fetched at build time, see the skill stage).
 COPY --from=skill /skill /usr/share/doc/freshcrab/opensuse-packaging-skill
