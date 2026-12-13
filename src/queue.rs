@@ -1095,6 +1095,20 @@ impl SpawnRecord {
             handover_path: Some(handover_path.to_string()),
         }
     }
+
+    /// The container running this spawn, when it has one: the id,
+    /// else the name. The one id-else-name resolution: the
+    /// live-executor consumers (the reclaim kill pass and the
+    /// collect loop) read it instead of spelling the precedence
+    /// per site. A Muse spawn carries neither, so it answers
+    /// `None`. (`stop_spawn` reads `container_id` only,
+    /// equivalent by construction: `new` always sets both and
+    /// `new_muse` sets neither.)
+    pub fn container(&self) -> Option<&str> {
+        self.container_id
+            .as_deref()
+            .or(self.container_name.as_deref())
+    }
 }
 
 /// One queued update.
@@ -12310,6 +12324,29 @@ mod tests {
         let text = serde_json::to_string(&record).unwrap();
         let back: SpawnRecord = serde_json::from_str(&text).unwrap();
         assert_eq!(back, record);
+    }
+
+    #[test]
+    fn spawn_record_container_prefers_the_id_else_the_name() {
+        // The one id-else-name resolution: the id wins when both
+        // are set, the name answers when only it is, and a Muse
+        // spawn (neither) answers None. A precedence change lands
+        // here, not once per consumer.
+        let both = SpawnRecord::new("run-1", "abc123", "freshcrab-run-1", "/tmp/run-1");
+        assert_eq!(both.container(), Some("abc123"));
+        let mut name_only = both.clone();
+        name_only.container_id = None;
+        assert_eq!(name_only.container(), Some("freshcrab-run-1"));
+        let mut neither = both.clone();
+        neither.container_id = None;
+        neither.container_name = None;
+        assert_eq!(neither.container(), None);
+        let muse = SpawnRecord::new_muse(
+            "run-2",
+            "/srv/freshcrab/handover/run-2.json",
+            "/srv/freshcrab/handover/work/run-2",
+        );
+        assert_eq!(muse.container(), None);
     }
 
     #[test]
