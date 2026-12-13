@@ -12322,6 +12322,45 @@ mod tests {
     }
 
     #[test]
+    fn executor_for_dispatch_muse_backend_down_falls_back_to_opencode_unpriced() {
+        // The Muse→opencode fallback runs unpriced rather than
+        // refusing: under `muse` the model is never priced at
+        // spawn (the spawner checks only non-blank fields; the
+        // observer prices its own action-unit model). With Muse
+        // down and the opencode path configured, live mode
+        // engages the live executor — failing fast on the
+        // relative workdir root, which only the live executor
+        // emits — instead of refusing like no `agent:` section.
+        let (dir, queue, now) = stale_muse_setup("m7-muse-down-unpriced", MUSE_CLAIM_WINDOW_SECS);
+        let agent = AgentSettings {
+            backend: AgentBackend::Muse,
+            workdir_root: "m7-muse-down-unpriced-relative".to_string(),
+            ..dispatch_agent(&dir)
+        };
+        let config = Config {
+            agent: Some(agent),
+            ..Config::default()
+        };
+        assert!(
+            !config
+                .observer
+                .model_prices
+                .contains_key("anthropic/claude-opus-4-1"),
+            "the fallback model is unpriced in this config"
+        );
+        let executor = executor_for_dispatch(&config, &queue, now);
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap_err();
+        assert!(err.contains("workdir_root must be absolute"), "{err}");
+        assert!(!err.contains("the agent/CI step"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn executor_for_dispatch_muse_backend_down_without_opencode_refuses_live() {
         // Muse down with no opencode path configured (blank model,
         // image, workdir by design): live mode refuses like no
