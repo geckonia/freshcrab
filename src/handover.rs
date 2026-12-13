@@ -835,6 +835,27 @@ fn live_handover_path(path: &Path) -> PathBuf {
     }
 }
 
+/// Read the live handover file at `path`: the watcher claims by
+/// renaming `<run_id>.json` to `<run_id>.claimed.json`, so the
+/// daemon's recorded path names a file that moved. Resolution is
+/// by read attempts, not existence checks: a claimed file that
+/// vanished between the check and the read falls back to the
+/// recorded path, and any failure other than `NotFound` (a
+/// claimed file that exists but cannot be read) propagates
+/// instead of silently reading a superseded recorded file.
+/// Returns the path actually read alongside its text; the
+/// failing path travels with the error so the caller names it.
+fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::io::Error)> {
+    let claimed = claimed_handover_path(path);
+    match std::fs::read_to_string(&claimed) {
+        Ok(text) => Ok((claimed, text)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::read_to_string(path)
+            .map(|text| (path.to_path_buf(), text))
+            .map_err(|e| (path.to_path_buf(), e)),
+        Err(e) => Err((claimed, e)),
+    }
+}
+
 /// Write `revoked` into the handover file at `path` (M6): the
 /// reclaim signal to the watcher, which closes the worker on
 /// sight. The write is atomic (the same `atomic_write` the
@@ -846,12 +867,18 @@ fn live_handover_path(path: &Path) -> PathBuf {
 /// A malformed file errors: it stays for human triage, never
 /// silently deleted.
 pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, String> {
-    let live = live_handover_path(path);
-    if !live.exists() {
-        return Ok(RevokeOutcome::Gone);
-    }
-    let text = std::fs::read_to_string(&live)
-        .map_err(|e| format!("cannot read handover file {}: {e}", live.display()))?;
+    let (live, text) = match read_live_handover(path) {
+        Ok(found) => found,
+        Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RevokeOutcome::Gone);
+        }
+        Err((failed, e)) => {
+            return Err(format!(
+                "cannot read handover file {}: {e}",
+                failed.display()
+            ));
+        }
+    };
     let mut file: HandoverFile = serde_json::from_str(&text)
         .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
     if live.as_path() == path && file.state == HANDOVER_STATE_REQUESTED {
@@ -933,11 +960,7 @@ pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, Stri
 /// unfinished: reclaim proceeds as before, never parked on a
 /// file it cannot prove finished.
 pub fn handover_completion_present(path: &Path) -> bool {
-    // The live file is the claimed variant when the watcher
-    // claimed it (Low 1): the recorded path is gone after any
-    // claim, so reading it directly always fails for a real run.
-    let live = live_handover_path(path);
-    let Ok(text) = std::fs::read_to_string(&live) else {
+    let Ok((live, text)) = read_live_handover(path) else {
         return false;
     };
     let Ok(file) = serde_json::from_str::<HandoverFile>(&text) else {
@@ -1669,6 +1692,20 @@ mod tests {
         let err = revoke_handover_file(&path, "reclaimed stale lock").unwrap_err();
         assert!(err.contains("cannot parse handover file"), "{err}");
         assert!(path.exists());
+    }
+
+    #[test]
+    fn revoke_errors_when_claimed_is_unreadable() {
+        // Resolution is by read attempts: only `NotFound`
+        // falls back to the recorded path. A claimed path
+        // that exists but cannot be read errors instead of
+        // silently revoking the superseded recorded file.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        std::fs::create_dir(dir.path().join("run-1.claimed.json")).unwrap();
+        let err = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap_err();
+        assert!(err.contains("cannot read handover file"), "{err}");
+        assert!(recorded.exists());
     }
 
     #[test]
