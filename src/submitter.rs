@@ -2658,13 +2658,14 @@ fn build_forward_input_with_role(
             open_foreign = true;
         }
     }
-    // The declined forwards, newest first: a declined own forward
-    // is MINE-DECLINED, unless its revision no longer carries the
-    // current tree — the package changed since the decline, so the
-    // decision folds the fixed decline into DUE. A declined foreign
-    // one is FOREIGN-DECLINED either way (both ask). A truncated
-    // page leaves the state undecidable: the caller defers the
-    // candidate instead of stamping UNKNOWN.
+    // The declined forwards, in the server's order: a declined own
+    // forward is MINE-DECLINED, unless the newest one's revision
+    // no longer carries the current tree — the package changed
+    // since the decline, so the decision folds the fixed decline
+    // into DUE. A declined foreign one is FOREIGN-DECLINED either
+    // way (both ask). A truncated page leaves the state
+    // undecidable: the caller defers the candidate instead of
+    // stamping UNKNOWN.
     let (declined, declined_truncated) = search_requests(
         gateway,
         &candidate.devel_project,
@@ -2676,21 +2677,23 @@ fn build_forward_input_with_role(
     }
     let mut declined_own = false;
     let mut declined_foreign = false;
-    let mut declined_own_source_rev: Option<String> = None;
     for request in &declined {
         if !is_forward_to_factory(request, &candidate.devel_project) {
             continue;
         }
         if request.creator == acting_login {
-            if !declined_own {
-                declined_own_source_rev =
-                    forward_submit_source_rev(request, &candidate.devel_project);
-            }
             declined_own = true;
         } else {
             declined_foreign = true;
         }
     }
+    // The newest own decline's pinned revision: the search
+    // returns the server's order, which carries no newest-first
+    // promise, so the newest is picked by request number, not by
+    // position — an older own decline listed first must not
+    // shadow a newer one.
+    let declined_own_source_rev =
+        newest_declined_own_source_rev(&declined, &candidate.devel_project, acting_login);
     // The accepted forwards: one accepted forward to Factory means
     // the package was already forwarded. A truncated page leaves
     // `factory_ever_held` unknown (the decision fails closed to
@@ -2774,6 +2777,26 @@ fn forward_submit_source_rev(request: &Request, devel_project: &str) -> Option<S
         }
         _ => None,
     })
+}
+
+/// The newest own declined forward's pinned source revision, if
+/// any: the search returns the server's order, which carries no
+/// newest-first promise, so the newest is picked by request
+/// number — request numbers grow with creation, so the highest
+/// number is the newest decline. An older own decline listed
+/// first must not shadow a newer one.
+fn newest_declined_own_source_rev(
+    declined: &[Request],
+    devel_project: &str,
+    acting_login: &str,
+) -> Option<String> {
+    declined
+        .iter()
+        .filter(|request| {
+            is_forward_to_factory(request, devel_project) && request.creator == acting_login
+        })
+        .max_by_key(|request| request.id)
+        .and_then(|request| forward_submit_source_rev(request, devel_project))
 }
 
 /// Whether the newest declined own forward's revision still
@@ -4635,6 +4658,26 @@ mod tests {
         assert_eq!(
             forward_submit_source_rev(&unpinned, "devel:languages:python"),
             None
+        );
+    }
+
+    #[test]
+    fn newest_declined_own_source_rev_picks_the_highest_request_number() {
+        // The search returns the server's order, which carries no
+        // newest-first promise: an older own decline listed first
+        // must not shadow a newer one — the newest is picked by
+        // request number.
+        let older = parse_request(
+            &declined_request_xml()
+                .replace("id=\"1002\"", "id=\"1001\"")
+                .replace("rev=\"abc123\"", "rev=\"old999\""),
+        )
+        .expect("parse request");
+        let newer = parse_request(declined_request_xml()).expect("parse request");
+        assert_eq!(
+            newest_declined_own_source_rev(&[older, newer], "devel:languages:python", "alice")
+                .as_deref(),
+            Some("abc123")
         );
     }
 
