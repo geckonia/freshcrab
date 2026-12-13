@@ -176,42 +176,36 @@ impl NotifyItem {
     }
 }
 
-/// The item-page path for a review record (`/item?kind=review&ref=...`),
+/// The item-page path for one kind (`/item?kind=<kind>&<key>=<value>`),
 /// the §2.2 URL the UI link line points at (issue #39, leaf 4). The
 /// instance is omitted when empty, so a legacy record with no
-/// instance still resolves by reference alone. Values are encoded
+/// instance still resolves by the key alone. Values are encoded
 /// with the dashboard's encoder (`crate::webui::encode_query_value`).
-fn item_page_path_review(reference: &str, instance: &str) -> String {
+/// The one empty-instance rule: the review and updater builders
+/// both read it, so a change to the rule lands once.
+fn item_page_path(kind: &str, key: &str, value: &str, instance: &str) -> String {
     if instance.is_empty() {
         format!(
-            "/item?kind=review&ref={}",
-            crate::webui::encode_query_value(reference)
+            "/item?kind={kind}&{key}={}",
+            crate::webui::encode_query_value(value)
         )
     } else {
         format!(
-            "/item?kind=review&ref={}&instance={}",
-            crate::webui::encode_query_value(reference),
+            "/item?kind={kind}&{key}={}&instance={}",
+            crate::webui::encode_query_value(value),
             crate::webui::encode_query_value(instance)
         )
     }
 }
 
+/// The item-page path for a review record (`/item?kind=review&ref=...`).
+fn item_page_path_review(reference: &str, instance: &str) -> String {
+    item_page_path("review", "ref", reference, instance)
+}
+
 /// The item-page path for an updater entry (`/item?kind=updater&package=...`).
-/// Same empty-instance rule as the review path: an unstamped entry
-/// (empty instance) resolves by package alone.
 fn item_page_path_updater(package: &str, instance: &str) -> String {
-    if instance.is_empty() {
-        format!(
-            "/item?kind=updater&package={}",
-            crate::webui::encode_query_value(package)
-        )
-    } else {
-        format!(
-            "/item?kind=updater&package={}&instance={}",
-            crate::webui::encode_query_value(package),
-            crate::webui::encode_query_value(instance)
-        )
-    }
+    item_page_path("updater", "package", package, instance)
 }
 
 /// The link to the submission on the forge, from the handle and the
@@ -1691,6 +1685,24 @@ mod tests {
             item_page_path_updater("foo", "staging"),
             "/item?kind=updater&package=foo&instance=staging"
         );
+    }
+
+    #[test]
+    fn item_page_paths_agree_through_the_shared_helper() {
+        // Both builders read the one empty-instance rule: the same
+        // (kind, key, value, instance) through the helper and
+        // through the builder must be the same path, or one of
+        // them re-spelled the rule.
+        for instance in ["", "default", "staging"] {
+            assert_eq!(
+                item_page_path_review("obs:123", instance),
+                item_page_path("review", "ref", "obs:123", instance)
+            );
+            assert_eq!(
+                item_page_path_updater("foo", instance),
+                item_page_path("updater", "package", "foo", instance)
+            );
+        }
     }
 
     #[test]
