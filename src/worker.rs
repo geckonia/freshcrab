@@ -56,7 +56,7 @@ use crate::error::map_obs_credentials_error;
 use crate::gates::{
     evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
 };
-use crate::live_executor::CompletionFile;
+use crate::live_executor::{read_workdir_file, CompletionFile, COMPLETION_FILE, VERDICT_FILE};
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{
     now_unix, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue, QueueEntry,
@@ -76,6 +76,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fmt;
+use std::path::Path;
 
 /// The packager identity used for `.changes` entries (see
 /// `worker/brief.md`).
@@ -436,6 +437,21 @@ pub struct MuseCompletion {
     pub log_tail: Vec<String>,
 }
 
+impl MuseCompletion {
+    /// Read and parse the completion file from the per-run
+    /// workdir (Muse backend, M4): the same bounded,
+    /// symlink-safe read the opencode completion uses — a
+    /// missing file, an unparsable file, or a file over the cap
+    /// fails here, and the caller escalates the entry instead
+    /// of filing on it.
+    pub fn read_from(workdir: &Path) -> Result<Self, String> {
+        let text = read_workdir_file(workdir, COMPLETION_FILE, "completion file")?;
+        let path = workdir.join(COMPLETION_FILE);
+        serde_json::from_str(&text)
+            .map_err(|e| format!("cannot parse completion file {}: {e}", path.display()))
+    }
+}
+
 /// Whether a Muse completion is proven — complete and
 /// consistent, so collect may route it. Proven only when every
 /// step is attested, the completion itself carries no verdict
@@ -460,6 +476,112 @@ pub fn muse_completion_proven(
         return false;
     };
     verdict.tree() == completion.gate_stamp_tree
+}
+
+/// Read the verdict sidecar (`verdict.json`) from a Muse
+/// workdir, when present (Muse backend, M4): the file the OCR
+/// delegate writes in `OcrVerdictShape` form. Absent is not an
+/// error — the run stays parked until the delegate grades it.
+/// A present but malformed or contradictory sidecar fails the
+/// read: the run escalates fail-closed instead of filing on an
+/// unproven verdict. Deserialization runs through
+/// `OcrVerdict`'s validated constructors, so a GO carrying a
+/// low or a NO-GO carrying none fails here, not later.
+pub fn read_verdict_sidecar(workdir: &Path) -> Result<Option<OcrVerdict>, String> {
+    let path = workdir.join(VERDICT_FILE);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!("cannot read verdict file {}: {e}", path.display()));
+        }
+        Ok(metadata) if !metadata.is_file() => {
+            return Err(format!(
+                "verdict file {} is not a regular file",
+                path.display()
+            ));
+        }
+        Ok(_) => {}
+    }
+    let text = read_workdir_file(workdir, VERDICT_FILE, "verdict file")?;
+    serde_json::from_str(&text)
+        .map_err(|e| format!("cannot parse verdict file {}: {e}", path.display()))
+}
+
+/// What collect may do with a Muse completion and its verdict
+/// sidecar (Muse backend, M4): the merge M5's collect calls.
+/// A missing sidecar parks the run — the watcher spawns the
+/// delegate — never a pass. A GO on the completion's exact tree
+/// files; a NO-GO escalates with the verdict attached, so
+/// collect builds the `ocr-review` handoff from it; a tree
+/// mismatch, a worker-written verdict, or unattested steps
+/// escalate without one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MuseVerdictMerge {
+    /// No verdict sidecar yet: the run stays parked until the
+    /// delegate grades it.
+    Parked,
+    /// GO on the completion's exact tree, every step attested:
+    /// collect may file.
+    ReadyToFile { verdict: OcrVerdict },
+    /// The pair refuses filing. The verdict rides along when one
+    /// judged the tree (NO-GO); a mismatch, a worker-written
+    /// verdict, or unattested steps carry none.
+    Escalated {
+        reason: String,
+        verdict: Option<OcrVerdict>,
+    },
+}
+
+/// Merge a Muse completion with its verdict sidecar into the
+/// collect decision (Muse backend, M4). The verdict KIND is
+/// judged here, unlike [`muse_completion_proven`]: a NO-GO
+/// sidecar with a matching tree is a proven completion whose
+/// verdict refuses the filing, so it escalates with the verdict
+/// attached instead of parking.
+pub fn merge_muse_verdict(
+    completion: &MuseCompletion,
+    verdict_sidecar: Option<&OcrVerdict>,
+) -> MuseVerdictMerge {
+    if completion.verdict.is_some() {
+        return MuseVerdictMerge::Escalated {
+            reason: "completion carries its own verdict".to_string(),
+            verdict: None,
+        };
+    }
+    if completion.steps != CompletedSteps::all() {
+        return MuseVerdictMerge::Escalated {
+            reason: "completion does not attest all six steps".to_string(),
+            verdict: None,
+        };
+    }
+    let Some(verdict) = verdict_sidecar else {
+        return MuseVerdictMerge::Parked;
+    };
+    if verdict.tree() != completion.gate_stamp_tree {
+        return MuseVerdictMerge::Escalated {
+            reason: format!(
+                "verdict grades tree {} but the completion's gate_stamp_tree is {}",
+                verdict.tree(),
+                completion.gate_stamp_tree
+            ),
+            verdict: None,
+        };
+    }
+    if verdict.kind() == OcrVerdictKind::NoGo {
+        let lows: Vec<String> = verdict
+            .findings()
+            .iter()
+            .filter(|f| f.grade == OcrGrade::Low)
+            .map(|f| format!("{}:{} {}", f.file, f.line, f.evidence))
+            .collect();
+        return MuseVerdictMerge::Escalated {
+            reason: format!("OCR NO-GO on tree {}: {}", verdict.tree(), lows.join("; ")),
+            verdict: Some(verdict.clone()),
+        };
+    }
+    MuseVerdictMerge::ReadyToFile {
+        verdict: verdict.clone(),
+    }
 }
 
 /// The deserialized shape of [`OcrVerdict`]: the same fields, with
@@ -492,6 +614,29 @@ impl TryFrom<OcrVerdictShape> for OcrVerdict {
         verdict.validate()?;
         Ok(verdict)
     }
+}
+
+/// The handoff record a NO-GO verdict escalates with (live
+/// executor, leaf 9): the `ocr-review` step with the verdict's
+/// tree as the question, carrying the full verdict as evidence,
+/// so the re-spawned agent receives it as context. The
+/// fingerprint is `ocr-review:<tree>`. Shared by the opencode
+/// collect below and the Muse merge (Muse backend, M4), so the
+/// two backends escalate a NO-GO the same way.
+pub fn ocr_no_go_handoff(
+    entry: &QueueEntry,
+    verdict: &OcrVerdict,
+    branch_project: &str,
+) -> HandoffRecord {
+    HandoffRecord::from_entry(
+        entry,
+        HandoffKind::Llm,
+        OCR_REVIEW_STEP,
+        Vec::new(),
+        verdict.tree(),
+        &ocr_no_go_evidence(verdict),
+        Some(branch_project),
+    )
 }
 
 /// Render a NO-GO verdict as the handoff evidence for the OCR
@@ -1115,14 +1260,10 @@ impl<'a> Worker<'a> {
             let reason = format!("OCR NO-GO on tree {}: {}", verdict.tree(), lows.join("; "));
             return WorkerOutcome::Escalated {
                 reason,
-                handoff: Some(HandoffRecord::from_entry(
+                handoff: Some(ocr_no_go_handoff(
                     entry,
-                    HandoffKind::Llm,
-                    OCR_REVIEW_STEP,
-                    Vec::new(),
-                    verdict.tree(),
-                    &ocr_no_go_evidence(verdict),
-                    Some(completion.branch_project.as_str()),
+                    verdict,
+                    completion.branch_project.as_str(),
                 )),
             };
         }
@@ -6315,6 +6456,222 @@ mod tests {
         .expect("NO-GO carries a low");
         assert!(muse_completion_proven(&muse_completion(), Some(&sidecar)));
         assert_eq!(sidecar.kind(), OcrVerdictKind::NoGo);
+    }
+
+    fn muse_test_workdir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "freshcrab-muse-m4-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn muse_go_verdict_json() -> &'static str {
+        r#"{"verdict": "Go", "findings": [], "tree": "abc123", "grader": "muse-ocr-delegate:muse-run-1", "model": null, "at": "2026-12-13T08:00:00Z"}"#
+    }
+
+    fn muse_nogo_verdict_json() -> &'static str {
+        r#"{"verdict": "NoGo", "findings": [{"file": "foo.spec", "line": 42, "evidence": "version downgrade", "grade": "Low"}], "tree": "abc123", "grader": "muse-ocr-delegate:muse-run-1", "model": null, "at": "2026-12-13T08:00:00Z"}"#
+    }
+
+    fn muse_nogo_sidecar() -> OcrVerdict {
+        OcrVerdict::no_go(
+            "abc123".to_string(),
+            "muse-ocr-delegate:muse-run-1".to_string(),
+            None,
+            "2026-12-13T08:00:00Z".to_string(),
+            vec![test_finding()],
+        )
+        .expect("NO-GO carries a low")
+    }
+
+    fn write_muse_run_files(
+        dir: &std::path::Path,
+        completion: &MuseCompletion,
+        verdict_json: Option<&str>,
+    ) {
+        let completion_json = serde_json::to_string(completion).expect("completion serializes");
+        std::fs::write(dir.join("completion.json"), completion_json).unwrap();
+        if let Some(verdict) = verdict_json {
+            std::fs::write(dir.join("verdict.json"), verdict).unwrap();
+        }
+    }
+
+    #[test]
+    fn muse_delegate_verdict_merges_from_files() {
+        // The delegate's output shape, read back through the
+        // real readers: a verdict.json in OcrVerdictShape form
+        // merges with the completion into a fileable pair.
+        let dir = muse_test_workdir();
+        write_muse_run_files(&dir, &muse_completion(), Some(muse_go_verdict_json()));
+        let completion = MuseCompletion::read_from(&dir).expect("completion reads");
+        assert_eq!(completion, muse_completion());
+        let sidecar = read_verdict_sidecar(&dir)
+            .expect("sidecar reads")
+            .expect("sidecar present");
+        assert_eq!(sidecar.tree(), "abc123");
+        assert_eq!(sidecar.grader(), "muse-ocr-delegate:muse-run-1");
+        match merge_muse_verdict(&completion, Some(&sidecar)) {
+            MuseVerdictMerge::ReadyToFile { verdict } => {
+                assert_eq!(verdict, sidecar);
+            }
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_verdict_sidecar_absent_parks() {
+        let dir = muse_test_workdir();
+        write_muse_run_files(&dir, &muse_completion(), None);
+        let completion = MuseCompletion::read_from(&dir).expect("completion reads");
+        assert_eq!(
+            read_verdict_sidecar(&dir).expect("absent is not an error"),
+            None
+        );
+        assert_eq!(
+            merge_muse_verdict(&completion, None),
+            MuseVerdictMerge::Parked
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_verdict_sidecar_contradictory_fails_closed() {
+        // A GO carrying a low is contradictory: the validated
+        // constructors refuse it at the read, never later.
+        let dir = muse_test_workdir();
+        write_muse_run_files(
+            &dir,
+            &muse_completion(),
+            Some(
+                r#"{"verdict": "Go", "findings": [{"file": "foo.spec", "line": 42, "evidence": "x", "grade": "Low"}], "tree": "abc123", "grader": "muse-ocr-delegate:muse-run-1", "model": null, "at": "2026-12-13T08:00:00Z"}"#,
+            ),
+        );
+        let err = read_verdict_sidecar(&dir).unwrap_err();
+        assert!(
+            err.contains("GO verdict carries no lows"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn muse_verdict_sidecar_symlink_refused() {
+        let dir = muse_test_workdir();
+        let outside = muse_test_workdir();
+        std::fs::write(outside.join("verdict.json"), muse_go_verdict_json()).unwrap();
+        std::os::unix::fs::symlink(outside.join("verdict.json"), dir.join("verdict.json")).unwrap();
+        let err = read_verdict_sidecar(&dir).unwrap_err();
+        assert!(
+            err.contains("not a regular file"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn muse_completion_read_rejects_oversized() {
+        let dir = muse_test_workdir();
+        std::fs::write(dir.join("completion.json"), "x".repeat(1_048_577)).unwrap();
+        let err = MuseCompletion::read_from(&dir).unwrap_err();
+        assert!(err.contains("over the"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_merge_nogo_escalates_with_verdict_attached() {
+        let sidecar = muse_nogo_sidecar();
+        match merge_muse_verdict(&muse_completion(), Some(&sidecar)) {
+            MuseVerdictMerge::Escalated { reason, verdict } => {
+                assert!(
+                    reason.contains("OCR NO-GO on tree abc123"),
+                    "unexpected reason: {reason}"
+                );
+                assert_eq!(verdict, Some(sidecar.clone()));
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        // The attached verdict builds the ocr-review handoff:
+        // the fingerprint names the tree, the evidence carries
+        // the low finding, so the re-spawned agent receives it.
+        let handoff = ocr_no_go_handoff(&entry("foo"), &sidecar, "home:scarabeus_iv");
+        assert_eq!(handoff.fingerprint, "ocr-review:abc123");
+        assert_eq!(handoff.step, "ocr-review");
+        assert!(
+            handoff.evidence.contains("- Update to 2.0."),
+            "evidence: {}",
+            handoff.evidence
+        );
+    }
+
+    #[test]
+    fn muse_merge_nogo_verdict_json_merges_from_files() {
+        let dir = muse_test_workdir();
+        write_muse_run_files(&dir, &muse_completion(), Some(muse_nogo_verdict_json()));
+        let completion = MuseCompletion::read_from(&dir).expect("completion reads");
+        let sidecar = read_verdict_sidecar(&dir)
+            .expect("sidecar reads")
+            .expect("sidecar present");
+        match merge_muse_verdict(&completion, Some(&sidecar)) {
+            MuseVerdictMerge::Escalated { verdict, .. } => {
+                assert_eq!(verdict, Some(sidecar));
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_merge_tree_mismatch_escalates_without_verdict() {
+        let sidecar = OcrVerdict::go(
+            "different-tree".to_string(),
+            "muse-ocr-delegate:muse-run-1".to_string(),
+            None,
+            "2026-12-13T08:00:00Z".to_string(),
+        )
+        .expect("grader names the OCR run");
+        match merge_muse_verdict(&muse_completion(), Some(&sidecar)) {
+            MuseVerdictMerge::Escalated { reason, verdict } => {
+                assert!(
+                    reason.contains("verdict grades tree different-tree"),
+                    "unexpected reason: {reason}"
+                );
+                assert_eq!(verdict, None);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn muse_merge_worker_verdict_escalates() {
+        let mut completion = muse_completion();
+        completion.verdict = Some(test_verdict());
+        match merge_muse_verdict(&completion, Some(&test_verdict())) {
+            MuseVerdictMerge::Escalated { verdict, .. } => {
+                assert_eq!(verdict, None);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn muse_merge_unattested_steps_escalate() {
+        let mut completion = muse_completion();
+        completion.steps.rpmcrab = false;
+        match merge_muse_verdict(&completion, Some(&test_verdict())) {
+            MuseVerdictMerge::Escalated { verdict, .. } => {
+                assert_eq!(verdict, None);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
     }
 
     fn test_finding() -> OcrFinding {
