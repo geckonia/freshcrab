@@ -3530,11 +3530,11 @@ impl Queue {
         self.llm_outage_packages.clear();
     }
 
-    /// The daemon's data dir: the parent of the queue file (Muse
-    /// backend, M7) — the handover dir lives under it. A bare
-    /// queue filename has no parent (`Path::parent` yields
-    /// empty), so the empty parent maps to the absolute current
-    /// directory instead of rendering empty in the brief.
+    /// The daemon's data dir: the parent of the queue file — the
+    /// handover dir lives under it. A bare queue filename has no
+    /// parent (`Path::parent` yields empty), so the empty parent
+    /// maps to the absolute current directory instead of rendering
+    /// empty in the brief.
     pub fn data_dir(&self) -> std::path::PathBuf {
         let parent = Path::new(&self.path)
             .parent()
