@@ -9,7 +9,7 @@
 //! transitions. A handover file is written atomically, so the
 //! watcher never reads a half-written one.
 
-use crate::atomic::atomic_write;
+use crate::atomic::{atomic_write, atomic_write_if_unchanged, hash_bytes};
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
 use crate::live_executor::{read_workdir_file, WorkdirReadError};
@@ -837,21 +837,6 @@ pub enum HandoverReadError {
     Other(String),
 }
 
-/// The live file for a handover path: the claimed variant when
-/// it exists, else the recorded path. The probe form, for the
-/// collect mark only — it resolves the path, then reads it. The
-/// readers that must tell absence from corruption (`revoke`, the
-/// completion probe) use `read_live_handover` instead, which
-/// reads rather than probing.
-fn live_handover_path(path: &Path) -> PathBuf {
-    let claimed = claimed_handover_path(path);
-    if claimed.exists() {
-        claimed
-    } else {
-        path.to_path_buf()
-    }
-}
-
 /// One bounded, symlink-safe read of a handover file, in the
 /// shape `read_live_handover` reports: the path travels with the
 /// error, and absence keeps the `NotFound` kind so the caller
@@ -926,6 +911,70 @@ fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::i
 /// filter ran, or when reclaim reaches a run that finished long
 /// before. A malformed file errors: it stays for human triage,
 /// never silently deleted.
+/// The completed guard is re-checked on a fresh read immediately
+/// before any mutation, so a completion or claim landing after
+/// the first read is observed instead of clobbered — and the
+/// revoke write is conditional on the file still being the one
+/// just read, so a completion landing between the fresh read and
+/// the write refuses instead of overwriting it. The check and
+/// the rename are still two separate operations, so a transition
+/// landing in that last instant is not caught — the guard only
+/// narrows the window to one read plus one rename.
+const REVOKE_RECHECK_ATTEMPTS: usize = 3;
+
+/// The outcome of re-checking the revoke target on a fresh read
+/// immediately before mutating it: the file finished since the
+/// first read, vanished, or is still revocable with the fresh
+/// live path, file, and the raw text and mtime the guarded write
+/// compares against — the write serializes the fresh file, never
+/// the stale first read.
+#[derive(Debug)]
+enum RecheckedRevoke {
+    Park,
+    Gone,
+    Proceed(RecheckedFile),
+}
+
+/// A handover file as it stands at re-check time: the parsed
+/// file plus the raw text it was parsed from and its mtime, so
+/// the guarded write refuses when either moved.
+#[derive(Debug)]
+struct RecheckedFile {
+    live: PathBuf,
+    file: Box<HandoverFile>,
+    text: String,
+    mtime: Option<std::time::SystemTime>,
+}
+
+/// Re-read the live handover file and re-run the completed guard
+/// on the fresh read: a completion landing between the first read
+/// and the revoke mutation must park the file, not be clobbered
+/// to revoked, and a claim landing in the same window must be
+/// observed — a claimed file is revoked, never removed as
+/// unclaimed. A vanished file is already gone; any other read or
+/// parse failure errors, so the file stays for human triage.
+fn recheck_revoke_target(path: &Path) -> Result<RecheckedRevoke, String> {
+    let (live, text) = match read_live_handover(path) {
+        Ok(found) => found,
+        Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RecheckedRevoke::Gone);
+        }
+        Err((_, e)) => return Err(e.to_string()),
+    };
+    let file: HandoverFile = serde_json::from_str(&text)
+        .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
+    if file.state == HANDOVER_STATE_COMPLETED || completion_file_present(&file, &live) {
+        return Ok(RecheckedRevoke::Park);
+    }
+    let mtime = std::fs::metadata(&live).and_then(|m| m.modified()).ok();
+    Ok(RecheckedRevoke::Proceed(RecheckedFile {
+        live,
+        file: Box::new(file),
+        text,
+        mtime,
+    }))
+}
+
 pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, String> {
     let (live, text) = match read_live_handover(path) {
         Ok(found) => found,
@@ -938,26 +987,60 @@ pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, 
             return Err(e.to_string());
         }
     };
-    let mut file: HandoverFile = serde_json::from_str(&text)
+    let file: HandoverFile = serde_json::from_str(&text)
         .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
     if file.state == HANDOVER_STATE_COMPLETED || completion_file_present(&file, &live) {
         return Ok(RevokeOutcome::Completed);
     }
-    if live.as_path() == path && file.state == HANDOVER_STATE_REQUESTED {
-        std::fs::remove_file(&live).map_err(|e| {
-            format!(
-                "cannot remove unclaimed handover file {}: {e}",
-                live.display()
-            )
-        })?;
-        return Ok(RevokeOutcome::Removed);
+    // The guard above was checked on the first read; re-check it
+    // on a fresh read before mutating anything, and retry the
+    // whole re-check when the file moves under us — a claim
+    // landing between the re-check and the removal is observed on
+    // the next pass instead of removing a claimed file, and a
+    // completion landing between the re-check and the write is
+    // refused by the guarded write instead of being clobbered.
+    for _ in 0..REVOKE_RECHECK_ATTEMPTS {
+        match recheck_revoke_target(path)? {
+            RecheckedRevoke::Park => return Ok(RevokeOutcome::Completed),
+            RecheckedRevoke::Gone => return Ok(RevokeOutcome::Gone),
+            RecheckedRevoke::Proceed(fresh) => {
+                if fresh.live.as_path() == path && fresh.file.state == HANDOVER_STATE_REQUESTED {
+                    match std::fs::remove_file(&fresh.live) {
+                        Ok(()) => return Ok(RevokeOutcome::Removed),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => {
+                            return Err(format!(
+                                "cannot remove unclaimed handover file {}: {e}",
+                                fresh.live.display()
+                            ));
+                        }
+                    }
+                }
+                let mut file = *fresh.file;
+                file.revoked = Some(reason.to_string());
+                file.state = HANDOVER_STATE_REVOKED.to_string();
+                let new_text = serde_json::to_string_pretty(&file).map_err(|e| {
+                    format!(
+                        "cannot serialize handover file {}: {e}",
+                        fresh.live.display()
+                    )
+                })?;
+                let written = atomic_write_if_unchanged(
+                    &fresh.live,
+                    &new_text,
+                    fresh.mtime,
+                    Some(hash_bytes(fresh.text.as_bytes())),
+                )?;
+                if written {
+                    return Ok(RevokeOutcome::Revoked);
+                }
+            }
+        }
     }
-    file.revoked = Some(reason.to_string());
-    file.state = HANDOVER_STATE_REVOKED.to_string();
-    let text = serde_json::to_string_pretty(&file)
-        .map_err(|e| format!("cannot serialize handover file {}: {e}", live.display()))?;
-    atomic_write(&live, &text)?;
-    Ok(RevokeOutcome::Revoked)
+    Err(format!(
+        "handover file {} kept changing while revoking; left for human triage",
+        path.display()
+    ))
 }
 
 /// What marking a handover file `collected` does: the run
@@ -976,34 +1059,36 @@ pub enum MarkCollectedOutcome {
 /// daemon's own collect mark (design §2), written once the
 /// outcome was routed, so the watcher archives the file and a
 /// later cycle never collects the run twice. The read goes
-/// through the bounded, symlink-safe reader — an unbounded
-/// `read_to_string` would let a watcher-written file of any
-/// size (or a symlink out of the handover dir) into the daemon
-/// — and the write is atomic (the same `atomic_write` the
-/// writer uses) and preserves every other field. The transition
-/// runs out of `completed` as read: a watcher failed/revoked
-/// transition that landed before the read is left in place, not
-/// clobbered to collected, so the terminal state stands for the
-/// watcher — but the check and the write are not atomic, so a
-/// transition landing between the read and the write is still
-/// clobbered. A file already gone — or gone between the live-path
-/// pick and the read — is already gone: the inner NotFound maps
-/// to Gone, like `read_live` does, instead of erroring on a file
-/// that vanished in between. A malformed file errors: it stays
-/// for human triage, never silently deleted. Only the routed tail
-/// calls this: crash-pathed runs keep their terminal state, and a
+/// through the live reader, not the path probe — a claimed
+/// directory or FIFO is corruption, and the reader surfaces it
+/// as an error instead of routing around it to the recorded
+/// path and reporting the run gone. The read is bounded and
+/// symlink-safe — an unbounded `read_to_string` would let a
+/// watcher-written file of any size (or a symlink out of the
+/// handover dir) into the daemon — and the write is atomic (the
+/// same `atomic_write` the writer uses) and preserves every
+/// other field. The transition runs out of `completed` as read:
+/// a watcher failed/revoked transition that landed before the
+/// read is left in place, not clobbered to collected, so the
+/// terminal state stands for the watcher — but the check and the
+/// write are not atomic, so a transition landing between the read
+/// and the write is still clobbered. A file already gone is
+/// already gone: the inner NotFound maps to Gone, like
+/// `read_live` does, instead of erroring on a file that vanished
+/// in between. A malformed file errors: it stays for human
+/// triage, never silently deleted. Only the routed tail calls
+/// this: crash-pathed runs keep their terminal state, and a
 /// cap-stopped run stays parked, unmarked.
 pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, String> {
-    let live = live_handover_path(path);
-    // Read by attempt, not by probe: a file that vanishes
-    // between an `exists()` check and the read would error
-    // instead of reporting Gone, failing the collect's
-    // bookkeeping after the routing already succeeded.
-    let mut file = match HandoverFile::read_from(&live) {
-        Ok(file) => file,
-        Err(WorkdirReadError::NotFound(_)) => return Ok(MarkCollectedOutcome::Gone),
-        Err(e) => return Err(e.to_string()),
+    let (live, text) = match read_live_handover(path) {
+        Ok(found) => found,
+        Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(MarkCollectedOutcome::Gone);
+        }
+        Err((_, e)) => return Err(e.to_string()),
     };
+    let mut file: HandoverFile = serde_json::from_str(&text)
+        .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
     if file.state != HANDOVER_STATE_COMPLETED {
         return Ok(MarkCollectedOutcome::NotCompleted);
     }
@@ -1017,7 +1102,10 @@ pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, Stri
 /// Whether the completion file the handover file names exists:
 /// an empty `completion_path` proves nothing — resolving it
 /// against the handover dir yields the dir itself, which always
-/// exists — so it reads as absent, never as present.
+/// exists — so it reads as absent, never as present. Only a
+/// regular file counts, and the metadata is not followed: a
+/// symlink at the path proves nothing either, matching the
+/// collect reader's regular-file check (`read_workdir_file`).
 fn completion_file_present(file: &HandoverFile, live: &Path) -> bool {
     if file.completion_path.is_empty() {
         return false;
@@ -1031,7 +1119,7 @@ fn completion_file_present(file: &HandoverFile, live: &Path) -> bool {
             None => completion.to_path_buf(),
         }
     };
-    completion.exists()
+    std::fs::symlink_metadata(&completion).is_ok_and(|m| m.is_file())
 }
 
 /// True when the Muse run behind the handover file at `path`
@@ -1944,6 +2032,139 @@ mod tests {
         let parked = read_handover_file(&recorded);
         assert_eq!(parked.revoked, None);
         assert_eq!(parked.state, HANDOVER_STATE_REQUESTED);
+    }
+
+    #[test]
+    fn recheck_parks_a_completed_file() {
+        // The re-check reads the file as it stands at write
+        // time: a run that finished after the first read parks
+        // instead of being revoked.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        assert!(matches!(
+            recheck_revoke_target(&recorded).unwrap(),
+            RecheckedRevoke::Park
+        ));
+    }
+
+    #[test]
+    fn recheck_parks_a_run_with_a_completion_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        assert!(matches!(
+            recheck_revoke_target(&recorded).unwrap(),
+            RecheckedRevoke::Park
+        ));
+    }
+
+    #[test]
+    fn recheck_reports_a_vanished_file_as_gone() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("run-1.json");
+        assert!(matches!(
+            recheck_revoke_target(&path).unwrap(),
+            RecheckedRevoke::Gone
+        ));
+    }
+
+    #[test]
+    fn recheck_returns_the_fresh_file_for_a_live_run() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        match recheck_revoke_target(&recorded).unwrap() {
+            RecheckedRevoke::Proceed(fresh) => {
+                assert_eq!(fresh.live, recorded);
+                assert_eq!(fresh.file.state, HANDOVER_STATE_REQUESTED);
+            }
+            RecheckedRevoke::Park => panic!("expected Proceed, got Park"),
+            RecheckedRevoke::Gone => panic!("expected Proceed, got Gone"),
+        }
+    }
+
+    #[test]
+    fn revoke_refuses_an_over_cap_file() {
+        // The revoke read goes through the bounded reader: a
+        // handover file over the cap errors instead of reading
+        // unbounded.
+        use crate::live_executor::MAX_COMPLETION_FILE_BYTES;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("run-1.json");
+        std::fs::write(&path, " ".repeat((MAX_COMPLETION_FILE_BYTES + 1) as usize)).unwrap();
+        let err = revoke_handover_file(&path, "reclaimed stale lock").unwrap_err();
+        assert!(err.contains("over the"), "{err}");
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn completion_file_present_ignores_a_directory() {
+        // A directory at the completion path is not a
+        // completion file: the run has not finished, so revoke
+        // proceeds instead of parking it.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        std::fs::create_dir(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+        )
+        .unwrap();
+        assert!(!handover_completion_present(&recorded));
+        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Removed);
+        assert!(!recorded.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn completion_file_present_ignores_a_symlink() {
+        // A symlink at the completion path proves nothing: the
+        // metadata is not followed, so a link to a real file
+        // still reads as absent and revoke proceeds.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let target = dir
+            .path()
+            .join("work")
+            .join("run-1")
+            .join("real-completion.json");
+        std::fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(
+            &target,
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+        )
+        .unwrap();
+        assert!(!handover_completion_present(&recorded));
+        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Removed);
+        assert!(!recorded.exists());
+    }
+
+    #[test]
+    fn mark_collected_errors_on_a_claimed_directory() {
+        // A directory at the claimed path is corruption, not an
+        // absent run: the mark surfaces it instead of routing
+        // around it to the recorded path.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        std::fs::create_dir(dir.path().join("run-1.claimed.json")).unwrap();
+        let err = mark_handover_collected(&recorded).unwrap_err();
+        assert!(err.contains("is not a regular file"), "{err}");
+        assert_eq!(
+            read_handover_file(&recorded).state,
+            HANDOVER_STATE_COMPLETED
+        );
     }
 
     #[test]

@@ -35,10 +35,9 @@ use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardVerdict;
 use crate::handover::{
-    mark_handover_collected, revoke_handover_file, HandoverFile, HandoverReadError,
-    MarkCollectedOutcome, MuseExecutor, RevokeOutcome, HANDOVER_STATE_COLLECTED,
-    HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED, HANDOVER_STATE_REQUESTED,
-    HANDOVER_STATE_REVOKED,
+    mark_handover_collected, HandoverFile, HandoverReadError, MarkCollectedOutcome, MuseExecutor,
+    HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED,
+    HANDOVER_STATE_REQUESTED, HANDOVER_STATE_REVOKED,
 };
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::live_executor::{
@@ -572,26 +571,10 @@ pub(crate) fn reclaim_for_cycle(
     let queue_report = queue
         .reclaim_stale(now, dry_run)
         .map_err(|e| format!("reclaim failed: {e}"))?;
-    // A reclaimed Muse spawn leaves its handover file behind: the
-    // watcher closes the worker on a revoked file, so write
-    // `revoked` into it instead of deleting it — deleting would
-    // leave the worker mutating with no signal until its next
-    // heartbeat. A file still `requested` was never claimed, so
-    // no worker exists to close: the revoke removes it, like the
-    // orphan cleanup before it. Best-effort — a
-    // missing file is already gone, any other failure is logged,
-    // never fatal. In dry-run the report carries none.
-    for (path, reason) in &queue_report.cleared_handover_paths {
-        match revoke_handover_file(std::path::Path::new(path), reason) {
-            Ok(RevokeOutcome::Completed) => {
-                eprintln!("reclaim: handover file {path} already completed, left in place");
-            }
-            Ok(_) => {}
-            Err(e) => {
-                eprintln!("reclaim: cannot revoke handover file {path}: {e}");
-            }
-        }
-    }
+    // The reclaim resolved each cleared spawn's handover revoke
+    // before clearing it (see `Queue::reclaim_stale`): a run
+    // that finished after the filter keeps its spawn for the
+    // next collect instead of being revoked away from under it.
     let queue_silence = queue
         .escalate_content_silence(now, dry_run)
         .map_err(|e| format!("reclaim failed: {e}"))?;
@@ -1037,13 +1020,17 @@ fn collect_muse_entry(
     let handover = match HandoverFile::read_live(std::path::Path::new(handover_path)) {
         Ok(handover) => handover,
         Err(HandoverReadError::NotFound) => {
+            // The handover is gone: the revoke removed it before a
+            // restart saved the queue, or the watcher archived it.
+            // Either way the run has no state to prove, and the
+            // entry will never progress. The park carries no
+            // heartbeat, like the revoked arm below: a heartbeat
+            // would defer reclaim forever, and reclaim must clear
+            // the spawn and requeue a fresh run.
             eprintln!(
-                "collect: {}: handover file absent, leaving parked",
+                "collect: {}: handover file absent, leaving parked without a heartbeat",
                 entry.package
             );
-            if heartbeat_parked_log(queue, entry, now, dry_run) {
-                report.save_failed = true;
-            }
             return Ok(false);
         }
         Err(HandoverReadError::Other(e)) => {
@@ -13416,12 +13403,22 @@ mod tests {
     }
 
     #[test]
-    fn collect_muse_handover_unreadable_parks() {
-        // No handover file at all: the run's state cannot be
-        // proven, so it parks with a heartbeat instead of
-        // collecting on unproven state.
+    fn collect_muse_missing_handover_parks_without_heartbeat() {
+        // No handover file at all: the revoke removed it before a
+        // restart saved the queue, so the entry still carries its
+        // spawn. Collect parks it WITHOUT a heartbeat — a heartbeat
+        // would defer reclaim forever — so reclaim clears the
+        // spawn and requeues a fresh run.
         let (dir, mut queue, dry, workdir, completion, verdict) =
-            muse_valid_setup("muse-no-handover", "completed", false);
+            muse_valid_setup("muse-no-handover", "completed", true);
+        let before = queue
+            .find("foo")
+            .unwrap()
+            .lock
+            .clone()
+            .unwrap()
+            .last_progress_at
+            .clone();
         std::fs::remove_file(dir.join("handover").join("run-1.json")).unwrap();
         write_muse_completion(&workdir, &completion);
         write_muse_verdict(&workdir, &verdict);
@@ -13431,6 +13428,17 @@ mod tests {
         assert_eq!(report.escalated, 0);
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_some());
+        // No heartbeat landed: the lock's progress timestamp is
+        // unchanged, so the stale lock stays reclaimable.
+        assert_eq!(stored.lock.as_ref().unwrap().last_progress_at, before);
+        // And reclaim now clears the spawn and requeues the entry
+        // instead of the heartbeat pinning it in_progress forever.
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.spawn_record.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14276,6 +14284,37 @@ mod tests {
         assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
         assert_eq!(revoked.state, "revoked");
         assert!(!handover_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_escalates_when_the_revoke_fails_permanently() {
+        // A malformed handover file fails the revoke the same way
+        // every cycle: the entry is escalated for triage instead
+        // of pinned in_progress with its stale lock forever. The
+        // malformed file stays for the human; the escalated entry
+        // keeps no live spawn.
+        let (dir, mut queue, dry, handover_path) =
+            muse_spawn_setup("reclaim-muse-revoke-fails", 1000);
+        std::fs::write(&handover_path, "{not json").unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(summary.queue_parked, 1);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        assert!(stored.lock.is_none());
+        assert!(stored.spawn_record.is_none());
+        assert!(
+            stored
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("permanently unreadable"),
+            "{:?}",
+            stored.escalation_reason
+        );
+        assert!(handover_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15175,11 +15214,13 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn collect_non_opencode_save_failure_sets_save_failed() {
-        // The no-collector-yet tail shares the parked tail too: a
-        // Muse spawn stays parked, and a heartbeat whose save never
-        // lands must ride the report's save_failed like the other
-        // three park paths.
+    fn collect_muse_missing_handover_needs_no_save() {
+        // The missing-handover tail parks WITHOUT a heartbeat, so
+        // it writes nothing: a read-only queue dir leaves the
+        // entry parked with its spawn and does NOT set
+        // save_failed — there is no heartbeat whose save could
+        // fail. The other park paths still heartbeat, and a
+        // failed heartbeat save there still rides save_failed.
         let dir = test_dir("non-opencode-save-fails");
         let workdir = dir.join("run-1");
         std::fs::create_dir_all(&workdir).unwrap();
@@ -15223,10 +15264,12 @@ mod tests {
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         assert!(
-            report.save_failed,
-            "a failed heartbeat save on the non-opencode path must set save_failed"
+            !report.save_failed,
+            "no heartbeat was attempted on the missing-handover path, so no save could fail"
         );
         assert!(report.outcomes.is_empty());
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
