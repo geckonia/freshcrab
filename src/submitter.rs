@@ -297,8 +297,12 @@ enum FileOutcome {
     /// way forever. Drop the filing and escalate.
     Fatal { reason: String },
     /// The server refused transiently: keep the filing, retry after
-    /// an hour.
-    Retryable { reason: String },
+    /// an hour. reached_post records whether the filing POST ran:
+    /// only a POST failure proves the refusal shape changed, so
+    /// only it may reset the validator-refusal streak; a pre-POST
+    /// failure (tree re-read, stranded/landed re-check, open-SR
+    /// check, intent persist) preserves the streak.
+    Retryable { reason: String, reached_post: bool },
     /// The recorded verdict is GO with nits: the filing waits for
     /// the OCR fix loop (R-M2) — the submitter routes a handoff to
     /// re-spawn the worker with the nit findings, bounded by
@@ -578,38 +582,54 @@ fn run_direct_filings(
                     forward: false,
                 });
             }
-            FileOutcome::Retryable { reason } => {
+            FileOutcome::Retryable {
+                reason,
+                reached_post,
+            } => {
                 // A deterministic validator refusal escalates after
                 // the third consecutive refusal (first refusal + 2
                 // hourly retries): the same filing refuses
                 // identically every hour until the package content
                 // changes, and the LLM cannot unblock it on its
                 // own — past that point a human owns it. Any other
-                // Retryable resets the streak: the refusal shape
-                // changed, so the count starts over.
+                // POST failure resets the streak: the refusal shape
+                // changed, so the count starts over. A pre-POST
+                // failure never reached the validator, so it
+                // preserves the streak: alternating refusal and
+                // transient pre-POST failure still reaches the
+                // third counted refusal, and a persistently failing
+                // pre-POST step cannot skip silently forever.
+                // Only a POST failure proves the refusal shape
+                // changed, so the match below runs only when the
+                // POST was reached.
                 let mut filing = filing.clone();
-                let escalate_reason = match validator_refusal_rule(&reason) {
-                    Some(rule) => {
-                        let count =
-                            if filing.validator_refusal_rule.as_deref() == Some(rule.as_str()) {
+                let escalate_reason = if !reached_post {
+                    None
+                } else {
+                    match validator_refusal_rule(&reason) {
+                        Some(rule) => {
+                            let count = if filing.validator_refusal_rule.as_deref()
+                                == Some(rule.as_str())
+                            {
                                 filing.validator_refusal_count.saturating_add(1)
                             } else {
                                 1
                             };
-                        filing.validator_refusal_rule = Some(rule.clone());
-                        filing.validator_refusal_count = count;
-                        if count >= VALIDATOR_REFUSAL_ESCALATE_AFTER {
-                            Some(format!(
+                            filing.validator_refusal_rule = Some(rule.clone());
+                            filing.validator_refusal_count = count;
+                            if count >= VALIDATOR_REFUSAL_ESCALATE_AFTER {
+                                Some(format!(
                                 "validator refusal for {package}: rule {rule} refused the filing {count} cycles in a row; escalating for a human"
                             ))
-                        } else {
+                            } else {
+                                None
+                            }
+                        }
+                        None => {
+                            filing.validator_refusal_rule = None;
+                            filing.validator_refusal_count = 0;
                             None
                         }
-                    }
-                    None => {
-                        filing.validator_refusal_rule = None;
-                        filing.validator_refusal_count = 0;
-                        None
                     }
                 };
                 if let Some(reason) = escalate_reason {
@@ -996,6 +1016,7 @@ fn file_pending_filing(
                     "cannot re-read the branch tree for {}: {err}",
                     entry.package
                 ),
+                reached_post: false,
             };
         }
     }
@@ -1026,6 +1047,7 @@ fn file_pending_filing(
                     "cannot re-check the stranded/landed legs for {}: {err}",
                     entry.package
                 ),
+                reached_post: false,
             };
         }
     }
@@ -1269,6 +1291,7 @@ fn file_submit(
             restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::Retryable {
                 reason: format!("cannot check for an open SR for {}: {err}", entry.package),
+                reached_post: false,
             };
         }
     }
@@ -1280,7 +1303,10 @@ fn file_submit(
         // The record runs before the POST: nothing was attempted,
         // so give back the attempt the lock take spent.
         restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
-        return FileOutcome::Retryable { reason };
+        return FileOutcome::Retryable {
+            reason,
+            reached_post: false,
+        };
     }
     match gateway.file_submit(&payload, dry_run) {
         Ok(Some(filed)) => FileOutcome::Filed(filed.id),
@@ -1342,7 +1368,10 @@ fn file_maintenance_obs(
         // The record runs before the POST: nothing was attempted,
         // so give back the attempt the lock take spent.
         restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
-        return FileOutcome::Retryable { reason };
+        return FileOutcome::Retryable {
+            reason,
+            reached_post: false,
+        };
     }
     match gateway.file_maintenance_update(&MaintenanceTarget::Obs(payload), dry_run) {
         Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
@@ -1489,7 +1518,10 @@ fn file_maintenance_gitea(
         // The record runs before the POST: nothing was attempted,
         // so give back the attempt the lock take spent.
         restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
-        return FileOutcome::Retryable { reason };
+        return FileOutcome::Retryable {
+            reason,
+            reached_post: false,
+        };
     }
     match gateway.file_maintenance_update(&target, dry_run) {
         Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
@@ -1515,7 +1547,9 @@ fn submitted_id(submitted: &Submitted) -> String {
 }
 
 /// Map a filing error to the outcome: the one filing-error rule
-/// the three filing arms read. An auth error stops the whole run;
+/// the three filing arms read. This helper only maps filing (POST)
+/// errors, so the retryable it returns always reached the POST.
+/// An auth error stops the whole run;
 /// a duplicate (per the arm's own matcher) is a duplicate;
 /// anything else is retryable. The per-arm duplicate matchers
 /// stay per-arm: the submit 409, the incident wording, and the
@@ -1538,6 +1572,7 @@ fn map_filing_error(
     }
     FileOutcome::Retryable {
         reason: format!("{what} for {package} failed: {err}"),
+        reached_post: true,
     }
 }
 
@@ -1596,7 +1631,7 @@ fn is_foreign_open_forward(err: &GeectlError) -> bool {
 fn validator_refusal_rule(reason: &str) -> Option<String> {
     let after = reason.split_once("refusing to submit")?.1;
     let after = after.split_once("error: ")?.1;
-    let rule = after.split(':').next()?.trim();
+    let rule = after.split_once(':')?.0.trim();
     if rule.is_empty()
         || !rule
             .chars()
@@ -4239,6 +4274,12 @@ mod tests {
             validator_refusal_rule("refusing to submit a/b to c/d: error: : empty"),
             None
         );
+        // A bare error word with no trailing colon is not a rule:
+        // the error-rule shape requires the colon after the rule.
+        assert_eq!(
+            validator_refusal_rule("refusing to submit a/b to c/d: error: version-downgrade"),
+            None
+        );
     }
 
     /// A past timestamp for expiring a filing's retry backoff in
@@ -4545,6 +4586,96 @@ mod tests {
             Some("version-downgrade")
         );
         assert_eq!(filing.validator_refusal_count, 1);
+    }
+
+    #[test]
+    fn pre_post_transient_failure_between_refusals_preserves_the_streak() {
+        // Round-2 review (plusky): a transient failure that never
+        // reached the filing POST preserves the streak — only a
+        // POST failure proves the refusal shape changed. An
+        // alternating refusal / pre-POST transient sequence still
+        // reaches the third counted refusal and escalates.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        let gateway = refusing_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        let filing = pending_filing(&queue, "foo");
+        assert_eq!(
+            filing.validator_refusal_rule.as_deref(),
+            Some("version-downgrade")
+        );
+        assert_eq!(filing.validator_refusal_count, 1);
+        // An hour later, the worker's rebuild kept the streak.
+        expire_filing_backoff(&mut queue, &tree, &dry);
+        // A pre-POST transient failure now: the open-SR check
+        // fails before the POST runs, so the streak survives.
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.has_open_sr = Err(GeectlError::new(
+            ErrorKind::InternalError,
+            "connection reset",
+        ));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        let filing = pending_filing(&queue, "foo");
+        assert_eq!(
+            filing.validator_refusal_rule.as_deref(),
+            Some("version-downgrade"),
+            "a pre-POST transient failure preserves the streak"
+        );
+        assert_eq!(filing.validator_refusal_count, 1);
+        // An hour later, the next same-rule refusal counts from
+        // 2 — and the one after it escalates.
+        expire_filing_backoff(&mut queue, &tree, &dry);
+        let gateway = refusing_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        assert_eq!(pending_filing(&queue, "foo").validator_refusal_count, 2);
+        expire_filing_backoff(&mut queue, &tree, &dry);
+        let gateway = refusing_gateway();
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 1);
     }
 
     #[test]
@@ -5470,9 +5601,14 @@ mod tests {
         }) as Rc<dyn Fn()>);
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
         let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
-        let FileOutcome::Retryable { reason } = outcome else {
+        let FileOutcome::Retryable {
+            reason,
+            reached_post,
+        } = outcome
+        else {
             panic!("expected Retryable for a failed intent persist");
         };
+        assert!(!reached_post, "the intent persist runs before the POST");
         assert!(
             reason.contains("cannot persist the filing intent"),
             "the Retryable names the failed intent persist: {reason}"
@@ -5500,9 +5636,14 @@ mod tests {
         gateway.file_maintenance_update = Ok(None);
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
         let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
-        let FileOutcome::Retryable { reason } = outcome else {
+        let FileOutcome::Retryable {
+            reason,
+            reached_post,
+        } = outcome
+        else {
             panic!("expected Retryable for a failed intent persist");
         };
+        assert!(!reached_post, "the intent persist runs before the POST");
         assert!(
             reason.contains("cannot persist the filing intent"),
             "the Retryable names the failed intent persist: {reason}"
@@ -5534,9 +5675,14 @@ mod tests {
         gateway.file_maintenance_update = Ok(None);
         std::fs::remove_dir_all(&dir).expect("remove temp dir");
         let outcome = file_pending_filing(&mut queue, &gateway, &entry, &filing, None, None, &dry);
-        let FileOutcome::Retryable { reason } = outcome else {
+        let FileOutcome::Retryable {
+            reason,
+            reached_post,
+        } = outcome
+        else {
             panic!("expected Retryable for a failed intent persist");
         };
+        assert!(!reached_post, "the intent persist runs before the POST");
         assert!(
             reason.contains("cannot persist the filing intent"),
             "the Retryable names the failed intent persist: {reason}"

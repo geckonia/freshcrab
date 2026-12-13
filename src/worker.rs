@@ -3151,6 +3151,12 @@ fn pending_filing_mismatch(
     if expected.retry_after != actual.retry_after {
         return Some("retry_after");
     }
+    if expected.validator_refusal_rule != actual.validator_refusal_rule {
+        return Some("validator_refusal_rule");
+    }
+    if expected.validator_refusal_count != actual.validator_refusal_count {
+        return Some("validator_refusal_count");
+    }
     if expected.tree != actual.tree {
         return Some("tree");
     }
@@ -7982,6 +7988,28 @@ mod tests {
         assert_eq!(
             pending_filing_mismatch(&expected, &test_filing(changed)),
             Some("changes_entry")
+        );
+    }
+
+    #[test]
+    fn pending_filing_mismatch_catches_forged_streak_fields() {
+        // The streak travels with the retry (round-1 design), so a
+        // forged rule/count must fail the same check that catches
+        // a forged retry_after.
+        let entry = "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n";
+        let expected = test_filing(entry);
+        let mut forged = test_filing(entry);
+        forged.validator_refusal_rule = Some("version-downgrade".to_string());
+        forged.validator_refusal_count = 2;
+        assert_eq!(
+            pending_filing_mismatch(&expected, &forged),
+            Some("validator_refusal_rule")
+        );
+        let mut forged = test_filing(entry);
+        forged.validator_refusal_count = 1;
+        assert_eq!(
+            pending_filing_mismatch(&expected, &forged),
+            Some("validator_refusal_count")
         );
     }
 }
