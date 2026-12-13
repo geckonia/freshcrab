@@ -1625,21 +1625,53 @@ fn is_foreign_open_forward(err: &GeectlError) -> bool {
 /// duplicate matcher keys on wording. Any other InvalidInput
 /// (payload validation, a read failure, the scmsync/podman
 /// refusals — which carry no `error: <rule>:` segment) is a
-/// retryable failure, never this refusal. A rule id is kebab-case;
-/// an unparsable segment is not a refusal (fail-closed toward
-/// retry, never escalation).
+/// retryable failure, never this refusal. A rule id is kebab-case,
+/// except the changelog validator's ids, which geectl 0.3.8 renders
+/// PascalCase (`Rule::id()`); the matcher accepts exactly those
+/// known ids and nothing else. An unparsable segment is not a
+/// refusal (fail-closed toward retry, never escalation).
 fn validator_refusal_rule(reason: &str) -> Option<String> {
     let after = reason.split_once("refusing to submit")?.1;
     let after = after.split_once("error: ")?.1;
     let rule = after.split_once(':')?.0.trim();
-    if rule.is_empty()
-        || !rule
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-    {
+    if rule.is_empty() {
+        return None;
+    }
+    let kebab = rule
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !kebab && !is_changelog_rule(rule) {
         return None;
     }
     Some(rule.to_string())
+}
+
+/// The changelog validator's rule ids, exactly as geectl 0.3.8
+/// renders them (`Rule::id()` in `src/changelog/validate.rs`) —
+/// PascalCase, unlike every other registry validator's kebab-case
+/// ids. The matcher accepts only these known ids: an unknown
+/// PascalCase segment is still not a refusal.
+const CHANGELOG_RULE_IDS: [&str; 16] = [
+    "SpecHasChangesFile",
+    "SubmissionCarriesEntry",
+    "SpecHasChangelog",
+    "PatchesMentionedInChangelog",
+    "EntrySequence",
+    "ChangesFileBelongsToPackage",
+    "FilesReferencedInSpec",
+    "VersionTag",
+    "EntryNeedsDetail",
+    "LicenseMatchesSpec",
+    "ChangesFileFormat",
+    "BugReferences",
+    "UpstreamReleases",
+    "EntryAuthorMatchesSubmitter",
+    "SpecChangeCoverage",
+    "EntryClaimsMatchDiff",
+];
+
+fn is_changelog_rule(rule: &str) -> bool {
+    CHANGELOG_RULE_IDS.contains(&rule)
 }
 
 /// The maintenance-incident dedup refusal carries no AlreadyExists
@@ -4259,6 +4291,16 @@ mod tests {
             ),
             Some("copyright-holder-removed".to_string())
         );
+        // A changelog refusal renders a PascalCase rule id
+        // (geectl 0.3.8 `Rule::id()`); the matcher accepts it, and
+        // it shadows a later kebab-case rule in the same refusal
+        // because the changelog validator runs before it.
+        assert_eq!(
+            validator_refusal_rule(
+                "refusing to submit a/b to c/d: error: SpecHasChangesFile: foo.spec:0: no matching foo.changes file for this spec; error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target"
+            ),
+            Some("SpecHasChangesFile".to_string())
+        );
     }
 
     #[test]
@@ -4299,6 +4341,13 @@ mod tests {
         // the error-rule shape requires the colon after the rule.
         assert_eq!(
             validator_refusal_rule("refusing to submit a/b to c/d: error: version-downgrade"),
+            None
+        );
+        // An unknown PascalCase id is not a refusal either: the
+        // matcher accepts only the known changelog ids, never an
+        // arbitrary capitalised segment (fail-closed toward retry).
+        assert_eq!(
+            validator_refusal_rule("refusing to submit a/b to c/d: error: NotARealRule: something"),
             None
         );
     }
@@ -4359,6 +4408,16 @@ mod tests {
         gateway
     }
 
+    fn refusing_gateway_changelog() -> FakeObsGateway {
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Err(GeectlError::new(
+            ErrorKind::InvalidInput,
+            "refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: SpecHasChangesFile: foo.spec:0: no matching foo.changes file for this spec",
+        ));
+        gateway
+    }
+
     #[test]
     fn validator_refusal_escalates_submit_on_third_consecutive_refusal() {
         // #563 item 4: a deterministic validator refusal escalates
@@ -4388,6 +4447,90 @@ mod tests {
         assert_eq!(
             filing.validator_refusal_rule.as_deref(),
             Some("version-downgrade")
+        );
+        assert_eq!(filing.validator_refusal_count, 1);
+        // Second refusal, an hour later: the worker's rebuild kept
+        // the streak (same tree), so the count reaches 2.
+        expire_filing_backoff(&mut queue, &tree, &dry);
+        assert_eq!(
+            pending_filing(&queue, "foo").validator_refusal_count,
+            1,
+            "the streak survives the worker's rebuild"
+        );
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        assert_eq!(pending_filing(&queue, "foo").validator_refusal_count, 2);
+        // Third refusal: escalated, filing dropped.
+        expire_filing_backoff(&mut queue, &tree, &dry);
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 1);
+        assert_eq!(
+            report
+                .outcomes
+                .iter()
+                .filter(|outcome| outcome.outcome == "escalated")
+                .count(),
+            1
+        );
+        let entry = queue
+            .entries()
+            .iter()
+            .find(|entry| entry.package == "foo")
+            .expect("entry");
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.pending_filing.is_none());
+    }
+
+    #[test]
+    fn validator_refusal_escalates_changelog_submit_on_third_consecutive_refusal() {
+        // #575 OCR low: a changelog refusal renders a PascalCase
+        // rule id (geectl 0.3.8 `Rule::id()`), so the kebab-only
+        // matcher parsed it as None and the streak reset as a
+        // transient failure — retrying forever instead of
+        // escalating. A changelog refusal escalates after the
+        // third consecutive refusal, like any other rule.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .record_pending_filing("foo", submit_filing(tree.clone()), &dry)
+            .expect("record filing");
+        let gateway = refusing_gateway_changelog();
+        // First refusal: deferred an hour, streak at 1.
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            None,
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.direct_skipped, 1);
+        let filing = pending_filing(&queue, "foo");
+        assert_eq!(
+            filing.validator_refusal_rule.as_deref(),
+            Some("SpecHasChangesFile")
         );
         assert_eq!(filing.validator_refusal_count, 1);
         // Second refusal, an hour later: the worker's rebuild kept
