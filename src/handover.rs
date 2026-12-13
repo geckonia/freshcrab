@@ -12,7 +12,7 @@
 use crate::atomic::atomic_write;
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
-use crate::live_executor::read_workdir_file;
+use crate::live_executor::{read_workdir_file, WorkdirReadError};
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{
     now_unix, HandoffDecision, HandoffProgress, HandoffRecord, SpawnRecord, UpdateKind,
@@ -104,21 +104,57 @@ impl HandoverFile {
     /// Read and parse the handover file at `path` (Muse backend,
     /// M5): the same bounded, symlink-safe read the completion
     /// uses — the file is watcher-written, so a missing,
-    /// unparsable, over-cap, or non-regular file fails here and
-    /// collect leaves the entry parked instead of collecting on
-    /// unproven state.
-    pub fn read_from(path: &Path) -> Result<Self, String> {
+    /// unparsable, over-cap, or non-regular file fails here. The
+    /// failure keeps its kind (`WorkdirReadError`): absence is
+    /// `NotFound`, anything else is `Other`, so the caller
+    /// classifies it structurally — collect parks only on
+    /// absence (see `read_live`); mark propagates any failure.
+    pub fn read_from(path: &Path) -> Result<Self, WorkdirReadError> {
         let parent = path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| format!("handover file {} has no parent directory", path.display()))?;
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .ok_or_else(|| format!("handover file {} has no file name", path.display()))?;
+            .ok_or_else(|| {
+                WorkdirReadError::Other(format!(
+                    "handover file {} has no parent directory",
+                    path.display()
+                ))
+            })?;
+        let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| {
+            WorkdirReadError::Other(format!("handover file {} has no file name", path.display()))
+        })?;
         let text = read_workdir_file(parent, name, "handover file")?;
-        serde_json::from_str(&text)
-            .map_err(|e| format!("cannot parse handover file {}: {e}", path.display()))
+        serde_json::from_str(&text).map_err(|e| {
+            WorkdirReadError::Other(format!(
+                "cannot parse handover file {}: {e}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Read the handover file at its live path (Muse backend,
+    /// M5 / #574 CR): the watcher claims by renaming
+    /// `<run_id>.json` to `<run_id>.claimed.json`, so the
+    /// daemon's recorded path is gone after claim and reading it
+    /// directly strands every claimed run parked. Read the
+    /// claimed variant first, falling back to the recorded path
+    /// when it is absent — a read attempt, not an `exists()`
+    /// probe, so a permission-denied read is an error, not a
+    /// silent fall-through to a gone path. A rename landing
+    /// between the two reads parks one cycle — the next cycle
+    /// reads the claimed variant — instead of stranding the run.
+    /// Only absence of both variants is `NotFound`; any other
+    /// read or parse failure is `Other`.
+    pub fn read_live(path: &Path) -> Result<Self, HandoverReadError> {
+        let claimed = claimed_handover_path(path);
+        match Self::read_from(&claimed) {
+            Ok(file) => Ok(file),
+            Err(WorkdirReadError::NotFound(_)) => match Self::read_from(path) {
+                Ok(file) => Ok(file),
+                Err(WorkdirReadError::NotFound(_)) => Err(HandoverReadError::NotFound),
+                Err(e) => Err(HandoverReadError::Other(e.to_string())),
+            },
+            Err(e) => Err(HandoverReadError::Other(e.to_string())),
+        }
     }
 }
 
@@ -767,12 +803,31 @@ pub enum RevokeOutcome {
     Gone,
 }
 
-/// The claimed variant of a handover path: the watcher claims by
-/// renaming `<run_id>.json` to `<run_id>.claimed.json`, so the
-/// daemon's recorded path names a file that moved. The live file
-/// is the claimed variant when it exists, else the recorded path.
+/// The claimed variant of a handover path: the watcher claims
+/// by renaming `<run_id>.json` to `<run_id>.claimed.json`.
+fn claimed_handover_path(path: &Path) -> PathBuf {
+    path.with_extension("claimed.json")
+}
+
+/// The failure of a live handover read (Muse backend, M5 /
+/// #574 CR): `NotFound` when neither the claimed variant nor the
+/// recorded path exists — the run has no handover file to read —
+/// and `Other` for any other read or parse failure, which the
+/// caller treats as corruption, not absence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoverReadError {
+    NotFound,
+    Other(String),
+}
+
+/// The live file for a handover path: the claimed variant when
+/// it exists, else the recorded path. The probe form, for the
+/// writers (`revoke`, `mark`, the completion probe) — the
+/// readers that must tell absence from corruption use
+/// `HandoverFile::read_live` instead, which reads rather than
+/// probing.
 fn live_handover_path(path: &Path) -> PathBuf {
-    let claimed = path.with_extension("claimed.json");
+    let claimed = claimed_handover_path(path);
     if claimed.exists() {
         claimed
     } else {
@@ -818,32 +873,42 @@ pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, 
 
 /// What marking a handover file `collected` did (M5): the run
 /// was collected, so the watcher archives the file; a file
-/// already gone needs nothing.
+/// already gone needs nothing; a file no longer `completed` is
+/// left in place — the watcher moved it, and the mark must not
+/// clobber the terminal state it moved to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkCollectedOutcome {
     Marked,
     Gone,
+    NotCompleted,
 }
 
 /// Write `collected` into the handover file at `path` (M5): the
 /// daemon's own collect mark (design §2), written once the
 /// outcome was routed, so the watcher archives the file and a
-/// later cycle never collects the run twice. The write is atomic
-/// (the same `atomic_write` the writer uses) and preserves every
-/// other field. A file already gone is already gone. A malformed
-/// file errors: it stays for human triage, never silently
-/// deleted. Only the routed tail calls this: crash-pathed runs
-/// keep their terminal state, and a cap-stopped run stays
-/// parked, unmarked.
+/// later cycle never collects the run twice. The read goes
+/// through the bounded, symlink-safe reader — an unbounded
+/// `read_to_string` would let a watcher-written file of any
+/// size (or a symlink out of the handover dir) into the daemon
+/// — and the write is atomic (the same `atomic_write` the
+/// writer uses) and preserves every other field. The transition
+/// runs out of `completed` only: a watcher failed/revoked
+/// transition landing between collect's read and this write is
+/// left in place, not clobbered to collected, so the terminal
+/// state stands for the watcher. A file already gone is already
+/// gone. A malformed file errors: it stays for human triage,
+/// never silently deleted. Only the routed tail calls this:
+/// crash-pathed runs keep their terminal state, and a
+/// cap-stopped run stays parked, unmarked.
 pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, String> {
     let live = live_handover_path(path);
     if !live.exists() {
         return Ok(MarkCollectedOutcome::Gone);
     }
-    let text = std::fs::read_to_string(&live)
-        .map_err(|e| format!("cannot read handover file {}: {e}", live.display()))?;
-    let mut file: HandoverFile = serde_json::from_str(&text)
-        .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
+    let mut file = HandoverFile::read_from(&live)?;
+    if file.state != HANDOVER_STATE_COMPLETED {
+        return Ok(MarkCollectedOutcome::NotCompleted);
+    }
     file.state = HANDOVER_STATE_COLLECTED.to_string();
     let text = serde_json::to_string_pretty(&file)
         .map_err(|e| format!("cannot serialize handover file {}: {e}", live.display()))?;
@@ -1468,11 +1533,17 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let missing = dir.path().join("handover").join("nope.json");
         let err = HandoverFile::read_from(&missing).unwrap_err();
-        assert!(err.contains("cannot read handover file"), "{err}");
+        assert!(
+            err.to_string().contains("cannot read handover file"),
+            "{err}"
+        );
         let bad = dir.path().join("bad.json");
         std::fs::write(&bad, "{\"run_id\": 1}").unwrap();
         let err = HandoverFile::read_from(&bad).unwrap_err();
-        assert!(err.contains("cannot parse handover file"), "{err}");
+        assert!(
+            err.to_string().contains("cannot parse handover file"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -1604,6 +1675,49 @@ mod tests {
         let revoked = read_handover_file(&recorded);
         assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
         assert_eq!(revoked.state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    fn mark_collected_marks_from_completed_only() {
+        // The collect mark is the daemon's own terminal write:
+        // it transitions out of `completed` only. A watcher
+        // failed/revoked transition landing between collect's
+        // read and this write must not be clobbered to
+        // collected — the terminal state stands for the watcher.
+        let dir = tempfile::TempDir::new().unwrap();
+        let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        assert_eq!(
+            mark_handover_collected(&completed).unwrap(),
+            MarkCollectedOutcome::Marked
+        );
+        assert_eq!(
+            read_handover_file(&completed).state,
+            HANDOVER_STATE_COLLECTED
+        );
+        for state in [
+            HANDOVER_STATE_FAILED,
+            HANDOVER_STATE_REVOKED,
+            HANDOVER_STATE_REQUESTED,
+        ] {
+            let path = write_handover_file(dir.path(), "run-2.json", state);
+            assert_eq!(
+                mark_handover_collected(&path).unwrap(),
+                MarkCollectedOutcome::NotCompleted
+            );
+            assert_eq!(read_handover_file(&path).state, state);
+        }
+    }
+
+    #[test]
+    fn mark_collected_refuses_an_over_cap_file() {
+        // The mark reads through the bounded reader: a handover
+        // file over the cap errors instead of reading unbounded.
+        use crate::live_executor::MAX_COMPLETION_FILE_BYTES;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("run-1.json");
+        std::fs::write(&path, " ".repeat((MAX_COMPLETION_FILE_BYTES + 1) as usize)).unwrap();
+        let err = mark_handover_collected(&path).unwrap_err();
+        assert!(err.contains("over the"), "{err}");
     }
 
     #[test]

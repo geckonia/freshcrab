@@ -36,8 +36,9 @@ use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardVerdict;
 use crate::handover::{
-    mark_handover_collected, revoke_handover_file, HandoverFile, HANDOVER_STATE_COLLECTED,
-    HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED, HANDOVER_STATE_REVOKED,
+    mark_handover_collected, revoke_handover_file, HandoverFile, HandoverReadError,
+    MarkCollectedOutcome, HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED,
+    HANDOVER_STATE_FAILED, HANDOVER_STATE_REVOKED,
 };
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::live_executor::{
@@ -66,8 +67,9 @@ use crate::sources::{env_token, ForgeKind, ForgeSource, PollScope};
 use crate::testing::Testing;
 use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{
-    merge_muse_verdict, read_verdict_sidecar, DryRunExecutor, MuseCompletion, MuseVerdictMerge,
-    UpdateExecutor, Worker, WorkerOutcome,
+    merge_muse_verdict, read_verdict_sidecar, stable_merge_escalation_reason,
+    validate_muse_completion, DryRunExecutor, MuseCompletion, MuseVerdictMerge, UpdateExecutor,
+    Worker, WorkerOutcome,
 };
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
@@ -1023,11 +1025,18 @@ fn collect_muse_entry(
         }
         return Ok(false);
     };
-    let handover = match HandoverFile::read_from(std::path::Path::new(handover_path)) {
+    // The handover is read at its live path (M5 / #574 CR): the
+    // watcher claims by renaming, so the recorded path is gone
+    // after claim and reading it directly strands every claimed
+    // run parked. Absence of both variants parks with a
+    // heartbeat — the run has no state to prove — but any other
+    // read failure is corruption, not absence, and takes the
+    // crash path like an unreadable completion.
+    let handover = match HandoverFile::read_live(std::path::Path::new(handover_path)) {
         Ok(handover) => handover,
-        Err(e) => {
+        Err(HandoverReadError::NotFound) => {
             eprintln!(
-                "collect: {}: handover file unreadable: {e}, leaving parked",
+                "collect: {}: handover file absent, leaving parked",
                 entry.package
             );
             if heartbeat_parked_log(queue, entry, now, dry_run) {
@@ -1035,16 +1044,40 @@ fn collect_muse_entry(
             }
             return Ok(false);
         }
-    };
-    if handover.run_id != spawn.run_id {
-        eprintln!(
-            "collect: {}: handover file names run {} but the spawn is {}, leaving parked",
-            entry.package, handover.run_id, spawn.run_id
-        );
-        if heartbeat_parked_log(queue, entry, now, dry_run) {
-            report.save_failed = true;
+        Err(HandoverReadError::Other(e)) => {
+            route_crash_handoff(
+                queue,
+                router,
+                observer,
+                report,
+                entry,
+                &spawn.workdir,
+                &format!("handover file unreadable: {e}"),
+                dry_run,
+            )?;
+            return Ok(true);
         }
-        return Ok(false);
+    };
+    // A run-id mismatch is permanent corruption (per-run UUID
+    // paths; the watcher never rewrites run_id), not a race to
+    // wait out: parking it heartbeats, so reclaim never clears
+    // it. Log both ids and crash with the stable unknown, so
+    // the per-fingerprint respawn cap can trip.
+    if handover.run_id != spawn.run_id {
+        route_crash_handoff(
+            queue,
+            router,
+            observer,
+            report,
+            entry,
+            &spawn.workdir,
+            &format!(
+                "handover run id mismatch: handover names {} but the spawn is {}",
+                handover.run_id, spawn.run_id
+            ),
+            dry_run,
+        )?;
+        return Ok(true);
     }
     // A failed handover is the watcher's terminal stop without a
     // completion file: the crash path, per the design.
@@ -1062,11 +1095,11 @@ fn collect_muse_entry(
         return Ok(true);
     }
     // Revoked is reclaim's (M6) and collected is the daemon's own
-    // mark: neither is collected twice.
+    // mark: neither is collected twice. The park carries no
+    // heartbeat: the entry is terminal and will never progress,
+    // so a heartbeat would defer reclaim forever instead of
+    // letting it clear the spawn and requeue a fresh run.
     if handover.state == HANDOVER_STATE_REVOKED || handover.state == HANDOVER_STATE_COLLECTED {
-        if heartbeat_parked_log(queue, entry, now, dry_run) {
-            report.save_failed = true;
-        }
         return Ok(false);
     }
     // Completion presence comes before the freshness crash: a
@@ -1174,6 +1207,24 @@ fn collect_muse_entry(
             return Ok(true);
         }
     };
+    // A watcher-attested pair with no verdict sidecar is
+    // deletion/corruption like the missing-completion case:
+    // crash instead of parking a finished run the watcher
+    // already attested — the merge would park it, and the
+    // park heartbeats, so reclaim never clears it.
+    if sidecar.is_none() && handover.state == HANDOVER_STATE_COMPLETED {
+        route_crash_handoff(
+            queue,
+            router,
+            observer,
+            report,
+            entry,
+            &spawn.workdir,
+            "handover state is completed but the verdict sidecar is missing",
+            dry_run,
+        )?;
+        return Ok(true);
+    }
     // The sidecar is only trusted once the watcher attested the
     // pair (handover state `completed`): the delegate is spawned
     // by the watcher, so a verdict present while the run is still
@@ -1204,7 +1255,7 @@ fn collect_muse_entry(
             // NO-GO: convert the pair to the opencode shape and
             // let Worker::collect record the verdict and build the
             // ocr-review handoff, exactly like the opencode NO-GO.
-            let converted = CompletionFile { verdict: Some(verdict), ..completion.clone() };
+            let converted = completion.to_completion_file(verdict);
             (worker.collect(entry, queue, &converted), Some(converted))
         }
         MuseVerdictMerge::Escalated {
@@ -1213,20 +1264,25 @@ fn collect_muse_entry(
         } => {
             // A worker-written verdict, unattested steps, a tree
             // mismatch, or an unbound grader: escalate with the
-            // merge's precise reason, not the crash path — the
-            // run finished, only the verdict is untrusted.
+            // merge's reason, not the crash path — the run
+            // finished, only the verdict is untrusted. The full
+            // reason is logged: the handoff keeps only the
+            // stable class, so a worker-controlled grader or
+            // tree in the reason cannot mint a fresh fingerprint
+            // per cycle and defeat the respawn cap.
+            eprintln!("collect: {}: merge escalated: {reason}", entry.package);
             (
                 worker.escalate(
                     entry,
                     "collect",
-                    reason,
+                    stable_merge_escalation_reason(&reason),
                     Some(completion.branch_project.as_str()),
                 ),
                 None,
             )
         }
         MuseVerdictMerge::ReadyToFile { verdict } => {
-            let converted = CompletionFile { verdict: Some(verdict), ..completion.clone() };
+            let converted = completion.to_completion_file(verdict);
             (worker.collect(entry, queue, &converted), Some(converted))
         }
     };
@@ -1249,13 +1305,26 @@ fn collect_muse_entry(
         // later cycle never collects the run twice. A mark
         // failure is bookkeeping, not a routing failure: the
         // filing already happened, so log it loudly and carry
-        // on instead of failing the collect.
-        if let Err(e) = mark_handover_collected(std::path::Path::new(handover_path)) {
-            eprintln!(
-                "collect: {}: cannot mark handover collected: {e}",
-                entry.package
-            );
-            report.save_failed = true;
+        // on instead of failing the collect. A file the watcher
+        // moved out of `completed` between collect's read and
+        // this write is not clobbered: it keeps its terminal
+        // state for the watcher, and the routing already
+        // cleared the spawn, so the run is not collected twice.
+        match mark_handover_collected(std::path::Path::new(handover_path)) {
+            Ok(MarkCollectedOutcome::Marked) | Ok(MarkCollectedOutcome::Gone) => {}
+            Ok(MarkCollectedOutcome::NotCompleted) => {
+                eprintln!(
+                    "collect: {}: handover state moved out of completed before the collect mark; leaving the file in place",
+                    entry.package
+                );
+            }
+            Err(e) => {
+                eprintln!(
+                    "collect: {}: cannot mark handover collected: {e}",
+                    entry.package
+                );
+                report.save_failed = true;
+            }
         }
     }
     Ok(routed)
@@ -1552,6 +1621,15 @@ fn stable_crash_unknown(reason: &str) -> String {
         "completion file unreadable".to_string()
     } else if reason.starts_with("verdict file unreadable:") {
         "verdict file unreadable".to_string()
+    } else if reason.starts_with("handover file unreadable:") {
+        "handover file unreadable".to_string()
+    } else if reason.starts_with("handover run id mismatch:") {
+        "handover run id mismatch".to_string()
+    } else if reason.starts_with("handover state is completed but the verdict sidecar is missing") {
+        // A constant today, pinned by the missing-sidecar test:
+        // the prefix mapping keeps the class stable if detail
+        // is ever appended to the reason.
+        "handover state is completed but the verdict sidecar is missing".to_string()
     } else {
         reason.to_string()
     }
@@ -12401,7 +12479,7 @@ mod tests {
             branch_project: filing.source_project.clone(),
             pending_filing: Some(filing),
             verdict: None,
-            tokens_in: None,
+            tokens_input: None,
             tokens_cache_read: None,
             tokens_cache_write: None,
             tokens_out: None,
@@ -12600,10 +12678,9 @@ mod tests {
         assert_eq!(stored.status, "pending");
         let handoff = stored.handoff.as_ref().unwrap();
         assert_eq!(handoff.step, "collect");
-        assert!(
-            handoff.unknown.contains("grader"),
-            "unexpected unknown: {}",
-            handoff.unknown
+        assert_eq!(
+            handoff.unknown,
+            "verdict grader is not the OCR delegate for this run"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12781,6 +12858,124 @@ mod tests {
         assert_eq!(report.escalated, 0);
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_claimed_handover_collects() {
+        // The watcher claims by renaming the handover file to
+        // `<run_id>.claimed.json`: the recorded path is gone,
+        // and collect must read the live (claimed) path — a
+        // run claimed by the watcher collects instead of
+        // parking with a heartbeat forever.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-claimed", "completed", false);
+        std::fs::rename(
+            dir.join("handover").join("run-1.json"),
+            dir.join("handover").join("run-1.claimed.json"),
+        )
+        .unwrap();
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.escalated, 0);
+        assert!(report
+            .outcomes
+            .iter()
+            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert!(stored.pending_filing.is_some());
+        let marked = read_muse_handover(&dir.join("handover").join("run-1.claimed.json"));
+        assert_eq!(marked.state, HANDOVER_STATE_COLLECTED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_completed_missing_sidecar_crashes() {
+        // The watcher attested the pair complete but the verdict
+        // sidecar is gone: deletion/corruption like the
+        // missing-completion case — crash instead of parking a
+        // finished run, whose park heartbeats and strands it.
+        let (dir, mut queue, dry, workdir, completion, _verdict) =
+            muse_valid_setup("muse-missing-sidecar", "completed", false);
+        write_muse_completion(&workdir, &completion);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 1);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(
+            handoff.unknown,
+            "handover state is completed but the verdict sidecar is missing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_handover_run_id_mismatch_crashes() {
+        // The handover file names a different run than the spawn:
+        // permanent corruption (per-run UUID paths; the watcher
+        // never rewrites run_id), not a race to wait out — crash
+        // with the stable unknown so the per-fingerprint
+        // respawn cap can trip instead of parking forever.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-run-mismatch", "completed", false);
+        let handover_path = dir.join("handover").join("run-1.json");
+        let mut handover = read_muse_handover(&handover_path);
+        handover.run_id = "run-2".to_string();
+        std::fs::write(&handover_path, serde_json::to_string(&handover).unwrap()).unwrap();
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 1);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.unknown, "handover run id mismatch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_handover_malformed_crashes_stable() {
+        // A present but malformed handover file is corruption,
+        // not absence: the run takes the crash path under the
+        // stable class, so the per-fingerprint respawn cap can
+        // trip — only a file absent from both variants parks.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-bad-handover", "completed", false);
+        std::fs::write(dir.join("handover").join("run-1.json"), "{bad json").unwrap();
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 1);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.unknown, "handover file unreadable");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_handover_nonregular_crashes() {
+        // A handover path that is not a readable file (a
+        // directory here; a permission-denied file in
+        // production) is a read failure, not absence: it
+        // crashes instead of parking on the silent NotFound
+        // path.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-dir-handover", "completed", false);
+        std::fs::remove_file(dir.join("handover").join("run-1.json")).unwrap();
+        std::fs::create_dir(dir.join("handover").join("run-1.json")).unwrap();
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 1);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.unknown, "handover file unreadable");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14108,6 +14303,28 @@ mod tests {
                 "verdict file unreadable: cannot parse verdict file /tmp/work/run-abc123/verdict.json: unknown field `bogus` at line 1 column 8"
             ),
             "verdict file unreadable"
+        );
+        assert_eq!(
+            stable_crash_unknown(
+                "handover run id mismatch: handover names run-2 but the spawn is run-1"
+            ),
+            "handover run id mismatch"
+        );
+        assert_eq!(
+            stable_crash_unknown(
+                "handover file unreadable: cannot parse handover file /tmp/work/run-1.json: expected value at line 1 column 2"
+            ),
+            "handover file unreadable"
+        );
+        assert_eq!(
+            stable_crash_unknown("handover state is completed but the verdict sidecar is missing"),
+            "handover state is completed but the verdict sidecar is missing"
+        );
+        assert_eq!(
+            stable_crash_unknown(
+                "handover state is completed but the verdict sidecar is missing: /tmp/work/run-1"
+            ),
+            "handover state is completed but the verdict sidecar is missing"
         );
         assert_eq!(
             stable_crash_unknown("container exited with code 137"),

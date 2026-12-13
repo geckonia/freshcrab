@@ -56,10 +56,7 @@ use crate::error::map_obs_credentials_error;
 use crate::gates::{
     evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
 };
-use crate::live_executor::{
-    error_is_not_found, read_workdir_file, CompletionFile, COMPLETION_FILE, MAX_LOG_TAIL_BYTES,
-    VERDICT_FILE,
-};
+use crate::live_executor::{read_workdir_file, CompletionFile, WorkdirReadError, VERDICT_FILE};
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{
     now_unix, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue,
@@ -515,9 +512,7 @@ pub(crate) fn validate_muse_completion(
         );
     }
     if completion.model.is_some() {
-        return Err(
-            "completion reports a model: a Muse worker's model is not metered".to_string(),
-        );
+        return Err("completion reports a model: a Muse worker's model is not metered".to_string());
     }
     Ok(())
 }
@@ -635,8 +630,8 @@ pub fn read_verdict_sidecar(workdir: &Path) -> Result<Option<OcrVerdict>, String
     // race (Muse backend, #565 item 5).
     let text = match read_workdir_file(workdir, VERDICT_FILE, "verdict file") {
         Ok(text) => text,
-        Err(e) if error_is_not_found(&e) => return Ok(None),
-        Err(e) => return Err(e),
+        Err(WorkdirReadError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e.to_string()),
     };
     serde_json::from_str(&text)
         .map_err(|e| format!("cannot parse verdict file {}: {e}", path.display()))
@@ -734,6 +729,27 @@ pub fn merge_muse_verdict(
     }
     MuseVerdictMerge::ReadyToFile {
         verdict: verdict.clone(),
+    }
+}
+
+/// The stable escalation class for a merge-Escalated reason (Muse
+/// backend, M5 / #574 CR): the handoff fingerprint is step +
+/// reason, so a reason embedding worker-controlled values is a
+/// fresh fingerprint every cycle and the per-fingerprint respawn
+/// cap never trips. The grader binding and the tree mismatch
+/// both embed the worker's values — the grader string, the
+/// graded tree — so they map to fixed classes; the other merge
+/// reasons are fixed phrases already and pass through. The full
+/// reason is logged by the caller before escalating (like the
+/// crash path), so the detail lives in the agent log, not the
+/// fingerprint.
+pub(crate) fn stable_merge_escalation_reason(reason: &str) -> String {
+    if reason.starts_with("verdict grader ") {
+        "verdict grader is not the OCR delegate for this run".to_string()
+    } else if reason.starts_with("verdict grades tree ") {
+        "verdict grades a different tree than the completion".to_string()
+    } else {
+        reason.to_string()
     }
 }
 
@@ -6651,8 +6667,17 @@ mod tests {
         // Escalated-with-verdict; every failure kind maps to the
         // merge outcome the audit names, and the reasons are the
         // shared helpers' output — a re-spelled gate or reason in
-        // either reader breaks this.
-        let go = test_verdict();
+        // either reader breaks this. The proven cases use a
+        // delegate-graded verdict: the grader binding is the
+        // second half of the attestation boundary, so a GO
+        // graded by anyone else escalates (pinned below).
+        let go = OcrVerdict::go(
+            "abc123".to_string(),
+            muse_delegate_grader(&muse_completion().run_id),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .expect("GO builds");
         let completion = muse_completion();
         // Proven GO on the exact tree.
         assert_eq!(muse_completion_proof_failure(&completion, Some(&go)), None);
@@ -6664,7 +6689,7 @@ mod tests {
         // NO-GO on the exact tree: proven, but escalates with the verdict.
         let no_go = OcrVerdict::no_go(
             "abc123".to_string(),
-            "ocr-run-1".to_string(),
+            muse_delegate_grader(&completion.run_id),
             Some("ocr-model".to_string()),
             "2026-12-09T17:30:00Z".to_string(),
             vec![OcrFinding {
@@ -6686,6 +6711,33 @@ mod tests {
                 assert_eq!(verdict, Some(no_go.clone()));
             }
             other => panic!("expected Escalated with verdict, got {other:?}"),
+        }
+        // Proven GO, but the grader is not the delegate for
+        // this run: the merge escalates without a verdict — the
+        // binding is the second half of the attestation boundary
+        // (#565 item 1), so a worker forging a GO with a
+        // free-form grader cannot file on it.
+        let unbound = OcrVerdict::go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .expect("GO builds");
+        assert_eq!(
+            muse_completion_proof_failure(&completion, Some(&unbound)),
+            None
+        );
+        assert!(muse_completion_proven(&completion, Some(&unbound)));
+        match merge_muse_verdict(&completion, Some(&unbound)) {
+            MuseVerdictMerge::Escalated { reason, verdict } => {
+                assert_eq!(
+                    reason,
+                    "verdict grader ocr-run-1 is not the OCR delegate for this run"
+                );
+                assert_eq!(verdict, None);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
         }
         // Own verdict.
         let mut own = muse_completion();
@@ -6761,6 +6813,35 @@ mod tests {
         let back: serde_json::Value =
             serde_json::to_value(&completion).expect("completion serializes");
         assert_eq!(back, value);
+    }
+
+    #[test]
+    fn stable_merge_escalation_reason_strips_worker_controlled_values() {
+        // The handoff fingerprint is step + reason: a merge reason
+        // embedding the worker's grader or tree is a fresh
+        // fingerprint every cycle, so the per-fingerprint respawn
+        // cap never trips. The two worker-controlled reasons map
+        // to fixed classes; the fixed-phrase reasons pass through.
+        assert_eq!(
+            stable_merge_escalation_reason(
+                "verdict grader ocr-run-1 is not the OCR delegate for this run"
+            ),
+            "verdict grader is not the OCR delegate for this run"
+        );
+        assert_eq!(
+            stable_merge_escalation_reason(
+                "verdict grades tree abc123 but the completion's gate_stamp_tree is def456"
+            ),
+            "verdict grades a different tree than the completion"
+        );
+        assert_eq!(
+            stable_merge_escalation_reason("completion carries its own verdict"),
+            "completion carries its own verdict"
+        );
+        assert_eq!(
+            stable_merge_escalation_reason("completion does not attest all six steps"),
+            "completion does not attest all six steps"
+        );
     }
 
     #[test]
@@ -7116,31 +7197,31 @@ mod tests {
     }
 
     #[test]
-    fn muse_completion_validate_for_accepts_a_well_formed_pair() {
-        assert!(muse_valid_completion()
-            .validate_for(&muse_spawn(), &entry("foo"))
-            .is_ok());
+    fn validate_muse_completion_accepts_a_well_formed_pair() {
+        assert!(
+            validate_muse_completion(&muse_valid_completion(), &muse_spawn(), &entry("foo"))
+                .is_ok()
+        );
     }
 
     #[test]
-    fn muse_completion_validate_for_rejects_a_wrong_run_id() {
+    fn validate_muse_completion_rejects_a_wrong_run_id() {
         let completion = muse_valid_completion();
         let mut spawn = muse_spawn();
         spawn.run_id = "muse-run-2".to_string();
-        let err = completion.validate_for(&spawn, &entry("foo")).unwrap_err();
+        let err = validate_muse_completion(&completion, &spawn, &entry("foo")).unwrap_err();
         assert!(err.contains("run id"), "{err}");
     }
 
     #[test]
-    fn muse_completion_validate_for_rejects_a_wrong_package() {
-        let err = muse_valid_completion()
-            .validate_for(&muse_spawn(), &entry("bar"))
+    fn validate_muse_completion_rejects_a_wrong_package() {
+        let err = validate_muse_completion(&muse_valid_completion(), &muse_spawn(), &entry("bar"))
             .unwrap_err();
         assert!(err.contains("package"), "{err}");
     }
 
     #[test]
-    fn muse_completion_validate_for_rejects_an_empty_model() {
+    fn validate_muse_completion_rejects_an_empty_model() {
         // A reported model is rejected whatever it says — like
         // the tokens check, which rejects any `Some(_)` value:
         // an empty string is still a reported model, not an
@@ -7148,15 +7229,14 @@ mod tests {
         for model in ["", "   "] {
             let mut completion = muse_valid_completion();
             completion.model = Some(model.to_string());
-            let err = completion
-                .validate_for(&muse_spawn(), &entry("foo"))
-                .unwrap_err();
+            let err =
+                validate_muse_completion(&completion, &muse_spawn(), &entry("foo")).unwrap_err();
             assert!(err.contains("model"), "{err}");
         }
     }
 
     #[test]
-    fn muse_completion_validate_for_rejects_a_misshapen_tree() {
+    fn validate_muse_completion_rejects_a_misshapen_tree() {
         for tree in [
             "abc123",
             &MUSE_GATE_TREE[..63],
@@ -7165,15 +7245,14 @@ mod tests {
         ] {
             let mut completion = muse_valid_completion();
             completion.gate_stamp_tree = tree.to_string();
-            let err = completion
-                .validate_for(&muse_spawn(), &entry("foo"))
-                .unwrap_err();
+            let err =
+                validate_muse_completion(&completion, &muse_spawn(), &entry("foo")).unwrap_err();
             assert!(err.contains("gate_stamp_tree"), "{tree}: {err}");
         }
     }
 
     #[test]
-    fn muse_completion_validate_for_rejects_a_misshapen_branch_project() {
+    fn validate_muse_completion_rejects_a_misshapen_branch_project() {
         for project in [
             "",
             "foo/bar",
@@ -7184,42 +7263,33 @@ mod tests {
         ] {
             let mut completion = muse_valid_completion();
             completion.branch_project = project.to_string();
-            let err = completion
-                .validate_for(&muse_spawn(), &entry("foo"))
-                .unwrap_err();
+            let err =
+                validate_muse_completion(&completion, &muse_spawn(), &entry("foo")).unwrap_err();
             assert!(err.contains("branch_project"), "{project}: {err}");
         }
     }
 
     #[test]
-    fn muse_completion_validate_for_rejects_reported_tokens_and_model() {
+    fn validate_muse_completion_rejects_reported_tokens_and_model() {
         let mut completion = muse_valid_completion();
-        completion.tokens_in = Some(1000);
-        let err = completion
-            .validate_for(&muse_spawn(), &entry("foo"))
-            .unwrap_err();
+        completion.tokens_input = Some(1000);
+        let err = validate_muse_completion(&completion, &muse_spawn(), &entry("foo")).unwrap_err();
         assert!(err.contains("metered tokens"), "{err}");
         let mut completion = muse_valid_completion();
         completion.model = Some("some-model".to_string());
-        let err = completion
-            .validate_for(&muse_spawn(), &entry("foo"))
-            .unwrap_err();
+        let err = validate_muse_completion(&completion, &muse_spawn(), &entry("foo")).unwrap_err();
         assert!(err.contains("model"), "{err}");
     }
 
     #[test]
-    fn muse_completion_validate_for_rejects_bad_timestamps_and_tail() {
+    fn validate_muse_completion_rejects_bad_timestamps_and_tail() {
         let mut completion = muse_valid_completion();
         completion.finished_at = completion.started_at - 1;
-        let err = completion
-            .validate_for(&muse_spawn(), &entry("foo"))
-            .unwrap_err();
+        let err = validate_muse_completion(&completion, &muse_spawn(), &entry("foo")).unwrap_err();
         assert!(err.contains("finished_at"), "{err}");
         let mut completion = muse_valid_completion();
         completion.log_tail = vec!["x".to_string(); 101];
-        let err = completion
-            .validate_for(&muse_spawn(), &entry("foo"))
-            .unwrap_err();
+        let err = validate_muse_completion(&completion, &muse_spawn(), &entry("foo")).unwrap_err();
         assert!(err.contains("log_tail"), "{err}");
     }
 
@@ -7311,6 +7381,23 @@ mod tests {
         assert_eq!(converted.steps, CompletedSteps::all());
         assert_eq!(converted.gate_stamp_tree, "abc123");
         assert_eq!(converted.branch_project, "home:scarabeus_iv");
+        assert_eq!(converted.verdict, Some(verdict.clone()));
+        assert_eq!(converted.tokens_input, None);
+        assert_eq!(converted.tokens_cache_read, None);
+        assert_eq!(converted.tokens_cache_write, None);
+        assert_eq!(converted.tokens_out, None);
+        assert_eq!(converted.model, None);
+        // The converter enforces the Muse invariant: a completion
+        // carrying fabricated metering still converts to nulls —
+        // the wired path validates first, but the converter must
+        // not depend on it.
+        let mut metered = muse_completion();
+        metered.tokens_input = Some(1000);
+        metered.tokens_cache_read = Some(200);
+        metered.tokens_cache_write = Some(300);
+        metered.tokens_out = Some(400);
+        metered.model = Some("some-model".to_string());
+        let converted = metered.to_completion_file(verdict.clone());
         assert_eq!(converted.verdict, Some(verdict));
         assert_eq!(converted.tokens_input, None);
         assert_eq!(converted.tokens_cache_read, None);
