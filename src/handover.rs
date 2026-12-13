@@ -1218,17 +1218,26 @@ mod tests {
         assert!(brief.contains("OcrVerdictShape"));
         // The brief names both checkout trees and the diff operands,
         // so a literal-following delegate grades the right trees.
+        // The diff operands are quoted: the paths come from the
+        // worker-written completion file, so each must stay one argument.
         assert!(brief.contains(
-            "diff -ruN /home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<devel project, : as %3A>/foo \
-            /home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo"
+            "diff -ruN \"/home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<devel project, : as %3A>/foo\" \"/home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo\""
         ));
         assert!(brief.contains(
             "/home/fluff/scratch/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo/"
         ));
-        // A second delegate never overwrites the first verdict.
+        // The verdict claim is atomic: a second delegate's link
+        // fails instead of overwriting the first verdict.
+        assert!(brief.contains("ln <temp> /srv/freshcrab/handover/work/muse-run-1/verdict.json"));
+        assert!(brief.contains("the first verdict stands"));
+        assert!(!brief.contains("`mv` it into place"));
+        // The temp name is unique per delegate, and a failed
+        // link reports the cause it observed, not a guess.
+        assert!(brief.contains("mktemp <verdict-dir>/verdict.XXXXXX"));
         assert!(brief.contains(
-            "check whether a verdict is already present at /srv/freshcrab/handover/work/muse-run-1/verdict.json"
+            "check whether a verdict is now present at /srv/freshcrab/handover/work/muse-run-1/verdict.json"
         ));
+        assert!(brief.contains("report the link error instead"));
         for name in DELEGATE_PLACEHOLDERS {
             assert!(
                 !brief.contains(&format!("{{{{{name}}}}}")),
