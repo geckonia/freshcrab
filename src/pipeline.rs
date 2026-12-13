@@ -12288,8 +12288,10 @@ mod tests {
                 .expect("spawn test subprocess");
             assert!(
                 output.status.success(),
-                "subprocess exit: {}",
-                output.status
+                "subprocess exit: {}\nstdout: {}\nstderr: {}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             );
             let stdout = String::from_utf8_lossy(&output.stdout);
             assert!(
