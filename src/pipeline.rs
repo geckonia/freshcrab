@@ -42,7 +42,7 @@ use crate::live_executor::{
     PodmanInspector, LOG_FILE,
 };
 use crate::notify::strip_newlines;
-use crate::observer::{Observer, TokenUsage};
+use crate::observer::Observer;
 use crate::queue::{
     now_iso, now_unix, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue, QueueEntry,
     QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
@@ -1026,21 +1026,10 @@ pub(crate) fn collect_finished_runs(
         // or no tokens: nothing to commit. The overshoot is priced
         // at the model the estimate was committed at, never the
         // agent-reported model from the completion.
-        let any_tokens = completion.tokens_input.is_some()
-            || completion.tokens_cache_read.is_some()
-            || completion.tokens_cache_write.is_some()
-            || completion.tokens_out.is_some();
-        if any_tokens {
+        if completion.has_tokens() {
             if let Some(observer) = observer.as_deref_mut() {
                 let model = observer.action_unit_model().to_string();
-                let actual = TokenUsage {
-                    input: completion
-                        .tokens_input
-                        .unwrap_or(0)
-                        .saturating_add(completion.tokens_cache_read.unwrap_or(0))
-                        .saturating_add(completion.tokens_cache_write.unwrap_or(0)),
-                    output: completion.tokens_out.unwrap_or(0),
-                };
+                let actual = completion.to_token_usage();
                 if let Err(e) = observer.record_metered_actual(&model, actual, dry_run) {
                     eprintln!(
                         "collect: {}: metered spend not recorded: {e}; the estimate stands",

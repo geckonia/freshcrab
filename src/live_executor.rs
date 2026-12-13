@@ -22,6 +22,7 @@ use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
 use crate::handover::{new_run_id_with_prefix, strip_muse_variant_appendix};
 use crate::obs_gateway::ObsGateway;
+use crate::observer::TokenUsage;
 use crate::queue::{
     HandoffDecision, HandoffProgress, HandoffRecord, PendingFiling, QueueEntry, SpawnRecord,
 };
@@ -261,6 +262,34 @@ impl CompletionFile {
             .map_err(|e| format!("cannot parse completion file {}: {e}", path.display()))
     }
 
+    /// Whether the completion carries any metered token count:
+    /// the one "carries metered tokens" rule `validate_for` and
+    /// the collect spend recording both read — a fifth token kind
+    /// lands here, not once per reader.
+    pub fn has_tokens(&self) -> bool {
+        self.tokens_input.is_some()
+            || self.tokens_cache_read.is_some()
+            || self.tokens_cache_write.is_some()
+            || self.tokens_out.is_some()
+    }
+
+    /// The metered spend as a `TokenUsage`: the input side folds
+    /// cache reads and writes into the input count at the input
+    /// price, the output side is the output count. The one fold
+    /// the collect spend recording reads — the fold's field set
+    /// and the predicate's field set are the same rule about
+    /// which fields count as metered input.
+    pub fn to_token_usage(&self) -> TokenUsage {
+        TokenUsage {
+            input: self
+                .tokens_input
+                .unwrap_or(0)
+                .saturating_add(self.tokens_cache_read.unwrap_or(0))
+                .saturating_add(self.tokens_cache_write.unwrap_or(0)),
+            output: self.tokens_out.unwrap_or(0),
+        }
+    }
+
     /// Validate the structural invariants that need the spawn
     /// record and the queue entry: the completion belongs to
     /// this run and this package; the token/model accounting is
@@ -310,11 +339,7 @@ impl CompletionFile {
                 "completion log_tail carries {tail_bytes} bytes, over the {MAX_LOG_TAIL_BYTES}-byte cap"
             ));
         }
-        let any_tokens = self.tokens_input.is_some()
-            || self.tokens_cache_read.is_some()
-            || self.tokens_cache_write.is_some()
-            || self.tokens_out.is_some();
-        if any_tokens && self.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
+        if self.has_tokens() && self.model.as_deref().is_none_or(|m| m.trim().is_empty()) {
             return Err(
                 "completion reports metered tokens without a model: the spend cannot be priced"
                     .to_string(),
@@ -1831,6 +1856,58 @@ mod tests {
         let spawn = SpawnRecord::new("run-1", "cid", "freshcrab-worker-run-1", "/tmp/run-1");
         let entry = test_entry("foo");
         let err = completion.validate_for(&spawn, &entry).unwrap_err();
+        assert!(err.contains("without a model"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn completion_has_tokens_and_token_usage_agree() {
+        // The one "carries metered tokens" rule: each token field
+        // alone counts, none set counts as unmetered, and the usage
+        // fold sums the input side (input + cache reads + cache
+        // writes) at the input price. Validate and collect both
+        // read this, so a fifth token kind lands here — and
+        // validate rejects a cache-only completion without a model
+        // exactly like an input-only one.
+        let bare = valid_completion();
+        assert!(!bare.has_tokens());
+        assert_eq!(
+            bare.to_token_usage(),
+            TokenUsage {
+                input: 0,
+                output: 0
+            }
+        );
+        let mut input = valid_completion();
+        input.tokens_input = Some(100);
+        assert!(input.has_tokens());
+        let mut cache_read = valid_completion();
+        cache_read.tokens_cache_read = Some(50);
+        assert!(cache_read.has_tokens());
+        let mut cache_write = valid_completion();
+        cache_write.tokens_cache_write = Some(25);
+        assert!(cache_write.has_tokens());
+        let mut out = valid_completion();
+        out.tokens_out = Some(10);
+        assert!(out.has_tokens());
+        let mut folded = valid_completion();
+        folded.tokens_input = Some(100);
+        folded.tokens_cache_read = Some(50);
+        folded.tokens_cache_write = Some(25);
+        folded.tokens_out = Some(10);
+        assert_eq!(
+            folded.to_token_usage(),
+            TokenUsage {
+                input: 175,
+                output: 10
+            }
+        );
+        let mut huge = valid_completion();
+        huge.tokens_input = Some(u64::MAX);
+        huge.tokens_cache_read = Some(1);
+        assert_eq!(huge.to_token_usage().input, u64::MAX);
+        let spawn = SpawnRecord::new("run-1", "cid", "freshcrab-worker-run-1", "/tmp/run-1");
+        let entry = test_entry("foo");
+        let err = cache_read.validate_for(&spawn, &entry).unwrap_err();
         assert!(err.contains("without a model"), "unexpected error: {err}");
     }
 
