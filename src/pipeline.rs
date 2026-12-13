@@ -686,6 +686,26 @@ fn heartbeat_parked_log(queue: &mut Queue, entry: &QueueEntry, now: u64, dry_run
     false
 }
 
+/// Heartbeat a parked entry and fold a save failure into the
+/// report: the one parked-tail the four park paths in
+/// `collect_finished_runs` share (a backend with no collector
+/// yet, no container id or name, an inspect error, a kill
+/// failure) — see `heartbeat_parked_log`. A heartbeat that never
+/// lands protects nothing, so the failure rides the report's
+/// `save_failed` to the cycle-end rescue save instead of the
+/// flush shortcut.
+fn park_with_heartbeat(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    report: &mut DispatchReport,
+    now: u64,
+    dry_run: &DryRun,
+) {
+    if heartbeat_parked_log(queue, entry, now, dry_run) {
+        report.save_failed = true;
+    }
+}
+
 /// Collect finished live-executor runs (live executor, leaf 7):
 /// entries with a spawn record whose container finished, crashed,
 /// or went stale are finished here, before `reclaim_for_cycle`
@@ -787,9 +807,7 @@ pub(crate) fn collect_finished_runs(
             // and requeue it while the run may still mutate the
             // branch: heartbeat first, like the inspect-error and
             // kill-failure paths.
-            if heartbeat_parked_log(queue, entry, now, dry_run) {
-                report.save_failed = true;
-            }
+            park_with_heartbeat(queue, entry, &mut report, now, dry_run);
             continue;
         }
         let Some(container) = spawn.container() else {
@@ -801,9 +819,7 @@ pub(crate) fn collect_finished_runs(
             // is unknown, so its state cannot be proven — heartbeat
             // before parking so reclaim does not clear the spawn
             // while the run may still be alive.
-            if heartbeat_parked_log(queue, entry, now, dry_run) {
-                report.save_failed = true;
-            }
+            park_with_heartbeat(queue, entry, &mut report, now, dry_run);
             continue;
         };
         let state = match inspector.inspect(container) {
@@ -817,9 +833,7 @@ pub(crate) fn collect_finished_runs(
                 // reclaim (later this run) would clear the spawn
                 // and requeue it while the container may still
                 // mutate the branch: heartbeat before parking.
-                if heartbeat_parked_log(queue, entry, now, dry_run) {
-                    report.save_failed = true;
-                }
+                park_with_heartbeat(queue, entry, &mut report, now, dry_run);
                 continue;
             }
         };
@@ -854,9 +868,7 @@ pub(crate) fn collect_finished_runs(
                         // The kill failed, so the container may
                         // still be alive: heartbeat before parking,
                         // like the inspect-error path above.
-                        if heartbeat_parked_log(queue, entry, now, dry_run) {
-                            report.save_failed = true;
-                        }
+                        park_with_heartbeat(queue, entry, &mut report, now, dry_run);
                         continue;
                     }
                 }
@@ -13450,6 +13462,124 @@ mod tests {
         assert!(
             report.save_failed,
             "a failed heartbeat save must set save_failed"
+        );
+        assert!(report.outcomes.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn collect_kill_failure_save_failure_sets_save_failed() {
+        // The kill-failure tail shares the parked tail with the
+        // inspect-error path: a heartbeat whose save never lands
+        // must ride the report's save_failed, or the flush
+        // shortcut would report clean and the next reload would
+        // drop the heartbeat the reclaim protection depends on.
+        let dir = test_dir("kill-failure-save-fails");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let now = now_unix();
+        let mut entry = leap_entry();
+        let mut lock = ItemLock::new("worker", now);
+        lock.locked_at = (now - 7200).to_string();
+        lock.last_progress_at = (now - 3600).to_string();
+        entry.lock = Some(lock);
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-1",
+            "c1",
+            "c1",
+            workdir.to_str().unwrap(),
+        ));
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("queue add");
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = crash_worker(&gateway, &executor, &dry);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        inspector.fail_kill("podman kill failed: boom");
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now,
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(
+            report.save_failed,
+            "a failed heartbeat save on the kill-failure path must set save_failed"
+        );
+        assert!(report.outcomes.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn collect_non_opencode_save_failure_sets_save_failed() {
+        // The no-collector-yet tail shares the parked tail too: a
+        // Muse spawn stays parked, and a heartbeat whose save never
+        // lands must ride the report's save_failed like the other
+        // three park paths.
+        let dir = test_dir("non-opencode-save-fails");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let now = now_unix();
+        let mut entry = leap_entry();
+        let mut lock = ItemLock::new("worker", now);
+        lock.locked_at = (now - 7200).to_string();
+        lock.last_progress_at = (now - 3600).to_string();
+        entry.lock = Some(lock);
+        entry.spawn_record = Some(SpawnRecord::new_muse(
+            "run-1",
+            "/tmp/handover.json",
+            workdir.to_str().unwrap(),
+        ));
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("queue add");
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let worker = crash_worker(&gateway, &executor, &dry);
+        let inspector = FakeInspector::new();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now,
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(
+            report.save_failed,
+            "a failed heartbeat save on the non-opencode path must set save_failed"
         );
         assert!(report.outcomes.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
