@@ -2733,9 +2733,10 @@ pub struct GateInput {
     pub foreign_in_flight: Vec<String>,
     /// Devel and target already at the same version.
     pub landed: bool,
-    /// A stranded devel update (a forward is due). Forward-state
-    /// evaluation follows the submitter forward rules: until
-    /// then the gate never returns FORWARD.
+    /// A stranded devel update (a forward is due). The submitter
+    /// queue sets this from a matching DUE forward verdict
+    /// (`ReviewRecord::forward_verdict`); the gate returns FORWARD
+    /// for it unless a higher-precedence stop applies.
     pub stranded_forward: bool,
     /// Whether the devel project has `<scmsync>`. `None` means
     /// the read failed: the gate fails closed.
