@@ -1612,6 +1612,44 @@ fn listing_link_broken(listing: &DirectoryListing) -> bool {
     listing.linkinfo.is_some() || listing.link_error.is_some()
 }
 
+/// The endpoints of a single-submit OBS request: the source
+/// (project, package, rev) and the target (project, package),
+/// or `None` when the request carries no single submit action
+/// or names no target project. The target package defaults to
+/// the source package, as the skill does. One derivation for
+/// the single listing read `read_signals` makes per refresh,
+/// so the stamp capture and the validator run grade the same
+/// listings.
+fn obs_submit_endpoints(
+    request: &Request,
+) -> Option<(String, String, Option<String>, String, String)> {
+    let [action] = request.actions.as_slice() else {
+        return None;
+    };
+    let RequestAction::Submit {
+        source_project,
+        source_package,
+        source_rev,
+        target_project,
+        target_package,
+        ..
+    } = action
+    else {
+        return None;
+    };
+    let target_project = target_project.clone()?;
+    let target_package = target_package
+        .clone()
+        .unwrap_or_else(|| source_package.clone());
+    Some((
+        source_project.clone(),
+        source_package.clone(),
+        source_rev.clone(),
+        target_project,
+        target_package,
+    ))
+}
+
 /// The OBS stamp-key inputs the current forge state holds for
 /// `request`, or `None` when they cannot be held exactly (see
 /// `ObsStampInputs`): a request that is not a single submit, a
@@ -1625,35 +1663,22 @@ fn listing_link_broken(listing: &DirectoryListing) -> bool {
 /// yet, so the inputs hold `target_exists` false with no target
 /// files. Anything else holds nothing: the router defers the
 /// record rather than routing on a re-derivation from stand-in
-/// inputs.
+/// inputs. The listings are read once by the caller
+/// (`read_signals`) and passed down, so the capture and the
+/// validator run grade the same listings.
 fn capture_obs_stamp_inputs(
-    source: &dyn PullRequestSource,
+    source_listing: &Result<DirectoryListing, GeectlError>,
+    target_listing: &Result<DirectoryListing, GeectlError>,
     request: &Request,
 ) -> Option<ObsStampInputs> {
     let [action] = request.actions.as_slice() else {
         return None;
     };
     let stamp_action = obs_stamp_action(action)?;
-    let RequestAction::Submit {
-        source_project,
-        source_package,
-        source_rev,
-        target_project,
-        target_package,
-        ..
-    } = action
-    else {
+    let RequestAction::Submit { .. } = action else {
         return None;
     };
-    let Some(target_project) = target_project else {
-        return None;
-    };
-    // A target without a package takes the source package, as
-    // the skill does: the target defaults to the source package.
-    let target_package = target_package.as_deref().unwrap_or(source_package.as_str());
-    let source_listing = source
-        .list_files(source_project, source_package, source_rev.as_deref())
-        .ok()?;
+    let source_listing = source_listing.as_ref().ok()?;
     // A link whose expansion failed is still a link: geectl's own
     // filing path reads `link_error: Some` as broken even when the
     // `<linkinfo>` names no target (`<linkinfo error="..."/>`
@@ -1664,24 +1689,23 @@ fn capture_obs_stamp_inputs(
         return None;
     }
     let source_srcmd5 = source_listing.srcmd5.clone()?;
-    let source_files = listing_file_map(&source_listing)?;
+    let source_files = listing_file_map(source_listing)?;
     if source_files.is_empty() {
         return None;
     }
-    let (target_exists, target_files) =
-        match source.list_files(target_project, target_package, None) {
-            Ok(listing) => {
-                // Same broken-link rule as the source above: a
-                // `link_error` with no target is still a broken
-                // link, so the target defers too.
-                if listing_link_broken(&listing) {
-                    return None;
-                }
-                (true, listing_file_map(&listing)?)
+    let (target_exists, target_files) = match target_listing.as_ref() {
+        Ok(listing) => {
+            // Same broken-link rule as the source above: a
+            // `link_error` with no target is still a broken
+            // link, so the target defers too.
+            if listing_link_broken(listing) {
+                return None;
             }
-            Err(e) if e.kind() == ErrorKind::NotFound => (false, BTreeMap::new()),
-            Err(_) => return None,
-        };
+            (true, listing_file_map(listing)?)
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => (false, BTreeMap::new()),
+        Err(_) => return None,
+    };
     Some(ObsStampInputs {
         id: request.id.to_string(),
         creator: request.creator.clone(),
@@ -1742,25 +1766,39 @@ const MAX_VALIDATOR_FILE_BYTES: usize = 1_048_576;
 
 /// Refuse a validator content read the listing already sizes
 /// over the cap: the pre-check, so an oversized file is never
-/// read at all. `None` carries no size to check — the
-/// post-check in `read_validator_content` still bounds the
-/// read text. A refusal records a `read_errors` entry and the
-/// unknown reason, like a failed read.
+/// read at all. `None` carries no size to check, so the read
+/// fails closed like `read_legacy_follow_up_file`: a size the
+/// listing does not carry cannot prove the file fits the cap,
+/// and the read would materialize the whole file before the
+/// post-check in `read_validator_content` bounds the text.
+/// `listing` names the listing the size came from — the side
+/// listing, or the expanded listing for a link — so the refusal
+/// never blames the wrong one. A refusal records a
+/// `read_errors` entry and the unknown reason, like a failed
+/// read.
 fn check_validator_file_size(
     file: &str,
     size: Option<u64>,
+    listing: &str,
     read_errors: &mut Vec<String>,
 ) -> Result<(), String> {
-    if let Some(size) = size {
-        if size > MAX_VALIDATOR_FILE_BYTES as u64 {
+    match size {
+        Some(size) if size > MAX_VALIDATOR_FILE_BYTES as u64 => {
             let reason = format!(
-                "validator: refusing {file:?} over the 1 MiB validator cap ({size} bytes in the source listing)"
+                "validator: refusing {file:?} over the 1 MiB validator cap ({size} bytes in the {listing} listing)"
             );
             read_errors.push(reason.clone());
-            return Err(reason);
+            Err(reason)
+        }
+        Some(_) => Ok(()),
+        None => {
+            let reason = format!(
+                "validator: refusing {file:?}: the {listing} listing carries no size for it, so the bounded read cannot prove it fits the 1 MiB validator cap"
+            );
+            read_errors.push(reason.clone());
+            Err(reason)
         }
     }
-    Ok(())
 }
 
 /// One `.spec`/`.changes` file's content, read at `rev`
@@ -1797,6 +1835,75 @@ fn read_validator_content(
     }
 }
 
+/// The size the provider level's listing carries for `file`:
+/// the expanded merge carries no sizes, so the validator
+/// pre-check sizes from the level listing at the pinned rev
+/// instead — the same revision the content read pins to, so
+/// there is no check-then-act window between the listing and
+/// the read. `cache` holds the listings already read, one per
+/// level. A failed provider listing read, or a provider listing
+/// carrying no entry for the file, fails closed to unknown
+/// with a read error: an expansion the listing does not back
+/// cannot be sized.
+fn provider_file_size(
+    source: &dyn PullRequestSource,
+    project: &str,
+    package: &str,
+    rev: &str,
+    file: &str,
+    cache: &mut BTreeMap<(String, String, String), DirectoryListing>,
+    read_errors: &mut Vec<String>,
+) -> Result<Option<u64>, String> {
+    let key = (project.to_string(), package.to_string(), rev.to_string());
+    if !cache.contains_key(&key) {
+        match source.list_files(project, package, Some(rev)) {
+            Ok(listing) => {
+                cache.insert(key.clone(), listing);
+            }
+            Err(e) => {
+                let reason =
+                    format!("validator: provider listing {project}/{package} at {rev}: {e}");
+                read_errors.push(reason.clone());
+                return Err(reason);
+            }
+        }
+    }
+    let listing = cache.get(&key).expect("provider listing just cached");
+    match listing.entries.iter().find(|entry| entry.name == file) {
+        Some(entry) => Ok(entry.size),
+        None => {
+            let reason = format!(
+                "validator: provider listing {project}/{package} at {rev} carries no entry for {file:?}"
+            );
+            read_errors.push(reason.clone());
+            Err(reason)
+        }
+    }
+}
+
+/// Count one more validator content read against the
+/// file-count cap (`MAX_DIFF_FILES`, the bound the diff path
+/// enforces): each read is capped at 1 MiB, so the count is
+/// what bounds the per-refresh work across
+/// submitter-controlled files. Over the cap the run fails
+/// closed to unknown, like an oversized file.
+fn count_validator_content_read(
+    content_reads: &mut usize,
+    file: &str,
+    side: &str,
+    read_errors: &mut Vec<String>,
+) -> Result<(), String> {
+    *content_reads += 1;
+    if *content_reads > MAX_DIFF_FILES {
+        let reason = format!(
+            "validator: refusing {file:?}: the {side} effective package names more than {MAX_DIFF_FILES} files to read"
+        );
+        read_errors.push(reason.clone());
+        return Err(reason);
+    }
+    Ok(())
+}
+
 /// The effective package of one side of a submission: the
 /// listing's files resolved — expanded through the link when
 /// the listing carries one — with `.spec`/`.changes` contents
@@ -1805,9 +1912,13 @@ fn read_validator_content(
 /// file-reference checks need; a source tarball is never read
 /// over the API. `.spec`/`.changes` contents are bounded to
 /// the 1 MiB validator cap (listing size pre-checked, read
-/// length post-checked); an oversized file fails closed to
-/// unknown. A rev-less expansion level fails closed too: its
-/// files are never read at latest. `Err` is the unknown reason:
+/// length post-checked); an oversized file, a file the listing
+/// carries no size for, or a side naming more than
+/// `MAX_DIFF_FILES` content files fails closed to unknown. An
+/// expanded file sizes from its provider level's listing at
+/// the pinned rev — the merge itself carries no sizes. A
+/// rev-less expansion level fails closed too: its files are
+/// never read at latest. `Err` is the unknown reason:
 /// a broken link or an unresolvable expansion records the
 /// reason and no read error; a failed read records both.
 fn read_effective_package(
@@ -1816,6 +1927,7 @@ fn read_effective_package(
     package: &str,
     listing: &DirectoryListing,
     pin: Option<&str>,
+    side: &str,
     read_errors: &mut Vec<String>,
 ) -> Result<EffectivePackage, String> {
     if let Some(error) = &listing.link_error {
@@ -1824,6 +1936,14 @@ fn read_effective_package(
     let linked =
         listing.linkinfo.is_some() || listing.entries.iter().any(|entry| entry.name == "_link");
     let mut files: Vec<(String, String)> = Vec::new();
+    // The provider listings already sized, keyed by the
+    // (project, package, rev) the level pins: one listing read
+    // per level per side, not one per file.
+    let mut provider_listings: BTreeMap<(String, String, String), DirectoryListing> =
+        BTreeMap::new();
+    // Content files read so far on this side, against the
+    // file-count cap.
+    let mut content_reads = 0usize;
     if linked {
         let expanded = match source.expand_link(project, package, pin) {
             Ok(expanded) => expanded,
@@ -1839,7 +1959,6 @@ fn read_effective_package(
         };
         for entry in &expanded.files {
             let text = if is_spec_or_changes(&entry.name) {
-                check_validator_file_size(&entry.name, entry.size, read_errors)?;
                 let Some((level_project, level_package, level_rev)) =
                     expansion_provider(&expanded, &entry.name, entry.md5.as_deref())
                 else {
@@ -1864,6 +1983,27 @@ fn read_effective_package(
                     read_errors.push(reason.clone());
                     return Err(reason);
                 };
+                // The expanded merge carries no sizes, so the
+                // pre-check sizes from the provider level's
+                // listing at the pinned rev instead — the same
+                // listing the content read pins to, so there is
+                // no check-then-act window.
+                let size = provider_file_size(
+                    source,
+                    level_project,
+                    level_package,
+                    &level_rev,
+                    &entry.name,
+                    &mut provider_listings,
+                    read_errors,
+                )?;
+                check_validator_file_size(
+                    &entry.name,
+                    size,
+                    &format!("expanded {side}"),
+                    read_errors,
+                )?;
+                count_validator_content_read(&mut content_reads, &entry.name, side, read_errors)?;
                 read_validator_content(
                     source,
                     level_project,
@@ -1880,7 +2020,8 @@ fn read_effective_package(
     } else {
         for entry in &listing.entries {
             let text = if is_spec_or_changes(&entry.name) {
-                check_validator_file_size(&entry.name, entry.size, read_errors)?;
+                check_validator_file_size(&entry.name, entry.size, side, read_errors)?;
+                count_validator_content_read(&mut content_reads, &entry.name, side, read_errors)?;
                 read_validator_content(source, project, package, &entry.name, pin, read_errors)?
             } else {
                 String::new()
@@ -1889,6 +2030,19 @@ fn read_effective_package(
         }
     }
     Ok(EffectivePackage::new(files))
+}
+
+/// The panic payload as text, when the payload carries one:
+/// a panic payload is a `String` or a `&str` by convention, and
+/// anything else has no message to keep.
+fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_string()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".to_string()
+    }
 }
 
 /// The validator signal for a single-submit OBS request: the
@@ -1905,10 +2059,17 @@ fn read_effective_package(
 /// file sets come from OBS, not from any completion claim.
 /// An unknown outcome keeps the stamps already read — the
 /// source stamp once its listing was read, the target stamp
-/// once its listing was read — as provenance.
+/// once its listing was read — as provenance. The listings are
+/// read once by the caller (`read_signals`) and passed down,
+/// so the run grades the same listings the stamp capture held.
+/// A side whose pin is missing — no srcmd5 and, for the
+/// source, no source rev — fails closed to unknown instead of
+/// reading at latest.
 fn read_validator_signal(
     source: &dyn PullRequestSource,
     request: &Request,
+    source_listing: &Result<DirectoryListing, GeectlError>,
+    target_listing: &Result<DirectoryListing, GeectlError>,
     read_errors: &mut Vec<String>,
 ) -> ValidatorSignal {
     let [action] = request.actions.as_slice() else {
@@ -1937,34 +2098,45 @@ fn read_validator_signal(
     // A target without a package takes the source package, as
     // the skill does: the target defaults to the source package.
     let target_package = target_package.as_deref().unwrap_or(source_package.as_str());
-    let source_listing =
-        match source.list_files(source_project, source_package, source_rev.as_deref()) {
-            Ok(listing) => listing,
-            Err(e) if e.kind() == ErrorKind::NotFound => {
-                return ValidatorSignal::unknown(Some(format!(
-                    "validator: source package {source_project}/{source_package} not found"
-                )));
-            }
-            Err(e) => {
-                read_errors.push(format!("validator: source listing: {e}"));
-                return ValidatorSignal::unknown(Some(format!(
-                    "validator: source listing read failed: {e}"
-                )));
-            }
-        };
+    let source_listing = match source_listing {
+        Ok(listing) => listing,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return ValidatorSignal::unknown(Some(format!(
+                "validator: source package {source_project}/{source_package} not found"
+            )));
+        }
+        Err(e) => {
+            read_errors.push(format!("validator: source listing: {e}"));
+            return ValidatorSignal::unknown(Some(format!(
+                "validator: source listing read failed: {e}"
+            )));
+        }
+    };
     let source_srcmd5 = source_listing.srcmd5.clone();
     // Downloads pin to the listing's srcmd5 — the expanded
     // revision the entries belong to — so a content read sees
     // exactly the files listed, never a newer revision that
     // landed between the listing and the download. A listing
-    // without one falls back to the request's source rev.
-    let source_pin = source_srcmd5.as_deref().or(source_rev.as_deref());
+    // without one falls back to the request's source rev; with
+    // neither, there is no pin at all, and the run fails closed
+    // to unknown instead of grading latest.
+    let Some(source_pin) = source_srcmd5.as_deref().or(source_rev.as_deref()) else {
+        return ValidatorSignal::unknown_with_stamps(
+            Some(
+                "validator: source listing carries no srcmd5 and the submit action names no source rev; refusing to read at latest"
+                    .to_string(),
+            ),
+            source_srcmd5.clone(),
+            None,
+        );
+    };
     let source_view = match read_effective_package(
         source,
         source_project,
         source_package,
-        &source_listing,
-        source_pin,
+        source_listing,
+        Some(source_pin),
+        "source",
         read_errors,
     ) {
         Ok(view) => view,
@@ -1986,7 +2158,7 @@ fn read_validator_signal(
             None,
         );
     }
-    let target_listing = match source.list_files(target_project, target_package, None) {
+    let target_listing = match target_listing {
         Ok(listing) => Some(listing),
         Err(e) if e.kind() == ErrorKind::NotFound => None,
         Err(e) => {
@@ -2001,13 +2173,27 @@ fn read_validator_signal(
     let (target_view, target_srcmd5) = match target_listing {
         Some(listing) => {
             let srcmd5 = listing.srcmd5.clone();
-            let pin = srcmd5.as_deref();
+            // The target reads at the listing's srcmd5 — the
+            // revision the entries belong to. A listing without
+            // one pins nothing, so the run fails closed to
+            // unknown instead of grading latest.
+            let Some(pin) = srcmd5.as_deref() else {
+                return ValidatorSignal::unknown_with_stamps(
+                    Some(
+                        "validator: target listing carries no srcmd5; refusing to read at latest"
+                            .to_string(),
+                    ),
+                    source_srcmd5.clone(),
+                    srcmd5,
+                );
+            };
             match read_effective_package(
                 source,
                 target_project,
                 target_package,
-                &listing,
-                pin,
+                listing,
+                Some(pin),
+                "target",
                 read_errors,
             ) {
                 Ok(view) => (Some(view), srcmd5),
@@ -2038,10 +2224,14 @@ fn read_validator_signal(
     }));
     let (findings, skipped) = match run {
         Ok(pair) => pair,
-        Err(_) => {
-            read_errors.push("validator: registry run panicked".to_string());
+        Err(payload) => {
+            let reason = format!(
+                "validator: registry run panicked: {}",
+                panic_payload_message(&payload)
+            );
+            read_errors.push(reason.clone());
             return ValidatorSignal::unknown_with_stamps(
-                Some("validator: registry run panicked".to_string()),
+                Some(reason),
                 source_srcmd5.clone(),
                 target_srcmd5.clone(),
             );
@@ -6929,9 +7119,27 @@ pub fn read_signals(
     // or target, a listing without a srcmd5 or a file without an
     // md5, or a failed listing read. Absent inputs defer the
     // record at the router, never a faked re-derivation.
-    let stamp_inputs = obs_request
-        .as_ref()
-        .and_then(|request| capture_obs_stamp_inputs(source, request));
+    //
+    // The source and target listings are each read once, here:
+    // the stamp capture and the validator run grade the same
+    // listings, so a move between the two reads can never leave
+    // the stamp holding T1 while the validator grades T2.
+    let submit_listings = obs_request.as_ref().and_then(|request| {
+        obs_submit_endpoints(request).map(
+            |(source_project, source_package, source_rev, target_project, target_package)| {
+                (
+                    source.list_files(&source_project, &source_package, source_rev.as_deref()),
+                    source.list_files(&target_project, &target_package, None),
+                )
+            },
+        )
+    });
+    let stamp_inputs = match (&obs_request, &submit_listings) {
+        (Some(request), Some((source_listing, target_listing))) => {
+            capture_obs_stamp_inputs(source_listing, target_listing, request)
+        }
+        _ => None,
+    };
 
     // The validator registry run over the submission's file sets
     // (leaf 3): an OBS record with a single submit action reads
@@ -6939,10 +7147,19 @@ pub fn read_signals(
     // and carries the run's signal; anything else stays unknown
     // — Gitea is a follow-up leaf, and a record that never
     // reached the single-submit check never ran.
-    let validator = match (&reference, &obs_request) {
-        (PullRequestRef::Obs(_), Some(request)) => {
-            read_validator_signal(source, request, &mut read_errors)
+    let validator = match (&reference, &obs_request, &submit_listings) {
+        (PullRequestRef::Obs(_), Some(request), Some((source_listing, target_listing))) => {
+            read_validator_signal(
+                source,
+                request,
+                source_listing,
+                target_listing,
+                &mut read_errors,
+            )
         }
+        (PullRequestRef::Obs(_), Some(_), None) => ValidatorSignal::unknown(Some(
+            "validator: submit action names no target project".to_string(),
+        )),
         _ => ValidatorSignal::default(),
     };
 
@@ -15457,6 +15674,23 @@ mod tests {
         parse_request(&xml).expect("test request XML parses")
     }
 
+    /// A single-submit OBS request with no source rev, like
+    /// `obs_request_single_submit` without the `rev` attribute:
+    /// the listing read pins nothing, so a listing without a
+    /// srcmd5 leaves the validator with no pin at all.
+    fn obs_request_single_submit_no_rev(id: u64) -> Request {
+        let xml = format!(
+            r#"<request creator="someone" id="{id}">
+  <action type="submit">
+    <source package="foo" project="home:alice" />
+    <target package="foo" project="devel:foo" />
+  </action>
+  <state name="review" when="2026-11-28T00:00:00" who="someone" />
+</request>"#
+        );
+        parse_request(&xml).expect("test request XML parses")
+    }
+
     /// An OBS request with two actions: a clean submit plus an
     /// add_role the first-action view would hide.
     fn obs_request_multi_action(id: u64) -> Request {
@@ -16158,7 +16392,12 @@ mod tests {
             )
             .with_list_files("devel:foo", "foo", None, Ok(stamp_listing(None)));
         let request = obs_request_single_submit(42);
-        assert!(capture_obs_stamp_inputs(&source, &request).is_none());
+        assert!(capture_obs_stamp_inputs(
+            &source.list_files("home:alice", "foo", Some("5")),
+            &source.list_files("devel:foo", "foo", None),
+            &request
+        )
+        .is_none());
     }
 
     #[test]
@@ -16175,7 +16414,12 @@ mod tests {
                 Ok(stamp_listing(Some("no project"))),
             );
         let request = obs_request_single_submit(42);
-        assert!(capture_obs_stamp_inputs(&source, &request).is_none());
+        assert!(capture_obs_stamp_inputs(
+            &source.list_files("home:alice", "foo", Some("5")),
+            &source.list_files("devel:foo", "foo", None),
+            &request
+        )
+        .is_none());
     }
 
     #[test]
@@ -16186,7 +16430,12 @@ mod tests {
             .with_list_files("home:alice", "foo", Some("5"), Ok(stamp_listing(None)))
             .with_list_files("devel:foo", "foo", None, Ok(stamp_listing(None)));
         let request = obs_request_single_submit(42);
-        let inputs = capture_obs_stamp_inputs(&source, &request).expect("inputs hold");
+        let inputs = capture_obs_stamp_inputs(
+            &source.list_files("home:alice", "foo", Some("5")),
+            &source.list_files("devel:foo", "foo", None),
+            &request,
+        )
+        .expect("inputs hold");
         assert_eq!(inputs.source_srcmd5, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
         assert!(inputs.target_exists);
     }
@@ -24507,6 +24756,34 @@ mod tests {
                 None,
             )),
         )
+        .with_list_files(
+            "home:alice",
+            "foo",
+            Some(&"a".repeat(32)),
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("_link", &"f".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_list_files(
+            "home:alice",
+            "base",
+            Some(&"b".repeat(32)),
+            Ok(test_listing(
+                Some(&"b".repeat(32)),
+                &[
+                    ("foo.spec", &"s".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+        )
         .with_expand_link(
             "home:alice",
             "foo",
@@ -24628,6 +24905,34 @@ mod tests {
                 None,
             )),
         )
+        .with_list_files(
+            "home:alice",
+            "foo",
+            Some(&"a".repeat(32)),
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("_link", &"f".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_list_files(
+            "home:alice",
+            "base",
+            Some(&"b".repeat(32)),
+            Ok(test_listing(
+                Some(&"b".repeat(32)),
+                &[
+                    ("foo.spec", &"s".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+        )
         .with_expand_link(
             "home:alice",
             "foo",
@@ -24740,6 +25045,34 @@ mod tests {
                     ("foo.spec", &"e".repeat(32)),
                     ("foo.changes", &"g".repeat(32)),
                     ("foo-1.1.tar.gz", &"h".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_list_files(
+            "home:alice",
+            "foo",
+            Some(&"a".repeat(32)),
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("_link", &"f".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_list_files(
+            "home:alice",
+            "base",
+            Some(&"b".repeat(32)),
+            Ok(test_listing(
+                Some(&"b".repeat(32)),
+                &[
+                    ("foo.spec", &"s".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
                 ],
                 None,
             )),
@@ -24935,6 +25268,593 @@ mod tests {
             Some("a".repeat(32)),
             "the already-read source stamp is kept"
         );
+    }
+
+    #[test]
+    fn read_signals_validator_sizeless_spec_is_unknown() {
+        // The source listing carries no size for the spec: the
+        // bounded read cannot prove it fits the 1 MiB validator
+        // cap, so the run fails closed to unknown with the
+        // source stamp kept.
+        let listing = DirectoryListing {
+            entries: vec![
+                SourceFile {
+                    name: "foo.spec".to_string(),
+                    size: None,
+                    mtime: None,
+                    md5: Some("e".repeat(32)),
+                },
+                SourceFile {
+                    name: "foo.changes".to_string(),
+                    size: Some(1),
+                    mtime: None,
+                    md5: Some("c".repeat(32)),
+                },
+            ],
+            linkinfo: None,
+            link_error: None,
+            serviceinfo: None,
+            srcmd5: Some("a".repeat(32)),
+        };
+        let source = capture_source(
+            Ok(listing),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("carries no size"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+        assert!(
+            snapshot
+                .read_errors
+                .iter()
+                .any(|e| e.contains("carries no size")),
+            "read_errors: {:?}",
+            snapshot.read_errors
+        );
+        assert_eq!(
+            snapshot.validator.source_srcmd5,
+            Some("a".repeat(32)),
+            "the already-read source stamp is kept"
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_unpinned_source_is_unknown() {
+        // The source listing carries no srcmd5 and the submit
+        // action names no source rev: there is no pin at all,
+        // so the run fails closed to unknown instead of grading
+        // latest, with no source stamp to keep.
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_single_submit_no_rev(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_list_files(
+                "home:alice",
+                "foo",
+                None,
+                Ok(test_listing(
+                    None,
+                    &[
+                        ("foo.spec", &"e".repeat(32)),
+                        ("foo.changes", &"c".repeat(32)),
+                    ],
+                    None,
+                )),
+            )
+            .with_list_files(
+                "devel:foo",
+                "foo",
+                None,
+                Ok(test_listing(
+                    Some(&"d".repeat(32)),
+                    &[("foo.spec", &"e".repeat(32))],
+                    None,
+                )),
+            );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("refusing to read at latest"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+        assert_eq!(snapshot.validator.source_srcmd5, None);
+    }
+
+    #[test]
+    fn read_signals_validator_source_rev_pin_keeps_grading() {
+        // The source listing carries no srcmd5, but the submit
+        // action names a source rev: the pin falls back to the
+        // reviewed rev, so the run still grades the listed
+        // tree instead of failing closed.
+        let source = capture_source(
+            Ok(test_listing(
+                None,
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"g".repeat(32)),
+                    ("foo-1.1.tar.gz", &"h".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.spec",
+            Some("5"),
+            Ok(validator_spec("1.2", "foo-1.2.tar.gz", false)),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.changes",
+            Some("5"),
+            Ok(validator_changes_history("1.2", "1.1")),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.spec",
+            Some(&"d".repeat(32)),
+            Ok(validator_spec("1.1", "foo-1.1.tar.gz", true)),
+        )
+        .with_source_file(
+            "devel:foo",
+            "foo",
+            "foo.changes",
+            Some(&"d".repeat(32)),
+            Ok(validator_changes_on("1.1", "Mon Nov 30 12:00:00 UTC 2026")),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "warnings");
+        assert_eq!(
+            snapshot.validator.rules,
+            vec!["copyright-holder-removed".to_string()]
+        );
+        assert_eq!(snapshot.validator.source_srcmd5, None);
+    }
+
+    #[test]
+    fn read_signals_validator_unpinned_target_is_unknown() {
+        // The target listing carries no srcmd5: the target read
+        // pins nothing, so the run fails closed to unknown
+        // instead of grading latest, with the source stamp kept
+        // as provenance.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(None, &[("foo.spec", &"e".repeat(32))], None)),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.spec",
+            Some(&"a".repeat(32)),
+            Ok(validator_spec("1.2", "foo-1.2.tar.gz", false)),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.changes",
+            Some(&"a".repeat(32)),
+            Ok(validator_changes_history("1.2", "1.1")),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("target listing carries no srcmd5"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+        assert_eq!(
+            snapshot.validator.source_srcmd5,
+            Some("a".repeat(32)),
+            "the already-read source stamp is kept"
+        );
+        assert_eq!(snapshot.validator.target_srcmd5, None);
+    }
+
+    #[test]
+    fn read_signals_validator_oversized_target_spec_names_target_listing() {
+        // The target listing already sizes the spec over the
+        // 1 MiB validator cap: the pre-check refuses it, and
+        // the refusal names the target listing — the same check
+        // on the source side names the source listing.
+        let target = DirectoryListing {
+            entries: vec![
+                SourceFile {
+                    name: "foo.spec".to_string(),
+                    size: Some(MAX_VALIDATOR_FILE_BYTES as u64 + 1),
+                    mtime: None,
+                    md5: Some("e".repeat(32)),
+                },
+                SourceFile {
+                    name: "foo.changes".to_string(),
+                    size: Some(1),
+                    mtime: None,
+                    md5: Some("g".repeat(32)),
+                },
+            ],
+            linkinfo: None,
+            link_error: None,
+            serviceinfo: None,
+            srcmd5: Some("d".repeat(32)),
+        };
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(target),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.spec",
+            Some(&"a".repeat(32)),
+            Ok(validator_spec("1.2", "foo-1.2.tar.gz", false)),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.changes",
+            Some(&"a".repeat(32)),
+            Ok(validator_changes_history("1.2", "1.1")),
+        );
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("in the target listing"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("over the 1 MiB validator cap"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+        assert_eq!(
+            snapshot.validator.source_srcmd5,
+            Some("a".repeat(32)),
+            "the already-read source stamp is kept"
+        );
+        assert_eq!(
+            snapshot.validator.target_srcmd5,
+            Some("d".repeat(32)),
+            "the already-read target stamp is kept"
+        );
+    }
+
+    /// A link source whose spec rides the base level, with the
+    /// base provider listing sizing the spec at `size`: the
+    /// delta level sizes its own files, so only the spec's size
+    /// varies between the sizeless and oversized cases.
+    fn link_source_with_base_spec_size(size: Option<u64>) -> FakeSource {
+        capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("_link", &"f".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                Some(("home:alice", "base")),
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"g".repeat(32)),
+                    ("foo-1.1.tar.gz", &"h".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_list_files(
+            "home:alice",
+            "foo",
+            Some(&"a".repeat(32)),
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("_link", &"f".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                    ("foo-1.2.tar.gz", &"t".repeat(32)),
+                ],
+                None,
+            )),
+        )
+        .with_list_files(
+            "home:alice",
+            "base",
+            Some(&"b".repeat(32)),
+            Ok(DirectoryListing {
+                entries: vec![
+                    SourceFile {
+                        name: "foo.spec".to_string(),
+                        size,
+                        mtime: None,
+                        md5: Some("s".repeat(32)),
+                    },
+                    SourceFile {
+                        name: "foo.changes".to_string(),
+                        size: Some(1),
+                        mtime: None,
+                        md5: Some("c".repeat(32)),
+                    },
+                    SourceFile {
+                        name: "foo-1.2.tar.gz".to_string(),
+                        size: Some(1),
+                        mtime: None,
+                        md5: Some("t".repeat(32)),
+                    },
+                ],
+                linkinfo: None,
+                link_error: None,
+                serviceinfo: None,
+                srcmd5: Some("b".repeat(32)),
+            }),
+        )
+        .with_expand_link(
+            "home:alice",
+            "foo",
+            Some(&"a".repeat(32)),
+            Ok(ExpandedLink {
+                files: vec![
+                    SourceFile {
+                        name: "foo-1.2.tar.gz".to_string(),
+                        size: None,
+                        mtime: None,
+                        md5: Some("t".repeat(32)),
+                    },
+                    SourceFile {
+                        name: "foo.changes".to_string(),
+                        size: None,
+                        mtime: None,
+                        md5: Some("c".repeat(32)),
+                    },
+                    SourceFile {
+                        name: "foo.spec".to_string(),
+                        size: None,
+                        mtime: None,
+                        md5: Some("s".repeat(32)),
+                    },
+                ],
+                target: Some(("home:alice".to_string(), "base".to_string())),
+                baserev: None,
+                branch: false,
+                levels: vec![
+                    ExpandedLinkLevel {
+                        project: "home:alice".to_string(),
+                        package: "foo".to_string(),
+                        rev: Some(RevisionSpec::Md5("a".repeat(32))),
+                        files: [
+                            ("_link".to_string(), Some("f".repeat(32))),
+                            ("foo.changes".to_string(), Some("c".repeat(32))),
+                            ("foo-1.2.tar.gz".to_string(), Some("t".repeat(32))),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    },
+                    ExpandedLinkLevel {
+                        project: "home:alice".to_string(),
+                        package: "base".to_string(),
+                        rev: Some(RevisionSpec::Md5("b".repeat(32))),
+                        files: [
+                            ("foo.spec".to_string(), Some("s".repeat(32))),
+                            ("foo.changes".to_string(), Some("c".repeat(32))),
+                            ("foo-1.2.tar.gz".to_string(), Some("t".repeat(32))),
+                        ]
+                        .into_iter()
+                        .collect(),
+                    },
+                ],
+            }),
+        )
+        .with_source_file(
+            "home:alice",
+            "foo",
+            "foo.changes",
+            Some(&"a".repeat(32)),
+            Ok(validator_changes_history("1.2", "1.1")),
+        )
+    }
+
+    #[test]
+    fn read_signals_validator_sizeless_expanded_spec_is_unknown() {
+        // The expanded merge carries no sizes, so the spec's
+        // size comes from its provider level's listing — and
+        // that listing carries none: the run fails closed to
+        // unknown with the source stamp kept.
+        let source = link_source_with_base_spec_size(None);
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("carries no size"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+        assert_eq!(
+            snapshot.validator.source_srcmd5,
+            Some("a".repeat(32)),
+            "the already-read source stamp is kept"
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_oversized_expanded_spec_names_expanded_listing() {
+        // The provider level's listing already sizes the
+        // expanded spec over the 1 MiB validator cap: the
+        // pre-check refuses it, and the refusal names the
+        // expanded source listing.
+        let source = link_source_with_base_spec_size(Some(MAX_VALIDATOR_FILE_BYTES as u64 + 1));
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("in the expanded source listing"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("over the 1 MiB validator cap"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+    }
+
+    #[test]
+    fn read_signals_lists_each_listing_once() {
+        // The stamp capture and the validator run grade the
+        // same listings: one refresh reads the source listing
+        // and the target listing exactly once each, never once
+        // per consumer.
+        let source = capture_source(
+            Ok(test_listing(
+                Some(&"a".repeat(32)),
+                &[
+                    ("foo.spec", &"e".repeat(32)),
+                    ("foo.changes", &"c".repeat(32)),
+                ],
+                None,
+            )),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        );
+        let _snapshot = validator_snapshot(&source);
+        assert_eq!(source.list_files_calls(), 2);
+    }
+
+    #[test]
+    fn read_signals_validator_too_many_content_files_is_unknown() {
+        // A side naming more than MAX_DIFF_FILES content files
+        // fails closed to unknown: each read is capped at 1 MiB,
+        // so the count is what bounds the per-refresh work.
+        let mut entries = Vec::with_capacity(MAX_DIFF_FILES + 1);
+        for i in 0..=MAX_DIFF_FILES {
+            entries.push(SourceFile {
+                name: format!("spec{i:05}.spec"),
+                size: Some(1),
+                mtime: None,
+                md5: Some("e".repeat(32)),
+            });
+        }
+        let listing = DirectoryListing {
+            entries,
+            linkinfo: None,
+            link_error: None,
+            serviceinfo: None,
+            srcmd5: Some("a".repeat(32)),
+        };
+        let source = capture_source(
+            Ok(listing),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_source_file_default("");
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("more than 10000 files to read"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+        assert_eq!(
+            snapshot.validator.source_srcmd5,
+            Some("a".repeat(32)),
+            "the already-read source stamp is kept"
+        );
+    }
+
+    #[test]
+    fn panic_payload_message_keeps_string_and_str() {
+        // A panic payload is a `String` or a `&str` by
+        // convention: both are kept, and anything else reads
+        // as an unknown panic.
+        let from_string = std::panic::catch_unwind(|| panic!("boom {}", 1)).unwrap_err();
+        assert_eq!(panic_payload_message(&from_string), "boom 1");
+        let from_str = std::panic::catch_unwind(|| panic!("static")).unwrap_err();
+        assert_eq!(panic_payload_message(&from_str), "static");
+        let other = std::panic::catch_unwind(|| std::panic::panic_any(42_i32)).unwrap_err();
+        assert_eq!(panic_payload_message(&other), "unknown panic");
     }
 
     #[test]
