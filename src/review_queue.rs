@@ -1787,6 +1787,22 @@ fn expansion_provider<'a>(
 /// unknown like the follow-up enforcement.
 const MAX_VALIDATOR_FILE_BYTES: usize = 1_048_576;
 
+/// The total bytes of `.spec`/`.changes` content the validator
+/// reads for one submission, across both sides: the per-file
+/// 1 MiB cap bounds one read and the 10k file-count cap bounds
+/// the reads on one side, but neither bounds the bytes — 10k
+/// 1 MiB files per side is ~10 GiB per refresh cycle. Sixteen
+/// full-size files is orders of magnitude above any legitimate
+/// submission (a package reads a handful of spec and changes
+/// files, tens of KiB each), while capping the per-refresh
+/// allocation at 16 MiB. Listing sizes are charged before
+/// each read, so the bound fires before the bytes are
+/// materialized; the listing is server-generated at the pinned
+/// rev, so the charged size is the size that will be read.
+/// Over the budget the run fails closed to unknown, like the
+/// per-file cap.
+const MAX_VALIDATOR_CONTENT_BYTES: u64 = 16 * 1_048_576;
+
 /// Refuse a validator content read the listing already sizes
 /// over the cap: the pre-check, so an oversized file is never
 /// read at all. `None` carries no size to check, so the read
@@ -1798,13 +1814,14 @@ const MAX_VALIDATOR_FILE_BYTES: usize = 1_048_576;
 /// listing, or the expanded listing for a link — so the refusal
 /// never blames the wrong one. A refusal records a
 /// `read_errors` entry and the unknown reason, like a failed
-/// read.
+/// read. Returns the size the read may charge: the listing
+/// size, proved to fit the cap.
 fn check_validator_file_size(
     file: &str,
     size: Option<u64>,
     listing: &str,
     read_errors: &mut Vec<String>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     match size {
         Some(size) if size > MAX_VALIDATOR_FILE_BYTES as u64 => {
             let reason = format!(
@@ -1813,7 +1830,7 @@ fn check_validator_file_size(
             read_errors.push(reason.clone());
             Err(reason)
         }
-        Some(_) => Ok(()),
+        Some(size) => Ok(size),
         None => {
             let reason = format!(
                 "validator: refusing {file:?}: the {listing} listing carries no size for it, so the bounded read cannot prove it fits the 1 MiB validator cap"
@@ -1906,10 +1923,13 @@ fn provider_file_size(
 
 /// Count one more validator content read against the
 /// file-count cap (`MAX_DIFF_FILES`, the bound the diff path
-/// enforces): each read is capped at 1 MiB, so the count is
-/// what bounds the per-refresh work across
-/// submitter-controlled files. Over the cap the run fails
-/// closed to unknown, like an oversized file.
+/// enforces): the count bounds the reads on this side. The
+/// bytes those reads materialize are bounded separately by
+/// the total-bytes budget shared across both sides
+/// (`charge_validator_content_bytes`): each read is capped
+/// at 1 MiB, but the count alone would still allow ~10 GiB
+/// per refresh. Over the cap the run fails closed to
+/// unknown, like an oversized file.
 fn count_validator_content_read(
     content_reads: &mut usize,
     file: &str,
@@ -1927,6 +1947,35 @@ fn count_validator_content_read(
     Ok(())
 }
 
+/// Charge one validator content read against the total-bytes
+/// budget shared across both sides of the run
+/// (`MAX_VALIDATOR_CONTENT_BYTES`): `size` is the listing
+/// size the per-file pre-check already proved fits the 1 MiB
+/// cap, charged before the read so the bound fires before
+/// the bytes are materialized — the aggregate form of the
+/// listing pre-check, and the bounded read the
+/// materialize-then-check post-check in
+/// `read_validator_content` cannot give (the
+/// `PullRequestSource` read has no ranged form, and geectl
+/// 0.3.3 has no bounded byte read). Over the budget the run
+/// fails closed to unknown, like an oversized file.
+fn charge_validator_content_bytes(
+    content_bytes: &mut u64,
+    file: &str,
+    size: u64,
+    read_errors: &mut Vec<String>,
+) -> Result<(), String> {
+    if content_bytes.saturating_add(size) > MAX_VALIDATOR_CONTENT_BYTES {
+        let reason = format!(
+            "validator: refusing {file:?}: the validator content reads for this submission exceed the {MAX_VALIDATOR_CONTENT_BYTES}-byte total budget"
+        );
+        read_errors.push(reason.clone());
+        return Err(reason);
+    }
+    *content_bytes += size;
+    Ok(())
+}
+
 /// The effective package of one side of a submission: the
 /// listing's files resolved — expanded through the link when
 /// the listing carries one — with `.spec`/`.changes` contents
@@ -1937,13 +1986,18 @@ fn count_validator_content_read(
 /// the 1 MiB validator cap (listing size pre-checked, read
 /// length post-checked); an oversized file, a file the listing
 /// carries no size for, or a side naming more than
-/// `MAX_DIFF_FILES` content files fails closed to unknown. An
+/// `MAX_DIFF_FILES` content files fails closed to unknown. The
+/// validator content reads for one submission share a 16 MiB
+/// total budget across both sides (listing sizes charged
+/// before each read); over the budget the run fails closed to
+/// unknown. An
 /// expanded file sizes from its provider level's listing at
 /// the pinned rev — the merge itself carries no sizes. A
 /// rev-less expansion level fails closed too: its files are
 /// never read at latest. `Err` is the unknown reason:
 /// a broken link or an unresolvable expansion records the
 /// reason and no read error; a failed read records both.
+#[allow(clippy::too_many_arguments)]
 fn read_effective_package(
     source: &dyn PullRequestSource,
     project: &str,
@@ -1952,6 +2006,7 @@ fn read_effective_package(
     pin: Option<&str>,
     side: &str,
     read_errors: &mut Vec<String>,
+    content_bytes: &mut u64,
 ) -> Result<EffectivePackage, String> {
     if let Some(error) = &listing.link_error {
         return Err(format!("validator: link expansion failed: {error}"));
@@ -2043,13 +2098,14 @@ fn read_effective_package(
                         read_errors,
                     )?,
                 };
-                check_validator_file_size(
+                let size = check_validator_file_size(
                     &entry.name,
                     size,
                     &format!("expanded {side}"),
                     read_errors,
                 )?;
                 count_validator_content_read(&mut content_reads, &entry.name, side, read_errors)?;
+                charge_validator_content_bytes(content_bytes, &entry.name, size, read_errors)?;
                 read_validator_content(
                     source,
                     level_project,
@@ -2066,8 +2122,9 @@ fn read_effective_package(
     } else {
         for entry in &listing.entries {
             let text = if is_spec_or_changes(&entry.name) {
-                check_validator_file_size(&entry.name, entry.size, side, read_errors)?;
+                let size = check_validator_file_size(&entry.name, entry.size, side, read_errors)?;
                 count_validator_content_read(&mut content_reads, &entry.name, side, read_errors)?;
+                charge_validator_content_bytes(content_bytes, &entry.name, size, read_errors)?;
                 read_validator_content(source, project, package, &entry.name, pin, read_errors)?
             } else {
                 String::new()
@@ -2110,7 +2167,9 @@ fn panic_payload_message(payload: &Box<dyn std::any::Any + Send>) -> String {
 /// so the run grades the same listings the stamp capture held.
 /// A side whose pin is missing — no srcmd5 and, for the
 /// source, no source rev — fails closed to unknown instead of
-/// reading at latest.
+/// reading at latest. The validator content reads for this
+/// submission share one 16 MiB total budget across both
+/// sides, charged from the listing sizes before each read.
 fn read_validator_signal(
     source: &dyn PullRequestSource,
     request: &Request,
@@ -2170,6 +2229,12 @@ fn read_validator_signal(
             None,
         );
     };
+    // The validator content bytes read for this submission,
+    // shared across the source and target effective packages:
+    // the total-bytes budget bounds the per-refresh allocation
+    // across both sides, where the per-side file-count cap
+    // bounds only the reads.
+    let mut validator_content_bytes = 0u64;
     let source_view = match read_effective_package(
         source,
         source_project,
@@ -2178,6 +2243,7 @@ fn read_validator_signal(
         Some(source_pin),
         "source",
         read_errors,
+        &mut validator_content_bytes,
     ) {
         Ok(view) => view,
         Err(reason) => {
@@ -2235,6 +2301,7 @@ fn read_validator_signal(
                 Some(pin),
                 "target",
                 read_errors,
+                &mut validator_content_bytes,
             ) {
                 Ok(view) => (Some(view), srcmd5),
                 Err(reason) => {
@@ -25886,8 +25953,9 @@ mod tests {
     #[test]
     fn read_signals_validator_too_many_content_files_is_unknown() {
         // A side naming more than MAX_DIFF_FILES content files
-        // fails closed to unknown: each read is capped at 1 MiB,
-        // so the count is what bounds the per-refresh work.
+        // fails closed to unknown: the files are 1 byte each,
+        // so the total-bytes budget does not fire first — the
+        // count is what bounds the reads here.
         let mut entries = Vec::with_capacity(MAX_DIFF_FILES + 1);
         for i in 0..=MAX_DIFF_FILES {
             entries.push(SourceFile {
@@ -25929,6 +25997,127 @@ mod tests {
             snapshot.validator.source_srcmd5,
             Some("a".repeat(32)),
             "the already-read source stamp is kept"
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_too_many_content_bytes_is_unknown() {
+        // A side whose .spec/.changes files total more than the
+        // 16 MiB aggregate budget fails closed to unknown: the
+        // per-file cap bounds one read and the file-count cap
+        // bounds the reads, but neither bounds the bytes —
+        // seventeen 1 MiB files would allocate 17 MiB before
+        // any check fired. The listing sizes are charged
+        // before each read, so the seventeenth file is refused
+        // without being read.
+        let mut entries = Vec::with_capacity(17);
+        for i in 0..17 {
+            entries.push(SourceFile {
+                name: format!("spec{i:02}.spec"),
+                size: Some(MAX_VALIDATOR_FILE_BYTES as u64),
+                mtime: None,
+                md5: Some("e".repeat(32)),
+            });
+        }
+        let listing = DirectoryListing {
+            entries,
+            linkinfo: None,
+            link_error: None,
+            serviceinfo: None,
+            srcmd5: Some("a".repeat(32)),
+        };
+        let source = capture_source(
+            Ok(listing),
+            Ok(test_listing(
+                Some(&"d".repeat(32)),
+                &[("foo.spec", &"e".repeat(32))],
+                None,
+            )),
+        )
+        .with_source_file_default("");
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("total budget"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+        assert_eq!(
+            source.source_file_calls(),
+            16,
+            "the refused seventeenth file is never read"
+        );
+        assert_eq!(
+            snapshot.validator.source_srcmd5,
+            Some("a".repeat(32)),
+            "the already-read source stamp is kept"
+        );
+    }
+
+    #[test]
+    fn read_signals_validator_content_bytes_budget_spans_both_sides() {
+        // The total-bytes budget is shared across both sides:
+        // nine 1 MiB files on the source and eight on the
+        // target total 17 MiB, so the target's eighth read
+        // refuses even though neither side alone exceeds the
+        // 16 MiB budget. A per-side budget would let the run
+        // through.
+        let mut source_entries = Vec::with_capacity(9);
+        for i in 0..9 {
+            source_entries.push(SourceFile {
+                name: format!("spec{i:02}.spec"),
+                size: Some(MAX_VALIDATOR_FILE_BYTES as u64),
+                mtime: None,
+                md5: Some("e".repeat(32)),
+            });
+        }
+        let mut target_entries = Vec::with_capacity(8);
+        for i in 0..8 {
+            target_entries.push(SourceFile {
+                name: format!("spec{i:02}.spec"),
+                size: Some(MAX_VALIDATOR_FILE_BYTES as u64),
+                mtime: None,
+                md5: Some("f".repeat(32)),
+            });
+        }
+        let source = capture_source(
+            Ok(DirectoryListing {
+                entries: source_entries,
+                linkinfo: None,
+                link_error: None,
+                serviceinfo: None,
+                srcmd5: Some("a".repeat(32)),
+            }),
+            Ok(DirectoryListing {
+                entries: target_entries,
+                linkinfo: None,
+                link_error: None,
+                serviceinfo: None,
+                srcmd5: Some("d".repeat(32)),
+            }),
+        )
+        .with_source_file_default("");
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("total budget"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+        assert_eq!(
+            source.source_file_calls(),
+            16,
+            "nine source reads plus seven target reads; the refused eighth target file is never read"
         );
     }
 

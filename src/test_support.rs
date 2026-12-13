@@ -695,6 +695,9 @@ pub struct FakeSource {
     /// `list_files` calls served, so a test pins when the
     /// listings a refresh reads are read once.
     list_files_calls: std::cell::Cell<u32>,
+    /// `source_file` calls served, so a test pins when a
+    /// validator read is refused before the file is read.
+    source_file_calls: std::cell::Cell<u32>,
     /// Canned `source_file` answers, as ((project, package, file,
     /// rev), answer) tuples: the file contents a validator run
     /// reads through the fake.
@@ -791,6 +794,7 @@ impl FakeSource {
             obs_request_answers: Vec::new(),
             list_files_answers: Vec::new(),
             list_files_calls: std::cell::Cell::new(0),
+            source_file_calls: std::cell::Cell::new(0),
             source_file_answers: Vec::new(),
             source_file_default: None,
             expand_link_answers: Vec::new(),
@@ -1068,6 +1072,10 @@ impl FakeSource {
 
     pub fn list_files_calls(&self) -> u32 {
         self.list_files_calls.get()
+    }
+
+    pub fn source_file_calls(&self) -> u32 {
+        self.source_file_calls.get()
     }
 
     /// The request-changes calls this fake served, as (ref,
@@ -1405,6 +1413,7 @@ impl PullRequestSource for FakeSource {
         file: &str,
         rev: Option<&str>,
     ) -> Result<String, GeectlError> {
+        self.source_file_calls.set(self.source_file_calls.get() + 1);
         for ((stored_project, stored_package, stored_file, stored_rev), answer) in
             &self.source_file_answers
         {
