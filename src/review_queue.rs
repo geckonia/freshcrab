@@ -2066,7 +2066,8 @@ pub struct ValidatorFinding {
 /// order: `unknown` when the run never happened (the fetch failed
 /// or the run errored, named in `reason`), `errors` when any
 /// finding is an error, `warnings` when any finding is a warning
-/// and none is an error, `clean` otherwise. Skipped rules never
+/// (or has an unrecognized severity) and none is an error, `clean`
+/// only when there are no findings at all. Skipped rules never
 /// change the status on their own: a run that could not run some
 /// rules still reports the status its findings support.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2129,7 +2130,10 @@ impl ValidatorSignal {
     /// derived from the findings (errors dominate warnings,
     /// warnings dominate clean); `rules` carries the finding
     /// rule ids in order, deduplicated. Skipped rules are
-    /// recorded but never change the status on their own.
+    /// recorded but never change the status on their own. A
+    /// finding with an unrecognized severity is fail-closed:
+    /// it yields warnings, never clean — clean requires no
+    /// findings at all.
     pub fn from_findings(
         findings: Vec<ValidatorFinding>,
         skipped: Vec<String>,
@@ -2138,7 +2142,10 @@ impl ValidatorSignal {
     ) -> Self {
         let status = if findings.iter().any(|f| f.severity == "error") {
             "errors"
-        } else if findings.iter().any(|f| f.severity == "warning") {
+        } else if !findings.is_empty() {
+            // Warnings, and any finding with an unrecognized
+            // severity: a finding is evidence something fired,
+            // so it never reads as clean.
             "warnings"
         } else {
             "clean"
@@ -21915,6 +21922,32 @@ mod tests {
         let signal = ValidatorSignal::from_findings(Vec::new(), Vec::new(), None, None);
         assert_eq!(signal.status, "clean");
         assert!(signal.rules.is_empty());
+    }
+
+    #[test]
+    fn validator_signal_unknown_severity_yields_warnings() {
+        // A finding with an unrecognized severity is
+        // fail-closed: it yields warnings, never clean.
+        for severity in ["", "Error", "WARNING", "info", "critical"] {
+            let signal = ValidatorSignal::from_findings(
+                vec![validator_finding("changelog", severity)],
+                Vec::new(),
+                None,
+                None,
+            );
+            assert_eq!(signal.status, "warnings", "severity {severity:?}");
+        }
+        // And an error still dominates an unknown severity.
+        let signal = ValidatorSignal::from_findings(
+            vec![
+                validator_finding("changelog", "info"),
+                validator_finding("copyright-holder", "error"),
+            ],
+            Vec::new(),
+            None,
+            None,
+        );
+        assert_eq!(signal.status, "errors");
     }
 
     #[test]
