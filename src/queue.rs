@@ -3534,17 +3534,19 @@ impl Queue {
     /// handover dir lives under it. A bare queue filename has no
     /// parent (`Path::parent` yields empty), so the empty parent
     /// maps to the absolute current directory instead of rendering
-    /// empty in the brief. A `current_dir()` failure fails closed
+    /// empty in the brief. A `current_dir()` failure is an error
     /// instead of falling back to the empty path: with no working
-    /// directory there is no handover dir to hand out.
-    pub fn data_dir(&self) -> std::path::PathBuf {
+    /// directory there is no handover dir to hand out, and the
+    /// caller refuses the dispatch instead of the daemon
+    /// unwinding out of it (see `executor_for_dispatch`).
+    pub fn data_dir(&self) -> Result<std::path::PathBuf, std::io::Error> {
         let parent = Path::new(&self.path)
             .parent()
             .unwrap_or_else(|| Path::new(""));
         if parent.as_os_str().is_empty() {
-            std::env::current_dir().expect("process has a working directory")
+            std::env::current_dir()
         } else {
-            parent.to_path_buf()
+            Ok(parent.to_path_buf())
         }
     }
 
@@ -5756,8 +5758,8 @@ mod tests {
         // the brief and stayed relative. The empty parent maps
         // to the absolute current directory, as the doc promises.
         let queue = Queue::open_read("queue.json").unwrap();
-        assert!(queue.data_dir().is_absolute());
-        assert_eq!(queue.data_dir(), std::env::current_dir().unwrap());
+        assert!(queue.data_dir().unwrap().is_absolute());
+        assert_eq!(queue.data_dir().unwrap(), std::env::current_dir().unwrap());
     }
 
     #[test]
@@ -5767,7 +5769,7 @@ mod tests {
         let path = tmp_path();
         let queue = Queue::open(&path).unwrap();
         let parent = std::path::Path::new(&path).parent().unwrap().to_path_buf();
-        assert_eq!(queue.data_dir(), parent);
+        assert_eq!(queue.data_dir().unwrap(), parent);
     }
 
     #[test]
