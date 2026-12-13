@@ -689,8 +689,9 @@ podman build -t localhost/freshcrab-worker:latest -f Dockerfile .
 
 That is the tag the `agent: container_image` config points at. The
 image carries every tool in the table above, and the build verifies
-the inventory: each of the seven tools must be present with a working
-`--version` (smoke tests only), or the build fails. No tool is pinned
+the inventory: each of the seven tools must be present (smoke tests
+only), and five of them — `opencode`, `ocr`, `freshcrab`, `rpmcrab`,
+`spec-cleaner` — must answer `--version`, or the build fails. No tool is pinned
 to a version: the image installs whatever Tumbleweed currently carries,
 because a pinned version that leaves Tumbleweed fails the build.
 The resolved `opencode` and `ocr` versions are recorded in the image
