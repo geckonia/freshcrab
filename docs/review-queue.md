@@ -792,7 +792,7 @@ canary is outstanding: each run re-reads each canary action's
 record from the server. The re-read requires the record present
 and not escalated, a reference that parses, the request
 readable — a failed read fails
-closed — a status of Open, Merged, Withdrawn or Superseded,
+closed — a status of Open, Merged, Withdrawn, Superseded or Closed,
 the recorded binding while the request is still Open, and
 the kind's own proof: the comment id
 on the server, by the acting identity; the review by the
@@ -806,10 +806,15 @@ Superseded those checks verify with no diff read. An
 unresolvable acting identity never verifies a comment or a
 review: the recorded id or reviewer name alone is not proof
 the action is ours. A
-declined or closed request does not verify, because the
-decline or close is new review state since the action
+declined request does not verify, because the
+decline is new review state since the action
 landed, and a deleted request does not, because its id no
-longer exists. The gate is global
+longer exists. A closed request verifies for comment,
+request-changes and accept — the comment or review is still
+on the server, and the binding and head pins are waived once
+the request left Open — but a follow-up on a closed request
+stays paused, because the landing proof is inconclusive
+outside Open or Merged. The gate is global
 per kind: a failure on one arm pauses the kind on every arm
 until that arm verifies. A canary that never verifies stays
 paused for the day, and the pause is reported as a warning
