@@ -211,7 +211,7 @@ pub const DEFAULT_AGENT_MAX_RUN_SECS: u64 = 6 * 60 * 60;
 /// `muse` hands the item to the Muse backend through a handover
 /// file (M1) and no container is involved; `auto` prefers the
 /// configured primary with fallback on backend-down (M7 selects
-/// it — until then it behaves like `opencode`).
+/// it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentBackend {
@@ -272,6 +272,30 @@ pub struct AgentSettings {
     /// Absent means the flag is omitted and the default agent
     /// runs. Optional; blank reads as absent.
     pub agent: Option<String>,
+}
+
+impl AgentSettings {
+    /// Whether the opencode path can run from this section (M7):
+    /// a model, a container image, and a workdir root all present.
+    /// `backend: muse` leaves them blank by design, so a
+    /// Muse-configured section usually answers false — the
+    /// fallback to opencode is only available when they are set.
+    /// The price check stays in config validation: `auto`
+    /// requires a priced model at load, so a fallback under
+    /// `auto` is always priced. Under `muse` the model is
+    /// never priced at spawn (the spawner checks only
+    /// non-blank fields; the observer prices its own
+    /// action-unit model), so a fallback there runs
+    /// unpriced rather than failing.
+    pub fn opencode_configured(&self) -> bool {
+        // Blank (whitespace-only) counts as absent: the spawner
+        // gates on trim().is_empty(), so a whitespace-only field
+        // must not select the opencode path here only to fail
+        // fast there.
+        !self.model.trim().is_empty()
+            && !self.container_image.trim().is_empty()
+            && !self.workdir_root.trim().is_empty()
+    }
 }
 
 /// The central observer's budget settings (the `observer:`
@@ -4283,6 +4307,44 @@ mod tests {
             cfg.agent.as_ref().unwrap().container_image,
             "localhost/freshcrab-worker:latest"
         );
+    }
+
+    #[test]
+    fn agent_whitespace_only_model_is_not_opencode_configured() {
+        // A whitespace-only model in a `muse` section is stored
+        // verbatim (the Muse backend needs no model, so load does
+        // not reject it), but it must not select the opencode
+        // fallback: the spawner gates on trim().is_empty() and
+        // would fail fast there instead of refusing cleanly.
+        let blank = " ".repeat(3);
+        let cfg = load_config_text(&format!(
+            "agent:\n  backend: muse\n  model: '{blank}'\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+        ))
+        .unwrap();
+        let agent = cfg.agent.as_ref().unwrap();
+        assert_eq!(agent.model, blank);
+        assert!(!agent.opencode_configured());
+    }
+
+    #[test]
+    fn agent_backend_auto_requires_opencode_fields() {
+        // `auto` needs the opencode path available as a fallback
+        // (M7): a bare `backend: auto` section is rejected at
+        // load, like a bare opencode section.
+        let err = load_config_text("agent:\n  backend: auto\n").unwrap_err();
+        assert!(err.to_string().contains("agent model"), "{err}");
+        let cfg = load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  backend: auto\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n",
+        )
+        .unwrap();
+        let agent = cfg.agent.clone().unwrap();
+        assert_eq!(agent.backend, AgentBackend::Auto);
+        assert!(agent.opencode_configured());
+        assert!(cfg.require_agent_for_live(true).is_ok());
+        // A Muse section leaves the opencode fields blank, so the
+        // fallback is unavailable there by construction.
+        let cfg = load_config_text("agent:\n  backend: muse\n").unwrap();
+        assert!(!cfg.agent.as_ref().unwrap().opencode_configured());
     }
 
     #[test]
