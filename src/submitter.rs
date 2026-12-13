@@ -47,7 +47,7 @@ use crate::forward::{
 use crate::gates::{pool_gate_input, pool_route, record_pool_stamp_from_gate, PoolRoute};
 use crate::hygiene::is_branch_of;
 use crate::ident::split_repository;
-use crate::obs_gateway::ObsGateway;
+use crate::obs_gateway::{FilingError, ObsGateway};
 use crate::queue::{
     graduation_releases, now_iso, now_unix, testing_hold_withholds, DecisionRecord, HandoffKind,
     HandoffRecord, PendingFiling, Queue, QueueEntry, VerdictProof, OCR_REVIEW_STEP,
@@ -299,7 +299,14 @@ enum FileOutcome {
     /// only it may reset the validator-refusal streak; a pre-POST
     /// failure (tree re-read, stranded/landed re-check, open-SR
     /// check, intent persist) preserves the streak.
-    Retryable { reason: String, reached_post: bool },
+    /// validator_refusal_rule carries the rule the filing error
+    /// named, if any — the streak keys on it, never on the reason
+    /// text. A pre-POST outcome carries no rule.
+    Retryable {
+        reason: String,
+        reached_post: bool,
+        validator_refusal_rule: Option<String>,
+    },
     /// The recorded verdict is GO with nits: the filing waits for
     /// the OCR fix loop — the submitter routes a handoff to
     /// re-spawn the worker with the nit findings, bounded by
@@ -573,6 +580,7 @@ fn run_direct_filings(
             FileOutcome::Retryable {
                 reason,
                 reached_post,
+                validator_refusal_rule,
             } => {
                 // A deterministic validator refusal escalates after
                 // the third consecutive refusal (first refusal + 2
@@ -594,16 +602,14 @@ fn run_direct_filings(
                 let escalate_reason = if !reached_post {
                     None
                 } else {
-                    match validator_refusal_rule(&reason) {
+                    match validator_refusal_rule.as_deref() {
                         Some(rule) => {
-                            let count = if filing.validator_refusal_rule.as_deref()
-                                == Some(rule.as_str())
-                            {
+                            let count = if filing.validator_refusal_rule.as_deref() == Some(rule) {
                                 filing.validator_refusal_count.saturating_add(1)
                             } else {
                                 1
                             };
-                            filing.validator_refusal_rule = Some(rule.clone());
+                            filing.validator_refusal_rule = Some(rule.to_string());
                             filing.validator_refusal_count = count;
                             if count >= VALIDATOR_REFUSAL_ESCALATE_AFTER {
                                 Some(format!(
@@ -1016,6 +1022,7 @@ fn file_pending_filing(
                     "cannot re-read the branch tree for {}: {err}",
                     entry.package
                 ),
+                validator_refusal_rule: None,
                 reached_post: false,
             };
         }
@@ -1047,6 +1054,7 @@ fn file_pending_filing(
                     "cannot re-check the stranded/landed legs for {}: {err}",
                     entry.package
                 ),
+                validator_refusal_rule: None,
                 reached_post: false,
             };
         }
@@ -1291,6 +1299,7 @@ fn file_submit(
             restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
             return FileOutcome::Retryable {
                 reason: format!("cannot check for an open SR for {}: {err}", entry.package),
+                validator_refusal_rule: None,
                 reached_post: false,
             };
         }
@@ -1305,6 +1314,7 @@ fn file_submit(
         restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
         return FileOutcome::Retryable {
             reason,
+            validator_refusal_rule: None,
             reached_post: false,
         };
     }
@@ -1370,11 +1380,14 @@ fn file_maintenance_obs(
         restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
         return FileOutcome::Retryable {
             reason,
+            validator_refusal_rule: None,
             reached_post: false,
         };
     }
     match post_error::post_once(|| {
-        gateway.file_maintenance_update(&MaintenanceTarget::Obs(payload), dry_run)
+        gateway
+            .file_maintenance_update(&MaintenanceTarget::Obs(payload), dry_run)
+            .map_err(FilingError::from_error)
     }) {
         Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
         Ok(None) => FileOutcome::Planned,
@@ -1522,10 +1535,15 @@ fn file_maintenance_gitea(
         restore_attempt_on_pre_failure(queue, entry, lock_fresh, dry_run);
         return FileOutcome::Retryable {
             reason,
+            validator_refusal_rule: None,
             reached_post: false,
         };
     }
-    match post_error::post_once(|| gateway.file_maintenance_update(&target, dry_run)) {
+    match post_error::post_once(|| {
+        gateway
+            .file_maintenance_update(&target, dry_run)
+            .map_err(FilingError::from_error)
+    }) {
         Ok(Some(submitted)) => FileOutcome::Filed(submitted_id(&submitted)),
         Ok(None) => FileOutcome::Planned,
         Err(err) => map_filing_error(
@@ -1554,23 +1572,21 @@ fn submitted_id(submitted: &Submitted) -> String {
 /// `map_filing_error` can never read a pre-POST error as one that
 /// reached the POST.
 mod post_error {
-    use geectl::error::GeectlError;
-
     /// An error returned by a filing POST that was attempted.
-    pub struct PostError(GeectlError);
+    pub struct PostError<E>(E);
 
-    impl PostError {
+    impl<E> PostError<E> {
         /// The underlying error.
-        pub fn error(&self) -> &GeectlError {
+        pub fn error(&self) -> &E {
             &self.0
         }
     }
 
     /// Run one filing POST and wrap its error: the only way to obtain
     /// a `PostError`.
-    pub fn post_once<T, F>(call: F) -> Result<T, PostError>
+    pub fn post_once<T, E, F>(call: F) -> Result<T, PostError<E>>
     where
-        F: FnOnce() -> Result<T, GeectlError>,
+        F: FnOnce() -> Result<T, E>,
     {
         call().map_err(PostError)
     }
@@ -1581,11 +1597,12 @@ mod post_error {
 /// `post_once` can produce by running the POST, so the retryable it
 /// returns always reached the POST. An auth error stops the whole run;
 /// a duplicate (per the arm's own matcher) is a duplicate;
-/// anything else is retryable. The per-arm duplicate matchers
-/// stay per-arm: the submit 409, the incident wording, and the
-/// Gitea 409 key on different signals.
+/// anything else is retryable, carrying the validator refusal rule
+/// the filing error named, if any. The per-arm duplicate matchers
+/// stay per-arm: the submit 409, the incident AlreadyExists, and
+/// the Gitea 409 key on different signals.
 fn map_filing_error(
-    err: post_error::PostError,
+    err: post_error::PostError<FilingError>,
     package: &str,
     forge: &'static str,
     what: &str,
@@ -1593,16 +1610,17 @@ fn map_filing_error(
     duplicate_matcher: fn(&GeectlError) -> bool,
 ) -> FileOutcome {
     let err = err.error();
-    if is_auth_error(err) {
+    if is_auth_error(&err.error) {
         return FileOutcome::AuthFailed { forge };
     }
-    if duplicate_matcher(err) {
+    if duplicate_matcher(&err.error) {
         return FileOutcome::Duplicate {
-            reason: format!("{duplicate_what} already open for {package}: {err}"),
+            reason: format!("{duplicate_what} already open for {package}: {}", err.error),
         };
     }
     FileOutcome::Retryable {
-        reason: format!("{what} for {package} failed: {err}"),
+        reason: format!("{what} for {package} failed: {}", err.error),
+        validator_refusal_rule: err.validator_refusal_rule.clone(),
         reached_post: true,
     }
 }
@@ -1644,63 +1662,6 @@ fn is_open_submit_duplicate(err: &GeectlError) -> bool {
 /// this refusal.
 fn is_foreign_open_forward(err: &GeectlError) -> bool {
     err.kind() == ErrorKind::AlreadyExists
-}
-
-/// The geectl validator refusal: `SrFiling` refuses before any
-/// filing POST when an error finding stands, as InvalidInput with
-/// the findings rendered — `refusing to submit S to T: error:
-/// <rule>: <message>; ...`. The matcher parses the first error
-/// finding's rule out of the refusal, like the maintenance-incident
-/// duplicate matcher keys on wording. Any other InvalidInput
-/// (payload validation, a read failure, the scmsync/podman
-/// refusals — which carry no `error: <rule>:` segment) is a
-/// retryable failure, never this refusal. A rule id is kebab-case,
-/// except the changelog validator's ids, which geectl 0.3.8 renders
-/// PascalCase (`Rule::id()`); the matcher accepts exactly those
-/// known ids and nothing else. An unparsable segment is not a
-/// refusal (fail-closed toward retry, never escalation).
-fn validator_refusal_rule(reason: &str) -> Option<String> {
-    let after = reason.split_once("refusing to submit")?.1;
-    let after = after.split_once("error: ")?.1;
-    let rule = after.split_once(':')?.0.trim();
-    if rule.is_empty() {
-        return None;
-    }
-    let kebab = rule
-        .chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
-    if !kebab && !is_changelog_rule(rule) {
-        return None;
-    }
-    Some(rule.to_string())
-}
-
-/// The changelog validator's rule ids, exactly as geectl 0.3.8
-/// renders them (`Rule::id()` in `src/changelog/validate.rs`) —
-/// PascalCase, unlike every other registry validator's kebab-case
-/// ids. The matcher accepts only these known ids: an unknown
-/// PascalCase segment is still not a refusal.
-const CHANGELOG_RULE_IDS: [&str; 16] = [
-    "SpecHasChangesFile",
-    "SubmissionCarriesEntry",
-    "SpecHasChangelog",
-    "PatchesMentionedInChangelog",
-    "EntrySequence",
-    "ChangesFileBelongsToPackage",
-    "FilesReferencedInSpec",
-    "VersionTag",
-    "EntryNeedsDetail",
-    "LicenseMatchesSpec",
-    "ChangesFileFormat",
-    "BugReferences",
-    "UpstreamReleases",
-    "EntryAuthorMatchesSubmitter",
-    "SpecChangeCoverage",
-    "EntryClaimsMatchDiff",
-];
-
-fn is_changelog_rule(rule: &str) -> bool {
-    CHANGELOG_RULE_IDS.contains(&rule)
 }
 
 /// The maintenance-incident dedup refusal arrives as
@@ -3037,21 +2998,22 @@ fn file_forward(
         }
         Ok(None) => Ok(ForwardOutcome::Planned),
         Err(err) => {
-            if is_auth_error(&err) {
+            let geectl_err = &err.error;
+            if is_auth_error(geectl_err) {
                 return Err(auth_error("OBS"));
             }
-            if is_open_submit_duplicate(&err) {
+            if is_open_submit_duplicate(geectl_err) {
                 return escalate_forward(
                     queue,
                     candidate,
                     format!(
-                        "submit request already open for {}: {err}",
+                        "submit request already open for {}: {geectl_err}",
                         candidate.package
                     ),
                     dry_run,
                 );
             }
-            if is_foreign_open_forward(&err) {
+            if is_foreign_open_forward(geectl_err) {
                 // The filing-time guard refused: a foreign forward
                 // opened between the evaluation and the POST. The
                 // evaluation would have asked a maintainer; the
@@ -3060,22 +3022,25 @@ fn file_forward(
                 return escalate_forward(
                     queue,
                     candidate,
-                    format!("forward for {} refused: {err}", candidate.package),
+                    format!("forward for {} refused: {geectl_err}", candidate.package),
                     dry_run,
                 );
             }
-            let reason = format!("filing the forward for {} failed: {err}", candidate.package);
+            let reason = format!(
+                "filing the forward for {} failed: {geectl_err}",
+                candidate.package
+            );
             // A deterministic validator refusal escalates after the
             // third consecutive refusal — the same rule as the
-            // submit arm, keyed on the rule the geectl error
-            // names. Any other filing failure resets the streak:
+            // submit arm, keyed on the rule the filing error
+            // carries. Any other filing failure resets the streak:
             // the refusal shape changed.
             let mut reviews = ReviewQueue::new(queue);
-            let escalate_reason = match validator_refusal_rule(&reason) {
+            let escalate_reason = match err.validator_refusal_rule.as_deref() {
                 Some(rule) => {
                     let (prev_rule, prev_count) =
                         reviews.validator_refusal(&candidate.instance, &candidate.reference);
-                    let count = if prev_rule.as_deref() == Some(rule.as_str()) {
+                    let count = if prev_rule.as_deref() == Some(rule) {
                         prev_count.saturating_add(1)
                     } else {
                         1
@@ -3089,7 +3054,7 @@ fn file_forward(
                         reviews.set_validator_refusal(
                             &candidate.instance,
                             &candidate.reference,
-                            Some(&rule),
+                            Some(rule),
                             count,
                         );
                         None
@@ -4234,6 +4199,7 @@ mod tests {
             FileOutcome::Retryable {
                 reason,
                 reached_post,
+                validator_refusal_rule: None,
             } => {
                 assert!(reached_post, "map_filing_error only maps POST errors");
                 assert_eq!(
@@ -4355,6 +4321,7 @@ mod tests {
             FileOutcome::Retryable {
                 reason,
                 reached_post,
+                validator_refusal_rule: None,
             } => {
                 assert!(!reached_post, "the tree re-read runs before the POST");
                 assert!(
@@ -4384,6 +4351,7 @@ mod tests {
             FileOutcome::Retryable {
                 reason,
                 reached_post,
+                validator_refusal_rule: None,
             } => {
                 assert!(
                     !reached_post,
@@ -4455,6 +4423,7 @@ mod tests {
             ErrorKind::InvalidInput,
             "refusing to submit devel:languages:python/foo to openSUSE:Factory: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
         ));
+        gateway.file_forward_refusal_rule = Some("version-downgrade".to_string());
         let candidate = ForwardCandidate {
             instance: "default".to_string(),
             reference: "obs:1001".to_string(),
@@ -4511,85 +4480,6 @@ mod tests {
         assert_eq!(record.validator_refusal_count, 1);
     }
 
-    #[test]
-    fn validator_refusal_rule_parses_first_error_rule() {
-        // #563 item 4: geectl renders the refusal as `refusing to
-        // submit S to T: error: <rule>: <message>; ...` — the
-        // matcher returns the first error finding's rule.
-        assert_eq!(
-            validator_refusal_rule(
-                "filing the submit for foo failed: refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade"
-            ),
-            Some("version-downgrade".to_string())
-        );
-        // A second error finding does not shadow the first.
-        assert_eq!(
-            validator_refusal_rule(
-                "refusing to submit a/b to c/d: error: copyright-holder-removed: foo.spec: holder gone; error: source-entry-unresolved: foo.spec: missing file"
-            ),
-            Some("copyright-holder-removed".to_string())
-        );
-        // A changelog refusal renders a PascalCase rule id
-        // (geectl 0.3.8 `Rule::id()`); the matcher accepts it, and
-        // it shadows a later kebab-case rule in the same refusal
-        // because the changelog validator runs before it.
-        assert_eq!(
-            validator_refusal_rule(
-                "refusing to submit a/b to c/d: error: SpecHasChangesFile: foo.spec:0: no matching foo.changes file for this spec; error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target"
-            ),
-            Some("SpecHasChangesFile".to_string())
-        );
-    }
-
-    #[test]
-    fn validator_refusal_rule_rejects_non_refusals() {
-        // The scmsync/podman refusals carry no `error: <rule>:`
-        // segment, so they are retryable failures, never this
-        // refusal.
-        assert_eq!(
-            validator_refusal_rule(
-                "refusing to submit a/b to c/d: the OBS side has no _scmsync.obsinfo yet — the git→OBS sync has not landed the source; wait for the sync and retry"
-            ),
-            None
-        );
-        assert_eq!(
-            validator_refusal_rule(
-                "refusing to submit a/b to c/d: podman is required to verify URL Source: entries but was not found"
-            ),
-            None
-        );
-        // A generic InvalidInput carries no refusal at all.
-        assert_eq!(
-            validator_refusal_rule(
-                "filing the submit for foo failed: cannot reach OBS: connection refused"
-            ),
-            None
-        );
-        // An unparsable rule segment is not a refusal
-        // (fail-closed toward retry, never escalation).
-        assert_eq!(
-            validator_refusal_rule("refusing to submit a/b to c/d: error: Not A Rule: something"),
-            None
-        );
-        assert_eq!(
-            validator_refusal_rule("refusing to submit a/b to c/d: error: : empty"),
-            None
-        );
-        // A bare error word with no trailing colon is not a rule:
-        // the error-rule shape requires the colon after the rule.
-        assert_eq!(
-            validator_refusal_rule("refusing to submit a/b to c/d: error: version-downgrade"),
-            None
-        );
-        // An unknown PascalCase id is not a refusal either: the
-        // matcher accepts only the known changelog ids, never an
-        // arbitrary capitalised segment (fail-closed toward retry).
-        assert_eq!(
-            validator_refusal_rule("refusing to submit a/b to c/d: error: NotARealRule: something"),
-            None
-        );
-    }
-
     /// A past timestamp for expiring a filing's retry backoff in
     /// tests (the next cycle after the hour).
     fn past_timestamp() -> String {
@@ -4643,6 +4533,7 @@ mod tests {
             ErrorKind::InvalidInput,
             "refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
         ));
+        gateway.file_submit_refusal_rule = Some("version-downgrade".to_string());
         gateway
     }
 
@@ -4651,8 +4542,9 @@ mod tests {
         gateway.source_files = Ok(gate_files());
         gateway.file_submit = Err(GeectlError::new(
             ErrorKind::InvalidInput,
-            "refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: SpecHasChangesFile: foo.spec:0: no matching foo.changes file for this spec",
+            "refusing to submit home:alice:branches:devel:languages:python/foo to devel:languages:python: error: spec-has-changes-file: foo.spec:0: no matching foo.changes file for this spec",
         ));
+        gateway.file_submit_refusal_rule = Some("spec-has-changes-file".to_string());
         gateway
     }
 
@@ -4736,7 +4628,7 @@ mod tests {
         let filing = pending_filing(&queue, "foo");
         assert_eq!(
             filing.validator_refusal_rule.as_deref(),
-            Some("SpecHasChangesFile")
+            Some("spec-has-changes-file")
         );
         assert_eq!(filing.validator_refusal_count, 1);
         // Second refusal, an hour later: the worker's rebuild kept
@@ -5009,6 +4901,7 @@ mod tests {
             ErrorKind::InvalidInput,
             "refusing to submit devel:languages:python/foo to openSUSE:Factory: error: version-downgrade: foo.spec: filed version 1.0 is older than 2.0 in the target — a downgrade",
         ));
+        gateway.file_forward_refusal_rule = Some("version-downgrade".to_string());
         gateway
     }
 
@@ -5781,6 +5674,7 @@ mod tests {
         let FileOutcome::Retryable {
             reason,
             reached_post,
+            validator_refusal_rule: None,
         } = outcome
         else {
             panic!("expected Retryable for a failed intent persist");
@@ -5816,6 +5710,7 @@ mod tests {
         let FileOutcome::Retryable {
             reason,
             reached_post,
+            validator_refusal_rule: None,
         } = outcome
         else {
             panic!("expected Retryable for a failed intent persist");
@@ -5855,6 +5750,7 @@ mod tests {
         let FileOutcome::Retryable {
             reason,
             reached_post,
+            validator_refusal_rule: None,
         } = outcome
         else {
             panic!("expected Retryable for a failed intent persist");

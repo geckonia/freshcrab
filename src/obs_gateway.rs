@@ -123,6 +123,28 @@ pub(crate) fn no_obs_client_error(instance: &str) -> GeectlError {
     )
 }
 
+/// A filing error: the geectl error that refused the filing, plus
+/// the validator refusal it carries, if any. When geectl refuses a
+/// filing on an error-severity validator finding, the rule id of the
+/// first such finding travels with the error, so the submitter keys
+/// its refusal streak on the rule without parsing the error string.
+/// Any other filing error carries no rule.
+#[derive(Debug, Clone)]
+pub struct FilingError {
+    pub error: GeectlError,
+    pub validator_refusal_rule: Option<String>,
+}
+
+impl FilingError {
+    /// A filing error carrying no validator refusal.
+    pub fn from_error(error: GeectlError) -> Self {
+        Self {
+            error,
+            validator_refusal_rule: None,
+        }
+    }
+}
+
 pub trait ObsGateway {
     /// The gateway view for one instance alias: filings and
     /// reads for work tagged with that instance go through its
@@ -284,7 +306,7 @@ pub trait ObsGateway {
         &self,
         payload: &SrPayload,
         dry_run: &DryRun,
-    ) -> Result<Option<FiledRequest>, GeectlError>;
+    ) -> Result<Option<FiledRequest>, FilingError>;
     /// File one forward through geectl's forward entry point
     /// (`SrFiling::file_forward`): like `file_submit`, but the
     /// supersede is scoped to the payload's hop, and a foreign
@@ -296,7 +318,7 @@ pub trait ObsGateway {
         &self,
         payload: &SrPayload,
         dry_run: &DryRun,
-    ) -> Result<Option<FiledRequest>, GeectlError>;
+    ) -> Result<Option<FiledRequest>, FilingError>;
     /// File one maintenance update through geectl's unified
     /// maintenance submission: an OBS incident for a
     /// `MaintenanceTarget::Obs` target, a Gitea pull request for a
@@ -619,10 +641,25 @@ fn filing_warning_lines(
 /// no warning is surfaced from it. The lines surfaced are
 /// returned (empty on Err), so the Ok/Err split is observable
 /// to tests — the eprintln output itself is not.
-fn surface_filing_warnings(
+/// The validator refusal a failed filing carries, if any: the
+/// rule id of the first error-severity finding in the filing's
+/// report. The report is populated on the refusal path, so a
+/// refusal on an error finding names its rule; any other failure
+/// carries no rule, and the streak resets (fail-closed toward
+/// retry, never escalation).
+fn filing_refusal_rule(filing: &SrFiling<'_>) -> Option<String> {
+    filing
+        .validator_report()
+        .findings
+        .iter()
+        .find(|finding| finding.severity == geectl::validators::Severity::Error)
+        .map(|finding| finding.rule.to_string())
+}
+
+fn surface_filing_warnings<E>(
     filing: &SrFiling<'_>,
     payload: &SrPayload,
-    result: &Result<Option<FiledRequest>, GeectlError>,
+    result: &Result<Option<FiledRequest>, E>,
 ) -> Vec<String> {
     let lines = if result.is_ok() {
         filing_warning_lines(payload, &filing.validator_report().findings)
@@ -925,7 +962,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         &self,
         payload: &SrPayload,
         dry_run: &DryRun,
-    ) -> Result<Option<FiledRequest>, GeectlError> {
+    ) -> Result<Option<FiledRequest>, FilingError> {
         let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
         let filing = SrFiling::new(
             self.obs,
@@ -937,17 +974,21 @@ impl ObsGateway for GeectlObsGateway<'_> {
         // surface its warning-severity findings, which nothing
         // else reads — error findings refuse the filing inside
         // geectl, so only warnings can reach here. A failed filing
-        // returns its error unchanged; the refusal is the signal.
+        // returns its error with the refusal rule the report
+        // names, if any; the refusal is the signal.
         surface_filing_warnings(&filing, payload, &result);
         dry_run.merge_plan(&geectl_dry.plan());
-        result
+        result.map_err(|error| FilingError {
+            validator_refusal_rule: filing_refusal_rule(&filing),
+            error,
+        })
     }
 
     fn file_forward(
         &self,
         payload: &SrPayload,
         dry_run: &DryRun,
-    ) -> Result<Option<FiledRequest>, GeectlError> {
+    ) -> Result<Option<FiledRequest>, FilingError> {
         // The forward entry point, not the plain submit: its
         // supersede is scoped to the payload's hop, and a foreign
         // open forward for the same hop is refused live, naming
@@ -963,10 +1004,14 @@ impl ObsGateway for GeectlObsGateway<'_> {
         // submit: surface its warnings the same way, or the
         // forward path drops the signal the submit path keeps.
         // Errors still refuse inside geectl and are never
-        // double-surfaced.
+        // double-surfaced. A failed forward returns its error
+        // with the refusal rule the report names, if any.
         surface_filing_warnings(&filing, payload, &result);
         dry_run.merge_plan(&geectl_dry.plan());
-        result
+        result.map_err(|error| FilingError {
+            validator_refusal_rule: filing_refusal_rule(&filing),
+            error,
+        })
     }
 
     fn file_maintenance_update(
