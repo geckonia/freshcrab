@@ -1612,19 +1612,29 @@ fn listing_link_broken(listing: &DirectoryListing) -> bool {
     listing.linkinfo.is_some() || listing.link_error.is_some()
 }
 
+/// A request that is not a single submit action: no
+/// endpoints to read, so the validator run fails closed to
+/// unknown. Shared with `read_validator_signal`, which repeats
+/// the same check defensively for its own inputs.
+const NO_SINGLE_SUBMIT: &str = "validator: request carries no single submit action";
+/// A single submit action that names no target project.
+const NO_TARGET_PROJECT: &str = "validator: submit action names no target project";
+
 /// The endpoints of a single-submit OBS request: the source
-/// (project, package, rev) and the target (project, package),
-/// or `None` when the request carries no single submit action
-/// or names no target project. The target package defaults to
-/// the source package, as the skill does. One derivation for
-/// the single listing read `read_signals` makes per refresh,
-/// so the stamp capture and the validator run grade the same
-/// listings.
+/// (project, package, rev) and the target (project, package).
+/// The target package defaults to the source package, as the
+/// skill does. `Err` names why there are no endpoints — a
+/// request that is not a single submit action, or one that
+/// names no target project — so the `read_signals` fallback
+/// reports the actual cause instead of a guess. One derivation
+/// for the single listing read `read_signals` makes per
+/// refresh, so the stamp capture and the validator run grade
+/// the same listings.
 fn obs_submit_endpoints(
     request: &Request,
-) -> Option<(String, String, Option<String>, String, String)> {
+) -> Result<(String, String, Option<String>, String, String), &'static str> {
     let [action] = request.actions.as_slice() else {
-        return None;
+        return Err(NO_SINGLE_SUBMIT);
     };
     let RequestAction::Submit {
         source_project,
@@ -1635,13 +1645,15 @@ fn obs_submit_endpoints(
         ..
     } = action
     else {
-        return None;
+        return Err(NO_SINGLE_SUBMIT);
     };
-    let target_project = target_project.clone()?;
+    let Some(target_project) = target_project.clone() else {
+        return Err(NO_TARGET_PROJECT);
+    };
     let target_package = target_package
         .clone()
         .unwrap_or_else(|| source_package.clone());
-    Some((
+    Ok((
         source_project.clone(),
         source_package.clone(),
         source_rev.clone(),
@@ -1988,15 +2000,38 @@ fn read_effective_package(
                 // listing at the pinned rev instead — the same
                 // listing the content read pins to, so there is
                 // no check-then-act window.
-                let size = provider_file_size(
-                    source,
-                    level_project,
-                    level_package,
-                    &level_rev,
-                    &entry.name,
-                    &mut provider_listings,
-                    read_errors,
-                )?;
+                // When the level is this side's own package at
+                // the srcmd5 the already-read listing pins, that
+                // listing IS the provider listing: its size is
+                // used instead of re-reading the same tree at
+                // the md5 rev. A file it omits still falls
+                // through to the provider read — the expansion
+                // can carry a file the raw listing does not,
+                // such as a service-generated one.
+                let seeded_size = if level_project == project
+                    && level_package == package
+                    && listing.srcmd5.as_deref() == Some(level_rev.as_str())
+                {
+                    listing
+                        .entries
+                        .iter()
+                        .find(|listed| listed.name == entry.name)
+                        .map(|listed| listed.size)
+                } else {
+                    None
+                };
+                let size = match seeded_size {
+                    Some(size) => size,
+                    None => provider_file_size(
+                        source,
+                        level_project,
+                        level_package,
+                        &level_rev,
+                        &entry.name,
+                        &mut provider_listings,
+                        read_errors,
+                    )?,
+                };
                 check_validator_file_size(
                     &entry.name,
                     size,
@@ -2073,9 +2108,7 @@ fn read_validator_signal(
     read_errors: &mut Vec<String>,
 ) -> ValidatorSignal {
     let [action] = request.actions.as_slice() else {
-        return ValidatorSignal::unknown(Some(
-            "validator: request carries no single submit action".to_string(),
-        ));
+        return ValidatorSignal::unknown(Some(NO_SINGLE_SUBMIT.to_string()));
     };
     let RequestAction::Submit {
         source_project,
@@ -2086,14 +2119,10 @@ fn read_validator_signal(
         ..
     } = action
     else {
-        return ValidatorSignal::unknown(Some(
-            "validator: request carries no single submit action".to_string(),
-        ));
+        return ValidatorSignal::unknown(Some(NO_SINGLE_SUBMIT.to_string()));
     };
     let Some(target_project) = target_project else {
-        return ValidatorSignal::unknown(Some(
-            "validator: submit action names no target project".to_string(),
-        ));
+        return ValidatorSignal::unknown(Some(NO_TARGET_PROJECT.to_string()));
     };
     // A target without a package takes the source package, as
     // the skill does: the target defaults to the source package.
@@ -7124,12 +7153,15 @@ pub fn read_signals(
     // the stamp capture and the validator run grade the same
     // listings, so a move between the two reads can never leave
     // the stamp holding T1 while the validator grades T2.
-    let submit_listings = obs_request.as_ref().and_then(|request| {
-        obs_submit_endpoints(request).map(
+    let submit_endpoints = obs_request
+        .as_ref()
+        .map(|request| obs_submit_endpoints(request));
+    let submit_listings = submit_endpoints.as_ref().and_then(|endpoints| {
+        endpoints.as_ref().ok().map(
             |(source_project, source_package, source_rev, target_project, target_package)| {
                 (
-                    source.list_files(&source_project, &source_package, source_rev.as_deref()),
-                    source.list_files(&target_project, &target_package, None),
+                    source.list_files(source_project, source_package, source_rev.as_deref()),
+                    source.list_files(target_project, target_package, None),
                 )
             },
         )
@@ -7157,9 +7189,17 @@ pub fn read_signals(
                 &mut read_errors,
             )
         }
-        (PullRequestRef::Obs(_), Some(_), None) => ValidatorSignal::unknown(Some(
-            "validator: submit action names no target project".to_string(),
-        )),
+        (PullRequestRef::Obs(_), Some(_), None) => {
+            // No endpoints, so no listings were read: the reason
+            // is the one the endpoint derivation gave — a
+            // multi-action or non-submit request is not a
+            // targetless submit.
+            let reason = submit_endpoints
+                .as_ref()
+                .and_then(|endpoints| endpoints.as_ref().err().copied())
+                .unwrap_or(NO_TARGET_PROJECT);
+            ValidatorSignal::unknown(Some(reason.to_string()))
+        }
         _ => ValidatorSignal::default(),
     };
 
@@ -15691,6 +15731,22 @@ mod tests {
         parse_request(&xml).expect("test request XML parses")
     }
 
+    /// A single-submit OBS request with no target element:
+    /// the submit action names no target project, so there are
+    /// no endpoints to read and the validator run fails closed
+    /// to unknown with the targetless reason.
+    fn obs_request_single_submit_no_target(id: u64) -> Request {
+        let xml = format!(
+            r#"<request creator="someone" id="{id}">
+  <action type="submit">
+    <source package="foo" project="home:alice" rev="5" />
+  </action>
+  <state name="review" when="2026-11-28T00:00:00" who="someone" />
+</request>"#
+        );
+        parse_request(&xml).expect("test request XML parses")
+    }
+
     /// An OBS request with two actions: a clean submit plus an
     /// add_role the first-action view would hide.
     fn obs_request_multi_action(id: u64) -> Request {
@@ -23885,6 +23941,12 @@ mod tests {
             .read_errors
             .iter()
             .any(|e| e.contains("2 action(s) (submit, add_role)")));
+        // The whole snapshot is the early-return unknown for a
+        // non-single-submit request, so the validator carries
+        // no reason of its own — the action error above is the
+        // cause. (A targetless single submit does reach the
+        // validator fallback and is pinned by
+        // read_signals_validator_targetless_submit_is_unknown.)
     }
 
     /// One directory listing as `list_files` returns it: the
@@ -24758,20 +24820,6 @@ mod tests {
         )
         .with_list_files(
             "home:alice",
-            "foo",
-            Some(&"a".repeat(32)),
-            Ok(test_listing(
-                Some(&"a".repeat(32)),
-                &[
-                    ("_link", &"f".repeat(32)),
-                    ("foo.changes", &"c".repeat(32)),
-                    ("foo-1.2.tar.gz", &"t".repeat(32)),
-                ],
-                None,
-            )),
-        )
-        .with_list_files(
-            "home:alice",
             "base",
             Some(&"b".repeat(32)),
             Ok(test_listing(
@@ -24907,20 +24955,6 @@ mod tests {
         )
         .with_list_files(
             "home:alice",
-            "foo",
-            Some(&"a".repeat(32)),
-            Ok(test_listing(
-                Some(&"a".repeat(32)),
-                &[
-                    ("_link", &"f".repeat(32)),
-                    ("foo.changes", &"c".repeat(32)),
-                    ("foo-1.2.tar.gz", &"t".repeat(32)),
-                ],
-                None,
-            )),
-        )
-        .with_list_files(
-            "home:alice",
             "base",
             Some(&"b".repeat(32)),
             Ok(test_listing(
@@ -25045,20 +25079,6 @@ mod tests {
                     ("foo.spec", &"e".repeat(32)),
                     ("foo.changes", &"g".repeat(32)),
                     ("foo-1.1.tar.gz", &"h".repeat(32)),
-                ],
-                None,
-            )),
-        )
-        .with_list_files(
-            "home:alice",
-            "foo",
-            Some(&"a".repeat(32)),
-            Ok(test_listing(
-                Some(&"a".repeat(32)),
-                &[
-                    ("_link", &"f".repeat(32)),
-                    ("foo.changes", &"c".repeat(32)),
-                    ("foo-1.2.tar.gz", &"t".repeat(32)),
                 ],
                 None,
             )),
@@ -25605,20 +25625,6 @@ mod tests {
         )
         .with_list_files(
             "home:alice",
-            "foo",
-            Some(&"a".repeat(32)),
-            Ok(test_listing(
-                Some(&"a".repeat(32)),
-                &[
-                    ("_link", &"f".repeat(32)),
-                    ("foo.changes", &"c".repeat(32)),
-                    ("foo-1.2.tar.gz", &"t".repeat(32)),
-                ],
-                None,
-            )),
-        )
-        .with_list_files(
-            "home:alice",
             "base",
             Some(&"b".repeat(32)),
             Ok(DirectoryListing {
@@ -25855,6 +25861,41 @@ mod tests {
         assert_eq!(panic_payload_message(&from_str), "static");
         let other = std::panic::catch_unwind(|| std::panic::panic_any(42_i32)).unwrap_err();
         assert_eq!(panic_payload_message(&other), "unknown panic");
+    }
+
+    #[test]
+    fn read_signals_validator_targetless_submit_is_unknown() {
+        // The submit action names no target project: there are
+        // no endpoints to read, so the run fails closed to
+        // unknown with the targetless reason.
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_single_submit_no_target(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
+        let snapshot = validator_snapshot(&source);
+        assert_eq!(snapshot.validator.status, "unknown");
+        assert!(
+            snapshot
+                .validator
+                .reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("names no target project"),
+            "reason: {:?}",
+            snapshot.validator.reason
+        );
+    }
+
+    #[test]
+    fn read_signals_linked_lists_each_listing_once() {
+        // A linked source reads its listings once too: the
+        // source and target listings plus the base level's
+        // provider listing — the delta level's size comes from
+        // the already-read source listing, not a re-read at
+        // the md5 rev.
+        let source = link_source_with_base_spec_size(Some(1));
+        let _snapshot = validator_snapshot(&source);
+        assert_eq!(source.list_files_calls(), 3);
     }
 
     #[test]
