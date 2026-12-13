@@ -1658,10 +1658,14 @@ fn is_open_submit_duplicate(err: &GeectlError) -> bool {
 /// The filing-time foreign-open refusal from geectl's
 /// `SrFiling::file_forward` guard: a foreign forward opened
 /// between the evaluation and the POST. It arrives as
-/// AlreadyExists; any other kind is a retryable failure, never
-/// this refusal.
+/// AlreadyExists with the guard's wording ("already exists for
+/// the same hop"); the wording anchor is what separates it from
+/// a submit duplicate, which shares the kind. Any other kind,
+/// or an AlreadyExists without the guard wording, is not this
+/// refusal.
 fn is_foreign_open_forward(err: &GeectlError) -> bool {
     err.kind() == ErrorKind::AlreadyExists
+        && err.to_string().contains("already exists for the same hop")
 }
 
 /// The maintenance-incident dedup refusal arrives as
@@ -3083,6 +3087,22 @@ fn file_forward(
             if is_auth_error(geectl_err) {
                 return Err(auth_error("OBS"));
             }
+            if is_foreign_open_forward(geectl_err) {
+                // The filing-time guard refused: a foreign forward
+                // opened between the evaluation and the POST. The
+                // evaluation would have asked a maintainer; the
+                // race refuses the same way — escalate with the
+                // named open request, never retry hourly. Checked
+                // before the submit duplicate: both arrive as
+                // AlreadyExists, and only the guard wording tells
+                // them apart.
+                return escalate_forward(
+                    queue,
+                    candidate,
+                    format!("forward for {} refused: {geectl_err}", candidate.package),
+                    dry_run,
+                );
+            }
             if is_open_submit_duplicate(geectl_err) {
                 return escalate_forward(
                     queue,
@@ -3091,19 +3111,6 @@ fn file_forward(
                         "submit request already open for {}: {geectl_err}",
                         candidate.package
                     ),
-                    dry_run,
-                );
-            }
-            if is_foreign_open_forward(geectl_err) {
-                // The filing-time guard refused: a foreign forward
-                // opened between the evaluation and the POST. The
-                // evaluation would have asked a maintainer; the
-                // race refuses the same way — escalate with the
-                // named open request, never retry hourly.
-                return escalate_forward(
-                    queue,
-                    candidate,
-                    format!("forward for {} refused: {geectl_err}", candidate.package),
                     dry_run,
                 );
             }
@@ -9104,6 +9111,10 @@ mod tests {
         assert!(
             reason.contains("already exists for the same hop"),
             "the escalation names the refused hop: {reason}"
+        );
+        assert!(
+            reason.starts_with("forward for foo refused"),
+            "the guard refusal escalates as a refused forward, not a submit duplicate: {reason}"
         );
         assert!(
             reason.contains("1002"),
