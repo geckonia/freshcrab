@@ -16162,11 +16162,10 @@ fn validate_follow_up_inputs(
 /// binding's recorded revision when geectl supplied one, else the
 /// package's current expanded revision read live (`list_files`
 /// carries the listing's `srcmd5`, the stable tree identity the
-/// entries belong to). Geectl never supplies a target revision
-/// for an OBS request — the target commit is always `None` — and
-/// an unpinned source carries none either, so a write that
-/// demanded a recorded revision could never land on a real
-/// request. A recorded revision that does not parse is a
+/// entries belong to). Geectl supplies the target revision for an
+/// OBS request (the target commit from `show`); an unpinned source
+/// carries none, so a write that demanded a recorded revision
+/// could never land on a real request. A recorded revision that does not parse is a
 /// deterministic `Validation` (see `validate_follow_up_inputs`);
 /// a live read that fails or carries no srcmd5 is a `Commit` —
 /// the server, not the record, is at fault. The resolved revision
@@ -16382,9 +16381,7 @@ fn read_legacy_follow_up_file(
 /// enforced. A
 /// revision is the binding's recorded one when geectl supplied
 /// it, else the package's current revision read live just before
-/// the checkout (see `resolve_write_revision`): geectl never
-/// supplies a target revision for an OBS request, so a write
-/// that demanded one could never land. The checkout lives in a
+/// the checkout (see `resolve_write_revision`). The checkout lives in a
 /// scratch dir that is removed when the write returns, landed or
 /// not. Returns the landed revision (the new OBS revision, or
 /// the pushed head for a git-backed target) for the action
@@ -16421,9 +16418,9 @@ fn follow_up_write_obs(
         .map_err(|e| FollowUpWriteError::Commit(format!("cannot build the OBS client: {e}")))?;
     // The revisions the write pins: the binding's recorded ones
     // when geectl supplied them, else the packages' current
-    // revisions read live just before the checkout — a write that
-    // demanded recorded revisions could never land, because
-    // geectl never supplies a target revision. The source is
+    // revisions read live just before the checkout — the live
+    // fallback stays, because an unpinned source still carries no
+    // recorded revision. The source is
     // resolved after the re-show, so a source move in between
     // reads the newer revision's files; the files are still the
     // request's own `.changes` files, and the target side is
