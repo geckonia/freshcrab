@@ -60,7 +60,7 @@
 
 use crate::config::{ModelPrice, ObserverSettings, MICROS_PER_MILLION};
 use crate::dry_run::DryRun;
-use crate::queue::now_unix;
+use crate::queue::{now_unix, GuardedSave, HEARTBEAT_SAVE_RETRY_DELAY};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -73,6 +73,11 @@ pub const BUDGET_LEDGER_FILE: &str = "budget.json";
 /// The ledger format version. A ledger with another version is
 /// refused, never silently reinterpreted.
 pub const BUDGET_LEDGER_VERSION: u32 = 1;
+
+/// Guarded-save attempts for a ledger record: the daemon and the
+/// `record-tokens` CLI reload and re-apply when the ledger moved
+/// under them, like the queue heartbeat's save retry.
+pub const OBSERVER_SAVE_ATTEMPTS: u32 = 10;
 
 /// Error raised when the budget cannot be read, enforced, or saved.
 /// Every variant fails closed: the caller stops new mutations.
@@ -746,6 +751,13 @@ pub struct Observer {
     settings: ObserverSettings,
     ledger_path: PathBuf,
     ledger: BudgetLedger,
+    /// The ledger file's mtime and content hash as loaded: the
+    /// guarded save compares the live file against these stamps,
+    /// so a second writer's spend is never overwritten. Both name
+    /// the bytes just adopted, and both refresh on a successful
+    /// guarded save — the same stamps the queue keeps.
+    loaded_mtime: Option<std::time::SystemTime>,
+    loaded_hash: Option<u64>,
     reservations: Vec<Reservation>,
     next_reservation: u64,
     /// Set when a ledger save fails: the observer can no longer
@@ -777,9 +789,12 @@ impl Observer {
     /// is noted on stderr, and the per-client carried remainders
     /// survive it: they are ledger state, not a day's spend, so
     /// less than a micro-dollar never vanishes at a boundary.
-    fn read(settings: &ObserverSettings, queue_path: &str) -> Result<(Self, bool), BudgetError> {
-        let path = Self::ledger_path(settings, queue_path);
-        let text = fs::read_to_string(&path).map_err(|e| {
+    /// Read the ledger at `path` and roll it over in memory
+    /// when its month is stale. The stamps are recorded only once
+    /// the parse succeeded, so they name the bytes just adopted —
+    /// the guarded save compares the live file against them.
+    fn read_at(settings: &ObserverSettings, path: &Path) -> Result<(Self, bool), BudgetError> {
+        let text = fs::read_to_string(path).map_err(|e| {
             BudgetError(format!(
                 "cannot read budget ledger {}: {e} (refusing to run unbounded)",
                 path.display()
@@ -798,16 +813,42 @@ impl Observer {
                 path.display()
             )));
         }
+        let loaded_mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        let loaded_hash = Some(crate::atomic::hash_bytes(text.as_bytes()));
         let mut observer = Observer {
             settings: settings.clone(),
-            ledger_path: path,
+            ledger_path: path.to_path_buf(),
             ledger,
             reservations: Vec::new(),
             next_reservation: 1,
             degraded: None,
+            loaded_mtime,
+            loaded_hash,
         };
         let rolled_over = observer.maybe_rollover()?;
         Ok((observer, rolled_over))
+    }
+
+    fn read(settings: &ObserverSettings, queue_path: &str) -> Result<(Self, bool), BudgetError> {
+        let path = Self::ledger_path(settings, queue_path);
+        Self::read_at(settings, &path)
+    }
+
+    /// Reload the ledger from disk, keeping the settings,
+    /// reservations, and degraded flag: the retry seam for the
+    /// guarded save. A reloaded ledger may itself roll over in
+    /// memory; the retry's save persists it. A reload failure
+    /// degrades the observer, like a failed save — the spend it
+    /// records can no longer be proven.
+    fn reload_ledger(&mut self) -> Result<(), BudgetError> {
+        let (reloaded, _) =
+            Self::read_at(&self.settings, &self.ledger_path).inspect_err(|error| {
+                self.degraded = Some(error.clone());
+            })?;
+        self.ledger = reloaded.ledger;
+        self.loaded_mtime = reloaded.loaded_mtime;
+        self.loaded_hash = reloaded.loaded_hash;
+        Ok(())
     }
 
     /// Load the ledger at the resolved path. A missing or unreadable
@@ -825,11 +866,24 @@ impl Observer {
         queue_path: &str,
         dry_run: &DryRun,
     ) -> Result<Self, BudgetError> {
-        let (mut observer, rolled_over) = Self::read(settings, queue_path)?;
-        if rolled_over {
-            observer.save(dry_run)?;
+        for _attempt in 1..=2 {
+            let (mut observer, rolled_over) = Self::read(settings, queue_path)?;
+            if !rolled_over {
+                return Ok(observer);
+            }
+            match observer.save_if_unmodified(dry_run)? {
+                GuardedSave::Written => return Ok(observer),
+                // Another writer moved the ledger under the
+                // rollover; re-read — its save already rolled
+                // the month over (or recorded spend), so the
+                // next attempt adopts its month.
+                GuardedSave::Changed => continue,
+            }
         }
-        Ok(observer)
+        // Two races in a row: return a fresh read — the disk
+        // ledger is current by now, and the next record persists
+        // any rollover still only in memory.
+        Self::read(settings, queue_path).map(|(observer, _)| observer)
     }
 
     /// Load the ledger for a read-only view (status): the same read
@@ -932,9 +986,16 @@ impl Observer {
                 reservations: Vec::new(),
                 next_reservation: 1,
                 degraded: None,
+                loaded_mtime: None,
+                loaded_hash: None,
             };
-            observer.save(dry_run)?;
-            return Ok(observer);
+            match observer.save_if_unmodified(dry_run)? {
+                GuardedSave::Written => return Ok(observer),
+                // The ledger appeared between the existence check
+                // and the save: load the writer's ledger instead
+                // of overwriting it.
+                GuardedSave::Changed => {}
+            }
         }
         Self::load(settings, queue_path, dry_run)
     }
@@ -1413,17 +1474,12 @@ impl Observer {
         // and the day key in the spend record see the same date,
         // so the commit cannot straddle a midnight boundary.
         let today = today_utc();
-        // Snapshot before the prune: a failed commit restores both
-        // the ledger and the reservations, so it changes nothing
-        // but degrading the observer — the prune itself, and a
-        // rollover inside the spend record, are rolled back with
-        // them.
-        let ledger_before = self.ledger.clone();
-        let reservations_before = self.reservations.clone();
-        // Find the reservation before pruning: a lease that ran
-        // out while the unit worked still names the client and
-        // model to bill, and the prune below would drop it before
-        // the spend is recorded.
+        // Find the reservation before pruning, once for the whole
+        // commit: a lease that ran out while the unit worked still
+        // names the client and model to bill, and a prune in an
+        // earlier retry attempt would drop it before a later
+        // attempt's lookup. The retry re-applies the same
+        // reservation to the reloaded ledger.
         let found = self
             .reservations
             .iter()
@@ -1437,23 +1493,37 @@ impl Observer {
             Some(reservation) => reservation.is_expired(now),
             None => false,
         };
-        self.prune_expired_reservations(now);
-        let Some(reservation) = found else {
-            self.ledger = ledger_before;
-            self.reservations = reservations_before;
-            return Err(BudgetError(format!(
-                "no such reservation: {reservation_id}"
-            )));
-        };
-        // Persist before dropping the reservation: a failed
-        // save leaves the hold in place — its estimate still
-        // counted — instead of losing both the reservation and
-        // the spend. The in-memory ledger is rolled back on a
-        // failed record or a failed save, so a failed commit
-        // changes nothing but degrading the observer.
-        let cost =
-            match self.record_spend_inner_at(reservation.client, &reservation.model, actual, today)
-            {
+        for attempt in 1..=OBSERVER_SAVE_ATTEMPTS {
+            if attempt > 1 {
+                self.reload_ledger()?;
+            }
+            // Snapshot before the prune: a failed commit restores both
+            // the ledger and the reservations, so it changes nothing
+            // but degrading the observer — the prune itself, and a
+            // rollover inside the spend record, are rolled back with
+            // them.
+            let ledger_before = self.ledger.clone();
+            let reservations_before = self.reservations.clone();
+            self.prune_expired_reservations(now);
+            let Some(reservation) = found.clone() else {
+                self.ledger = ledger_before;
+                self.reservations = reservations_before;
+                return Err(BudgetError(format!(
+                    "no such reservation: {reservation_id}"
+                )));
+            };
+            // Persist before dropping the reservation: a failed
+            // save leaves the hold in place — its estimate still
+            // counted — instead of losing both the reservation and
+            // the spend. The in-memory ledger is rolled back on a
+            // failed record or a failed save, so a failed commit
+            // changes nothing but degrading the observer.
+            let cost = match self.record_spend_inner_at(
+                reservation.client,
+                &reservation.model,
+                actual,
+                today,
+            ) {
                 Ok(cost) => cost,
                 Err(error) => {
                     self.ledger = ledger_before;
@@ -1461,45 +1531,63 @@ impl Observer {
                     return Err(error);
                 }
             };
-        if let Err(error) = self.save(dry_run) {
-            self.ledger = ledger_before;
-            self.reservations = reservations_before;
-            return Err(error);
+            match self.save_if_unmodified(dry_run) {
+                Ok(GuardedSave::Written) => {
+                    // The spend is recorded and persisted: surface
+                    // it when it passes the reservation's estimate
+                    // or the month cap. A failed record or save
+                    // rolled back above, so there is nothing to
+                    // surface for those; this runs for the
+                    // expired-lease path too, since its spend is
+                    // recorded.
+                    self.log_commit_overshoot(&reservation, actual, cost, today);
+                    if expired {
+                        // The lease ran out while the unit worked: the spend
+                        // is recorded, not lost. The reservation's job was
+                        // the pre-check, and the ledger must say what the lab
+                        // paid. The dispatcher passes the estimate as the
+                        // actual spend today (the metering seam), so recording
+                        // `actual` records the estimate. The prune above
+                        // already dropped the hold, so there is nothing left
+                        // to release.
+                        eprintln!(
+                            "budget reservation {} expired after {}s (lease {}s); recorded {} micro-dollars of spend for {} model {}",
+                            reservation.id,
+                            now.saturating_sub(reservation.created_secs),
+                            RESERVATION_TTL_SECS,
+                            cost,
+                            reservation.client.name(),
+                            reservation.model
+                        );
+                        return Ok(cost);
+                    }
+                    if let Some(position) = self
+                        .reservations
+                        .iter()
+                        .position(|r| r.id == reservation_id)
+                    {
+                        self.reservations.remove(position);
+                    }
+                    return Ok(cost);
+                }
+                Ok(GuardedSave::Changed) => {
+                    self.ledger = ledger_before;
+                    self.reservations = reservations_before;
+                    if attempt == OBSERVER_SAVE_ATTEMPTS {
+                        break;
+                    }
+                    std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+                }
+                Err(error) => {
+                    self.ledger = ledger_before;
+                    self.reservations = reservations_before;
+                    return Err(error);
+                }
+            }
         }
-        // The spend is recorded and persisted: surface it when it
-        // passes the reservation's estimate or the month cap. A
-        // failed record or save rolled back above, so there is
-        // nothing to surface for those; this runs for the
-        // expired-lease path too, since its spend is recorded.
-        self.log_commit_overshoot(&reservation, actual, cost, today);
-        if expired {
-            // The lease ran out while the unit worked: the spend
-            // is recorded, not lost. The reservation's job was
-            // the pre-check, and the ledger must say what the lab
-            // paid. The dispatcher passes the estimate as the
-            // actual spend today (the metering seam), so recording
-            // `actual` records the estimate. The prune above
-            // already dropped the hold, so there is nothing left
-            // to release.
-            eprintln!(
-                "budget reservation {} expired after {}s (lease {}s); recorded {} micro-dollars of spend for {} model {}",
-                reservation.id,
-                now.saturating_sub(reservation.created_secs),
-                RESERVATION_TTL_SECS,
-                cost,
-                reservation.client.name(),
-                reservation.model
-            );
-            return Ok(cost);
-        }
-        if let Some(position) = self
-            .reservations
-            .iter()
-            .position(|r| r.id == reservation_id)
-        {
-            self.reservations.remove(position);
-        }
-        Ok(cost)
+        Err(BudgetError(
+            "budget ledger changed concurrently, retries exhausted".to_string(),
+        ))
     }
 
     /// Log when the spend this commit just recorded passes the
@@ -1655,20 +1743,36 @@ impl Observer {
             return Err(error.clone());
         }
         let today = today_utc();
-        self.prune_expired_reservations(now_unix());
-        let estimate = self.action_unit_estimate();
-        let actual = split.to_token_usage();
-        let overshoot = TokenUsage {
-            input: actual.input.saturating_sub(estimate.input),
-            output: actual.output.saturating_sub(estimate.output),
-        };
-        let mut cost = 0;
-        if overshoot.total() != 0 {
-            cost = self.record_spend_inner_at(BudgetClient::Obs, model, overshoot, today)?;
+        let mut cost;
+        for attempt in 1..=OBSERVER_SAVE_ATTEMPTS {
+            if attempt > 1 {
+                self.reload_ledger()?;
+            }
+            self.prune_expired_reservations(now_unix());
+            let estimate = self.action_unit_estimate();
+            let actual = split.to_token_usage();
+            let overshoot = TokenUsage {
+                input: actual.input.saturating_sub(estimate.input),
+                output: actual.output.saturating_sub(estimate.output),
+            };
+            cost = 0;
+            if overshoot.total() != 0 {
+                cost = self.record_spend_inner_at(BudgetClient::Obs, model, overshoot, today)?;
+            }
+            self.record_attribution_inner_at(package, step, backend, model, split, today)?;
+            match self.save_if_unmodified(dry_run)? {
+                GuardedSave::Written => return Ok(cost),
+                GuardedSave::Changed => {
+                    if attempt == OBSERVER_SAVE_ATTEMPTS {
+                        break;
+                    }
+                    std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+                }
+            }
         }
-        self.record_attribution_inner_at(package, step, backend, model, split, today)?;
-        self.save(dry_run)?;
-        Ok(cost)
+        Err(BudgetError(
+            "budget ledger changed concurrently, retries exhausted".to_string(),
+        ))
     }
 
     /// Record metered tokens from an external watcher (#632):
@@ -1692,12 +1796,32 @@ impl Observer {
             return Err(error.clone());
         }
         let today = today_utc();
-        self.prune_expired_reservations(now_unix());
-        let cost =
-            self.record_spend_inner_at(BudgetClient::Obs, model, split.to_token_usage(), today)?;
-        self.record_attribution_inner_at(package, step, backend, model, split, today)?;
-        self.save(dry_run)?;
-        Ok(cost)
+        let mut cost;
+        for attempt in 1..=OBSERVER_SAVE_ATTEMPTS {
+            if attempt > 1 {
+                self.reload_ledger()?;
+            }
+            self.prune_expired_reservations(now_unix());
+            cost = self.record_spend_inner_at(
+                BudgetClient::Obs,
+                model,
+                split.to_token_usage(),
+                today,
+            )?;
+            self.record_attribution_inner_at(package, step, backend, model, split, today)?;
+            match self.save_if_unmodified(dry_run)? {
+                GuardedSave::Written => return Ok(cost),
+                GuardedSave::Changed => {
+                    if attempt == OBSERVER_SAVE_ATTEMPTS {
+                        break;
+                    }
+                    std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+                }
+            }
+        }
+        Err(BudgetError(
+            "budget ledger changed concurrently, retries exhausted".to_string(),
+        ))
     }
 
     /// Merge one metered split into today's attribution rows
@@ -1769,10 +1893,26 @@ impl Observer {
         // and the day key see the same date, so the record cannot
         // straddle a midnight boundary.
         let today = today_utc();
-        self.prune_expired_reservations(now_unix());
-        let cost = self.record_spend_inner_at(client, model, tokens, today)?;
-        self.save(dry_run)?;
-        Ok(cost)
+        let mut cost;
+        for attempt in 1..=OBSERVER_SAVE_ATTEMPTS {
+            if attempt > 1 {
+                self.reload_ledger()?;
+            }
+            self.prune_expired_reservations(now_unix());
+            cost = self.record_spend_inner_at(client, model, tokens, today)?;
+            match self.save_if_unmodified(dry_run)? {
+                GuardedSave::Written => return Ok(cost),
+                GuardedSave::Changed => {
+                    if attempt == OBSERVER_SAVE_ATTEMPTS {
+                        break;
+                    }
+                    std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+                }
+            }
+        }
+        Err(BudgetError(
+            "budget ledger changed concurrently, retries exhausted".to_string(),
+        ))
     }
 
     /// Record spend for `client` at `model`'s price in today's
@@ -1821,22 +1961,61 @@ impl Observer {
     /// the would-do and
     /// nothing is written. A failed save degrades the observer:
     /// later checks fail closed until the process restarts with a
-    /// readable ledger.
+    /// readable ledger. A save refused because the file moved under
+    /// the load is a failed save too: it never overwrites the other
+    /// writer's spend — the record paths use `save_if_unmodified`
+    /// and retry instead of calling this.
     pub fn save(&mut self, dry_run: &DryRun) -> Result<(), BudgetError> {
+        match self.save_if_unmodified(dry_run)? {
+            GuardedSave::Written => Ok(()),
+            GuardedSave::Changed => Err(BudgetError(format!(
+                "budget ledger {} changed under the load; refusing to overwrite it",
+                self.ledger_path.display()
+            ))),
+        }
+    }
+
+    /// Persist the ledger only when the file has not moved under
+    /// the load: the guarded twin of `save`, for the two writers
+    /// (the daemon's retained observer and the `record-tokens`
+    /// CLI). A plain save from a stale load would erase the other
+    /// writer's spend; the guarded save refuses instead, and the
+    /// caller reloads and re-applies. An IO error degrades the
+    /// observer, like `save`; a refusal (`Changed`) is not an error
+    /// and does not degrade. The hash names the exact bytes
+    /// written, trailing newline included, so a later load's hash
+    /// of the file bytes matches.
+    pub fn save_if_unmodified(&mut self, dry_run: &DryRun) -> Result<GuardedSave, BudgetError> {
         if !dry_run.allow(&format!(
             "write budget ledger {}",
             self.ledger_path.display()
         )) {
-            return Ok(());
+            return Ok(GuardedSave::Written);
         }
         let text = serde_json::to_string_pretty(&self.ledger)
             .map_err(|e| BudgetError(format!("cannot serialize budget ledger: {e}")))?;
-        if let Err(error) = crate::atomic::atomic_write(&self.ledger_path, &format!("{text}\n")) {
+        let written_text = format!("{text}\n");
+        let written = crate::atomic::atomic_write_if_unchanged(
+            &self.ledger_path,
+            &written_text,
+            self.loaded_mtime,
+            self.loaded_hash,
+            None,
+        )
+        .map_err(|error| {
             let error = BudgetError(error);
             self.degraded = Some(error.clone());
-            return Err(error);
+            error
+        })?;
+        if written {
+            self.loaded_mtime = std::fs::metadata(&self.ledger_path)
+                .and_then(|m| m.modified())
+                .ok();
+            self.loaded_hash = Some(crate::atomic::hash_bytes(written_text.as_bytes()));
+            Ok(GuardedSave::Written)
+        } else {
+            Ok(GuardedSave::Changed)
         }
-        Ok(())
     }
 }
 
@@ -2935,6 +3114,111 @@ mod tests {
             &dry,
         )
         .is_err());
+    }
+
+    #[test]
+    fn interleaved_spend_records_keep_both_writes() {
+        // Two writers on one ledger: the second loads before the
+        // first saves, so its guarded save refuses, reloads, and
+        // re-applies — both spends land, none is erased.
+        let dir = tmpdir();
+        let queue_path = dir.path().join("queue.json");
+        let queue_path = queue_path.to_str().unwrap();
+        let mut first = observer_in(dir.path(), settings(10_000_000, 50_000_000_000));
+        let mut second = observer_in(dir.path(), settings(10_000_000, 50_000_000_000));
+        let live = DryRun::new(false);
+        let tokens = TokenUsage {
+            input: 100,
+            output: 0,
+        };
+        assert_eq!(
+            first
+                .record_spend(BudgetClient::Obs, "test-model", tokens, &live)
+                .unwrap(),
+            100
+        );
+        assert_eq!(
+            second
+                .record_spend(BudgetClient::Obs, "test-model", tokens, &live)
+                .unwrap(),
+            100
+        );
+        let reloaded =
+            Observer::load(&settings(10_000_000, 50_000_000_000), queue_path, &live).unwrap();
+        assert_eq!(reloaded.spent_in_current_month(), (200, 200));
+    }
+
+    #[test]
+    fn interleaved_external_metered_records_keep_both_writes() {
+        // The `record-tokens` writer against the daemon's retained
+        // observer: the same interleaving, the same
+        // reload-and-reapply — both spends land.
+        let dir = tmpdir();
+        let queue_path = dir.path().join("queue.json");
+        let queue_path = queue_path.to_str().unwrap();
+        let mut first = observer_in(dir.path(), settings(10_000_000, 50_000_000_000));
+        let mut second = observer_in(dir.path(), settings(10_000_000, 50_000_000_000));
+        let live = DryRun::new(false);
+        let split = TokenSplit {
+            input: 100,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+        };
+        assert_eq!(
+            first
+                .record_external_metered("foo", "updating", "muse", "test-model", split, &live)
+                .unwrap(),
+            100
+        );
+        assert_eq!(
+            second
+                .record_external_metered("foo", "updating", "muse", "test-model", split, &live)
+                .unwrap(),
+            100
+        );
+        let reloaded =
+            Observer::load(&settings(10_000_000, 50_000_000_000), queue_path, &live).unwrap();
+        assert_eq!(reloaded.spent_in_current_month(), (200, 200));
+    }
+
+    #[test]
+    fn save_refuses_a_moved_ledger() {
+        // A save from a stale load never overwrites the other
+        // writer's spend: it fails, and the refusal does not
+        // degrade the observer — only a real IO failure does —
+        // so the next record still goes through, via
+        // reload-and-reapply.
+        let dir = tmpdir();
+        let mut first = observer_in(dir.path(), settings(10_000_000, 50_000_000_000));
+        let mut second = observer_in(dir.path(), settings(10_000_000, 50_000_000_000));
+        let live = DryRun::new(false);
+        first
+            .record_spend(
+                BudgetClient::Obs,
+                "test-model",
+                TokenUsage {
+                    input: 100,
+                    output: 0,
+                },
+                &live,
+            )
+            .unwrap();
+        assert!(second.save(&live).is_err());
+        assert_eq!(
+            second
+                .record_spend(
+                    BudgetClient::Obs,
+                    "test-model",
+                    TokenUsage {
+                        input: 100,
+                        output: 0,
+                    },
+                    &live,
+                )
+                .unwrap(),
+            100
+        );
     }
 
     #[test]
