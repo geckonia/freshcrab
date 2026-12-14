@@ -3679,14 +3679,21 @@ pub fn branch_subproject_name(package: &str, upstream_version: &str) -> String {
         segment = "pkg".to_string();
     }
     if segment.len() > MAX_SEGMENT {
-        // Truncate the version tail first, keeping the package
-        // whole: the package is the identity, the version the
-        // disambiguator.
-        let keep_version = MAX_SEGMENT.saturating_sub(package.len() + 1);
-        if keep_version > 0 {
-            segment = format!("{}-{}", package, truncate(&version, keep_version));
+        if package.is_empty() {
+            // The segment is the version alone: truncate it alone.
+            // Rejoining it with the empty package would put the
+            // separator back in front, undoing what sanitize did.
+            segment = truncate(&version, MAX_SEGMENT);
         } else {
-            segment = truncate(&package, MAX_SEGMENT);
+            // Truncate the version tail first, keeping the package
+            // whole: the package is the identity, the version the
+            // disambiguator.
+            let keep_version = MAX_SEGMENT.saturating_sub(package.len() + 1);
+            if keep_version > 0 {
+                segment = format!("{}-{}", package, truncate(&version, keep_version));
+            } else {
+                segment = truncate(&package, MAX_SEGMENT);
+            }
         }
         // Truncation can leave a trailing separator.
         segment = segment.trim_end_matches(['-', '.', '_', '+']).to_string();
@@ -4423,6 +4430,28 @@ mod tests {
             "truncation leaves no trailing separator: {long}"
         );
         assert!(valid_branch_project(&format!("home:alice:branches:{long}")));
+        // A package that sanitizes to empty leaves the version
+        // alone: the cap truncates the version, it must not rejoin
+        // it with the empty package and reintroduce a leading
+        // separator.
+        let empty_package = branch_subproject_name("---", &"a".repeat(65));
+        assert_eq!(empty_package, "a".repeat(64), "{empty_package}");
+        assert!(
+            valid_branch_project(&format!("home:alice:branches:{empty_package}")),
+            "empty package keeps a valid segment: {empty_package}"
+        );
+        // The same version-alone truncation must not leave a
+        // trailing separator either.
+        let empty_trailing = branch_subproject_name("---", &"a-".repeat(40));
+        assert!(empty_trailing.len() <= 64, "{empty_trailing}");
+        assert!(
+            !empty_trailing.ends_with(['-', '.', '_', '+']),
+            "truncation leaves no trailing separator: {empty_trailing}"
+        );
+        assert!(
+            valid_branch_project(&format!("home:alice:branches:{empty_trailing}")),
+            "empty package keeps a valid segment: {empty_trailing}"
+        );
     }
 
     #[test]
@@ -4523,6 +4552,48 @@ mod tests {
                 .as_deref(),
             Some(resolved.as_str()),
             "the capped fallback is stable across resolutions"
+        );
+    }
+
+    #[test]
+    fn resolve_branch_project_fallback_keeps_empty_package_valid() {
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        // Package sanitizes to empty and the version is long: the
+        // plain segment is the truncated version alone, and the
+        // fallback keeps it valid instead of reintroducing a
+        // leading separator.
+        let entry = QueueEntry::new(
+            "---",
+            "1.9",
+            &"a".repeat(65),
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let plain = "a".repeat(64);
+        gateway.branch_subproject_packages_by_key.insert(
+            format!("home:scarabeus_iv:branches:{plain}"),
+            Some(vec!["other".to_string()]),
+        );
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let resolved = worker
+            .resolve_branch_project(&gateway, &entry, "---")
+            .unwrap()
+            .expect("fallback resolves");
+        let segment = resolved.rsplit(':').next().expect("segment");
+        assert!(segment.len() <= 64, "fallback segment capped: {segment}");
+        assert!(
+            segment
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric()),
+            "fallback keeps a leading alphanumeric: {segment}"
+        );
+        assert!(
+            valid_branch_project(&resolved),
+            "fallback stays a valid branch project"
         );
     }
 
