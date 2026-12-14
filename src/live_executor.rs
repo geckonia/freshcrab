@@ -620,12 +620,20 @@ impl ContainerInspector for StubInspector {
 /// runtime the agent runs in — plus an assignment block naming
 /// the concrete item, up front. No section is replaced (unlike
 /// the Muse render): the opencode worker runs the brief as
-/// written.
-pub fn render_opencode_brief(brief_md: &str, plan: &UpdatePlan, run_id: &str) -> String {
+/// written. `resolved_alias` is the gateway resolution for the
+/// entry (see `ObsGateway::resolve_instance`), never the raw
+/// entry label: the brief and `context.json` name the same
+/// instance.
+pub fn render_opencode_brief(
+    brief_md: &str,
+    plan: &UpdatePlan,
+    run_id: &str,
+    resolved_alias: &str,
+) -> String {
     let assignment = format!(
         "## Assignment\n\n- Package: {} (instance {})\n- Factory version: {} -> upstream {}\n- Devel project: {}\n- Branch project: {}\n- Target: {}\n- Run id: {}\n\n",
         plan.package,
-        plan.instance,
+        resolved_alias,
         plan.factory_version,
         plan.upstream_version,
         plan.devel_project.as_deref().unwrap_or("<unresolved>"),
@@ -1241,7 +1249,7 @@ impl UpdateExecutor for LiveExecutor {
         let workdir = Path::new(&agent.workdir_root).join(&run_id);
         std::fs::create_dir_all(&workdir)
             .map_err(|e| format!("cannot create run workdir {}: {e}", workdir.display()))?;
-        let brief_text = render_opencode_brief(WORKER_BRIEF_MD, plan, &run_id);
+        let brief_text = render_opencode_brief(WORKER_BRIEF_MD, plan, &run_id, &resolved.alias);
         atomic_write(&workdir.join(BRIEF_FILE), &brief_text)?;
         let context = WorkerContext {
             run_id: run_id.clone(),
@@ -1905,7 +1913,7 @@ mod tests {
 
     #[test]
     fn render_keeps_the_brief_verbatim() {
-        let brief = render_opencode_brief(WORKER_BRIEF_MD, &factory_plan(), "run-1");
+        let brief = render_opencode_brief(WORKER_BRIEF_MD, &factory_plan(), "run-1", "default");
         assert!(brief.contains("## Assignment"));
         assert!(brief.contains("- Package: foo (instance default)"));
         assert!(brief.contains("- Run id: run-1"));
@@ -1916,6 +1924,18 @@ mod tests {
         assert!(!brief.contains("## Muse variant"));
         assert!(brief.contains("1. **Branch from the devel project.**"));
         assert!(brief.contains("7. **Grade the final diff and hand the filing over"));
+    }
+
+    #[test]
+    fn render_uses_the_resolved_instance_alias() {
+        // The brief names the resolved alias, never the raw entry
+        // label: an unlabeled entry files through the filing alias,
+        // and the worker must see that alias in its assignment,
+        // the same alias `context.json` carries.
+        let mut plan = factory_plan();
+        plan.instance = String::new();
+        let brief = render_opencode_brief(WORKER_BRIEF_MD, &plan, "run-1", "suse");
+        assert!(brief.contains("- Package: foo (instance suse)"));
     }
 
     #[test]
