@@ -690,8 +690,9 @@ processes or machines.
    `report_only` is false.
 4. **Worker** (`src/worker.rs`). For one queue entry: resolves the
    devel project, re-checks the deduplication rules (fail-closed),
-   resolves the branch project (`home_project` from config, else
-   `home:{OBS username}`), builds the update plan (one `.changes`
+   resolves the branch project (the per-submission subproject
+   `home:{login}:branches:<package>-<version>` under `home_project`
+   from config, else `home:{OBS username}`), builds the update plan (one `.changes`
    entry, the SR description) enforcing the changelog rules (a security
    entry must name its CVE), builds the SR payload
    (geectl's `SrPayload` — validated, well-formed OBS request XML),

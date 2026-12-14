@@ -34,8 +34,44 @@ step in that record, with its decision applied, instead of starting cold.
 ## Steps (in order)
 
 1. **Branch from the devel project.** Branch the package from its devel
-   project (never from openSUSE:Factory directly) into the worker's home
-   project. Verify the branch matches the devel source before editing.
+   project (never from openSUSE:Factory directly) into the per-submission
+   branch subproject named in the assignment (`Branch project:`) — one
+   subproject per submission, holding only this one package. Never branch
+   directly into the home project, and never into a shared
+   `home:<user>:branches:<devel project>` subproject: sibling branched
+   packages and shared config in either can leak into the build. Branch
+   with the target project and the source repositories:
+   `geectl branch branch-package --project <devel project> --package <package> --target-project <branch project> --add-repositories --live`.
+   Then inject the rpmcrab stanza into the subproject's prjconf,
+   conditioned per repository: rpmcrab is the default linter only where
+   `rpmcrab-rpmlint-compat` resolves (the Factory/Tumbleweed
+   repositories); on older releases (Slowroll, Leap 16.x) the build uses
+   plain rpmlint from the base distro, or those builds go unresolvable.
+   Do NOT pass `--with-rpmcrab`: it injects the stanza unconditionally,
+   which breaks the older releases. Do NOT add a `devel:tools` path to
+   force the compat package everywhere. Read the subproject's current
+   prjconf through the OBS API (`GET /source/<branch project>/_config`,
+   authenticated with the OBS credentials from the environment — the same
+   pair geectl reads; never print them, never pass the password on a
+   command line); when the stanza below is already there, write nothing.
+   Otherwise append it and write the prjconf back
+   (`PUT /source/<branch project>/_config`):
+   ```
+   # Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros,
+   # but only where the compat package resolves (the Factory/Tumbleweed
+   # repositories). On older releases (Slowroll, Leap 16.x) it is not published,
+   # so the stanza must not apply there or those builds go unresolvable.
+   %if "%_repository" == "openSUSE_Tumbleweed" || "%_repository" == "openSUSE_Factory" || "%_repository" == "openSUSE_Factory_ARM" || "%_repository" == "openSUSE_Factory_PowerPC"
+   Prefer: rpmcrab-rpmlint-compat -rpmlint-mini -rpmlint
+   Substitute: rpmlint-mini rpmcrab-rpmlint-compat
+   Substitute: rpmlint rpmcrab-rpmlint-compat
+   %endif
+   ```
+   A repository name the stanza does not list falls back to plain
+   rpmlint — the safe direction: a missed name loses the rpmcrab
+   default on that repository, while an over-broad match breaks the
+   build. Verify the branch matches the devel source before editing,
+   and that the subproject holds only this package.
 2. **Bump the version.** Update the tarball/Source to the new upstream
    version, set `Version:` to it, and add exactly ONE new `.changes`
    entry describing the version update (author: the operator's configured packager identity). If the upstream tarball moved or the source
@@ -186,7 +222,7 @@ LIVE mode ===`).
 In dry-run, the worker prints the full plan and takes no action:
 
 - branch: the devel project and package it WOULD branch, and the target
-  home project;
+  per-submission branch subproject;
 - bump: the Version and tarball it WOULD set, and the `.changes` entry
   it WOULD add;
 - spec-cleaner: the command it WOULD run;

@@ -447,10 +447,13 @@ pub struct Config {
     /// the threshold never graduates the package — a human still
     /// confirms with a graduation decision.
     pub testing_graduate_after: Option<u32>,
-    /// The OBS home project the worker branches into (e.g.
-    /// `home:<username>`). Empty (the default) means "derive it from
-    /// the OBS username" (`home:{GEECTL_OBS_USERNAME}`). The worker needs a
-    /// branch project to build an SR payload; without it, live filing
+    /// The OBS home project the worker branches under (e.g.
+    /// `home:<username>`): the base for the per-submission branch
+    /// subprojects (`home:<username>:branches:<package>-<version>`,
+    /// one per submission — see `Worker::resolve_branch_project`).
+    /// Empty (the default) means "derive it from the OBS username"
+    /// (`home:{GEECTL_OBS_USERNAME}`). The worker needs a branch
+    /// project to build an SR payload; without it, live filing
     /// escalates and dry-run planning notes the gap.
     pub home_project: String,
     /// The review-queue stages (steps 5-7). Each stage is off by
