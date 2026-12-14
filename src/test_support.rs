@@ -362,6 +362,18 @@ impl Default for FakeObsGateway {
 
 impl ObsGateway for FakeObsGateway {
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
+        // A view answers for the instance it was resolved for,
+        // from the same stamped resolution `resolve_instance`
+        // answers with: its own alias, an empty label, or the
+        // default label answer itself; any other named alias has
+        // no client here, so it errors instead of silently
+        // routing through the wrong instance.
+        if let Some(resolved) = &self.resolved {
+            if instance.is_empty() || instance == "default" || instance == resolved.alias {
+                return Ok(self);
+            }
+            return Err(crate::obs_gateway::no_obs_client_error(instance));
+        }
         // Mirrors the real gateway: one fake only routes an empty
         // label to itself; a populated map routes an empty label
         // through the configured default alias when one is set,
@@ -1846,6 +1858,40 @@ mod tests {
             Some("default-user")
         );
         assert!(gateway.for_instance("missing").is_err());
+    }
+
+    #[test]
+    fn fake_for_instance_on_a_view_answers_for_its_own_alias() {
+        // The fake mirrors the real gateway: a stamped view
+        // answers for_instance for its own alias, and errors for
+        // any other named alias.
+        use crate::obs_gateway::ResolvedInstance;
+        let mut gateway = FakeObsGateway::new();
+        let mut suse = FakeObsGateway::new();
+        suse.acting_login = Some("suse-user".to_string());
+        suse.resolved = Some(ResolvedInstance {
+            alias: "suse".to_string(),
+            is_default: false,
+            url: geectl::obs::OBS_API_BASE.to_string(),
+        });
+        gateway.by_instance.insert("suse".to_string(), suse);
+        let view = gateway.for_instance("suse").unwrap();
+        assert_eq!(
+            view.for_instance("suse").unwrap().acting_login().as_deref(),
+            Some("suse-user")
+        );
+        assert_eq!(
+            view.for_instance("").unwrap().acting_login().as_deref(),
+            Some("suse-user")
+        );
+        assert_eq!(
+            view.for_instance("default")
+                .unwrap()
+                .acting_login()
+                .as_deref(),
+            Some("suse-user")
+        );
+        assert!(view.for_instance("missing").is_err());
     }
 
     #[test]

@@ -613,6 +613,19 @@ fn surface_filing_warnings(
 
 impl ObsGateway for GeectlObsGateway<'_> {
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
+        // A view answers for the instance it was resolved for:
+        // the worker it was resolved for selects its client from
+        // this, never from the raw entry label — so a view asked
+        // about its own alias answers itself, from the same
+        // stamped resolution `resolve_instance` answers with.
+        // Any other named alias has no client here, so it errors
+        // instead of silently filing through the wrong instance.
+        if let Some(resolved) = &self.resolved {
+            if instance.is_empty() || instance == "default" || instance == resolved.alias {
+                return Ok(self);
+            }
+            return Err(no_obs_client_error(instance));
+        }
         if self.by_instance.is_empty() {
             // One client only: explicitly default work routes to
             // it, as does a label naming the default alias — the
@@ -1125,6 +1138,72 @@ mod tests {
                 .unwrap(),
             "default spec"
         );
+    }
+
+    #[test]
+    fn for_instance_on_a_view_answers_for_its_own_alias() {
+        // A view is its instance's client: asked about its own
+        // alias it answers itself, like `resolve_instance` does;
+        // asked about another alias it errors instead of filing
+        // through the wrong instance.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "default spec",
+            )
+            .with(
+                "https://api.suse.example/public/source/SUSE:SLE-15-SP6/foo/foo.spec",
+                "suse spec",
+            );
+        let default_obs = ObsClient::new(&http);
+        let mut clients = std::collections::HashMap::new();
+        clients.insert(
+            "default".to_string(),
+            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+        );
+        clients.insert(
+            "suse".to_string(),
+            (
+                "https://api.suse.example".to_string(),
+                ObsClient::with_base_and_credentials(
+                    &http,
+                    "https://api.suse.example",
+                    geectl::auth::Credentials::None,
+                )
+                .unwrap(),
+            ),
+        );
+        let gateway = GeectlObsGateway::from_instance_clients(
+            &default_obs,
+            clients
+                .iter()
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
+            Some("default".to_string()),
+            None,
+        );
+        let view = gateway.for_instance("suse").unwrap();
+        assert_eq!(
+            view.for_instance("suse")
+                .unwrap()
+                .source_file("SUSE:SLE-15-SP6", "foo", "foo.spec", None)
+                .unwrap(),
+            "suse spec"
+        );
+        assert_eq!(
+            view.for_instance("")
+                .unwrap()
+                .source_file("SUSE:SLE-15-SP6", "foo", "foo.spec", None)
+                .unwrap(),
+            "suse spec"
+        );
+        assert_eq!(
+            view.for_instance("default")
+                .unwrap()
+                .source_file("SUSE:SLE-15-SP6", "foo", "foo.spec", None)
+                .unwrap(),
+            "suse spec"
+        );
+        assert!(view.for_instance("missing").is_err());
     }
 
     #[test]
