@@ -1098,6 +1098,12 @@ fn recheck_revoke_target(path: &Path) -> Result<RecheckedRevoke, RevokeError> {
 }
 
 pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, RevokeError> {
+    // A persistently failing unlink leaves one moved-aside file
+    // per cycle: sweep the handover dir for stale trash on
+    // every revoke, before anything else.
+    if let Some(dir) = path.parent() {
+        sweep_revoke_trash(dir);
+    }
     let (live, text) = match read_live_handover(path) {
         Ok(found) => found,
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1292,6 +1298,120 @@ fn revoke_trash_path(live: &Path) -> PathBuf {
         .and_then(|name| name.to_str())
         .unwrap_or("handover");
     live.with_file_name(format!("{stem}.revoke-trash-{pid}-{nanos}"))
+}
+
+/// How old a moved-aside handover file must be before the revoke
+/// sweep treats it as litter: a revoke attempt renames aside and
+/// unlinks within one call, so a file older than this cannot be
+/// mid-flight in another revoke.
+const REVOKE_TRASH_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The pid and creation nanos baked into a moved-aside name
+/// (`{stem}.revoke-trash-{pid}-{nanos}`): `None` when the name
+/// is not a revoke-trash name, so the sweep never touches
+/// anything else.
+fn revoke_trash_stamp(name: &str) -> Option<(u32, u128)> {
+    let (_, suffix) = name.rsplit_once(".revoke-trash-")?;
+    let (pid, nanos) = suffix.split_once('-')?;
+    if pid.is_empty()
+        || nanos.is_empty()
+        || !pid.bytes().all(|b| b.is_ascii_digit())
+        || !nanos.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((pid.parse().ok()?, nanos.parse().ok()?))
+}
+
+/// Remove stale moved-aside handover files from `dir`: a
+/// persistently failing unlink leaves one `*.revoke-trash-*`
+/// file per cycle, and nothing else ever scans those names. A
+/// trash file is removed only once it is older than
+/// `REVOKE_TRASH_MAX_AGE` — a revoke attempt renames aside and
+/// unlinks within one call, so a younger file may still be
+/// mid-flight — and only when it is not the sole copy of live
+/// bytes: when the live sibling holds different bytes the
+/// moved-aside copy is triage evidence for a file the watcher
+/// replaced mid-revoke, and it stays; when the sibling is gone
+/// the trash goes only when it still holds the `requested`
+/// bytes the revoke validated — the move-aside path can crash
+/// after moving a replaced file aside and before restoring it,
+/// and then the trash holds the watcher's replacement bytes as
+/// the only copy, so anything but `requested` stays for triage.
+/// Best-effort: an unreadable directory or entry is skipped,
+/// and a removal failure is logged loudly and left for the next
+/// cycle.
+fn sweep_revoke_trash(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((_pid, nanos)) = revoke_trash_stamp(name) else {
+            continue;
+        };
+        if now_nanos.saturating_sub(nanos) < REVOKE_TRASH_MAX_AGE.as_nanos() {
+            continue;
+        }
+        // Only a regular file is ever a moved-aside handover: a
+        // directory or link wearing the name is not ours to
+        // remove.
+        if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+            continue;
+        }
+        let trash = entry.path();
+        // The live sibling of `{stem}.revoke-trash-...` is
+        // `{stem}`: when it holds different bytes the trash is
+        // the only copy of the moved-aside file and stays for
+        // triage; when it holds the same bytes — the restore
+        // already linked it back — the trash is litter. When the
+        // sibling is gone the trash is litter only when it still
+        // holds the validated `requested` bytes (see the arm
+        // below): a crash between the move aside and the restore
+        // can leave the replacement bytes there as the only copy.
+        let Some((stem, _)) = name.rsplit_once(".revoke-trash-") else {
+            continue;
+        };
+        let Ok(trash_text) = read_bounded_handover(&trash) else {
+            continue;
+        };
+        match read_bounded_handover(&dir.join(stem)) {
+            Ok(live_text) => {
+                if trash_text != live_text {
+                    continue;
+                }
+            }
+            Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                // The sibling is gone, so the trash is litter
+                // only when it still holds the bytes the revoke
+                // validated: a `requested` handover. The
+                // move-aside path can crash after moving a
+                // replaced file aside and before restoring it,
+                // and then the trash holds the watcher's
+                // replacement bytes as the only copy — anything
+                // but `requested` stays for triage.
+                let validated = serde_json::from_str::<HandoverFile>(&trash_text)
+                    .is_ok_and(|file| file.state == HANDOVER_STATE_REQUESTED);
+                if !validated {
+                    continue;
+                }
+            }
+            Err(_) => continue,
+        }
+        if let Err(e) = std::fs::remove_file(&trash) {
+            eprintln!(
+                "revoke trash file {} could not be removed: {e}; left behind",
+                trash.display()
+            );
+        }
+    }
 }
 
 /// Put a moved-aside handover file back at its recorded path:
@@ -2846,6 +2966,141 @@ mod tests {
             .filter(|name| name.contains("revoke-trash"))
             .collect();
         assert!(leftovers.is_empty(), "{leftovers:?}");
+    }
+
+    fn revoke_trash_nanos_old() -> u128 {
+        // Older than the sweep's age bound: the nanos baked
+        // into a trash name are its creation time.
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+            .saturating_sub(2 * 60 * 60 * 1_000_000_000)
+    }
+
+    fn revoke_trash_nanos_now() -> u128 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn sweep_revoke_trash_removes_stale_litter() {
+        // A moved-aside file whose live sibling is gone — the
+        // revoke already removed it — and one whose sibling
+        // holds the same bytes — the restore already linked it
+        // back — are both litter once aged, and go. The gone
+        // sibling goes only because the trash still holds the
+        // `requested` bytes the revoke validated: a moved-aside
+        // replacement is triage, not litter.
+        let dir = tempfile::TempDir::new().unwrap();
+        let old = revoke_trash_nanos_old();
+        let gone = write_handover_file(
+            dir.path(),
+            &format!("run-1.json.revoke-trash-1-{old}"),
+            HANDOVER_STATE_REQUESTED,
+        );
+        let twin = dir.path().join(format!("run-2.json.revoke-trash-1-{old}"));
+        std::fs::write(&twin, "same bytes").unwrap();
+        std::fs::write(dir.path().join("run-2.json"), "same bytes").unwrap();
+        sweep_revoke_trash(dir.path());
+        assert!(!gone.exists());
+        assert!(!twin.exists());
+        assert!(dir.path().join("run-2.json").exists());
+    }
+
+    #[test]
+    fn sweep_revoke_trash_keeps_triage_copy() {
+        // A moved-aside file whose live sibling holds different
+        // bytes is the only copy of the pre-replacement file:
+        // triage evidence, never swept whatever its age.
+        let dir = tempfile::TempDir::new().unwrap();
+        let old = revoke_trash_nanos_old();
+        let trash = dir.path().join(format!("run-1.json.revoke-trash-1-{old}"));
+        std::fs::write(&trash, "moved-aside bytes").unwrap();
+        std::fs::write(dir.path().join("run-1.json"), "watcher replacement").unwrap();
+        sweep_revoke_trash(dir.path());
+        assert!(trash.exists());
+        assert!(dir.path().join("run-1.json").exists());
+    }
+
+    #[test]
+    fn sweep_revoke_trash_keeps_replacement_copy_without_sibling() {
+        // A gone sibling is not proof the revoke removed the
+        // file: the move-aside path can crash after moving a
+        // replaced file aside and before restoring it, and then
+        // the trash holds the watcher's replacement bytes as
+        // the only copy. A trash file holding anything but the
+        // validated `requested` bytes stays for triage, as does
+        // one whose bytes do not parse as a handover at all.
+        let dir = tempfile::TempDir::new().unwrap();
+        let old = revoke_trash_nanos_old();
+        let replaced = write_handover_file(
+            dir.path(),
+            &format!("run-1.json.revoke-trash-1-{old}"),
+            HANDOVER_STATE_COMPLETED,
+        );
+        let unparsable = dir.path().join(format!("run-2.json.revoke-trash-1-{old}"));
+        std::fs::write(&unparsable, "not a handover file").unwrap();
+        sweep_revoke_trash(dir.path());
+        assert!(replaced.exists());
+        assert!(unparsable.exists());
+    }
+
+    #[test]
+    fn sweep_revoke_trash_keeps_fresh_trash() {
+        // A young trash file may still be mid-flight in a
+        // revoke running beside this one: the sweep leaves it
+        // until it ages out.
+        let dir = tempfile::TempDir::new().unwrap();
+        let now = revoke_trash_nanos_now();
+        let trash = dir.path().join(format!("run-1.json.revoke-trash-1-{now}"));
+        std::fs::write(&trash, "just moved aside").unwrap();
+        sweep_revoke_trash(dir.path());
+        assert!(trash.exists());
+    }
+
+    #[test]
+    fn sweep_revoke_trash_ignores_other_names() {
+        // Live files, plain files, and malformed trash names
+        // are never touched by the sweep.
+        let dir = tempfile::TempDir::new().unwrap();
+        let old = revoke_trash_nanos_old();
+        let live = dir.path().join("run-1.json");
+        std::fs::write(&live, "live").unwrap();
+        let malformed = dir
+            .path()
+            .join(format!("run-1.json.revoke-trash-abc-{old}"));
+        std::fs::write(&malformed, "not a stamp").unwrap();
+        let no_stamp = dir.path().join("run-1.json.revoke-trash-1");
+        std::fs::write(&no_stamp, "no nanos").unwrap();
+        let plain = dir.path().join("notes.txt");
+        std::fs::write(&plain, "notes").unwrap();
+        sweep_revoke_trash(dir.path());
+        assert!(live.exists());
+        assert!(malformed.exists());
+        assert!(no_stamp.exists());
+        assert!(plain.exists());
+    }
+
+    #[test]
+    fn revoke_handover_file_sweeps_stale_trash() {
+        // The sweep runs on every revoke, not only on the file
+        // being revoked: a stale trash file left by an earlier
+        // cycle is gone after an unrelated revoke in the same
+        // directory.
+        let dir = tempfile::TempDir::new().unwrap();
+        let old = revoke_trash_nanos_old();
+        let litter = write_handover_file(
+            dir.path(),
+            &format!("run-9.json.revoke-trash-1-{old}"),
+            HANDOVER_STATE_REQUESTED,
+        );
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Removed);
+        assert!(!litter.exists());
     }
 
     #[test]
