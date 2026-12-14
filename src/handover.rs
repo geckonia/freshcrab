@@ -1527,9 +1527,18 @@ fn remove_unclaimed_handover(fresh: RecheckedFile) -> Result<RevokeAttempt, Revo
     // Move the validated bytes aside by rename — the one atomic
     // step — then read the moved file back before unlinking it:
     // a replacement landing between the validation and the move
-    // is caught here, after the fact, and put back.
+    // is caught here, after the fact, and put back. A file that
+    // vanished instead retries the loop: the re-check reports
+    // it gone.
     let trash = revoke_trash_path(&fresh.live);
     if let Err(e) = std::fs::rename(&fresh.live, &trash) {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            // The file vanished under the move — the watcher
+            // archived it, or a concurrent revoke removed it.
+            // Retry the loop: the re-check reads it as gone
+            // instead of aborting the revoke as transient.
+            return Ok(RevokeAttempt::Changed);
+        }
         return Err(RevokeError::Transient(format!(
             "cannot move handover file {} aside for removal: {e}",
             fresh.live.display()
