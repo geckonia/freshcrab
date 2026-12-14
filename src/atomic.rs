@@ -100,6 +100,23 @@ pub fn atomic_write(path: &Path, text: &str) -> Result<(), String> {
     rename_tmp_file(&tmp, path)
 }
 
+/// Whether an I/O error is a symlink loop (ELOOP): the open
+/// refused to follow a link that loops back on itself. The
+/// `ErrorKind` for it is still unstable (`io_error_more`), so
+/// the check reads the raw OS error on Unix and never matches
+/// elsewhere.
+pub(crate) fn is_symlink_loop(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ELOOP)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// Hash the bytes of a loaded file, for the guarded write below: a
 /// change detector that does not depend on the filesystem clock.
 pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -149,6 +166,12 @@ fn read_guarded_bytes(
     let mut file = match options.open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if is_symlink_loop(&e) => {
+            // A symlink loop is a non-regular file like the
+            // pre-check refuses: the same file must not read
+            // as transient here and permanent there.
+            return Err(format!("cannot read file {path:?}: not a regular file"));
+        }
         Err(e) => return Err(format!("cannot read file {path:?}: {e}")),
     };
     let opened = file
@@ -429,6 +452,21 @@ mod tests {
         assert!(err.contains("not a regular file"), "error was: {err}");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "one\n");
         assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn guarded_read_reports_a_symlink_loop_parent_as_non_regular() {
+        // The loop sits in a parent component, so the metadata
+        // pre-check never sees the file itself: the no-follow
+        // open fails ELOOP, and the guard reports the same
+        // non-regular refusal as the pre-check.
+        let dir = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink("b", dir.path().join("a")).unwrap();
+        std::os::unix::fs::symlink("a", dir.path().join("b")).unwrap();
+        let path = dir.path().join("a").join("queue.json");
+        let err = read_guarded_bytes(&path, Some(1024)).unwrap_err();
+        assert!(err.contains("not a regular file"), "{err}");
     }
 
     #[test]
