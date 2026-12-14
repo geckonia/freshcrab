@@ -330,8 +330,8 @@ impl DiscoveryRow for ReviewRow {
 /// `incoming-requests.py`: A (OBS submit request `new`, no
 /// reviewer, the user an explicit person `maintainer` of the
 /// target), B (OBS `review`, a review pending of the user — by
-/// user, or by project/package the user maintains; `by_group`
-/// skipped even as a member), C (Gitea PR `open`, the user in
+/// user, or by project/package the user maintains, or by
+/// group naming one of the user's groups), C (Gitea PR `open`, the user in
 /// `requested_reviewers` by exact login; team-only asks are
 /// re-verified per PR through team membership). The GitHub and
 /// GitLab legs bucket the same way into `bucket_github` and
@@ -619,6 +619,10 @@ pub(crate) fn expand_maintainer_logins<E>(
 /// every open request, so the budgets are the only bound — on a
 /// busy instance they guarantee a truncated leg and UNKNOWN items,
 /// and the dispatch gate fails closed on them every run, forever.
+/// The acting user's OBS groups are resolved once per run,
+/// outside that budget: the group directory and member reads
+/// are listing cost, shared by the leg filter and every
+/// classifier call.
 pub fn reviewer_discovery(
     source: &dyn PullRequestSource,
     meta: &dyn ProjectMetaRead,
@@ -659,14 +663,16 @@ pub fn reviewer_discovery(
 /// The OBS and Gitea legs list only the acting user's review
 /// queue: each search carries `reviewer` with the leg's identity,
 /// so the server returns only open requests with a review
-/// addressed to that login — direct user reviews on OBS, the token
-/// owner's review requests on Gitea. The instance-wide open set is
+/// addressed to that login — direct user and group reviews on OBS
+/// (the OBS leg also carries the user's groups in the search),
+/// the token owner's review requests on Gitea. The instance-wide open set is
 /// never listed: its rows would eat the row cap and detail budget
 /// before any actionable row is classified. That loses two shapes
 /// the unfiltered poll used to find: bucket A (a submission to a
 /// package the user maintains, with no reviewer asked — the
 /// filtered search only returns rows carrying a review addressed
-/// to the user, so bucket A never fires on a filtered row) and rows
+/// to the user or one of their groups, so bucket A never fires
+/// on a filtered row) and rows
 /// carrying only a by_project/by_package ask (no by_user review to
 /// match the filter). Those submissions are not silently filed
 /// over: the review-queue flow still lists open requests
@@ -679,10 +685,11 @@ pub fn reviewer_discovery(
 /// targeting the devel project as foreign_in_flight, which stops
 /// the filing. A leg with no
 /// identity lists unfiltered and reads UNKNOWN on the missing
-/// identity, never "nothing pending". Group reviews are outside
-/// the poll: the unified search has no group filter, and the
-/// classifiers skip `by_group` asks, so they would cost detail
-/// reads for rows that never bucket.
+/// identity, never "nothing pending". Group reviews are in the
+/// poll on the OBS leg: the leg resolves the user's groups once
+/// per run and carries them in the search, and the classifier
+/// buckets a `by_group` ask naming one of them. A failed group
+/// resolution reads the OBS leg UNKNOWN, never a user-only filter.
 /// `packages` scopes the legs to queued packages (the Factory name
 /// plus the devel name of each queued package): a row is in scope
 /// when its target package is in the set, decided on the fetched
@@ -721,13 +728,26 @@ pub fn reviewer_discovery_split(
     // The team memberships, read once per team per run and shared
     // by every Gitea team ask in the run.
     let teams = TeamMembershipCache::new();
+    // The acting user's OBS groups, resolved once per run: the
+    // OBS leg filters on them and the classifier buckets
+    // `by_group` asks naming one. A failed resolution reads
+    // the leg UNKNOWN (below) — never a user-only filter.
+    let obs_groups: Result<Vec<String>, String> = match obs_user {
+        Some(user) => groups_of_user(obs_source, user, &mut directory),
+        None => Ok(Vec::new()),
+    };
     discovery.obs_leg = discover_leg(
         || {
+            let groups = match &obs_groups {
+                Ok(groups) => groups,
+                Err(reason) => return Err(reason.clone()),
+            };
             obs_source
                 .search(&PullRequestSearch {
                     backend: Some(PullRequestBackend::Obs),
                     states: vec![PullRequestStatus::Open],
                     reviewer: obs_user.map(str::to_string),
+                    reviewer_groups: groups.clone(),
                     ..PullRequestSearch::default()
                 })
                 .map_err(|error| error.to_string())
@@ -751,6 +771,7 @@ pub fn reviewer_discovery_split(
                 packages,
                 leg_discovery,
                 &mut directory,
+                obs_groups.as_deref().unwrap_or(&[]),
             );
         },
     );
@@ -1086,6 +1107,46 @@ impl<'a> GroupDirectory<'a> {
     }
 }
 
+/// The OBS groups `user` belongs to, resolved once per run from
+/// the shared directory: every group in the directory whose
+/// members name the login. The read is listing cost, outside the
+/// detail budget — the leg filter and the classifier both need
+/// the set before any row is classified, the same way the
+/// maintainer checks share the directory read. The resolution
+/// fans out to one member read per group in the directory,
+/// bounded by the directory size, not by the row cap. A group
+/// that vanished between the directory read and its member
+/// read (404) — or is hidden from this caller — contributes
+/// nothing, mirroring geectl's membership resolution; any
+/// other member-read failure fails the
+/// resolution — the leg reads UNKNOWN, never a user-only filter
+/// that would silently re-create the gap being closed.
+fn groups_of_user(
+    source: &dyn PullRequestSource,
+    user: &str,
+    directory: &mut GroupDirectory<'_>,
+) -> Result<Vec<String>, String> {
+    let groups = match directory.get() {
+        Ok(groups) => groups.clone(),
+        Err(reason) => return Err(reason.clone()),
+    };
+    let mut member = Vec::new();
+    for group in &groups {
+        match source.group_members(group) {
+            Ok(members) => {
+                if members.iter().any(|name| name == user) {
+                    member.push(group.clone());
+                }
+            }
+            Err(error) if error.kind() == geectl::error::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(format!("group member read failed: {error}"));
+            }
+        }
+    }
+    Ok(member)
+}
+
 /// The Gitea team memberships read this run, keyed by (team id,
 /// login): a team ask re-verified on an earlier row costs no
 /// second geectl read and no detail-budget spend on the next one.
@@ -1237,6 +1298,7 @@ fn classify_obs(
     packages: Option<&BTreeSet<String>>,
     discovery: &mut ReviewerDiscovery,
     directory: &mut GroupDirectory<'_>,
+    user_groups: &[String],
 ) {
     let handle = summary.reference.to_string();
     let Some(pull_request) = detail(
@@ -1321,6 +1383,7 @@ fn classify_obs(
             directory,
             lookups,
             max_detail_lookups,
+            user_groups,
         ) {
             AskOutcome::Yes => {
                 matched = true;
@@ -1355,14 +1418,16 @@ enum AskOutcome {
 }
 
 /// True when a pending review ask names `user`: by user (exact
-/// login), or by project/package the user maintains. `by_group`
-/// is skipped even as a member — the group read is not consulted.
+/// login), by group naming one of the user's groups (resolved
+/// once per run for the leg filter), or by project/package the
+/// user maintains.
 /// `reviewer` is `ReviewTarget::describe`: the parts present are
 /// joined with `", "`, so one ask can name several targets
 /// ("user carol, project devel:foo/package foo"). Every part is
 /// evaluated: a part naming the user buckets the item, a part whose
 /// maintainer read fails reads UNKNOWN, and only a full pass with
 /// neither buckets it nowhere.
+#[allow(clippy::too_many_arguments)]
 fn review_asked_of_user(
     source: &dyn PullRequestSource,
     meta: &dyn ProjectMetaRead,
@@ -1371,6 +1436,7 @@ fn review_asked_of_user(
     directory: &mut GroupDirectory<'_>,
     lookups: &mut usize,
     max_detail_lookups: usize,
+    user_groups: &[String],
 ) -> AskOutcome {
     let mut unknown: Option<String> = None;
     for part in review.reviewer.split(", ") {
@@ -1381,8 +1447,12 @@ fn review_asked_of_user(
             }
             continue;
         }
-        // by_group: skipped even as a member.
-        if part.strip_prefix("group ").is_some() {
+        // by_group: the ask names the user when the group is
+        // one of the user's own, resolved once per run.
+        if let Some(group) = part.strip_prefix("group ") {
+            if user_groups.iter().any(|name| name == group) {
+                return AskOutcome::Yes;
+            }
             continue;
         }
         // by_project/by_package: `project P` or `project P/package p`.
@@ -3728,11 +3798,21 @@ mod tests {
     }
 
     #[test]
-    fn reviewer_discovery_skips_the_group_directory_on_a_proven_direct_yes() {
-        // A whois-proven direct grant needs no directory read at
-        // all: the short-circuit answers before the
-        // directory is ever consulted.
+    fn reviewer_discovery_reads_the_group_directory_once_for_the_leg_filter() {
+        // The leg resolves the user's groups once per run, so
+        // the directory is read even here — but the whois-proven
+        // direct grant still short-circuits the per-item
+        // maintainer expansion: the one member read is the leg
+        // resolution's, and the classifier adds none. The
+        // directory holds a group literally named carol, so
+        // the count pins the mechanism: without the short-
+        // circuit the expansion would re-read the carol
+        // group's members (count 2); with it the count stays 1.
+        // (A non-colliding group would leave the count at 1
+        // under every implementation.)
         let mut source = FakeSource::new(vec![]);
+        source = source.with_group_list(vec!["carol".to_string()]);
+        source = source.with_group_members("carol", Ok(vec!["carol".to_string()]));
         let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
         source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs_a.clone()]));
         source = source.with_show(
@@ -3753,7 +3833,8 @@ mod tests {
         assert!(discovery.is_complete());
         assert_eq!(discovery.bucket_a.len(), 1);
         assert!(discovery.unknown_items.is_empty());
-        assert_eq!(source.group_list_calls(), 0);
+        assert_eq!(source.group_list_calls(), 1);
+        assert_eq!(source.group_members_calls(), 1);
     }
 
     #[test]
@@ -3858,6 +3939,41 @@ mod tests {
         assert_eq!(searches[0].reviewer.as_deref(), Some("carol"));
         assert_eq!(searches[1].backend, Some(PullRequestBackend::Gitea));
         assert_eq!(searches[1].reviewer.as_deref(), Some("carol"));
+    }
+
+    #[test]
+    fn obs_leg_search_carries_the_users_groups() {
+        // The OBS leg search carries the user's groups
+        // alongside the login, so the server returns
+        // group-reviewed rows too; the Gitea leg carries
+        // no groups.
+        let mut source = FakeSource::new(vec![summary(
+            PullRequestRef::Obs(1),
+            "bob",
+            PullRequestStatus::Open,
+        )]);
+        source = source.with_group_list(vec!["reviewers".to_string()]);
+        source = source.with_group_members("reviewers", Ok(vec!["carol".to_string()]));
+        let mut lookups = 0usize;
+        let _discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            &mut lookups,
+            None,
+        );
+        let searches = source.searches();
+        assert_eq!(searches.len(), 2);
+        assert_eq!(searches[0].backend, Some(PullRequestBackend::Obs));
+        assert_eq!(searches[0].reviewer.as_deref(), Some("carol"));
+        assert_eq!(searches[0].reviewer_groups, vec!["reviewers".to_string()]);
+        assert_eq!(searches[1].backend, Some(PullRequestBackend::Gitea));
+        assert_eq!(searches[1].reviewer.as_deref(), Some("carol"));
+        assert!(searches[1].reviewer_groups.is_empty());
     }
 
     #[test]
@@ -4765,8 +4881,37 @@ mod tests {
     }
 
     #[test]
-    fn reviewer_by_group_skipped_even_as_member() {
+    fn reviewer_by_group_buckets_when_member() {
+        // A by_group ask naming a group the user belongs to
+        // buckets the item: the leg carries the user's groups
+        // in the search and the classifier matches them.
         let mut source = FakeSource::new(vec![]);
+        source = source.with_group_list(vec!["reviewers".to_string()]);
+        source = source.with_group_members("reviewers", Ok(vec!["carol".to_string()]));
+        let obs = summary(PullRequestRef::Obs(7), "alice", PullRequestStatus::Open);
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs.clone()]));
+        source = source.with_show(
+            "obs:7",
+            Ok(pull_request(
+                PullRequestRef::Obs(7),
+                "alice",
+                vec![opinion("group reviewers", Some("reviewers"), None)],
+                None,
+            )),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(discovery.bucket_b.len(), 1);
+        assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(7));
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn reviewer_by_group_ignored_when_not_member() {
+        // A by_group ask naming a group the user does not
+        // belong to buckets nowhere and reads nothing UNKNOWN.
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_group_list(vec!["reviewers".to_string()]);
+        source = source.with_group_members("reviewers", Ok(vec!["dave".to_string()]));
         let obs = summary(PullRequestRef::Obs(7), "alice", PullRequestStatus::Open);
         source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs.clone()]));
         source = source.with_show(
@@ -4780,6 +4925,35 @@ mod tests {
         );
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(discovery.bucket_b.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn reviewer_multi_target_group_part_buckets_when_member() {
+        // One ask can name several targets: the group part
+        // buckets the item when the user belongs to the group,
+        // even though the user part names someone else.
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_group_list(vec!["reviewers".to_string()]);
+        source = source.with_group_members("reviewers", Ok(vec!["carol".to_string()]));
+        let obs = summary(PullRequestRef::Obs(23), "alice", PullRequestStatus::Open);
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs.clone()]));
+        source = source.with_show(
+            "obs:23",
+            Ok(pull_request(
+                PullRequestRef::Obs(23),
+                "alice",
+                vec![opinion(
+                    "user alice, group reviewers",
+                    Some("reviewers"),
+                    None,
+                )],
+                None,
+            )),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(discovery.bucket_b.len(), 1);
+        assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(23));
         assert!(discovery.unknown_items.is_empty());
     }
 
@@ -5086,6 +5260,24 @@ mod tests {
         assert!(matches!(discovery.gitea_leg, LegOutcome::Known));
         assert!(discovery.check_complete().is_err());
         assert!(discovery.warnings.iter().any(|w| w.contains("UNKNOWN")));
+    }
+
+    #[test]
+    fn reviewer_group_resolution_failure_reads_obs_leg_unknown() {
+        // The group directory cannot be read: the OBS leg
+        // reads UNKNOWN, never a user-only filter that would
+        // silently drop group-reviewed rows.
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_group_list_error(geectl_error("connection refused"));
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(!discovery.is_complete());
+        assert!(matches!(discovery.obs_leg, LegOutcome::Unknown(_)));
+        assert!(matches!(discovery.gitea_leg, LegOutcome::Known));
+        assert!(discovery.bucket_b.is_empty());
+        assert!(discovery
+            .warnings
+            .iter()
+            .any(|w| w.contains("group list read failed")));
     }
 
     #[test]
