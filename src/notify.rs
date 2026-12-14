@@ -1352,7 +1352,7 @@ mod tests {
     use super::*;
     use crate::dry_run::DryRun;
     use crate::http::FakeHttpClient;
-    use crate::queue::QueueEntry;
+    use crate::queue::{HandoffKind, HandoffProgress, HandoffRecord, QueueEntry, UpdateKind};
     use crate::review_queue::ReviewRecord;
     use crate::target::Target;
     use std::collections::BTreeMap;
@@ -2899,5 +2899,160 @@ mod tests {
             "http status: 500 for [webhook url]"
         );
         assert_eq!(scrub_webhook_url("", &msg), msg);
+    }
+
+    /// An updater entry with a handoff (#632): the ask, options,
+    /// and fingerprint ride on the escalation event, and the
+    /// durable marker keys on the reason and fingerprint.
+    fn handoff_entry() -> QueueEntry {
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.handoff = Some(
+            HandoffRecord::new(
+                HandoffKind::Human,
+                "updating",
+                HandoffProgress::default(),
+                Vec::new(),
+                "which path?",
+                "no devel project",
+                1,
+                "worker-1",
+                None,
+            )
+            .with_options(vec!["drop it".to_string(), "ship it".to_string()]),
+        );
+        entry
+    }
+
+    #[test]
+    fn blocked_package_carries_ask_options_and_fingerprint() {
+        let entry = handoff_entry();
+        let event = NotifyEvent::blocked_package(&entry, "no devel project");
+        match &event {
+            NotifyEvent::BlockedEscalated {
+                ask,
+                options,
+                fingerprint,
+                ..
+            } => {
+                assert_eq!(ask.as_deref(), Some("which path?"));
+                assert_eq!(options, &vec!["drop it", "ship it"]);
+                assert_eq!(fingerprint.as_deref(), Some("updating:which path?"));
+            }
+            _ => panic!("blocked_package must build a BlockedEscalated event"),
+        }
+        assert_eq!(
+            event.escalation_marker().as_deref(),
+            Some("no devel project|updating:which path?")
+        );
+        // No handoff, no question: the reason discriminates, as
+        // before — the marker keys on the reason alone.
+        let plain = QueueEntry::new(
+            "bar",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let event = NotifyEvent::blocked_package(&plain, "build failure");
+        match &event {
+            NotifyEvent::BlockedEscalated {
+                ask,
+                options,
+                fingerprint,
+                ..
+            } => {
+                assert_eq!(ask, &None);
+                assert!(options.is_empty());
+                assert_eq!(fingerprint, &None);
+            }
+            _ => panic!("blocked_package must build a BlockedEscalated event"),
+        }
+        assert_eq!(event.escalation_marker().as_deref(), Some("build failure|"));
+    }
+
+    #[test]
+    fn escalation_marker_is_none_for_other_kinds() {
+        assert_eq!(review_queue_item(test_item()).escalation_marker(), None);
+    }
+
+    #[test]
+    fn escalation_message_carries_ask_and_options() {
+        // The question and its choices ride on the message, on
+        // their own lines after the head, in both renderings.
+        let entry = handoff_entry();
+        let event = NotifyEvent::blocked_package(&entry, "no devel project");
+        let message = format_message(&event);
+        assert!(message.contains("\nAsk: which path?"));
+        assert!(message.contains("\nOptions: drop it | ship it"));
+        let slack = format_message_slack(&event);
+        assert!(slack.contains("\nAsk: which path?"));
+        assert!(slack.contains("\nOptions: drop it | ship it"));
+        // No question, no lines: a reason-only escalation reads
+        // as before.
+        let record = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        let event = NotifyEvent::blocked_escalated(&record, "r", "fp1");
+        assert!(!format_message(&event).contains("Ask:"));
+        assert!(!format_message(&event).contains("Options:"));
+    }
+
+    #[test]
+    fn escalation_message_neutralizes_a_hostile_ask() {
+        // A hostile ask must not inject lines or forge a masked
+        // link: newlines are stripped, Discord brackets are
+        // escaped, Slack angle brackets are escaped.
+        let entry = handoff_entry();
+        let mut event = NotifyEvent::blocked_package(&entry, "no devel project");
+        if let NotifyEvent::BlockedEscalated { ask, options, .. } = &mut event {
+            *ask = Some("pick one\n[fake](https://evil.example) <b>&</b>".to_string());
+            *options = vec!["a\nb".to_string()];
+        }
+        let message = format_message(&event);
+        assert!(!message.contains("\n[fake]"));
+        assert!(message.contains("\\[fake\\](https://evil.example)"));
+        assert!(message.contains("Options: ab"));
+        let slack = format_message_slack(&event);
+        assert!(slack.contains("&lt;b&gt;&amp;&lt;/b&gt;"));
+        assert!(!slack.contains("\n[fake]"));
+    }
+
+    #[test]
+    fn escalation_dedup_key_changes_with_ask() {
+        // A changed question is a new notification within a run:
+        // the dedup key carries the ask alongside the reason and
+        // fingerprint, so the same decision dedups and a new
+        // question posts again.
+        let entry = handoff_entry();
+        let first = NotifyEvent::blocked_package(&entry, "no devel project");
+        let second = NotifyEvent::blocked_package(&entry, "no devel project");
+        assert_eq!(first.dedup_key(), second.dedup_key());
+        let mut other = handoff_entry();
+        other.handoff.as_mut().unwrap().unknown = "drop it or ship it?".to_string();
+        let changed = NotifyEvent::blocked_package(&other, "no devel project");
+        assert_ne!(first.dedup_key(), changed.dedup_key());
+    }
+
+    #[test]
+    fn notify_escalation_with_ask_posts_the_question() {
+        // The ask reaches the webhook body, not just the
+        // in-memory event: one post per webhook, both carrying
+        // the question.
+        let (notifier, client) = test_notifier();
+        let entry = handoff_entry();
+        notifier.notify(&NotifyEvent::blocked_package(&entry, "no devel project"));
+        notifier.flush(&live());
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        for (_, body) in &posted {
+            assert!(body.contains("which path?"), "body: {body}");
+            assert!(body.contains("drop it"));
+        }
     }
 }
