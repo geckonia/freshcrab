@@ -2657,7 +2657,7 @@ fn build_forward_input_with_role(
     let mut open_foreign = false;
     for open_id in &open_ids {
         let request = gateway.show_request(open_id)?;
-        if !is_forward_to_factory(&request, &candidate.devel_project) {
+        if !is_forward_to_factory(&request, &candidate.devel_project, &candidate.package) {
             continue;
         }
         if request.creator == acting_login {
@@ -2686,7 +2686,7 @@ fn build_forward_input_with_role(
     let mut declined_own = false;
     let mut declined_foreign = false;
     for request in &declined {
-        if !is_forward_to_factory(request, &candidate.devel_project) {
+        if !is_forward_to_factory(request, &candidate.devel_project, &candidate.package) {
             continue;
         }
         if request.creator == acting_login {
@@ -2700,8 +2700,12 @@ fn build_forward_input_with_role(
     // promise, so the newest is picked by request number, not by
     // position — an older own decline listed first must not
     // shadow a newer one.
-    let declined_own_source_rev =
-        newest_declined_own_source_rev(&declined, &candidate.devel_project, acting_login);
+    let declined_own_source_rev = newest_declined_own_source_rev(
+        &declined,
+        &candidate.devel_project,
+        &candidate.package,
+        acting_login,
+    );
     // The accepted forwards: one accepted forward to Factory means
     // the package was already forwarded. A truncated page leaves
     // `factory_ever_held` unknown (the decision fails closed to
@@ -2713,9 +2717,9 @@ fn build_forward_input_with_role(
         &candidate.package,
         &[RequestState::Accepted],
     )?;
-    let accepted_forward = accepted
-        .iter()
-        .any(|request| is_forward_to_factory(request, &candidate.devel_project));
+    let accepted_forward = accepted.iter().any(|request| {
+        is_forward_to_factory(request, &candidate.devel_project, &candidate.package)
+    });
     let factory_ever_held = if accepted_truncated {
         None
     } else {
@@ -2771,16 +2775,27 @@ fn build_forward_input_with_role(
 }
 
 /// The source revision a forward's Submit action pins, if any:
-/// the revision the decline judged. A forward with no pinned
-/// revision carries none, and the decline never reads fixed.
-fn forward_submit_source_rev(request: &Request, devel_project: &str) -> Option<String> {
+/// the revision the decline judged. The package, the project,
+/// and the Factory target match together on the same action: a
+/// multi-action request can carry another package's forward, and
+/// its revision is not this package's decline. A forward with no
+/// pinned revision carries none, and the decline never reads fixed.
+fn forward_submit_source_rev(
+    request: &Request,
+    devel_project: &str,
+    package: &str,
+) -> Option<String> {
     request.actions.iter().find_map(|action| match action {
         RequestAction::Submit {
             source_project,
+            source_package,
             source_rev,
             target_project: Some(target),
             ..
-        } if target == FACTORY_PROJECT && is_branch_of(source_project, devel_project) => {
+        } if target == FACTORY_PROJECT
+            && source_package == package
+            && is_branch_of(source_project, devel_project) =>
+        {
             source_rev.clone()
         }
         _ => None,
@@ -2792,19 +2807,23 @@ fn forward_submit_source_rev(request: &Request, devel_project: &str) -> Option<S
 /// newest-first promise, so the newest is picked by request
 /// number — request numbers grow with creation, so the highest
 /// number is the newest decline. An older own decline listed
-/// first must not shadow a newer one.
+/// first must not shadow a newer one. The newest is picked among
+/// the requests that forward this package: a newer decline for
+/// another package never supplies this package's pin.
 fn newest_declined_own_source_rev(
     declined: &[Request],
     devel_project: &str,
+    package: &str,
     acting_login: &str,
 ) -> Option<String> {
     declined
         .iter()
         .filter(|request| {
-            is_forward_to_factory(request, devel_project) && request.creator == acting_login
+            is_forward_to_factory(request, devel_project, package)
+                && request.creator == acting_login
         })
         .max_by_key(|request| request.id)
-        .and_then(|request| forward_submit_source_rev(request, devel_project))
+        .and_then(|request| forward_submit_source_rev(request, devel_project, package))
 }
 
 /// Whether the newest declined own forward's revision still
@@ -2859,13 +2878,16 @@ fn first_revision_by_own_accepted(
 }
 
 /// The forward state of one request: a submit action targeting
-/// Factory, from the devel project or a branch of it. Other actions
-/// (deletes, role grants) are not forwards, and a same-named package
-/// forwarded from another devel project is not this package's
-/// forward.
-fn is_forward_to_factory(request: &Request, devel_project: &str) -> bool {
+/// Factory, from the devel project or a branch of it, for this
+/// package. Other actions (deletes, role grants) are not
+/// forwards, a same-named package forwarded from another devel
+/// project is not this package's forward, and a multi-action
+/// request's forward for another package is not this package's
+/// forward either — the package, the project, and the Factory
+/// target match together on the same action.
+fn is_forward_to_factory(request: &Request, devel_project: &str, package: &str) -> bool {
     request.actions.iter().any(|action| {
-        matches!(action, RequestAction::Submit { target_project: Some(target), source_project, .. } if target == FACTORY_PROJECT && is_branch_of(source_project, devel_project))
+        matches!(action, RequestAction::Submit { target_project: Some(target), source_project, source_package, .. } if target == FACTORY_PROJECT && source_package == package && is_branch_of(source_project, devel_project))
     })
 }
 
@@ -4656,21 +4678,109 @@ mod tests {
     fn forward_submit_source_rev_reads_the_pinned_revision() {
         let request = parse_request(declined_request_xml()).expect("parse request");
         assert_eq!(
-            forward_submit_source_rev(&request, "devel:languages:python").as_deref(),
+            forward_submit_source_rev(&request, "devel:languages:python", "foo").as_deref(),
             Some("abc123")
         );
         // A submit to the devel project is not a forward.
         let accepted = parse_request(accepted_request_xml()).expect("parse request");
         assert_eq!(
-            forward_submit_source_rev(&accepted, "devel:languages:python"),
+            forward_submit_source_rev(&accepted, "devel:languages:python", "foo"),
             None
         );
         // A forward with no pinned revision carries none.
         let unpinned = parse_request(&declined_request_xml().replace(" rev=\"abc123\"", ""))
             .expect("parse request");
         assert_eq!(
-            forward_submit_source_rev(&unpinned, "devel:languages:python"),
+            forward_submit_source_rev(&unpinned, "devel:languages:python", "foo"),
             None
+        );
+    }
+
+    #[test]
+    fn forward_submit_source_rev_matches_package_on_the_same_action() {
+        // A multi-action request can carry another package's
+        // forward: the revision must come from the candidate
+        // package's own Factory action, never from the other
+        // package's action in the same request.
+        let multi = parse_request(
+            r#"<request id="1003" creator="alice">
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="foo" rev="abc123" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="bar" rev="xyz999" />
+    <target project="openSUSE:Factory" package="bar" />
+  </action>
+  <state name="declined" who="bob" when="2026-12-01T00:00:00" />
+  <description>Update foo and bar</description>
+</request>"#,
+        )
+        .expect("parse request");
+        assert_eq!(
+            forward_submit_source_rev(&multi, "devel:languages:python", "foo").as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            forward_submit_source_rev(&multi, "devel:languages:python", "bar").as_deref(),
+            Some("xyz999")
+        );
+        // The other package's forward alone is not this
+        // package's forward.
+        let foreign = parse_request(
+            r#"<request id="1004" creator="alice">
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="foo" />
+    <target project="devel:languages:python" package="foo" />
+  </action>
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="bar" rev="xyz999" />
+    <target project="openSUSE:Factory" package="bar" />
+  </action>
+  <state name="declined" who="bob" when="2026-12-01T00:00:00" />
+  <description>Update foo and bar</description>
+</request>"#,
+        )
+        .expect("parse request");
+        assert!(!is_forward_to_factory(
+            &foreign,
+            "devel:languages:python",
+            "foo"
+        ));
+        assert!(is_forward_to_factory(
+            &foreign,
+            "devel:languages:python",
+            "bar"
+        ));
+        assert_eq!(
+            forward_submit_source_rev(&foreign, "devel:languages:python", "foo"),
+            None
+        );
+    }
+
+    #[test]
+    fn newest_declined_own_source_rev_ignores_other_package_declines() {
+        // A newer decline for another package must not shadow
+        // the candidate package's own decline: the newest is
+        // picked among the requests that forward this package.
+        let older = parse_request(
+            &declined_request_xml()
+                .replace("id=\"1002\"", "id=\"1001\"")
+                .replace("rev=\"abc123\"", "rev=\"old999\""),
+        )
+        .expect("parse request");
+        let newer_other =
+            parse_request(&declined_request_xml().replace("package=\"foo\"", "package=\"bar\""))
+                .expect("parse request");
+        assert_eq!(
+            newest_declined_own_source_rev(
+                &[older, newer_other],
+                "devel:languages:python",
+                "foo",
+                "alice"
+            )
+            .as_deref(),
+            Some("old999")
         );
     }
 
@@ -4688,8 +4798,13 @@ mod tests {
         .expect("parse request");
         let newer = parse_request(declined_request_xml()).expect("parse request");
         assert_eq!(
-            newest_declined_own_source_rev(&[older, newer], "devel:languages:python", "alice")
-                .as_deref(),
+            newest_declined_own_source_rev(
+                &[older, newer],
+                "devel:languages:python",
+                "foo",
+                "alice"
+            )
+            .as_deref(),
             Some("abc123")
         );
     }
