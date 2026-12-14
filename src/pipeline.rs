@@ -3806,8 +3806,8 @@ fn devel_project_with_retry(
 /// kept row in total, shared across all four legs (two per row per
 /// leg on average; the GitHub/GitLab legs spend 0-1 reads per row).
 /// The budgets are derived from the queued set size, never
-/// uncapped: the search still returns every open row on the
-/// instance, and fetching the detail for each of them would
+/// uncapped: the reviewer-filtered list can still hold many rows
+/// per name, and fetching the detail for each of them would
 /// exhaust rate limits and stall dispatch.
 fn scoped_discovery_budgets(set_len: usize) -> (usize, usize) {
     let rows = set_len.saturating_mul(10).max(50);
@@ -4146,15 +4146,15 @@ fn run_reviewer_discovery_with(
     let mut identities = InstanceIdentities::new();
     let mut instances = Vec::new();
     // Scope the legs to the queued packages (Factory name plus
-    // devel name): on a busy instance the unscoped search returns
-    // far more open requests than the fixed budgets cover, so the
-    // legs truncate and the gate fails closed on every package,
-    // every run, forever. Scoped, the queue bounds the work — but
-    // the budgets are derived from the queued set size, never
-    // uncapped: the search still returns every open row on the
-    // instance, and fetching the detail (show plus maintainer
-    // and team reads) for each of them would exhaust rate limits
-    // and stall dispatch. Each queued name can draw several open
+    // devel name): on a busy instance the open set holds far more
+    // requests than the fixed budgets cover, so the legs truncate
+    // and the gate fails closed on every package, every run,
+    // forever. Scoped, the queue bounds the work — but the budgets
+    // are derived from the queued set size, never uncapped: the
+    // search returns the reviewer's queue, and fetching the detail
+    // (show plus maintainer and team reads) for each of them would
+    // exhaust rate limits and stall dispatch. Each queued name can
+    // draw several open
     // requests, so the row cap allows ten rows per name (at
     // least the unscoped 50); the detail budget allows eight
     // reads per kept row in total, shared across all four legs.
@@ -5698,7 +5698,13 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // buckets from an UNKNOWN or truncated leg — or with
         // unreadable items — are not "nothing pending". The same
         // fail-closed conditions as `ReviewerDiscovery::check_complete`,
-        // over the stored record's leg strings. But only on the
+        // over the stored record's leg strings. Listed unknowns are
+        // the exception: a listed item is a recorded known-unknown,
+        // so it does not fail the gate — but only when this run's
+        // reason is stable (see below); a transient reason keeps
+        // failing until the item is reclassified. Only unlisted or
+        // transiently unknown items fail closed.
+        // This applies only on the
         // filing instance, when it is known: partiality on another
         // instance means that instance's buckets are incomplete,
         // not this package's filing state — a second instance's
@@ -7510,7 +7516,7 @@ mod discovery_tests {
         let dry_run = DryRun::new(false);
         let http = FakeHttpClient::new()
             .with(
-                "https://staging.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "https://staging.opensuse.org/search/request?match=review%5B%40by_user%3D%27scarabeusiv%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
                 "<collection matches=\"0\"></collection>",
             )
             .with(
@@ -7518,7 +7524,7 @@ mod discovery_tests {
                 "{\"login\": \"scarabeusiv\"}",
             )
             .with(
-                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
                 "[]",
             );
         let scan = InstanceScan {
@@ -7616,7 +7622,7 @@ mod discovery_tests {
         let dry_run = DryRun::new(false);
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "https://api.opensuse.org/search/request?match=review%5B%40by_user%3D%27scarabeusiv%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
                 "<collection matches=\"0\"></collection>",
             )
             .with(
@@ -7624,7 +7630,7 @@ mod discovery_tests {
                 "{\"login\": \"scarabeusiv\"}",
             )
             .with(
-                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
                 "[]",
             );
         let scan = InstanceScan {
@@ -7695,7 +7701,7 @@ mod discovery_tests {
     fn geectl_http_empty() -> FakeHttpClient {
         FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "https://api.opensuse.org/search/request?match=review%5B%40by_user%3D%27scarabeusiv%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
                 "<collection matches=\"0\"></collection>",
             )
             .with(
@@ -7703,7 +7709,7 @@ mod discovery_tests {
                 "{\"login\": \"scarabeusiv\"}",
             )
             .with(
-                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
                 "[]",
             )
     }
@@ -8463,6 +8469,121 @@ mod discovery_tests {
     }
 
     #[test]
+    fn listed_unknown_snapshot_predates_the_run_and_github_reclassification_prunes() {
+        // The gate's listed set is the list as of BEFORE this run's
+        // discovery: a fresh unknown fails once and is exempt from
+        // the next run on. And a per-host seen set that never
+        // reaches the group's discovery would leave its listed
+        // unknowns unprunable: a GitHub row reclassified on a
+        // fresh read must leave the list. Run 1's unknown is a
+        // stably unverifiable team ask (no slug): a transient read
+        // failure never lists, so it could not seed the listing
+        // run 2 prunes.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue_pending(&mut queue, &["freshcrab"]);
+        let dry_run = DryRun::new(false);
+        let http = geectl_http_empty();
+        // Run 1's row asks a team with no slug: stably
+        // unverifiable, so the unknown lists. Run 2's row asks
+        // the real team and the membership read succeeds, so
+        // the row buckets and the listing prunes.
+        let rows_run1 = r#"[{"number": 12, "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": [{"slug": ""}]}]"#;
+        let rows_run2 = r#"[{"number": 12, "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": [{"slug": "reviewers"}]}]"#;
+        let key = "default:github:github.com:geckonia/freshcrab#12".to_string();
+        // Run 1: the team ask carries no slug, so the row
+        // reads UNKNOWN for a stable reason and lists.
+        let forge_http_run1 = FakeHttpClient::new()
+            .with("https://api.github.com/user", "{\"login\": \"octocat\"}")
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=51",
+                rows_run1,
+            );
+        let github_run1 = GitHubSource::new(
+            &forge_http_run1,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            Some("test-token".to_string()),
+        );
+        let ReviewerDiscoveryRun {
+            identities: _identities,
+            fresh,
+            save_failed,
+            listed_before,
+            ..
+        } = run_reviewer_discovery_with(
+            &http,
+            &[github_run1],
+            &[],
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+            geectl::obs::OBS_API_BASE,
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert!(
+            !listed_before.contains(&("default".to_string(), key.clone())),
+            "the snapshot predates the run: a fresh unknown is not listed yet"
+        );
+        assert_eq!(fresh.instances[0].unknown_items.len(), 1);
+        assert!(fresh.instances[0].unknown_items[0].render().starts_with(
+            "github:github.com:geckonia/freshcrab#12: team review carries no team slug: membership cannot be verified"
+        ));
+        assert_eq!(queue.unknown_items().len(), 1);
+        assert_eq!(queue.unknown_items()[0].key, key);
+        // Run 2: the membership read succeeds, so the row buckets
+        // and the listing prunes.
+        let forge_http_run2 = FakeHttpClient::new()
+            .with("https://api.github.com/user", "{\"login\": \"octocat\"}")
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=51",
+                rows_run2,
+            )
+            .with(
+                "https://api.github.com/orgs/geckonia/teams/reviewers/memberships/octocat",
+                "{\"state\": \"active\"}",
+            );
+        let github_run2 = GitHubSource::new(
+            &forge_http_run2,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            Some("test-token".to_string()),
+        );
+        let ReviewerDiscoveryRun {
+            identities: _identities,
+            fresh,
+            save_failed,
+            listed_before,
+            ..
+        } = run_reviewer_discovery_with(
+            &http,
+            &[github_run2],
+            &[],
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+            geectl::obs::OBS_API_BASE,
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        assert!(
+            listed_before.contains(&("default".to_string(), key.clone())),
+            "the run-2 snapshot carries the run-1 listing"
+        );
+        assert!(
+            queue.unknown_items().is_empty(),
+            "the reclassified row leaves the list"
+        );
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert!(fresh.instances[0].unknown_items.is_empty());
+        assert_eq!(fresh.instances[0].bucket_github.len(), 1);
+        assert_eq!(
+            fresh.instances[0].bucket_github[0].reference,
+            "github:geckonia/freshcrab#12"
+        );
+    }
+
+    #[test]
     fn discovery_gitlab_hosts_bucket_independently() {
         // Two GitLab hosts, each with its own identity: each
         // host's rows bucket on that host only. The default
@@ -8796,7 +8917,7 @@ mod discovery_tests {
         let dry_run = DryRun::new(false);
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "https://api.opensuse.org/search/request?match=review%5B%40by_user%3D%27scarabeusiv%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
                 "<collection matches=\"0\"></collection>",
             )
             .with(
@@ -8804,7 +8925,7 @@ mod discovery_tests {
                 "{\"login\": \"scarabeusiv\"}",
             )
             .with(
-                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
                 "[]",
             )
             .with(
@@ -8812,7 +8933,7 @@ mod discovery_tests {
                 "{\"login\": \"scarabeusiv\"}",
             )
             .with(
-                "https://gitea.example.com/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "https://gitea.example.com/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
                 "[]",
             );
         let forge_http = forge_http_with_rows();
@@ -9372,6 +9493,7 @@ mod gate_tests {
     use crate::target::Target;
     use crate::waits::{judge_build, BuildWaitVerdict};
     use geectl::auth::Credentials;
+    use std::collections::BTreeSet;
 
     fn tmp_path() -> String {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -11400,6 +11522,167 @@ mod gate_tests {
                 .input_errors
                 .iter()
                 .any(|e| e.contains("reviewer discovery: gitea leg not known on instance default")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+    }
+
+    #[test]
+    fn gate_input_passes_listed_unknown_items_and_fails_unlisted_ones() {
+        // A listed unknown with a stable reason is a recorded
+        // known-unknown: it does not fail the gate. An unlisted
+        // unknown still fails closed — and so does a listed
+        // unknown whose reason this run is transient: the
+        // transient read may succeed next run, so it keeps
+        // failing until the item is reclassified. The list keys
+        // on "{alias}:{handle}".
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = gate_entry("1.9", "2.0");
+        let record = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
+            recorded_at: "2026-12-14T15:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "default".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: LegOutcome::Known,
+                gitea_leg: LegOutcome::Known,
+                unknown_items: vec![
+                    StoredUnknownItem {
+                        handle: "obs:59129".to_string(),
+                        reason: "target repository is not project/package".to_string(),
+                    },
+                    StoredUnknownItem {
+                        handle: "obs:99999".to_string(),
+                        reason: "detail budget reached".to_string(),
+                    },
+                ],
+                ..Default::default()
+            }],
+        };
+        // Only obs:59129 listed: the gate fails on obs:99999.
+        let listed: BTreeSet<(String, String)> = [(
+            "default".to_string(),
+            UnknownItemRecord::key_for("default", "obs:59129"),
+        )]
+        .into_iter()
+        .collect();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record.clone()),
+            std::collections::HashMap::new(),
+            Some("default".to_string()),
+        )
+        .with_listed_unknowns(listed);
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("1 unknown item(s)")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert!(
+            input.input_errors.iter().any(|e| e.contains("obs:99999")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        // Both listed: the stable obs:59129 is exempt, but the
+        // transient obs:99999 still fails — listing exempts only
+        // a stable reason, never a transient re-read.
+        let listed: BTreeSet<(String, String)> = [
+            (
+                "default".to_string(),
+                UnknownItemRecord::key_for("default", "obs:59129"),
+            ),
+            (
+                "default".to_string(),
+                UnknownItemRecord::key_for("default", "obs:99999"),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            std::collections::HashMap::new(),
+            Some("default".to_string()),
+        )
+        .with_listed_unknowns(listed);
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("1 unknown item(s)")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert!(
+            input.input_errors.iter().any(|e| e.contains("obs:99999")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert!(
+            !input.input_errors.iter().any(|e| e.contains("obs:59129")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+    }
+
+    #[test]
+    fn gate_input_still_fails_a_failed_leg_with_listed_unknowns() {
+        // The listed-unknown exemption covers unknown items only:
+        // an UNKNOWN leg still fails the gate closed.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = gate_entry("1.9", "2.0");
+        let record = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
+            recorded_at: "2026-12-14T15:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "default".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: LegOutcome::Known,
+                gitea_leg: LegOutcome::Unknown("search failed".to_string()),
+                unknown_items: vec![StoredUnknownItem {
+                    handle: "obs:59129".to_string(),
+                    reason: "target repository is not project/package".to_string(),
+                }],
+                ..Default::default()
+            }],
+        };
+        let listed: BTreeSet<(String, String)> = [(
+            "default".to_string(),
+            UnknownItemRecord::key_for("default", "obs:59129"),
+        )]
+        .into_iter()
+        .collect();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            std::collections::HashMap::new(),
+            Some("default".to_string()),
+        )
+        .with_listed_unknowns(listed);
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("reviewer discovery: gitea leg not known on instance default")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert!(
+            !input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("unknown item(s)")),
             "input_errors was: {:?}",
             input.input_errors
         );

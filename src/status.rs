@@ -2898,6 +2898,11 @@ mod tests {
             view.contains("== items needing human review (store-read from"),
             "unknown-items section missing; view was: {view}"
         );
+        assert_eq!(
+            view.matches("== items needing human review").count(),
+            1,
+            "unknown-items section rendered more than once; view was: {view}"
+        );
         assert!(
             view.contains("none need human review"),
             "empty unknown-items section missing; view was: {view}"
@@ -2937,6 +2942,11 @@ mod tests {
                 "default:obs:1 (home:alice/foo): target repository is not project/package"
             ),
             "listed unknown item missing; view was: {view}"
+        );
+        assert_eq!(
+            view.matches("== items needing human review").count(),
+            1,
+            "unknown-items section rendered more than once; view was: {view}"
         );
         let _ = std::fs::remove_file(&path);
     }
@@ -3168,6 +3178,71 @@ mod tests {
         drop(records);
         queue.save(&live()).unwrap();
         drop(queue);
+    }
+
+    /// A canned store holding one listed unknown item for
+    /// `default:obs:59129`, saved to `path`.
+    fn store_with_unknown_items(path: &str) {
+        let mut queue = Queue::open(path).unwrap();
+        queue.merge_unknown_items(
+            "default",
+            &[crate::discovery::UnknownItem {
+                handle: "obs:59129".to_string(),
+                target: "home:alice/ptest".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &std::collections::BTreeSet::new(),
+            true,
+            "2026-12-14T15:00:00Z",
+            &live(),
+        );
+        queue.save(&live()).unwrap();
+        drop(queue);
+    }
+
+    #[test]
+    fn unknown_items_section_lists_entries_with_id_target_and_reason() {
+        // The section is a human-review summary: the count, the
+        // plain sentence, and one row per item with its id, target
+        // and reason, so a human can triage them.
+        let path = missing_queue_path();
+        store_with_unknown_items(&path);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== items needing human review (store-read from"),
+            "unknown-items section missing; view was: {view}"
+        );
+        assert_eq!(
+            view.matches("== items needing human review").count(),
+            1,
+            "unknown-items section rendered more than once; view was: {view}"
+        );
+        assert!(
+            view.contains("1 need human review"),
+            "count missing; view was: {view}"
+        );
+        assert!(
+            view.contains(
+                "we parsed your queue and these 1 need human review because they could not be classified:"
+            ),
+            "summary sentence missing; view was: {view}"
+        );
+        assert!(
+            view.contains(
+                "default:obs:59129 (home:alice/ptest): target repository is not project/package"
+            ),
+            "unknown-item row missing; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]

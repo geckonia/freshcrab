@@ -671,6 +671,33 @@ pub fn reviewer_discovery(
 /// so its buckets cannot be trusted. (`LegOutcome` defaults to
 /// `Known`, so the UNKNOWN is set explicitly.)
 ///
+/// The OBS and Gitea legs list only the acting user's review
+/// queue: each search carries `reviewer` with the leg's identity,
+/// so the server returns only open requests with a review
+/// addressed to that login — direct user reviews on OBS, the token
+/// owner's review requests on Gitea. The instance-wide open set is
+/// never listed: its rows would eat the row cap and detail budget
+/// before any actionable row is classified. That loses two shapes
+/// the unfiltered poll used to find: bucket A (a submission to a
+/// package the user maintains, with no reviewer asked — the
+/// filtered search only returns rows carrying a review addressed
+/// to the user, so bucket A never fires on a filtered row) and rows
+/// carrying only a by_project/by_package ask (no by_user review to
+/// match the filter). Those submissions are not silently filed
+/// over: the review-queue flow still lists open requests
+/// unfiltered, and it records in-flight ones naming queued
+/// packages — every queued package's Factory target and devel
+/// repository are admitted alongside the configured watch scope
+/// (see `queued_repositories` in review_queue.rs), so a
+/// contributor submission to either is recorded even with a
+/// non-empty packages list — and the gate reads such a record
+/// targeting the devel project as foreign_in_flight, which stops
+/// the filing. A leg with no
+/// identity lists unfiltered and reads UNKNOWN on the missing
+/// identity, never "nothing pending". Group reviews are outside
+/// the poll: the unified search has no group filter, and the
+/// classifiers skip `by_group` asks, so they would cost detail
+/// reads for rows that never bucket.
 /// `packages` scopes the legs to queued packages (the Factory name
 /// plus the devel name of each queued package): a row is in scope
 /// when its target package is in the set, decided on the fetched
@@ -678,12 +705,12 @@ pub fn reviewer_discovery(
 /// summary target outside the set proves nothing, and only fresh
 /// data drops a row. A row whose detail target names no package
 /// is kept — it cannot be proven irrelevant, so dropping it would
-/// be a silent loss. In scoped mode every open row costs a detail
-/// fetch, so the row cap and detail budget are derived from the
-/// queued set size (see the pipeline's scoped budgets): the queue
-/// bounds which rows are fetched, not just which rows can bucket.
-/// `None` means unscoped: every open request is classified, and
-/// the budgets are the only bound.
+/// be a silent loss. In scoped mode every listed row costs a
+/// detail fetch, so the row cap and detail budget are derived from
+/// the queued set size (see the pipeline's scoped budgets): the
+/// queue bounds which rows are fetched, not just which rows can
+/// bucket. `None` means unscoped: every open request is classified,
+/// and the budgets are the only bound.
 /// The scope filter is the ninth parameter: the legs need the
 /// queued set alongside the budgets, and the codebase carries
 /// this allow for the same shape elsewhere (review_queue.rs).
@@ -718,6 +745,7 @@ pub fn reviewer_discovery_split(
                 .search(&PullRequestSearch {
                     backend: Some(PullRequestBackend::Obs),
                     states: vec![PullRequestStatus::Open],
+                    reviewer: obs_user.map(str::to_string),
                     ..PullRequestSearch::default()
                 })
                 .map_err(|error| error.to_string())
@@ -751,6 +779,7 @@ pub fn reviewer_discovery_split(
                 .search(&PullRequestSearch {
                     backend: Some(PullRequestBackend::Gitea),
                     states: vec![PullRequestStatus::Open],
+                    reviewer: gitea_user.map(str::to_string),
                     ..PullRequestSearch::default()
                 })
                 .map_err(|error| error.to_string())
@@ -4239,6 +4268,63 @@ mod tests {
     }
 
     #[test]
+    fn obs_and_gitea_legs_search_only_the_acting_users_review_queue() {
+        // The legs list the acting user's review queue, not the
+        // instance-wide open set: each search carries `reviewer`
+        // with the leg's identity, so the server returns only open
+        // requests with a review addressed to that login.
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Obs(1),
+            "bob",
+            PullRequestStatus::Open,
+        )]);
+        let mut lookups = 0usize;
+        let _discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            &mut lookups,
+            None,
+        );
+        let searches = source.searches();
+        assert_eq!(searches.len(), 2);
+        assert_eq!(searches[0].backend, Some(PullRequestBackend::Obs));
+        assert_eq!(searches[0].reviewer.as_deref(), Some("carol"));
+        assert_eq!(searches[1].backend, Some(PullRequestBackend::Gitea));
+        assert_eq!(searches[1].reviewer.as_deref(), Some("carol"));
+    }
+
+    #[test]
+    fn leg_without_identity_lists_unfiltered_and_reads_unknown() {
+        // A leg with no identity cannot scope its search: it lists
+        // unfiltered and reads UNKNOWN on the missing identity,
+        // never "nothing pending".
+        let source = FakeSource::new(vec![]);
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            None,
+            Some("carol"),
+            0,
+            10,
+            &mut lookups,
+            None,
+        );
+        let searches = source.searches();
+        assert_eq!(searches.len(), 2);
+        assert!(searches[0].reviewer.is_none());
+        assert!(matches!(discovery.obs_leg, LegOutcome::Unknown(_)));
+        assert_eq!(searches[1].reviewer.as_deref(), Some("carol"));
+        assert_eq!(discovery.gitea_leg, LegOutcome::Known);
+    }
+
+    #[test]
     fn leg_outcome_round_trips_through_its_stored_string() {
         for outcome in [
             LegOutcome::Known,
@@ -6152,6 +6238,43 @@ mod tests {
             .warnings
             .iter()
             .any(|warning| warning.contains("poll failed")));
+    }
+
+    #[test]
+    fn unknown_reason_stability_splits_stable_from_transient() {
+        // Stable: a property of the item's own data — an
+        // unparsable target, an unprovable maintainer grant, an
+        // ask shape the daemon cannot evaluate, a team ask that
+        // carries no verifiable identity. Transient: a read that
+        // may succeed next run. An unrecognized reason defaults
+        // to transient: it fails closed until classified here.
+        for reason in [
+            "target repository is not project/package",
+            "unprovable maintainer grant for scarabeusiv: the entry collides with a group id and carries neither whois email nor realname",
+            "unrecognized review target part: \"group foo\"",
+            "team review @123 carries no team id: membership cannot be verified",
+            "team review foo-team carries no resolvable org: membership cannot be verified",
+            "team review carries no team slug: membership cannot be verified",
+        ] {
+            assert!(
+                UnknownItem::reason_is_stable(reason),
+                "{reason} must read stable"
+            );
+        }
+        for reason in [
+            "detail budget reached",
+            "detail fetch failed: boom",
+            "group list read failed: boom",
+            "maintainer read failed: boom",
+            "project maintainer read failed: boom",
+            "team membership read failed: boom",
+            "something new",
+        ] {
+            assert!(
+                !UnknownItem::reason_is_stable(reason),
+                "{reason} must read transient"
+            );
+        }
     }
 
     #[test]

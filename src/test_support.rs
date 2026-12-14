@@ -1020,6 +1020,8 @@ pub struct FakeSource {
     /// that proves the detail reads happen (the discovery fake
     /// recorded the same list).
     shown: std::cell::RefCell<Vec<String>>,
+    /// The searches this fake served, in order.
+    searches: std::cell::RefCell<Vec<PullRequestSearch>>,
     show_on_call_answers: Vec<(usize, String, Result<PullRequest, GeectlError>)>,
     fail_show_on_call: std::cell::Cell<Option<usize>>,
     /// Whether `comment` fails: the failed-post path is
@@ -1066,6 +1068,7 @@ impl FakeSource {
             requested_reviews: std::cell::RefCell::new(Vec::new()),
             show_calls: std::cell::Cell::new(0),
             shown: std::cell::RefCell::new(Vec::new()),
+            searches: std::cell::RefCell::new(Vec::new()),
             show_on_call_answers: Vec::new(),
             fail_show_on_call: std::cell::Cell::new(None),
             fail_comment: std::cell::Cell::new(false),
@@ -1333,10 +1336,17 @@ impl FakeSource {
     pub fn requested(&self) -> Vec<RequestedChange> {
         self.requested_changes.borrow().clone()
     }
+
+    /// The searches this fake served, in order, so a test pins
+    /// the query a leg lists with (the reviewer filter).
+    pub fn searches(&self) -> Vec<PullRequestSearch> {
+        self.searches.borrow().clone()
+    }
 }
 
 impl PullRequestSource for FakeSource {
     fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
+        self.searches.borrow_mut().push(query.clone());
         // Every production search scopes to one backend (the
         // discovery legs and the registry sources all pass
         // `backend: Some(...)`), so an unscoped search is a test
