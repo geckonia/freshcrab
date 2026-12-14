@@ -692,10 +692,10 @@ them by name:
 | `bugwarden` | the Bugzilla helper | read bugs, post comments |
 | `opencode` | the agent runtime | the live executor spawns it as the agent command (`opencode run`, see the `agent:` config) |
 | `ocr` | the review grader (open-code-review) | the agent runs it over the final diff |
-| opensuse-packaging-skill docs | the packaging skill (fetched at build time, tag v4.2.1) | read at `/usr/share/doc/freshcrab/opensuse-packaging-skill/` — `SKILL.md` first, then the `references/` section for the block in progress |
+| opensuse-packaging-skill docs | the packaging skill (fetched at build time, tag v4.7.0) | read at `/usr/share/doc/freshcrab/opensuse-packaging-skill/` — `SKILL.md` first, then the `references/` section for the block in progress |
 
 The skill docs are NOT in this repo. They are fetched at image build
-time from tag v4.2.1 of openSUSE/openSUSE-packaging-skill (see the
+time from tag v4.7.0 of openSUSE/openSUSE-packaging-skill (see the
 `ARG PACKAGING_SKILL_TAG` / `ARG PACKAGING_SKILL_SHA` in the Dockerfile —
 the build verifies the clone matches the pinned SHA, so a tag that moves
 fails the build) and copied into the image.
