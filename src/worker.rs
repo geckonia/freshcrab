@@ -1209,17 +1209,36 @@ pub fn merge_muse_verdict(
 /// The grader mismatch has two classes: the Muse one keeps
 /// the pre-existing wording (`the OCR delegate`), so
 /// in-flight Muse retry fingerprints keep matching; the
-/// generic handover one uses `the expected grader`.
+/// generic handover one uses `the expected grader`. The
+/// labels match by exact suffix, never by a catch-all prefix:
+/// a future label passes through unchanged instead of
+/// silently reclassifying into the generic class — the
+/// exhaustive test below enumerates every reason the merge
+/// produces, so a new label fails the test until it is
+/// deliberately given a class. The no-binding reason maps to
+/// one class for every backend: the backend is bounded, and
+/// the fingerprint must not mint one class per backend name.
 pub(crate) fn stable_merge_escalation_reason(reason: &str) -> String {
-    if reason.ends_with("is not the OCR delegate for this run") {
-        "verdict grader is not the OCR delegate for this run".to_string()
-    } else if reason.starts_with("verdict grader ") {
-        "verdict grader is not the expected grader for this run".to_string()
-    } else if reason.starts_with("verdict grades tree ") {
-        "verdict grades a different tree than the completion".to_string()
-    } else {
-        reason.to_string()
+    if let Some(rest) = reason.strip_prefix("verdict grader ") {
+        if rest.ends_with(" is not the OCR delegate for this run") {
+            return "verdict grader is not the OCR delegate for this run".to_string();
+        }
+        if rest.ends_with(" is not the expected grader for this run") {
+            return "verdict grader is not the expected grader for this run".to_string();
+        }
+        return reason.to_string();
     }
+    if reason.starts_with("verdict grades tree ") {
+        return "verdict grades a different tree than the completion".to_string();
+    }
+    if reason
+        .strip_prefix("backend ")
+        .and_then(|rest| rest.strip_suffix(" has no handover grader binding"))
+        .is_some()
+    {
+        return "backend has no handover grader binding".to_string();
+    }
+    reason.to_string()
 }
 
 /// The deserialized shape of [`OcrVerdict`]: the same fields, with
@@ -7854,6 +7873,119 @@ mod tests {
         assert_eq!(
             stable_merge_escalation_reason("completion does not attest all six steps"),
             "completion does not attest all six steps"
+        );
+    }
+
+    #[test]
+    fn merge_escalation_reasons_keep_their_stable_fingerprints() {
+        // The fingerprint contract, end to end: every reason the
+        // merge can escalate without a verdict maps to the same
+        // stable class it always had, so an upgrade that rewords
+        // a reason breaks this test instead of silently changing
+        // the fingerprint in-flight runs retry against. The
+        // classes are the pre-existing ones — the Muse grader
+        // class keeps the `the OCR delegate` wording, the
+        // generic one `the expected grader` — and the mapping
+        // is exact: a label the merge does not know passes
+        // through unchanged rather than reclassifying. The NO-GO
+        // reason is deliberately absent here: it carries a
+        // verdict, so it never reaches this mapping — its
+        // fingerprint is the tree-based ocr-review one.
+        let completion = muse_completion();
+        let go = OcrVerdict::go(
+            "abc123".to_string(),
+            muse_delegate_grader(&completion.run_id),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .expect("GO builds");
+        let stable_for = |merge: MuseVerdictMerge| -> String {
+            match merge {
+                MuseVerdictMerge::Escalated {
+                    reason,
+                    verdict: None,
+                } => stable_merge_escalation_reason(&reason),
+                other => panic!("expected Escalated without verdict, got {other:?}"),
+            }
+        };
+        // Own verdict.
+        let mut own = completion.clone();
+        own.verdict = Some(go.clone());
+        assert_eq!(
+            stable_for(merge_muse_verdict(&own, Some(&go))),
+            "completion carries its own verdict"
+        );
+        // Unattested steps.
+        let mut partial = completion.clone();
+        partial.steps.branch = false;
+        assert_eq!(
+            stable_for(merge_muse_verdict(&partial, Some(&go))),
+            "completion does not attest all six steps"
+        );
+        // Tree mismatch.
+        let other_tree = OcrVerdict::go(
+            "def456".to_string(),
+            muse_delegate_grader(&completion.run_id),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .expect("GO builds");
+        assert_eq!(
+            stable_for(merge_muse_verdict(&completion, Some(&other_tree))),
+            "verdict grades a different tree than the completion"
+        );
+        // Muse grader mismatch: the pre-existing class.
+        let unbound = OcrVerdict::go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .expect("GO builds");
+        assert_eq!(
+            stable_for(merge_muse_verdict(&completion, Some(&unbound))),
+            "verdict grader is not the OCR delegate for this run"
+        );
+        // External grader mismatch: the generic class.
+        let external_unbound = OcrVerdict::go(
+            "abc123".to_string(),
+            "someone-else:run-1".to_string(),
+            Some("ocr-model".to_string()),
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .expect("GO builds");
+        assert_eq!(
+            stable_for(merge_handover_verdict(
+                &completion,
+                Some(&external_unbound),
+                "skill-changes-review:muse-run-1",
+                "the expected grader",
+            )),
+            "verdict grader is not the expected grader for this run"
+        );
+        // The pipeline-produced fixed phrases keep their classes.
+        assert_eq!(
+            stable_merge_escalation_reason(
+                "handover file carries no expected grader for the external run"
+            ),
+            "handover file carries no expected grader for the external run"
+        );
+        assert_eq!(
+            stable_merge_escalation_reason("handover file names a grader for another run"),
+            "handover file names a grader for another run"
+        );
+        assert_eq!(
+            stable_merge_escalation_reason("backend opencode has no handover grader binding"),
+            "backend has no handover grader binding"
+        );
+        // A label the merge does not know passes through
+        // unchanged: the enumeration above is the guard, not a
+        // silent reclassification.
+        assert_eq!(
+            stable_merge_escalation_reason(
+                "verdict grader ocr-run-1 is not the Muse delegate for this run"
+            ),
+            "verdict grader ocr-run-1 is not the Muse delegate for this run"
         );
     }
 

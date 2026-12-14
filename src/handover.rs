@@ -1035,6 +1035,23 @@ impl UpdateExecutor for HandoverExecutor {
         // `Queue::data_dir`). A `current_dir()` failure refuses
         // the handover instead of handing over a file the
         // watcher cannot use.
+        // Empty paths are refused before resolving: an empty
+        // string must never become the working directory, and
+        // the absolute check below would not catch it — the
+        // resolved empty path is the cwd itself, which is
+        // absolute.
+        if self.config_path.is_empty() {
+            return Err(format!(
+                "cannot resolve absolute config path for handover of {}: the config path is empty",
+                plan.package
+            ));
+        }
+        if self.queue_path.is_empty() {
+            return Err(format!(
+                "cannot resolve absolute queue path for handover of {}: the queue path is empty",
+                plan.package
+            ));
+        }
         let config_path = crate::absolute_path(&self.config_path);
         if !config_path.is_absolute() {
             return Err(format!(
@@ -2967,6 +2984,42 @@ mod tests {
     }
 
     #[test]
+    fn execute_refuses_empty_config_and_queue_paths() {
+        // An empty config or queue path is refused before
+        // resolving: the resolved empty path is the working
+        // directory itself, which is absolute, so the absolute
+        // check below would not catch it — and the handover
+        // file must never carry the daemon's cwd as its config
+        // or queue path.
+        let dir = tempfile::TempDir::new().unwrap();
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let empty_config = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(external_agent()),
+            AgentBackend::External,
+            String::new(),
+            "queue.json".to_string(),
+        );
+        let err = empty_config
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap_err();
+        assert!(err.contains("config path is empty"), "{err}");
+        let empty_queue = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(external_agent()),
+            AgentBackend::External,
+            "config.yaml".to_string(),
+            String::new(),
+        );
+        let err = empty_queue
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap_err();
+        assert!(err.contains("queue path is empty"), "{err}");
+    }
+
+    #[test]
     fn execute_external_without_a_grader_prefix_refuses() {
         // The executor fails closed when the agent section
         // carries no grader prefix: no handover file, no spawn.
@@ -3078,8 +3131,11 @@ mod tests {
             dir.path().to_path_buf(),
             Some(muse_agent()),
             AgentBackend::Muse,
-            String::new(),
-            String::new(),
+            dir.path()
+                .join("config.yaml")
+                .to_string_lossy()
+                .into_owned(),
+            dir.path().join("queue.json").to_string_lossy().into_owned(),
         );
         let mut plan = factory_plan();
         plan.instance = String::new();
@@ -3119,8 +3175,11 @@ mod tests {
             dir.path().to_path_buf(),
             Some(muse_agent()),
             AgentBackend::Muse,
-            String::new(),
-            String::new(),
+            dir.path()
+                .join("config.yaml")
+                .to_string_lossy()
+                .into_owned(),
+            dir.path().join("queue.json").to_string_lossy().into_owned(),
         );
         let mut plan = factory_plan();
         plan.instance = String::new();
@@ -3169,8 +3228,11 @@ mod tests {
             dir.path().to_path_buf(),
             Some(muse_agent()),
             AgentBackend::Muse,
-            String::new(),
-            String::new(),
+            dir.path()
+                .join("config.yaml")
+                .to_string_lossy()
+                .into_owned(),
+            dir.path().join("queue.json").to_string_lossy().into_owned(),
         );
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
@@ -3281,8 +3343,11 @@ mod tests {
             dir.path().to_path_buf(),
             Some(muse_agent()),
             AgentBackend::Muse,
-            String::new(),
-            String::new(),
+            dir.path()
+                .join("config.yaml")
+                .to_string_lossy()
+                .into_owned(),
+            dir.path().join("queue.json").to_string_lossy().into_owned(),
         );
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();

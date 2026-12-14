@@ -4557,6 +4557,11 @@ mod tests {
             crate::absolute_path("config.yaml"),
             std::env::current_dir().unwrap().join("config.yaml")
         );
+        // An empty input stays empty: it is not resolved
+        // against the working directory, so the caller's
+        // absolute check refuses it instead of handing out the
+        // cwd as the config or queue path.
+        assert!(crate::absolute_path("").as_os_str().is_empty());
     }
 
     #[test]

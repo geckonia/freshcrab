@@ -1107,15 +1107,25 @@ fn validate_collected_handover_completion(
 
 /// Convert a handover pair to the filing shape: Muse
 /// completions force tokens and model null, external ones
-/// keep the metered values for the spend commit.
+/// keep the metered values for the spend commit. The match is
+/// explicit per backend, like the validation above it: a
+/// backend with no conversion fails closed instead of silently
+/// inheriting the Muse null-forcing one and dropping real
+/// metering — the merge already routes any other backend to
+/// Escalated, so this arm is defense in depth for a backend
+/// that gains a merge arm without gaining a conversion.
 fn convert_handover_completion(
     completion: &MuseCompletion,
     verdict: crate::worker::OcrVerdict,
     backend: AgentBackend,
-) -> MuseCompletion {
+) -> Result<MuseCompletion, String> {
     match backend {
-        AgentBackend::External => completion.to_completion_file_metered(verdict),
-        _ => completion.to_completion_file(verdict),
+        AgentBackend::Muse => Ok(completion.to_completion_file(verdict)),
+        AgentBackend::External => Ok(completion.to_completion_file_metered(verdict)),
+        other => Err(format!(
+            "backend {} has no handover metering conversion",
+            other.as_str()
+        )),
     }
 }
 
@@ -1531,7 +1541,7 @@ fn collect_handover_entry(
             // NO-GO: convert the pair to the opencode shape and
             // let Worker::collect record the verdict and build the
             // ocr-review handoff, exactly like the opencode NO-GO.
-            let converted = convert_handover_completion(&completion, verdict, spawn.backend);
+            let converted = convert_handover_completion(&completion, verdict, spawn.backend)?;
             (worker.collect(entry, queue, &converted), Some(converted))
         }
         MuseVerdictMerge::Escalated {
@@ -1558,7 +1568,7 @@ fn collect_handover_entry(
             )
         }
         MuseVerdictMerge::ReadyToFile { verdict } => {
-            let converted = convert_handover_completion(&completion, verdict, spawn.backend);
+            let converted = convert_handover_completion(&completion, verdict, spawn.backend)?;
             (worker.collect(entry, queue, &converted), Some(converted))
         }
     };
@@ -12651,6 +12661,15 @@ mod tests {
     }
 
     #[test]
+    fn handover_data_dir_refuses_an_empty_queue_path() {
+        // An empty queue path is refused, not resolved to the
+        // working directory: the data dir is the handover root,
+        // and an empty string must never become it.
+        let queue = Queue::open_read("").unwrap();
+        assert!(handover_data_dir(&queue).is_err());
+    }
+
+    #[test]
     fn executor_for_dispatch_without_agent_refuses_live() {
         // Live mode without an `agent:` section keeps refusing:
         // the dispatcher still drives the dry-run executor, so
@@ -12941,6 +12960,7 @@ mod tests {
         let queue = tmp_queue(&dir);
         let config = Config {
             agent: Some(muse_agent()),
+            path: dir.join("config.yaml").to_string_lossy().into_owned(),
             ..Config::default()
         };
         let executor = executor_for_dispatch(&config, &queue, now_unix())
@@ -13857,6 +13877,152 @@ mod tests {
             now_unix(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn convert_handover_completion_matches_the_backend_explicitly() {
+        // The metering conversion is per backend, not a
+        // catch-all: Muse forces tokens and model null, external
+        // keeps the metered values for the spend commit, and any
+        // other backend fails closed instead of silently
+        // inheriting the Muse conversion and dropping real
+        // metering.
+        let (dir, _queue, _dry, _workdir, completion, verdict) = muse_valid_setup_for(
+            AgentBackend::External,
+            "convert-backend",
+            "completed",
+            false,
+        );
+        let metered =
+            convert_handover_completion(&completion, verdict.clone(), AgentBackend::External)
+                .expect("external converts");
+        assert_eq!(metered.tokens_input, Some(1_000_000));
+        assert_eq!(metered.model.as_deref(), Some("anthropic/claude-opus-4-1"));
+        let muse = convert_handover_completion(&completion, verdict.clone(), AgentBackend::Muse)
+            .expect("muse converts");
+        assert_eq!(muse.tokens_input, None);
+        assert_eq!(muse.tokens_cache_read, None);
+        assert_eq!(muse.tokens_cache_write, None);
+        assert_eq!(muse.tokens_out, None);
+        assert_eq!(muse.model, None);
+        assert!(
+            convert_handover_completion(&completion, verdict.clone(), AgentBackend::Opencode)
+                .is_err()
+        );
+        assert!(convert_handover_completion(&completion, verdict, AgentBackend::Auto).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_stale_muse_run_names_the_muse_worker() {
+        // A stale Muse run with no completion takes the crash
+        // path with the Muse wording: the crash reason is the
+        // handoff fingerprint, so the backend name in it is the
+        // label that keeps a Muse retry distinct from an
+        // external one. The helper's stale lock sits at the
+        // reclaim boundary, so the crash escalates (its time
+        // remainder is spent) instead of parking stuck — the
+        // label is the assertion, like
+        // `collect_muse_still_running_stale_crashes`.
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+            muse_valid_setup_for(AgentBackend::Muse, "stale-muse-worker", "requested", true);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.stuck, 0);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        let handoff = stored
+            .handoff
+            .as_ref()
+            .expect("escalated carries a handoff");
+        assert_eq!(
+            handoff.unknown,
+            "Muse worker still running: stale (no progress for the worker limit)"
+        );
+        assert_eq!(handoff.attempt, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_stale_external_run_names_the_external_worker_and_repeats_with_the_same_fingerprint()
+    {
+        // A stale external run takes the crash path with its own
+        // backend name, never the Muse wording — and the
+        // fingerprint is the same on the next run, so the
+        // per-fingerprint respawn cap can trip instead of
+        // re-parking the entry stuck forever. The helper's stale
+        // lock sits at the reclaim boundary (its crash would
+        // escalate, time remainder spent), so the lock is
+        // re-taken stale-but-in-window: no progress for the
+        // worker limit, with time left in the item's hour.
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) = muse_valid_setup_for(
+            AgentBackend::External,
+            "stale-external-worker",
+            "requested",
+            true,
+        );
+        queue.unlock_entry("foo", &dry).expect("unlock stale lock");
+        queue
+            .lock_entry("foo", "worker", now_unix() - 2000, &dry)
+            .expect("lock entry stale but in-window");
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 1);
+        let stored = queue.find("foo").unwrap();
+        let handoff = stored.handoff.as_ref().expect("stuck carries a handoff");
+        assert_eq!(
+            handoff.unknown,
+            "external worker still running: stale (no progress for the worker limit)"
+        );
+        assert_eq!(handoff.attempt, 1);
+        let fingerprint = handoff.fingerprint.clone();
+        // A fresh run with the same stale shape repeats the
+        // fingerprint: attempt 2, past the respawn cap of 1,
+        // so the repeat escalates instead of parking stuck again.
+        let handover_dir = dir.join("handover");
+        let workdir2 = handover_dir.join("work").join("run-2");
+        std::fs::create_dir_all(&workdir2).unwrap();
+        let handover_path2 = handover_dir.join("run-2.json");
+        let mut value: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(handover_dir.join("run-1.json")).unwrap(),
+        )
+        .unwrap();
+        value["run_id"] = serde_json::Value::String("run-2".to_string());
+        value["workdir"] = serde_json::Value::String(workdir2.to_str().unwrap().to_string());
+        value["completion_path"] = serde_json::Value::String(
+            workdir2
+                .join("completion.json")
+                .to_str()
+                .unwrap()
+                .to_string(),
+        );
+        value["verdict_path"] =
+            serde_json::Value::String(workdir2.join("verdict.json").to_str().unwrap().to_string());
+        value["log_path"] =
+            serde_json::Value::String(workdir2.join("agent-log.txt").to_str().unwrap().to_string());
+        std::fs::write(&handover_path2, serde_json::to_string(&value).unwrap()).unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new_external(
+                    "run-2",
+                    handover_path2.to_str().unwrap(),
+                    workdir2.to_str().unwrap(),
+                ),
+                &dry,
+            )
+            .expect("record second handover spawn");
+        queue
+            .lock_entry("foo", "worker", now_unix() - 3600, &dry)
+            .expect("lock entry stale again");
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.escalated, 1);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "escalated");
+        let second = stored.handoff.as_ref().unwrap();
+        assert_eq!(second.fingerprint, fingerprint);
+        assert_eq!(second.attempt, 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -15959,6 +16125,35 @@ mod tests {
         assert_eq!(
             stable_crash_unknown("container still running: stale and over max_run_secs"),
             "container still running: stale and over max_run_secs"
+        );
+        // The handover stale reasons carry their own backend
+        // name and pass through unchanged: a Muse retry and an
+        // external retry are distinct fingerprints, and neither
+        // drifts across cycles.
+        assert_eq!(
+            stable_crash_unknown(
+                "Muse worker still running: stale (no progress for the worker limit)"
+            ),
+            "Muse worker still running: stale (no progress for the worker limit)"
+        );
+        assert_eq!(
+            stable_crash_unknown(
+                "external worker still running: stale (no progress for the worker limit)"
+            ),
+            "external worker still running: stale (no progress for the worker limit)"
+        );
+        // The other handover crash reasons are fixed phrases
+        // and pass through: the failed state and the
+        // completed-but-missing-completion case.
+        assert_eq!(
+            stable_crash_unknown(
+                "handover state is failed: the watcher reported a terminal stop without a completion file"
+            ),
+            "handover state is failed: the watcher reported a terminal stop without a completion file"
+        );
+        assert_eq!(
+            stable_crash_unknown("handover state is completed but the completion file is missing"),
+            "handover state is completed but the completion file is missing"
         );
     }
 

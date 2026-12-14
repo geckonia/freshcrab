@@ -3576,8 +3576,17 @@ impl Queue {
     /// instead of falling back to the empty path: with no working
     /// directory there is no handover dir to hand out, and the
     /// caller refuses the dispatch instead of the daemon
-    /// unwinding out of it (see `executor_for_dispatch`).
+    /// unwinding out of it (see `executor_for_dispatch`). An
+    /// empty queue path is an error, not the working directory:
+    /// the empty parent of an empty path would otherwise map to
+    /// the current directory.
     pub fn data_dir(&self) -> Result<std::path::PathBuf, std::io::Error> {
+        if self.path.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot resolve queue data dir: the queue path is empty",
+            ));
+        }
         let parent = Path::new(&self.path)
             .parent()
             .unwrap_or_else(|| Path::new(""));
@@ -5892,6 +5901,16 @@ mod tests {
         let queue = Queue::open_read("queue.json").unwrap();
         assert!(queue.data_dir().unwrap().is_absolute());
         assert_eq!(queue.data_dir().unwrap(), std::env::current_dir().unwrap());
+    }
+
+    #[test]
+    fn data_dir_for_empty_queue_path_is_an_error() {
+        // An empty queue path is refused, not resolved to the
+        // working directory: the empty parent of an empty path
+        // would otherwise map to the cwd. A bare filename still
+        // maps to the cwd — only the empty path errors.
+        let queue = Queue::open_read("").unwrap();
+        assert!(queue.data_dir().is_err());
     }
 
     #[test]
