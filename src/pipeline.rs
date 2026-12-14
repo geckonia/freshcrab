@@ -45,6 +45,7 @@ use crate::live_executor::{
     PodmanInspector, WorkdirReadError, LOG_FILE,
 };
 use crate::notify::strip_newlines;
+use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use crate::observer::Observer;
 use crate::queue::{
     now_iso, now_unix, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue, QueueEntry,
@@ -2173,7 +2174,7 @@ pub fn run_pipeline_once(
             // `Queue::add` only propagates auth rejections (every other
             // check failure is a fail-closed skip inside `add`).
             return Err(format!(
-                "OBS authentication rejected ({e}); stopping — check GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD"
+                "OBS authentication rejected ({e}); stopping — check {OBS_CREDENTIAL_SOURCES}"
             ));
         }
     }
