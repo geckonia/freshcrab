@@ -3211,6 +3211,192 @@ impl Queue {
         })
     }
 
+    /// Resolve an omitted instance the way the heartbeat does:
+    /// the caller names the package only, and the store pins the
+    /// one entry for it. A pinned instance passes through
+    /// unchanged (the caller's lookup errors when no such entry
+    /// exists); no entry for the package returns `None`, so the
+    /// caller can take its creation path; several entries refuse
+    /// as ambiguous, never guessed. The one omitted-instance rule,
+    /// read by the external event, claim, and heartbeat paths, so
+    /// it changes once.
+    pub fn resolve_instance(
+        &self,
+        package: &str,
+        instance: &str,
+        action: &str,
+    ) -> Result<Option<String>, QueueError> {
+        if !instance.is_empty() {
+            return Ok(Some(instance.to_string()));
+        }
+        let mut instances: Vec<&str> = self
+            .entries
+            .iter()
+            .filter(|e| e.package == package)
+            .map(|e| e.instance.as_str())
+            .collect();
+        instances.sort_unstable();
+        instances.dedup();
+        match instances.as_slice() {
+            [] => Ok(None),
+            [one] => Ok(Some((*one).to_string())),
+            several => Err(QueueError(format!(
+                "cannot {action} {package}: the package exists on several instances ({}); name the instance",
+                several.join(", ")
+            ))),
+        }
+    }
+
+    /// Reconcile a stale lock held by another worker before a
+    /// takeover, with the same rules `reclaim_stale` applies — the
+    /// claim path never drops a lock silently. A lock held by the
+    /// same worker, or one that is not reclaimable yet, is not
+    /// stale: the caller leaves it to `lock_entry_for`, which
+    /// heartbeats the former and refuses the latter. A finished
+    /// run stays parked for collect, and an unreconciled action
+    /// intent stays for the reclaim cycle to escalate: both refuse
+    /// the takeover without mutating, so no prior work is lost.
+    /// A handover file is revoked before the spawn is cleared, so
+    /// a completed or failed run keeps its record for collect, a
+    /// permanently unreadable one stays for reclaim's triage, and
+    /// a transient revoke failure leaves the entry for the next
+    /// cycle. Only a revoked, removed, or gone handover clears
+    /// the spawn and drops the lock.
+    pub fn reconcile_stale_lock_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        worker: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("reconcile stale lock for {package}")) {
+            return Ok(());
+        }
+        let (stale, finished, intent) = match self
+            .entries
+            .iter()
+            .find(|e| e.matches_identity(package, instance))
+        {
+            Some(entry) => match &entry.lock {
+                Some(lock) if lock.locked_by != worker && lock.reclaimable(now) => (
+                    true,
+                    entry.muse_spawn_finished(),
+                    entry.action_intent.clone(),
+                ),
+                _ => (false, false, None),
+            },
+            None => return Err(Self::no_entry_error(package, instance)),
+        };
+        if !stale {
+            return Ok(());
+        }
+        if finished {
+            return Err(QueueError(format!(
+                "cannot take over {package}: its handover already completed and awaits collection; run collect or reclaim first"
+            )));
+        }
+        if let Some(intent) = intent {
+            return Err(QueueError(format!(
+                "cannot take over {package}: unreconciled action intent ({intent}); reclaim will escalate it"
+            )));
+        }
+        if let Some(path) = self.spawn_handover_path_for(package, instance) {
+            let reason = "reclaimed for takeover by a new claim";
+            match crate::handover::revoke_handover_file(std::path::Path::new(&path), reason) {
+                Ok(crate::handover::RevokeOutcome::Completed) => {
+                    return Err(QueueError(format!(
+                        "cannot take over {package}: its handover already completed and awaits collection; run collect or reclaim first"
+                    )));
+                }
+                Ok(crate::handover::RevokeOutcome::Failed) => {
+                    return Err(QueueError(format!(
+                        "cannot take over {package}: its handover already failed and awaits collection; run collect or reclaim first"
+                    )));
+                }
+                Ok(crate::handover::RevokeOutcome::Revoked)
+                | Ok(crate::handover::RevokeOutcome::Removed)
+                | Ok(crate::handover::RevokeOutcome::Gone) => {}
+                Err(e) if e.is_permanent() => {
+                    return Err(QueueError(format!(
+                        "cannot take over {package}: handover file {path} permanently unreadable ({}); reclaim will escalate it for triage",
+                        e.message()
+                    )));
+                }
+                Err(e) => {
+                    return Err(QueueError(format!(
+                        "cannot take over {package}: cannot revoke handover file {path} ({}); retry next cycle",
+                        e.message()
+                    )));
+                }
+            }
+        }
+        // The spawn record clears with the lock, like the reclaim
+        // arms: a lingering record would refuse the next spawn
+        // when the entry is re-queued.
+        self.clear_spawn_for(package, instance, dry_run)?;
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        entry.lock = None;
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Move an entry to working (locked + `in_progress`) through
+    /// the one shared transition, read by the claim and working
+    /// event paths: a pending filing refuses the transition — the
+    /// filing is prior work, and starting work would hide it from
+    /// the pending-only submitter — and a stale lock is
+    /// reconciled before the lock is taken, never silently
+    /// dropped. The dispatcher keeps its own lock-only path: it
+    /// locks without flipping status, so a filing on a locked
+    /// entry still reaches the submitter's lock take.
+    pub fn transition_to_working_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        executor: &str,
+        step: Option<&str>,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("start work on {package} for {executor}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        if entry.status != "pending" && entry.status != "in_progress" {
+            return Err(QueueError(format!(
+                "cannot start work on {package}: entry is {}",
+                entry.status
+            )));
+        }
+        if entry.pending_filing.is_some() {
+            return Err(QueueError(format!(
+                "cannot start work on {package}: a filing is pending; file it or clear it via collect/reclaim first"
+            )));
+        }
+        self.reconcile_stale_lock_for(package, instance, executor, now, dry_run)?;
+        self.lock_entry_for(package, instance, executor, now, dry_run)?;
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        entry.status = "in_progress".to_string();
+        if let Some(step) = step {
+            entry.lock.as_mut().expect("lock taken above").step = Some(step.to_string());
+        }
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
     /// Set the status of the entry for `package`. In dry-run, prints what
     /// it WOULD set and changes nothing. Matches the entry with no
     /// instance (see `set_status_for`).
@@ -4350,6 +4536,17 @@ impl Queue {
             .entries
             .iter()
             .position(|e| e.matches_identity(package, instance));
+        // A done entry never escalates: the work is finished, and
+        // a waiting-user event on it would resurrect it as an
+        // open ask. The guard sits before the dry-run branch, so
+        // a dry run errors like the live path.
+        if let Some(at) = at {
+            if self.entries[at].status == "done" {
+                return Err(QueueError(format!(
+                    "cannot escalate {package}: entry is done"
+                )));
+            }
+        }
         if !dry_run.allow(&format!("escalate {package}: {reason}")) {
             // Dry-run: the entry is unchanged, but the notification
             // the escalation would have sent is still previewed —
@@ -5181,6 +5378,11 @@ impl Queue {
                     .to_string(),
             ));
         }
+        // An omitted instance resolves like the heartbeat's:
+        // the sole entry for the package pins it, several refuse
+        // as ambiguous, none leaves the creation path below.
+        let resolved_instance = self.resolve_instance(package, instance, "record event for")?;
+        let instance = resolved_instance.as_deref().unwrap_or(instance);
         let at = self
             .entries
             .iter()
@@ -5232,6 +5434,11 @@ impl Queue {
                     self.entries[at].status
                 )));
             }
+            Some(at) if event.to == "waiting-user" && self.entries[at].status == "done" => {
+                return Err(QueueError(format!(
+                    "cannot record waiting-user for {package}: entry is done"
+                )));
+            }
             Some(at)
                 if event.to == "ready-to-file" && self.entries[at].pending_filing.is_none() =>
             {
@@ -5273,6 +5480,11 @@ impl Queue {
                         "cannot create {package}: a queued event for an unknown item needs --factory-version and --upstream-version"
                     )));
                 };
+                // Create through the normal insertion checks,
+                // not a direct push: the work-item dedup refreshes
+                // an existing entry in place instead of duplicating
+                // it, and an in-flight work item refuses the
+                // creation instead of queueing beside it.
                 let mut entry = QueueEntry::new(
                     package,
                     factory_version,
@@ -5282,10 +5494,27 @@ impl Queue {
                     UpdateKind::Routine,
                 );
                 entry.instance = instance.to_string();
-                self.entries.push(entry);
-                let at = self.entries.len() - 1;
-                let journal =
-                    QueueEvent::now(package, instance, &from, &event.to, &event.event, &agent);
+                let created = self
+                    .add(entry, DedupChecks::none(), dry_run)
+                    .map_err(|e| QueueError(format!("{e}")))?;
+                let Some(created) = created else {
+                    return Err(QueueError(format!(
+                        "cannot create {package}: the same work item is already in flight"
+                    )));
+                };
+                let at = self
+                    .entries
+                    .iter()
+                    .position(|e| e.matches_identity(package, &created.instance))
+                    .ok_or_else(|| Self::no_entry_error(package, &created.instance))?;
+                let journal = QueueEvent::now(
+                    package,
+                    &created.instance,
+                    &from,
+                    &event.to,
+                    &event.event,
+                    &agent,
+                );
                 self.push_event(at, journal);
             }
             Some(at) => {
@@ -5329,11 +5558,18 @@ impl Queue {
                 if event.to == "ready-to-file" {
                     self.set_status_for(package, instance, "pending", dry_run)?;
                 } else if BOARD_WORKING_PHASES.contains(&event.to.as_str()) {
-                    self.lock_entry_for(package, instance, &agent, now_unix(), dry_run)?;
-                    let entry = &mut self.entries[at];
-                    entry.status = "in_progress".to_string();
-                    entry.lock.as_mut().expect("lock taken above").step = Some(event.to.clone());
-                    entry.updated_at = now_iso();
+                    // The shared transition: a pending filing
+                    // refuses the event, and a stale lock is
+                    // reconciled before the lock is taken; the
+                    // working phase rides the lock step.
+                    self.transition_to_working_for(
+                        package,
+                        instance,
+                        &agent,
+                        Some(event.to.as_str()),
+                        now_unix(),
+                        dry_run,
+                    )?;
                 } else {
                     // "blocked": the remaining board phase.
                     self.set_status_for(package, instance, "blocked", dry_run)?;
@@ -5373,6 +5609,11 @@ impl Queue {
         if let Some(run) = run {
             Self::validate_event_text(run, "run")?;
         }
+        // An omitted instance resolves like the heartbeat's:
+        // the sole entry for the package pins it, several refuse
+        // as ambiguous, none errors on the lookup below.
+        let resolved = self.resolve_instance(package, instance, "claim")?;
+        let instance = resolved.as_deref().unwrap_or(instance);
         let at = self
             .entries
             .iter()
@@ -5392,17 +5633,11 @@ impl Queue {
         // board_phase returns a static phase, so capturing it
         // here holds no borrow over the mutation below.
         let from = Self::board_phase(&self.entries[at]);
-        let stale = self.entries[at]
-            .lock
-            .as_ref()
-            .is_some_and(|lock| lock.locked_by != worker && lock.reclaimable(now));
-        if stale {
-            self.entries[at].lock = None;
-        }
-        self.lock_entry_for(package, instance, worker, now, dry_run)?;
+        // The shared transition: a pending filing refuses the
+        // claim, and a stale lock is reconciled (never silently
+        // dropped) before the lock is taken.
+        self.transition_to_working_for(package, instance, worker, None, now, dry_run)?;
         let entry = &mut self.entries[at];
-        entry.status = "in_progress".to_string();
-        entry.updated_at = now_iso();
         // `to` is the board phase after the claim (the lock step,
         // or updating), never the store status.
         let to = Self::board_phase(entry);
@@ -16542,6 +16777,199 @@ mod tests {
         assert_eq!(journal.event, "claimed");
         assert_eq!(journal.from, "updating");
         assert_eq!(journal.to, "updating");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn claim_entry_for_refuses_a_finished_handover_and_an_unreconciled_intent() {
+        // A stale lock is not a free takeover: a finished Muse
+        // run stays parked for collect, and an unreconciled action
+        // intent stays for the reclaim cycle to escalate — both
+        // refuse the claim without mutating, so no prior work is
+        // lost. A stale lock with neither reclaims, as before.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
+            .unwrap();
+        let now = now_unix();
+        q.entries[0].lock = Some(ItemLock::new("worker-1", now - 7200));
+        // A finished Muse run: its handover file shows a
+        // completion, so the claim refuses and the run stays
+        // parked for collect.
+        let handover_path = format!(
+            "{}/freshcrab-handover-finished-claim-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        std::fs::write(
+            &handover_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "run_id": "run-9",
+                "backend": "muse",
+                "package": "foo",
+                "instance": "",
+                "factory_version": "1.9",
+                "upstream_version": "2.0",
+                "target": "factory",
+                "kind": "routine",
+                "brief_text": "brief",
+                "plan": {
+                    "package": "foo",
+                    "instance": "",
+                    "factory_version": "1.9",
+                    "upstream_version": "2.0",
+                    "source": "repology",
+                    "devel_project": null,
+                    "devel_package": null,
+                    "branch_project": null,
+                    "kind": "routine",
+                    "target": "factory",
+                    "changes_entry": "- Update to 2.0.",
+                    "description": "Update foo to 2.0.",
+                    "cves": [],
+                    "cve_regression_test": null
+                },
+                "workdir": "/tmp/run-9",
+                "completion_path": "/tmp/run-9/completion.json",
+                "verdict_path": "/tmp/run-9/verdict.json",
+                "log_path": "/tmp/run-9/agent-log.txt",
+                "heartbeat": {"package": "foo", "instance": ""},
+                "max_run_secs": 21600,
+                "state": "completed",
+                "created_at": "2026-12-12T09:58:29Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        q.entries[0].spawn_record =
+            Some(SpawnRecord::new_muse("run-9", &handover_path, "/tmp/run-9"));
+        assert!(q
+            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
+            .is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.spawn_record.is_some());
+        // An unreconciled action intent refuses the same way,
+        // and the entry is untouched.
+        q.entries[0].spawn_record = None;
+        q.entries[0].action_intent = Some("file the held SR".to_string());
+        assert!(q
+            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
+            .is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert_eq!(entry.action_intent.as_deref(), Some("file the held SR"));
+        // Neither present: the stale lock reclaims.
+        q.entries[0].action_intent = None;
+        q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
+            .unwrap();
+        assert_eq!(
+            q.find("foo").unwrap().lock.as_ref().unwrap().locked_by,
+            "worker-2"
+        );
+        let _ = std::fs::remove_file(&handover_path);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn claim_and_working_event_refuse_a_pending_filing() {
+        // A pending filing is work the submitter owns: claiming
+        // the entry or driving it to a working phase would hide
+        // it from the pending-only submitter. Both refuse until
+        // the filing is collected or reclaimed.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        assert!(q
+            .claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
+            .is_err());
+        assert!(q
+            .record_external_event("foo", "", &board_event("updating"), &live())
+            .is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn waiting_user_refuses_a_done_entry() {
+        // A done entry is finished: a waiting-user event would
+        // resurrect it as an open ask, so the event refuses — and
+        // the escalation it would drive refuses too, for any
+        // direct caller.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.set_status_for("foo", "", "done", &live()).unwrap();
+        let mut event = board_event("waiting-user");
+        event.ask = Some("which path?".to_string());
+        assert!(q.record_external_event("foo", "", &event, &live()).is_err());
+        assert!(q
+            .escalate_with_handoff("foo", "needs judgment", Some(handoff_record()), &live())
+            .is_err());
+        assert_eq!(q.find("foo").unwrap().status, "done");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_resolves_an_omitted_instance_like_the_heartbeat() {
+        // One entry pins the omitted instance; several refuse
+        // as ambiguous, never guessed; a pin names its entry.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        // A second entry for the package, on another instance:
+        // pushed directly, since `add` would refresh the first
+        // entry in place (the work-item dedup) — a store can
+        // still hold two, and the omitted instance must refuse
+        // rather than guess between them.
+        let mut other = QueueEntry::new(
+            "foo",
+            "1.8",
+            "1.9",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        other.instance = "github".to_string();
+        q.entries.push(other);
+        assert!(q
+            .record_external_event("foo", "", &board_event("updating"), &live())
+            .is_err());
+        let line = q
+            .record_external_event("foo", "github", &board_event("updating"), &live())
+            .unwrap();
+        assert_eq!(line, "foo (instance github) queued→updating: transition");
+        let entry = q.entries.iter().find(|e| e.instance == "github").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_queued_refreshes_the_work_item_instead_of_duplicating() {
+        // A queued event for a new instance of a known work item
+        // refreshes the entry in place through the normal insertion
+        // checks — it never pushes a second entry for the same
+        // update.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.set_status_for("foo", "", "done", &live()).unwrap();
+        let mut event = board_event("queued");
+        event.factory_version = Some("1.9".to_string());
+        event.upstream_version = Some("2.0".to_string());
+        let line = q
+            .record_external_event("foo", "github", &event, &live())
+            .unwrap();
+        assert_eq!(line, "foo (instance github) new→queued: transition");
+        assert_eq!(q.entries.len(), 1);
+        assert_eq!(q.entries[0].instance, "github");
+        assert_eq!(q.entries[0].status, "pending");
         let _ = fs::remove_file(&path);
     }
 
