@@ -16,6 +16,9 @@ _freshcrab() {
             ",$1")
                 cmd="freshcrab"
                 ;;
+            freshcrab,claim)
+                cmd="freshcrab__subcmd__claim"
+                ;;
             freshcrab,clear-backoff)
                 cmd="freshcrab__subcmd__clear__subcmd__backoff"
                 ;;
@@ -24,6 +27,9 @@ _freshcrab() {
                 ;;
             freshcrab,decide)
                 cmd="freshcrab__subcmd__decide"
+                ;;
+            freshcrab,event)
+                cmd="freshcrab__subcmd__event"
                 ;;
             freshcrab,heartbeat)
                 cmd="freshcrab__subcmd__heartbeat"
@@ -34,11 +40,17 @@ _freshcrab() {
             freshcrab,hygiene)
                 cmd="freshcrab__subcmd__hygiene"
                 ;;
+            freshcrab,record-tokens)
+                cmd="freshcrab__subcmd__record__subcmd__tokens"
+                ;;
             freshcrab,record-verdict)
                 cmd="freshcrab__subcmd__record__subcmd__verdict"
                 ;;
             freshcrab,status)
                 cmd="freshcrab__subcmd__status"
+                ;;
+            freshcrab__subcmd__help,claim)
+                cmd="freshcrab__subcmd__help__subcmd__claim"
                 ;;
             freshcrab__subcmd__help,clear-backoff)
                 cmd="freshcrab__subcmd__help__subcmd__clear__subcmd__backoff"
@@ -49,6 +61,9 @@ _freshcrab() {
             freshcrab__subcmd__help,decide)
                 cmd="freshcrab__subcmd__help__subcmd__decide"
                 ;;
+            freshcrab__subcmd__help,event)
+                cmd="freshcrab__subcmd__help__subcmd__event"
+                ;;
             freshcrab__subcmd__help,heartbeat)
                 cmd="freshcrab__subcmd__help__subcmd__heartbeat"
                 ;;
@@ -57,6 +72,9 @@ _freshcrab() {
                 ;;
             freshcrab__subcmd__help,hygiene)
                 cmd="freshcrab__subcmd__help__subcmd__hygiene"
+                ;;
+            freshcrab__subcmd__help,record-tokens)
+                cmd="freshcrab__subcmd__help__subcmd__record__subcmd__tokens"
                 ;;
             freshcrab__subcmd__help,record-verdict)
                 cmd="freshcrab__subcmd__help__subcmd__record__subcmd__verdict"
@@ -71,7 +89,7 @@ _freshcrab() {
 
     case "${cmd}" in
         freshcrab)
-            opts="-h -V --config --packages --packages-file --maintainer --queue --review-ruleset --review-decide --dry-run --live --testing --no-testing --help --version hygiene daemon status clear-backoff decide record-verdict heartbeat help"
+            opts="-h -V --config --packages --packages-file --maintainer --queue --review-ruleset --review-decide --dry-run --live --testing --no-testing --help --version hygiene daemon status clear-backoff decide record-verdict heartbeat event claim record-tokens help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -102,6 +120,44 @@ _freshcrab() {
                     return 0
                     ;;
                 --review-decide)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        freshcrab__subcmd__claim)
+            opts="-h --worker --run --instance --packages --packages-file --maintainer --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --worker)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --run)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --maintainer)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0
                     ;;
@@ -218,6 +274,68 @@ _freshcrab() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        freshcrab__subcmd__event)
+            opts="-h --to --agent --event --blocker --ask --options --instance --factory-version --upstream-version --packages --packages-file --maintainer --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --to)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --agent)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --event)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --blocker)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --ask)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --options)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --instance)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --factory-version)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --upstream-version)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --maintainer)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         freshcrab__subcmd__heartbeat)
             opts="-h --step --branch-project --gate-stamp-tree --pending-filing --instance --packages --packages-file --maintainer --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -261,8 +379,22 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__help)
-            opts="hygiene daemon status clear-backoff decide record-verdict heartbeat help"
+            opts="hygiene daemon status clear-backoff decide record-verdict heartbeat event claim record-tokens help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        freshcrab__subcmd__help__subcmd__claim)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
@@ -316,6 +448,20 @@ _freshcrab() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        freshcrab__subcmd__help__subcmd__event)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         freshcrab__subcmd__help__subcmd__heartbeat)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
@@ -345,6 +491,20 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__help__subcmd__hygiene)
+            opts=""
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
+        freshcrab__subcmd__help__subcmd__record__subcmd__tokens)
             opts=""
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 3 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
@@ -420,6 +580,64 @@ _freshcrab() {
             COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
             return 0
             ;;
+        freshcrab__subcmd__record__subcmd__tokens)
+            opts="-h --package --step --model --backend --input --output --cache-read --cache-write --packages --packages-file --maintainer --help"
+            if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
+                COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+                return 0
+            fi
+            case "${prev}" in
+                --package)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --step)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --model)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --backend)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --input)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --output)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --cache-read)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --cache-write)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --packages-file)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --maintainer)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                *)
+                    COMPREPLY=()
+                    ;;
+            esac
+            COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
+            return 0
+            ;;
         freshcrab__subcmd__record__subcmd__verdict)
             opts="-h --grade --touches-secrets --touches-auth --touches-secrecy --borderline --stamp-key --packages --packages-file --maintainer --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
@@ -455,7 +673,7 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__status)
-            opts="-h --config --limit --packages --packages-file --maintainer --help"
+            opts="-h --config --limit --json --in-flight --packages --packages-file --maintainer --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

@@ -1,0 +1,52 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-event 1  "freshcrab-event 0.1.2" 
+.SH NAME
+freshcrab\-event \- record one board event for a queue entry, from an external orchestrator: the phase transition lands in the per\-entry event journal; dry\-run by default, pass \-\-live before event to write (\-\-live is a top\-level flag, not an event flag). A queued event for an unknown item creates the entry (needs \-\-factory\-version and \-\-upstream\-version); \-\-ask opens a decision (waiting\-user only) and the notification carries the ask and its options; resolution goes through decide, not \-\-resolve
+.SH SYNOPSIS
+\fBfreshcrab event\fR [\fB\-\-agent\fR] [\fB\-\-packages\fR] [\fB\-\-event\fR] [\fB\-\-packages\-file\fR] [\fB\-\-blocker\fR] [\fB\-\-maintainer\fR] [\fB\-\-ask\fR] [\fB\-\-options\fR] [\fB\-\-instance\fR] [\fB\-\-factory\-version\fR] [\fB\-\-upstream\-version\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-to\fR> <\fIpackage\fR> 
+.SH DESCRIPTION
+record one board event for a queue entry, from an external orchestrator: the phase transition lands in the per\-entry event journal; dry\-run by default, pass \-\-live before event to write (\-\-live is a top\-level flag, not an event flag). A queued event for an unknown item creates the entry (needs \-\-factory\-version and \-\-upstream\-version); \-\-ask opens a decision (waiting\-user only) and the notification carries the ask and its options; resolution goes through decide, not \-\-resolve
+.SH OPTIONS
+.TP
+\fB\-\-to\fR \fI<phase>\fR
+the board phase the item moves to: queued, updating, gating, reviewing, fixing, ready\-to\-file, filed, landed, forwarded, blocked, waiting\-user
+.TP
+\fB\-\-agent\fR \fI<id>\fR [default: external]
+the worker recording the event (default "external")
+.TP
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-\-event\fR \fI<name>\fR [default: transition]
+the event name printed in the board\*(Aqs line (default "transition")
+.TP
+\fB\-\-packages\-file\fR \fI<path>\fR
+check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
+\fB\-\-blocker\fR \fI<text>\fR
+the blocker the event reports, if any
+.TP
+\fB\-\-maintainer\fR \fI<login>\fR
+check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
+.TP
+\fB\-\-ask\fR \fI<text>\fR
+the question the human answers (waiting\-user only): opens a decision
+.TP
+\fB\-\-options\fR \fI<a,b,c>\fR
+the decision options, comma\-separated (needs \-\-ask)
+.TP
+\fB\-\-instance\fR \fI<instance>\fR
+the instance the item lives on (the entry identity is (package, instance))
+.TP
+\fB\-\-factory\-version\fR \fI<version>\fR
+the Factory version, for a queued event creating the entry
+.TP
+\fB\-\-upstream\-version\fR \fI<version>\fR
+the upstream version, for a queued event creating the entry
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIpackage\fR>
+the package whose entry the event records
