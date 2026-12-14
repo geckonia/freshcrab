@@ -352,8 +352,10 @@ pub struct ReviewerDiscovery {
     /// The stable identities of the rows that reached a classifier
     /// this run: kept rows only, never cap-dropped ones. The
     /// durable unknown-items list prunes against this set — a
-    /// listed item reclassified on a fresh detail read leaves the
-    /// list, a listed item absent from the poll stays.
+    /// listed item reclassified on the run's fresh read leaves
+    /// the list (a detail read where the leg fetches one, the
+    /// list read alone on the GitHub/GitLab legs), a listed
+    /// item absent from the poll stays.
     pub seen_handles: BTreeSet<String>,
     pub obs_leg: LegOutcome,
     pub gitea_leg: LegOutcome,
