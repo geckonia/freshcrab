@@ -5168,6 +5168,12 @@ impl Queue {
         for option in &event.options {
             Self::validate_event_text(option, "option")?;
         }
+        if let Some(version) = &event.factory_version {
+            Self::validate_event_text(version, "factory-version")?;
+        }
+        if let Some(version) = &event.upstream_version {
+            Self::validate_event_text(version, "upstream-version")?;
+        }
         if event.ask.is_some() && event.to != "waiting-user" {
             return Err(QueueError(
                 "--ask is only valid with --to waiting-user".to_string(),
@@ -5223,6 +5229,16 @@ impl Queue {
                 return Err(QueueError(format!(
                     "cannot record {} for {package}: the {} phase is recorded by the submitter / forward path, not by an external event",
                     event.to, event.to
+                )));
+            }
+            Some(at)
+                if event.to == "blocked"
+                    && (self.entries[at].status == "done"
+                        || self.entries[at].status == "escalated") =>
+            {
+                return Err(QueueError(format!(
+                    "cannot record blocked for {package}: entry is {}",
+                    self.entries[at].status
                 )));
             }
             Some(at)
@@ -5381,6 +5397,10 @@ impl Queue {
             return Ok(());
         }
         let now = now_unix();
+        // The journal's `from` is the phase before the claim:
+        // board_phase returns a static phase, so capturing it
+        // here holds no borrow over the mutation below.
+        let from = Self::board_phase(&self.entries[at]);
         let stale = self.entries[at]
             .lock
             .as_ref()
@@ -5392,9 +5412,10 @@ impl Queue {
         let entry = &mut self.entries[at];
         entry.status = "in_progress".to_string();
         entry.updated_at = now_iso();
-        let from = Self::board_phase(entry);
-        let mut journal =
-            QueueEvent::now(package, instance, from, "in_progress", "claimed", worker);
+        // `to` is the board phase after the claim (the lock step,
+        // or updating), never the store status.
+        let to = Self::board_phase(entry);
+        let mut journal = QueueEvent::now(package, instance, from, to, "claimed", worker);
         journal.next = run.map(str::to_string);
         self.push_event(at, journal);
         Ok(())
@@ -16264,6 +16285,14 @@ mod tests {
         let mut event = board_event("updating");
         event.factory_version = Some("1".to_string());
         assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        let mut event = board_event("queued");
+        event.factory_version = Some("bad\u{1}version".to_string());
+        event.upstream_version = Some("2".to_string());
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        let mut event = board_event("queued");
+        event.factory_version = Some("1".to_string());
+        event.upstream_version = Some("x".repeat(301));
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
         assert!(q
             .record_external_event("foo", "", &board_event("queued"), &dry())
             .is_err());
@@ -16375,6 +16404,38 @@ mod tests {
     }
 
     #[test]
+    fn external_event_blocked_refuses_done_and_escalated() {
+        // Blocking a finished or escalated entry would resurrect
+        // it as open, or keep a stale handoff and marker: both
+        // are refused, while pending and in-progress entries block.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_external_event("foo", "", &board_event("blocked"), &live())
+            .unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "blocked");
+        q.set_status_for("foo", "", "done", &live()).unwrap();
+        assert!(q
+            .record_external_event("foo", "", &board_event("blocked"), &live())
+            .is_err());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_external_event("foo", "", &board_event("updating"), &live())
+            .unwrap();
+        let mut event = board_event("waiting-user");
+        event.ask = Some("which path?".to_string());
+        q.record_external_event("foo", "", &event, &live()).unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "escalated");
+        assert!(q
+            .record_external_event("foo", "", &board_event("blocked"), &live())
+            .is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn external_event_waiting_user_escalates_with_ask_and_options() {
         // waiting-user opens a decision: the ask and options
         // land on the handoff, the journal carries the
@@ -16477,6 +16538,11 @@ mod tests {
         assert_eq!(entry.attempts, 1);
         let journal = entry.events.last().unwrap();
         assert_eq!(journal.event, "claimed");
+        // The journal records the board transition: from the
+        // phase before the claim, to the phase after it — never
+        // the store status.
+        assert_eq!(journal.from, "queued");
+        assert_eq!(journal.to, "updating");
         assert_eq!(journal.next.as_deref(), Some("run-9"));
         q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
             .unwrap();
@@ -16491,6 +16557,10 @@ mod tests {
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-2");
         assert_eq!(entry.attempts, 2);
+        let journal = entry.events.last().unwrap();
+        assert_eq!(journal.event, "claimed");
+        assert_eq!(journal.from, "updating");
+        assert_eq!(journal.to, "updating");
         let _ = fs::remove_file(&path);
     }
 

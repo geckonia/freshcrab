@@ -124,7 +124,8 @@ complete -c freshcrab -n "__fish_freshcrab_using_subcommand claim" -s h -l help 
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-tokens" -l package -d 'the package the tokens belong to' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-tokens" -l step -d 'the step or phase the tokens were spent in' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-tokens" -l model -d 'the model that spent the tokens (must be priced in the config)' -r
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-tokens" -l backend -d 'the backend that spent the tokens (opencode | muse)' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-tokens" -l backend -d 'the backend that spent the tokens (opencode | muse)' -r -f -a "opencode\t''
+muse\t''"
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-tokens" -l input -d 'uncached input tokens' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-tokens" -l output -d 'output tokens' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-tokens" -l cache-read -d 'input tokens served from cache' -r

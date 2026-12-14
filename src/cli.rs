@@ -359,7 +359,7 @@ pub enum Commands {
         model: String,
 
         /// the backend that spent the tokens (opencode | muse)
-        #[arg(long, value_name = "backend")]
+        #[arg(long, value_name = "backend", value_parser = ["opencode", "muse"])]
         backend: String,
 
         /// uncached input tokens
@@ -1537,5 +1537,29 @@ mod tests {
             }
             _ => panic!("expected the record-tokens subcommand"),
         }
+    }
+
+    #[test]
+    fn record_tokens_rejects_an_unknown_backend() {
+        // The backend is a closed vocabulary (opencode | muse):
+        // a mistyped backend must fail parsing (exit 2), never
+        // land as a bogus key in the attribution rows.
+        assert!(Cli::try_parse_from([
+            "freshcrab",
+            "record-tokens",
+            "--package",
+            "foo",
+            "--step",
+            "build",
+            "--model",
+            "test-model",
+            "--backend",
+            "opencod",
+            "--input",
+            "100",
+            "--output",
+            "50",
+        ])
+        .is_err());
     }
 }

@@ -2630,16 +2630,17 @@ fn render_dashboard(
     ));
     out.push_str("<button type=\"submit\">Filter</button>\n</form>\n");
     out.push_str(&format!("<p>{shown} of {total} shown (page {page})</p>\n"));
-    out.push_str("<table><thead><tr><th>Handle</th><th>Title</th><th>Queue</th><th>State</th><th>Phase</th><th>Kind</th><th>Priority</th><th>Updated</th><th>Lock</th><th>Cooldown</th><th>Grace</th></tr></thead>\n<tbody>\n");
+    out.push_str("<table><thead><tr><th>Handle</th><th>Title</th><th>Queue</th><th>State</th><th>Phase</th><th>Ask</th><th>Kind</th><th>Priority</th><th>Updated</th><th>Lock</th><th>Cooldown</th><th>Grace</th></tr></thead>\n<tbody>\n");
     for row in &page_rows {
         out.push_str(&format!(
-            "<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}{}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+            "<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}{}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
             escape_html(&row_href(row)),
             escape_html(&row.handle),
             escape_html(&row.title),
             escape_html(row.queue),
             escape_html(&row.state),
             escape_html(&phase_text(row)),
+            escape_html(&ask_text(row)),
             escape_html(&row.kind),
             escape_html(row.priority.as_str()),
             if row.priority_overridden { " (override)" } else { "" },
@@ -2742,6 +2743,12 @@ fn phase_text(row: &QueueRow) -> String {
     } else {
         phase
     }
+}
+
+/// The ask cell: the open human question for an escalated
+/// entry, "—" when the row carries none.
+fn ask_text(row: &QueueRow) -> String {
+    row.ask.clone().unwrap_or_else(|| "—".to_string())
 }
 
 /// The lock cell: holder and step while in progress, "—" when
@@ -6710,6 +6717,37 @@ mod tests {
         assert_eq!(row.phase, "");
         assert!(!row.stale);
         assert_eq!(row.ask, None);
+    }
+
+    #[test]
+    fn dashboard_table_renders_the_open_ask() {
+        // The ask is a dashboard column, not JSON-only: a human
+        // reading the queue view sees the open question.
+        let mut snapshot = canned_snapshot();
+        let waiting = snapshot
+            .entries
+            .iter_mut()
+            .find(|entry| entry.package == "epsilon")
+            .unwrap();
+        waiting.handoff = Some(
+            HandoffRecord::new(
+                HandoffKind::Human,
+                "updating",
+                HandoffProgress::default(),
+                Vec::new(),
+                "which path?",
+                "no devel project",
+                1,
+                "worker-1",
+                None,
+            )
+            .with_options(vec!["drop it".to_string(), "ship it".to_string()]),
+        );
+        let config = canned_config();
+        let response = route_test(&get("/"), &snapshot, &config);
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("<th>Ask</th>"));
+        assert!(response.body.contains("which path?"));
     }
 
     #[test]

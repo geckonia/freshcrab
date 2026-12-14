@@ -631,6 +631,16 @@ fn main() -> ExitCode {
                 return code;
             }
         }
+        if let Some(version) = factory_version {
+            if let Err(code) = check_event_text(version, "factory-version") {
+                return code;
+            }
+        }
+        if let Some(version) = upstream_version {
+            if let Err(code) = check_event_text(version, "upstream-version") {
+                return code;
+            }
+        }
         if ask.is_some() && to != "waiting-user" {
             eprintln!("--ask is only valid with --to waiting-user");
             return ExitCode::from(2);
@@ -1357,11 +1367,11 @@ fn main() -> ExitCode {
             Ok(cost) => {
                 if dry_run.enabled() {
                     eprintln!(
-                        "would record {input} input + {output} output tokens for {package} ({step})"
+                        "would record {input} input + {output} output + {cache_read} cache-read + {cache_write} cache-write tokens for {package} ({step})"
                     );
                 } else {
                     eprintln!(
-                        "recorded {input} input + {output} output tokens for {package} ({step}); {cost} micro-dollars"
+                        "recorded {input} input + {output} output + {cache_read} cache-read + {cache_write} cache-write tokens for {package} ({step}); {cost} micro-dollars"
                     );
                 }
                 return ExitCode::from(0);

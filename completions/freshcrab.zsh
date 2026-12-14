@@ -171,7 +171,7 @@ _arguments "${_arguments_options[@]}" : \
 '--package=[the package the tokens belong to]:pkg:_default' \
 '--step=[the step or phase the tokens were spent in]:step:_default' \
 '--model=[the model that spent the tokens (must be priced in the config)]:model:_default' \
-'--backend=[the backend that spent the tokens (opencode | muse)]:backend:_default' \
+'--backend=[the backend that spent the tokens (opencode | muse)]:backend:(opencode muse)' \
 '--input=[uncached input tokens]:n:_default' \
 '--output=[output tokens]:n:_default' \
 '--cache-read=[input tokens served from cache]:n:_default' \

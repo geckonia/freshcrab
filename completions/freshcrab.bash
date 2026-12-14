@@ -600,7 +600,7 @@ _freshcrab() {
                     return 0
                     ;;
                 --backend)
-                    COMPREPLY=($(compgen -f "${cur}"))
+                    COMPREPLY=($(compgen -W "opencode muse" -- "${cur}"))
                     return 0
                     ;;
                 --input)
