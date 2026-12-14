@@ -1,0 +1,302 @@
+# Batched (coordinated-release) updates
+
+A coordinated upstream release — KDE Gear, Frameworks or Plasma shipping
+a hundred packages at one version — is one operation: one queue item, one
+branch subproject, one worker run, one submission. This document designs
+that route. Solo submissions stay the default; a batch is an additional
+route a set of updates takes only when the grouping signals below hold.
+
+## Current state
+
+Every stage of the pipeline is per-package today:
+
+- Discovery checks one package at a time and returns one entry per
+  outdated package (`src/watcher.rs:212`, `src/watcher.rs:340`). The
+  watcher entry carries package, factory version, upstream version, the
+  confirming collector, status, target and kind (`src/watcher.rs:69`).
+- The queue entry is one package. Its identity is `(package, instance)`
+  (`src/queue.rs:1121`), and it carries one assignment lock, one
+  `action_intent`, one `attempts` count, one `sr_id`, one gate stamp,
+  one OCR verdict and one pending filing.
+- The worker plan is one package: one devel project, one devel package,
+  one branch project, one `.changes` entry (`src/worker.rs:91`). The
+  branch project is the per-submission subproject
+  `home:<login>:branches:<package>-<upstream version>`, holding only that
+  one package, with a deterministic hash-suffixed fallback when the name
+  is occupied by another package and a refusal when it is occupied by a
+  shared subproject.
+- The dispatcher takes pending entries up to the concurrency limit per
+  run (`src/dispatcher.rs:1237`); that per-run set is the only "batch"
+  in the code, and it is a concurrency bound, not a coordinated release.
+  Each dispatched entry reserves observer budget as one action unit
+  (`src/dispatcher.rs:1941`, `src/observer.rs:1226`) and, at filing
+  handoff, one daily-SR-cap slot (`src/queue.rs:5544`).
+
+Two parts of the filing layer already generalise. A pending filing names
+its source packages as a list, one submit action each, against one
+target project (`src/queue.rs:1313`, `src/queue.rs:1322`,
+`src/queue.rs:1326`), and the daily-cap counter deduplicates by SR id,
+so one SR recorded on many entries counts once (`src/queue.rs:5624`).
+A batch therefore needs no new filing shape; it needs grouping, a queue
+model, and batch-aware dispatch, budgeting and failure handling.
+
+## 1. Discovery grouping
+
+Grouping is a separate pass after a watcher sweep and before dispatch,
+re-run each cycle over pending entries so a release discovered across
+several sweeps still groups. A set of pending entries becomes a batch
+only when every hard signal holds:
+
+- same target and same kind, and the kind is routine — security and
+  hotfix entries never batch; their urgency and per-package CVE claims
+  stay solo;
+- same devel project, resolved at grouping time (the entry does not
+  store it today; the worker plan resolves it per package,
+  `src/worker.rs:104`). One submission targets one project
+  (`src/queue.rs:1326`), so a release spanning several devel projects
+  becomes one batch per devel project, linked by the release key below
+  and filed as one submission per project;
+- same upstream version **and** same factory version: every member moves
+  from the same previous release to the same new one (24.08 → 24.12).
+  Version equality alone is coincidence — unrelated packages share
+  version strings constantly — but a shared from→to pair inside one
+  devel project is a coordinated release;
+- at least a configurable minimum size (default 8): below it, solo
+  submissions are cheaper than batch machinery and a shared version
+  pair is not yet evidence;
+- every member pending, unlocked, not escalated, and not already in a
+  batch. A member with an open SR or a testing hold stays out; the rest
+  may still group if the minimum holds without it.
+
+The batch's release key is `(devel project, factory version, upstream
+version)`. Where a collector can supply an upstream release identity
+(a release name or date shared by the set), it is stored on the batch as
+corroboration, but grouping never depends on it: the entry carries no
+such field today (`src/watcher.rs:69`), and the from→to pair plus devel
+project is sufficient. The confirming collector (`source`) is not a
+signal; the same release is routinely confirmed by different collectors
+for different members.
+
+Grouping is reversible until dispatch: a member refreshed to a newer
+upstream version, escalated, or filed solo leaves the batch, and a batch
+that falls below the minimum dissolves back to solo entries. Nothing
+about grouping changes a member's own state.
+
+## 2. Queue model
+
+Member entries stay. A batch is a new record in the queue store beside
+the entries, and each member entry gains a `batch_id` naming it. A
+single many-package entry type is rejected: identity, dedup, source
+states, waits, gate stamps, testing graduation and filing history are
+all per-package (`src/queue.rs:1121`), and collapsing them into one
+entry would have to reinvent each one per member anyway. Keeping the
+entries also keeps the daily-cap counter correct for free: the batch SR
+id is written to every member, and the counter deduplicates it to one
+(`src/queue.rs:5624`).
+
+The batch record carries the operation-level state, mirroring the entry
+fields it replaces for the duration:
+
+- identity: a deterministic id from the release key plus a hash of the
+  sorted member set, so re-grouping the same set re-derives the same
+  batch and a changed set is visibly a different batch;
+- members: the package names, with each member's from→to versions read
+  from its entry, never duplicated into the record;
+- status, one assignment lock, one `attempts` count, one spawn record,
+  one handoff record — the batch is assigned, reclaimed and re-spawned
+  as one item, under the same stale-lock and reclaim rules as an entry;
+- one `action_intent`, recorded before the filing POST: the batch files
+  once, so there is one possibly-landed write to guard, and reclaim
+  parks the batch on an unreconciled intent exactly as it parks an
+  entry. Members carry no intent while batched;
+- one pending filing (section 5), one `sr_id` and `filed_at`, mirrored
+  onto every member when the submission lands;
+- the branch project (section 3), resolved once and stored, so collect
+  re-resolves to the same subproject;
+- one OCR verdict over the combined diff (section 4), bound to a batch
+  stamp that hashes the member gate stamps; each member keeps its own
+  gate stamp for its own tree (`src/queue.rs:1382`).
+
+While a batch is live its members are not independently dispatchable:
+the dispatcher skips batched entries and dispatches the batch as one
+unit in the same priority order (a batch ranks by its members' kind —
+routine by construction — and by its oldest member). Member locks stay
+empty; only the batch lock is taken. Member `attempts` do not move
+while batched; the batch `attempts` count is the retry budget. If the
+batch dissolves or a member is split out (section 7), the member
+returns to solo dispatch with its own state intact.
+
+## 3. Branch subproject
+
+One subproject holds the whole batch:
+`home:<login>:branches:<release segment>`, where the segment is the
+sanitised release key (for example `kde-gear-24.12`), built with the
+same sanitising and length cap as the per-submission name. The
+occupancy rules generalise from the solo shape:
+
+- a subproject that does not exist, or holds only a subset of the
+  batch's branch packages (a resumed run), is reused;
+- a subproject holding any package outside the batch is foreign: fall
+  back to the deterministic hash-suffixed name derived from the batch
+  identity, as the solo route derives its suffix from the entry's
+  stable identity;
+- both names foreign is a refusal, never a share: sibling packages in a
+  shared subproject can poison the build, which is the reason the
+  per-submission subproject exists. Inside a batch the siblings are
+  the release itself and are meant to build against each other.
+
+Occupancy is keyed on branch package names (the devel names), so a
+renamed member reuses its place. The conditioned rpmcrab stanza is
+injected once into the batch subproject's prjconf, under the same
+per-release condition as the solo route. Repositories are added once
+for the subproject, not once per package.
+
+## 4. Worker run
+
+One run updates the batch. The plan generalises `UpdatePlan`
+(`src/worker.rs:91`) to a batch plan: the shared branch project, devel
+project and release key, plus one member plan per package carrying its
+own versions, devel package and `.changes` entry. The brief lists every
+member with its from→to versions and a per-package checklist (branch,
+bump, clean, build, validate), ordered so interdependent members build
+in dependency order — libraries before their consumers — since members
+build against the batch subproject's own updated packages.
+
+Per package inside the run, nothing is waived: each member gets its own
+build verdict, its own validator pass over its own diff, and its own
+gate stamp on its own tree. The OCR pass is one independent verdict
+over the combined diff of the whole batch, recorded on the batch and
+bound to the batch stamp (section 2); a NO-GO finding names the member
+package it belongs to. The handover/completion record is one file for
+the run with a per-package outcome list, so a stopped run reports which
+members are done, which failed, and at what step — the batch handoff
+record names the blocking member and step. The spawn record lives on
+the batch; heartbeat and collect key on the batch id.
+
+## 5. Filing
+
+The worker never files; the submitter files the pending filing after
+re-checking the stamp. For a batch that is one pending filing on the
+batch record: `source_project` is the batch subproject,
+`source_packages` is every member's branch package (one submit action
+each, `src/queue.rs:1322`), `target_project` is the shared devel
+project. The description names the coordinated release and lists the
+members with their version moves; each package's own `.changes` entry
+is committed in its branch package as on the solo route. The submitter
+files only when the batch stamp is GREEN and every member stamp still
+proves its tree. The filed SR id is recorded on the batch and mirrored
+to all members in one store write, immediately, so a crash cannot lose
+it or file twice; the members then complete as filed, together.
+
+Validators run per package before filing, as today, and a refusal names
+the member and the rule. The deterministic-refusal escalation (third
+consecutive refusal of the same filing) applies to the batch filing,
+keyed on the refusing member and rule, so one broken member escalates
+the batch with its name attached instead of retrying silently.
+
+## 6. Budgets and caps
+
+A batch is one operation for caps that count operations and many
+packages for caps that count work:
+
+- Daily SR cap (`src/config.rs:381`, default 10): a batch reserves
+  exactly one slot at filing handoff (`src/queue.rs:5544` called once
+  for the batch, not per member) and counts once when filed, through
+  the SR-id deduplication (`src/queue.rs:5624`). A hundred-package
+  release must not consume a hundred slots, and must not need a hundred
+  free slots to file.
+- Token and money caps (`src/config.rs:315`): the observer reservation
+  for a batch scales with its size — a base action-unit estimate plus a
+  per-package increment, both from the observer settings — instead of
+  the single-unit estimate a solo entry reserves
+  (`src/observer.rs:1226`). The reservation is taken whole or not at
+  all: a batch that does not fit the remaining monthly cap waits, and
+  is never split to fit under the cap. The committed spend records the
+  scaled estimate, as the solo route records its estimate.
+- Concurrency (`src/config.rs:378`, default 3): a batch run is
+  exclusive — it takes the whole per-run dispatch set
+  (`src/dispatcher.rs:1237`) — so a hundred-package build does not
+  compete with solo runs for the same host, and its budget reservation
+  is the run's only one. Solo entries wait for the next cycle; security
+  entries still outrank the batch in dispatch order and go first.
+
+Zero still means unlimited on every cap, and a testing-held batch
+spends no SR slot, exactly as a testing-held entry spends none.
+
+## 7. Failure handling
+
+The default is hold-all: a coordinated release whose members build
+against each other is not partially filed. Partial filing is a human
+decision, never an automatic fallback. By failure class:
+
+- Transient failure (build infrastructure, network, a member build that
+  fails for reasons outside its diff): the batch retries as one item.
+  Members already GREEN keep their stamps; the retry redoes only what
+  is not proven. Batch `attempts` and the handoff re-spawn budget bound
+  the loop, then the batch escalates with the blocking member named.
+- One member deterministically broken (its bump does not build, its
+  validator refuses): the batch holds and escalates with that member
+  named, unless the member can be split out safely. Splitting is
+  automatic only when no other member depends on the broken one —
+  checked against the members' build requirements — in which case the
+  member leaves the batch back to solo/escalated handling, the batch
+  re-stamps without it, and the rest file together. If anything depends
+  on it, there is no automatic split and no partial filing: the human
+  chooses between holding the release, fixing the member, or explicitly
+  filing partial through the decide surface.
+- OCR NO-GO: findings name their member; the fix round is a batch
+  re-run scoped to the named members, with a fresh verdict over the new
+  combined diff. A tree move in any member clears the batch stamp and
+  verdict, as a tree move clears a solo entry's.
+
+Every escalation and decide action on a batch names the release key,
+the member count, and the blocking member where there is one, so triage
+never has to reconstruct the set.
+
+## 8. Verification
+
+The proof is a small real batch in testing mode before any large one:
+three to five packages in one devel project moving between the same two
+versions, grouped by the real signals (the minimum-size default is
+lowered in that lab's config for the proof), run end to end — one
+subproject holding all members, one worker run, per-package stamps, one
+combined OCR verdict, one pending filing with every member as a source
+package, held by testing mode for human review, then approved and filed
+as one multi-action submission. The checks that must be observed, not
+assumed: the daily cap moves by one, the observer reservation is the
+scaled estimate, the SR id lands on every member, and no member was
+dispatched solo at any point. The split path and the hold-all path are
+proven against fakes (a member build failure with and without a
+dependent), not live. Only after the small batch files clean does the
+route take a full-size coordinated release, still in testing mode for
+its first run.
+
+## Implementation order
+
+1. Grouping pass and batch record, with members marked and skipped by
+   the dispatcher; solo behaviour unchanged when no batch forms.
+2. Batch dispatch as one exclusive unit, scaled observer reservation,
+   one SR-cap slot.
+3. Batch branch subproject resolution and occupancy, generalising the
+   per-submission shape.
+4. Batch plan, brief and handover/completion shapes; per-package
+   stamps, combined OCR verdict.
+5. One pending filing and submitter handling for the batch; SR id
+   mirrored to members.
+6. Failure classes: retry, safe split, hold-all escalation, decide
+   actions.
+7. Testing-mode proof with a small real batch, then a full-size
+   release in testing mode.
+
+## Open questions
+
+- Minimum batch size: is 8 the right default, or should grouping also
+  require a minimum share of the devel project's outdated set?
+- Exclusive dispatch: should a small batch (under some size) count as a
+  fixed number of concurrency slots instead of taking the whole run?
+- Partial filing: is hold-all with human-decided partial the right
+  default for every devel project, or should a project be able to opt
+  into automatic partial filing for members nothing depends on?
+- Release identity: is there a collector that can corroborate the
+  release key with an upstream release name for the KDE sets, or does
+  the from→to pair stand alone?
