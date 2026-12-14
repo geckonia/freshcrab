@@ -1234,7 +1234,7 @@ fn recheck_after_revoke(path: &Path) -> Result<RevokeAttempt, RevokeError> {
     match read_live_handover(path) {
         Ok((live, text)) => {
             let file: HandoverFile = serde_json::from_str(&text).map_err(|e| {
-                RevokeError::Transient(format!(
+                RevokeError::Permanent(format!(
                     "cannot parse handover file {} after revoking it: {e}",
                     live.display()
                 ))
@@ -2860,6 +2860,20 @@ mod tests {
             recheck_revoke_target(&recorded).unwrap(),
             RecheckedRevoke::Park(RevokeOutcome::Failed)
         ));
+    }
+
+    #[test]
+    fn recheck_after_revoke_parse_failure_is_permanent() {
+        // A post-revoke parse failure is permanent like every
+        // other parse failure: the file will not un-malform
+        // itself, so the revoke escalates instead of retrying
+        // a file that fails the same way every cycle.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = dir.path().join("run-1.json");
+        std::fs::write(&recorded, "{not json").unwrap();
+        let err = recheck_after_revoke(&recorded).unwrap_err();
+        assert!(err.is_permanent(), "{err}");
+        assert!(err.message().contains("cannot parse"), "{err}");
     }
 
     #[test]
