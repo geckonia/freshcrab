@@ -50,12 +50,20 @@ step in that record, with its decision applied, instead of starting cold.
    Do NOT pass `--with-rpmcrab`: it injects the stanza unconditionally,
    which breaks the older releases. Do NOT add a `devel:tools` path to
    force the compat package everywhere. Read the subproject's current
-   prjconf through the OBS API (`GET /source/<branch project>/_config`,
-   authenticated with the OBS credentials from the environment — the same
-   pair geectl reads; never print them, never pass the password on a
-   command line); when the stanza below is already there, write nothing.
-   Otherwise append it and write the prjconf back
-   (`PUT /source/<branch project>/_config`):
+   prjconf (`geectl prjconf show <branch project>`). The stanza counts
+   as present when the prjconf holds the `%if` line below together with
+   the three directive lines, matched line by line ignoring whitespace
+   and comments. When the three directive lines are present without
+   that `%if` line, remove the bare directives and append the
+   conditioned block instead: an unconditioned stanza breaks the older
+   releases. Otherwise append the block and write the prjconf back
+   (`PUT /source/<branch project>/_config`): authenticate the request
+   with the OBS credentials from the environment — the same pair
+   geectl reads — sent as an `Authorization: Basic` header read from
+   the environment inside the requesting process. Never print the
+   credentials, never pass the password on a command line, never put
+   it in a URL. There is no geectl write leaf for prjconf, so the PUT
+   is a raw HTTPS request:
    ```
    # Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros,
    # but only where the compat package resolves (the Factory/Tumbleweed
