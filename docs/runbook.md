@@ -515,6 +515,8 @@ the unknown step with the handoff record attached).
 The daily SR cap counts SRs filed in the local queue file only;
 filings from another host fall outside the cap.
 
+Dispatch needs a complete reviewer-discovery record on the filing instance: the gate fails closed on any unknown item, any leg that is not Known, and any leg that drops rows. The discovery polls every open request on the instance and classifies each against the queued packages, so requests whose target names no package — delete requests targeting a bare project, and similar — read UNKNOWN and block dispatch, and a large open-request set can exceed the row and detail budgets derived from the queued-package count. The Gitea arm needs a token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE); without one its leg reads UNKNOWN and blocks dispatch the same way.
+
 ## Report progress with `freshcrab heartbeat`
 
 The live executor reports progress on the item it holds while it
