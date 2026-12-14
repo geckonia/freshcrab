@@ -7516,6 +7516,10 @@ mod discovery_tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with(
+                "https://staging.opensuse.org/group",
+                "<directory count=\"0\"></directory>",
+            )
+            .with(
                 "https://src.opensuse.org/api/v1/user",
                 "{\"login\": \"scarabeusiv\"}",
             )
@@ -7622,6 +7626,10 @@ mod discovery_tests {
                 "<collection matches=\"0\"></collection>",
             )
             .with(
+                "https://api.opensuse.org/group",
+                "<directory count=\"0\"></directory>",
+            )
+            .with(
                 "https://src.opensuse.org/api/v1/user",
                 "{\"login\": \"scarabeusiv\"}",
             )
@@ -7699,6 +7707,10 @@ mod discovery_tests {
             .with(
                 "https://api.opensuse.org/search/request?match=review%5B%40by_user%3D%27scarabeusiv%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
                 "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory count=\"0\"></directory>",
             )
             .with(
                 "https://src.opensuse.org/api/v1/user",
@@ -8915,6 +8927,10 @@ mod discovery_tests {
             .with(
                 "https://api.opensuse.org/search/request?match=review%5B%40by_user%3D%27scarabeusiv%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
                 "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory count=\"0\"></directory>",
             )
             .with(
                 "https://src.opensuse.org/api/v1/user",
