@@ -429,10 +429,10 @@ impl<'a> GeectlObsGateway<'a> {
     /// scannable instance, each holding that instance's own
     /// client, plus the default client for the gateway itself.
     /// The Gitea client attaches to the gateway itself and to
-    /// the default alias's view only: another instance's work
-    /// needing a Gitea-side action fails closed the way an
-    /// unconfigured Gitea arm does, instead of filing to the
-    /// wrong forge.
+    /// every view: the maintenance forge serves every
+    /// instance's scmsync and maintainership reads, so a view
+    /// that is not the filing alias evaluates its forwards
+    /// instead of deferring them for a missing arm.
     pub fn from_instance_clients(
         default_obs: &'a ObsClient<'a>,
         clients: impl IntoIterator<Item = (String, String, &'a ObsClient<'a>)>,
@@ -454,10 +454,13 @@ impl<'a> GeectlObsGateway<'a> {
                 is_default: Some(alias.as_str()) == default_alias.as_deref(),
                 url,
             });
-            if Some(alias.as_str()) == default_alias.as_deref() {
-                if let Some(gitea) = gitea {
-                    view = view.with_gitea(gitea);
-                }
+            // The maintenance Gitea client serves every
+            // instance's scmsync and maintainership reads, so it
+            // attaches to every view: a production view that is
+            // not the filing alias evaluates its forwards instead
+            // of deferring them for a missing arm.
+            if let Some(gitea) = gitea {
+                view = view.with_gitea(gitea);
             }
             by_instance.insert(alias, view);
         }
@@ -1204,6 +1207,56 @@ mod tests {
             "suse spec"
         );
         assert!(view.for_instance("missing").is_err());
+    }
+
+    #[test]
+    fn maintenance_gitea_client_attaches_to_every_instance_view() {
+        // The maintenance Gitea client serves every instance's
+        // scmsync and maintainership reads: a production view
+        // that is not the filing alias reads through it instead
+        // of deferring for a missing arm.
+        let http = FakeHttpClient::new().with(
+            "https://src.opensuse.org/api/v1/user",
+            r#"{"login": "scarabeus_iv", "full_name": "Tomas Chvatal", "email": "tomas.chvatal@gmail.com"}"#,
+        );
+        let default_obs = ObsClient::new(&http);
+        let mut clients = std::collections::HashMap::new();
+        clients.insert(
+            "default".to_string(),
+            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+        );
+        clients.insert(
+            "suse".to_string(),
+            (
+                "https://api.suse.example".to_string(),
+                ObsClient::with_base_and_credentials(
+                    &http,
+                    "https://api.suse.example",
+                    geectl::auth::Credentials::None,
+                )
+                .unwrap(),
+            ),
+        );
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .expect("gitea client");
+        let gateway = GeectlObsGateway::from_instance_clients(
+            &default_obs,
+            clients
+                .iter()
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
+            Some("default".to_string()),
+            Some(&gitea),
+        );
+        assert_eq!(
+            gateway.for_instance("suse").unwrap().gitea_login().unwrap(),
+            "scarabeus_iv"
+        );
     }
 
     #[test]
