@@ -1595,14 +1595,16 @@ pub enum MarkCollectedOutcome {
 /// path and reporting the run gone. The read is bounded and
 /// symlink-safe — an unbounded `read_to_string` would let a
 /// watcher-written file of any size (or a symlink out of the
-/// handover dir) into the daemon — and the write is atomic (the
-/// same `atomic_write` the writer uses) and preserves every
-/// other field. The transition runs out of `completed` as read:
+/// handover dir) into the daemon — and the write is atomic and
+/// conditional (the guarded write, refusing when the file moved
+/// since the read) and preserves every other field. The
+/// transition runs out of `completed` as read:
 /// a watcher failed/revoked transition that landed before the
 /// read is left in place, not clobbered to collected, so the
-/// terminal state stands for the watcher — but the check and the
-/// write are not atomic, so a transition landing between the read
-/// and the write is still clobbered. A file already gone is
+/// terminal state stands for the watcher — and a transition
+/// landing between the read and the write refuses the same way,
+/// mapping to `NotCompleted`, instead of clobbering the new
+/// terminal state. A file already gone is
 /// already gone: the inner NotFound maps to Gone, like
 /// `read_live` does, instead of erroring on a file that vanished
 /// in between. A malformed file errors: it stays for human
@@ -1617,16 +1619,43 @@ pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, Stri
         }
         Err((_, e)) => return Err(e.to_string()),
     };
-    let mut file: HandoverFile = serde_json::from_str(&text)
+    let mtime = std::fs::metadata(&live).and_then(|m| m.modified()).ok();
+    write_collected_mark(&live, &text, mtime)
+}
+
+/// Write `collected` into a handover file read as `text` at
+/// `live`, but only while the file still holds that text: the
+/// write is conditional on the mtime and content hash the
+/// caller read, so a watcher failed/revoked transition
+/// landing after the read refuses instead of being clobbered
+/// to collected — the caller maps the refusal to
+/// `NotCompleted` and leaves the terminal state standing for
+/// the watcher. Split from the read so a test can drive the
+/// race by sequencing: read, mutate, write.
+fn write_collected_mark(
+    live: &Path,
+    text: &str,
+    mtime: Option<std::time::SystemTime>,
+) -> Result<MarkCollectedOutcome, String> {
+    let mut file: HandoverFile = serde_json::from_str(text)
         .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
     if file.state != HANDOVER_STATE_COMPLETED {
         return Ok(MarkCollectedOutcome::NotCompleted);
     }
     file.state = HANDOVER_STATE_COLLECTED.to_string();
-    let text = serde_json::to_string_pretty(&file)
+    let new_text = serde_json::to_string_pretty(&file)
         .map_err(|e| format!("cannot serialize handover file {}: {e}", live.display()))?;
-    atomic_write(&live, &text)?;
-    Ok(MarkCollectedOutcome::Marked)
+    match atomic_write_if_unchanged(
+        live,
+        &new_text,
+        mtime,
+        Some(hash_bytes(text.as_bytes())),
+        Some(MAX_COMPLETION_FILE_BYTES),
+    ) {
+        Ok(true) => Ok(MarkCollectedOutcome::Marked),
+        Ok(false) => Ok(MarkCollectedOutcome::NotCompleted),
+        Err(e) => Err(e),
+    }
 }
 
 /// Resolve `.` and `..` in a path lexically, without touching
@@ -2626,6 +2655,28 @@ mod tests {
             );
             assert_eq!(read_handover_file(&path).state, state);
         }
+    }
+
+    #[test]
+    fn mark_collected_refuses_a_file_that_moved_since_the_read() {
+        // The mark writes through the guarded write: a watcher
+        // failed transition landing after the read refuses
+        // instead of being clobbered to collected — the file
+        // keeps the terminal state for the watcher.
+        let dir = tempfile::TempDir::new().unwrap();
+        let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        let text = std::fs::read_to_string(&completed).unwrap();
+        let mtime = std::fs::metadata(&completed)
+            .and_then(|m| m.modified())
+            .ok();
+        let mut failed = read_handover_file(&completed);
+        failed.state = HANDOVER_STATE_FAILED.to_string();
+        std::fs::write(&completed, serde_json::to_string_pretty(&failed).unwrap()).unwrap();
+        assert_eq!(
+            write_collected_mark(&completed, &text, mtime).unwrap(),
+            MarkCollectedOutcome::NotCompleted
+        );
+        assert_eq!(read_handover_file(&completed).state, HANDOVER_STATE_FAILED);
     }
 
     #[test]
