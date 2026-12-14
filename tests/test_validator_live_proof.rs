@@ -15,7 +15,9 @@
 //! request-changes is driven dry-run only: the stage can plan but
 //! never writes, so the leg cannot mutate the SR even if the
 //! authority gate passed — and the test pins that it stopped at
-//! the gate (`planned=0`, `requested=0`) against preconditions the
+//! the gate (`planned=0`, `requested=0`, exactly one record
+//! skipped, and the binding still matching after the stage)
+//! against preconditions the
 //! `read` section asserted (a pending ask, no submit-side build
 //! failure, no review asked of the acting identity). Run `post`
 //! only for the leaf-7 proof, against SRs the `read` run already
@@ -47,7 +49,9 @@ use freshcrab::review_queue::{
     ReviewBinding, ReviewQueue, ReviewRecord, Ruleset, SignalSnapshot,
 };
 use geectl::auth::Credentials;
-use geectl::pull_request::{PullRequestBackend, PullRequestClient, PullRequestRef};
+use geectl::pull_request::{
+    PullRequestBackend, PullRequestClient, PullRequestRef, PullRequestStatus,
+};
 use std::env;
 use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -323,7 +327,8 @@ fn validator_live_proof() {
     // only: the stage can plan but never writes, so the leg cannot
     // mutate the SR even if the authority gate passed. The test
     // pins that it stopped at the gate (`planned=0`,
-    // `requested=0`): the `read` section already proved no review
+    // `requested=0`, one record skipped, binding unchanged after
+    // the stage): the `read` section already proved no review
     // is asked of the acting identity, so the authority gate is
     // the only gate left that can stop the record before planning.
     // The queue store holds only the seeded records.
@@ -392,7 +397,7 @@ fn validator_live_proof() {
     // moved between the read section and classify_records, the
     // stage would see no actionable record and the planned==0 /
     // requested==0 pins below would pass vacuously.
-    {
+    let stored_binding = {
         let bad = queue
             .find("default", &format!("obs:{bad_id}"))
             .expect("the bad SR is queued");
@@ -406,7 +411,11 @@ fn validator_live_proof() {
             Some("validator-errors"),
             "the bad SR must still match validator-errors after the post-mode refresh"
         );
-    }
+        // The record must carry the binding the stage re-checks
+        // against the live SR: without one the re-check refuses
+        // outright and the skip below would be vacuous.
+        bad.binding.clone().expect("the bad SR carries its binding")
+    };
     if warn_id.is_some() {
         let commented = comment_on(
             &source,
@@ -449,15 +458,42 @@ fn validator_live_proof() {
         Some(&freshness),
     );
     eprintln!(
-        "request-changes report: requested={} planned={} skipped_other={}",
-        staged.requested, staged.planned, staged.skipped_other
+        "request-changes report: requested={} planned={} skipped_other={} skipped_not_refreshed={} skipped_unchanged={} skipped_already_requested={} failed={} cap_stopped={} canary_stopped={}",
+        staged.requested,
+        staged.planned,
+        staged.skipped_other,
+        staged.skipped_not_refreshed,
+        staged.skipped_unchanged,
+        staged.skipped_already_requested,
+        staged.failed,
+        staged.cap_stopped,
+        staged.canary_stopped,
     );
     // Dry-run, so nothing could have posted; and nothing was even
     // planned — the record stopped at the authority gate, which
     // the `read` section proved is the stop it must take (no
-    // review asked of the acting identity). No assertion on the
-    // generic `skipped_other` counter: it cannot say which gate
-    // stopped the record.
+    // review asked of the acting identity). The skip shape pins
+    // that the stage visited the record and stopped it there:
+    // exactly one record skipped via `skipped_other`, no other
+    // skip counter fired. A
+    // `skipped_other` of 0 would mean the stage saw no target at
+    // all — an empty report passes planned==0/requested==0
+    // vacuously — and the sibling zero pins rule out the other
+    // deterministic skip paths (not-refreshed, already-recorded,
+    // already-requested, cap, canary). The body guard
+    // (check_comment_body/check_body_size) sits before the authority
+    // check, but it is deterministic on the snapshot the read
+    // section already printed — a failure there would fail
+    // identically on every run, so it is not a race the pins must
+    // distinguish. What the counters cannot
+    // distinguish is a re-check skip: a push landing so the
+    // binding mismatches, or a transient read failure, counts the
+    // same `skipped_other`. The binding is therefore re-read
+    // below: if it moved during the stage, the skip may be the
+    // re-check's, not the authority gate's, and the proof fails
+    // instead of passing vacuously. A transient read failure that
+    // recovered leaves no trace in the counters; that stays a
+    // race-only residual, not a deterministic gate.
     assert_eq!(
         staged.requested, 0,
         "request-changes must not post without an asked review"
@@ -465,6 +501,40 @@ fn validator_live_proof() {
     assert_eq!(
         staged.planned, 0,
         "request-changes must not plan without an asked review: the stage stopped at the authority gate"
+    );
+    assert_eq!(
+        staged.skipped_other, 1,
+        "the stage must have visited exactly one record and skipped it: skipped_other==0 means no target reached the stage"
+    );
+    assert_eq!(staged.skipped_not_refreshed, 0);
+    assert_eq!(staged.skipped_unchanged, 0);
+    assert_eq!(staged.skipped_already_requested, 0);
+    assert_eq!(staged.failed, 0);
+    assert_eq!(staged.cap_stopped, 0);
+    assert_eq!(staged.canary_stopped, 0);
+    // The binding must still match the live SR after the stage: a
+    // push landing mid-stage would make the stage's re-check
+    // refuse the record (the same skipped_other) without the
+    // authority gate ever being exercised.
+    let bad_num: u64 = bad_id.parse().expect("SR id is numeric");
+    let fresh_pr = source.show(&PullRequestRef::Obs(bad_num)).unwrap();
+    // The SR must still be open: a close or decline mid-stage
+    // skips via the re-check's not-open path (the same
+    // skipped_other) while the binding still matches.
+    assert_eq!(
+        fresh_pr.status,
+        PullRequestStatus::Open,
+        "the bad SR is no longer open after the request-changes stage: the skip may be the re-check, not the authority gate"
+    );
+    let live_binding = ReviewBinding {
+        source_repository: fresh_pr.source.repository.clone(),
+        source_commit: fresh_pr.source.commit.clone(),
+        target_repository: fresh_pr.target.repository.clone(),
+        target_commit: fresh_pr.target.commit.clone(),
+    };
+    assert_eq!(
+        live_binding, stored_binding,
+        "the bad SR's binding moved during the request-changes stage: the skip may be a re-check mismatch, not the authority gate"
     );
     queue.save(&DryRun::new(false)).unwrap();
     let _ = fs::remove_file(&path);
