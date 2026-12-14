@@ -1656,13 +1656,25 @@ mod tests {
     #[test]
     fn handover_path_split_is_shared_by_both_readers() {
         // Both readers derive the parent/name split through
-        // handover_parent_and_name, so a path with no parent —
-        // or no file name — fails the same way on either reader.
-        for path in [Path::new("x.json"), Path::new("/"), Path::new("foo/..")] {
-            let from_err = HandoverFile::read_from(path).unwrap_err();
-            let (_, bounded_err) = read_bounded_handover(path).unwrap_err();
+        // handover_parent_and_name, so a path with no parent,
+        // no file name, or a non-UTF-8 file name fails the same
+        // way on either reader.
+        use std::os::unix::ffi::OsStrExt;
+        let non_utf8 = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/\xff.json"));
+        for path in [
+            PathBuf::from("x.json"),
+            PathBuf::from("/"),
+            PathBuf::from("foo/.."),
+            non_utf8.clone(),
+        ] {
+            let from_err = HandoverFile::read_from(&path).unwrap_err();
+            let (_, bounded_err) = read_bounded_handover(&path).unwrap_err();
             assert_eq!(from_err.to_string(), bounded_err.to_string(), "{path:?}");
         }
+        // The non-UTF-8 name fails at the to_str() step, before
+        // any file read: the error names the missing file name.
+        let err = HandoverFile::read_from(&non_utf8).unwrap_err();
+        assert!(err.to_string().contains("has no file name"), "{err}");
     }
 
     #[test]
