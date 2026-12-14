@@ -1086,3 +1086,91 @@ Mapped to existing work, no new issue: the ruleset file + evaluator
 is #21 steps 3–7 (the pr-guard rule set is its reference); the
 `review_queue.json` conflict is #41, resolved by folding the review
 records into the single store.
+
+## #632 orchestration helpers — implemented in freshcrab
+
+The skill's orchestration helpers (`batch-status.py`,
+`heartbeat.py check`, the escalation path, the token accounting,
+`update-find`, the container-idle check) are covered in freshcrab
+as follows. The skill keeps its scripts until freshcrab covers
+the behaviour, then drops them.
+
+### Batch board → queue store
+
+Each entry carries an append-only event journal in the store
+(`events`, capped at 200 per entry, oldest dropped first): the
+journal lives on the entry in the same guarded save as the store,
+not in a sidecar JSONL file. The board phases map onto freshcrab
+states: `updating`/`gating`/`reviewing`/`fixing` are `in_progress`
+with the lock step; `ready-to-file` is a pending filing;
+`filed`/`landed`/`forwarded` are the submitter/forward states;
+`blocked` is `blocked`; `waiting-user` is `escalated` with an
+open decision. `freshcrab status --json` lists open items with
+their phase, step, agent, blocker, ask, options, stale flag and
+journal; the web UI queue rows carry the phase, stale flag and
+ask, and the item page carries the full entry. `freshcrab event`
+records a transition with the board's validation rules: unknown
+phases, bad package names, control characters and text over 300
+characters are refused; `--ask` needs `--to waiting-user`;
+`--options` needs `--ask`; versions only with `--to queued`. A
+`queued` event for an unknown item creates the entry and needs
+`--factory-version` and `--upstream-version` — freshcrab entries
+are watcher-created with versions, so the board's bare creation
+does not transfer. There is no `event --resolve`: a decision
+resolves through `decide`, and the resolution is journaled so the
+worker picks it up.
+
+### Stall detection → lock progress + `claim`
+
+Stall detection is freshcrab's job already: lock progress, stale
+reclaim, content-silence escalation and dispatch limits. The one
+missing wire was the external-worker case — a worker freshcrab
+did not spawn but which works a handover. `freshcrab claim
+<package> --worker <id> [--run <id>]` takes the queue lock for
+that worker (a live holder is refused, a stale lock is reclaimed),
+so `heartbeat` works for it and lock progress feeds the same
+stale reclaim and content-silence escalation. The wake half is
+the generic handover watcher (#630), not built here.
+
+### Escalation → notify
+
+An escalation notification carries the ask text and its options
+in the message, informational only — no approve action, approval
+stays on the forge. Exactly one notification goes out per
+decision, durably: the entry stores the `reason|fingerprint`
+marker, so a re-escalation of the same unknown notifies nothing
+across restarts, a new unknown notifies again, and the decision
+clears the marker. Resolution goes through the existing `decide`
+endpoint and is recorded in the entry journal.
+
+### Token accounting → observer ledger
+
+Token use is attributed per (package, step, model, backend) in
+the observer ledger, with the cache/fresh split kept: each row
+carries input, output, cache-read and cache-write tokens and the
+priced cost. `freshcrab record-tokens` accepts metered numbers
+from an external watcher (`--package --step --model --backend
+--input --output [--cache-read] [--cache-write]`; the model
+must be priced in the config). Attribution rows are metered use,
+not ledger spend: the collect path records the full split in the
+row while the ledger spend is only the overshoot over the
+action-unit estimate, so the row costs deliberately do not sum to
+the ledger totals. `freshcrab status` (text and `--json`) and the
+web UI budget panel show the breakdown by package and phase.
+Failed reads are never treated as zero: an unpriced model errors,
+and a zero split records no row.
+
+### Container idle → `status --in-flight`
+
+`freshcrab status --in-flight [--json]` answers from the store
+alone, so it survives a container restart: exit 0 when idle,
+exit 1 when work is in flight. In flight means an `in_progress`
+entry whose lock is live, or a spawn record with no lock; a
+stale/reclaimable lock does not count.
+
+### Not built here
+
+- `update-find` sweeps need maintainer scope, a coverage signal
+  and registry-decides: #629.
+- The wake half of stall detection needs the generic handover
+  watcher: #630.

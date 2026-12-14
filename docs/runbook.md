@@ -538,6 +538,70 @@ unchanged for an hour escalates for human judgment with the frozen
 step and refs in the reason, and is never auto-reclaimed. See the
 progress-signal section in `docs/architecture.md`.
 
+## External workers: `freshcrab event`, `claim`, `record-tokens`
+
+A worker freshcrab did not spawn — an external watcher, a
+handover worker — drives the queue through the same store the
+daemon owns. All three commands are dry-run by default; pass
+`--live` before the subcommand to write. Bad input exits 2.
+
+Record a board transition:
+
+```sh
+freshcrab --live event <package> --to <phase> [--agent <id>] [--event <name>] [--blocker <text>] [--ask <text>] [--options <a,b>] [--instance <instance>]
+```
+
+Phases: `queued`, `updating`, `gating`, `reviewing`, `fixing`,
+`ready-to-file`, `filed`, `landed`, `forwarded`, `blocked`,
+`waiting-user`. A `queued` event for an unknown package creates
+the entry and needs `--factory-version` and `--upstream-version`.
+`--ask` opens a human decision and only goes with `--to
+waiting-user`; `--options` needs `--ask`. `filed`, `landed` and
+`forwarded` are recorded by the submitter/forward path, never by
+an event. A decision resolves through `decide`, never through
+`event` — there is no `--resolve` flag. The command prints
+`<package> <old>→<new>: <event>` on success. Every accepted
+transition appends to the entry's event journal, visible in
+`status --json` and on the item page.
+
+Take the queue lock for an external worker, so `heartbeat` works
+for it:
+
+```sh
+freshcrab --live claim <package> --worker <id> [--run <id>] [--instance <instance>]
+```
+
+The entry must be `pending` or `in_progress`. A live holder is
+refused; the same worker heartbeats; a stale lock is reclaimed.
+After the claim, report progress with `heartbeat` as usual; lock
+progress feeds stale reclaim and content-silence escalation.
+
+Record metered tokens from an external watcher:
+
+```sh
+freshcrab --live record-tokens --package <pkg> --step <step> --model <model> --backend <backend> --input <n> --output <n> [--cache-read <n>] [--cache-write <n>]
+```
+
+The model must be priced in the config's `observer:` section;
+an unpriced model errors. The numbers are metered, never
+estimated, and land in the ledger and in the per-package/per-step
+attribution rows `status` and the web UI budget panel show.
+
+Read the queue as JSON, and gate on in-flight work:
+
+```sh
+freshcrab status --json [--packages <pkg,...>]
+freshcrab status --in-flight [--json]
+```
+
+`status --json` lists open items with their board phase, step,
+agent, blocker, ask, options, stale flag and journal, plus
+counts and the budget breakdown. `status --in-flight` exits 0
+when idle and 1 when work is in flight (an `in_progress` entry
+with a live lock, or a spawn record with no lock); `--json`
+prints `{"in_flight": bool, "entries": [...]}`. Both read the
+store only, so they survive a container restart.
+
 ## Pause via the kill switch
 
 Set `kill_switch: true` in `config.yaml` and restart the container.
