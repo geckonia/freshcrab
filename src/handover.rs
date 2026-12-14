@@ -1424,9 +1424,12 @@ fn sweep_revoke_trash(dir: &Path) {
 /// would clobber it. The trash name is unlinked after the link
 /// lands; the file then lives only at its recorded path.
 fn restore_removed_handover(trash: &Path, live: &Path) -> Result<RevokeAttempt, RevokeError> {
-    match std::fs::symlink_metadata(live) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        _ => {
+    // No stat pre-check: any non-NotFound stat error used to read
+    // as "path taken", even when the path was not taken at all.
+    // The link attempt itself is the check — `hard_link` fails
+    // with EEXIST exactly when the recorded path is taken again.
+    if let Err(e) = std::fs::hard_link(trash, live) {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
             eprintln!(
                 "handover file {} replaced while revoking; moved-aside copy {} left for human triage",
                 live.display(),
@@ -1438,8 +1441,6 @@ fn restore_removed_handover(trash: &Path, live: &Path) -> Result<RevokeAttempt, 
                 trash.display()
             )));
         }
-    }
-    if let Err(e) = std::fs::hard_link(trash, live) {
         return Err(RevokeError::Permanent(format!(
             "cannot put moved-aside handover file {} back at {}: {e}; left for human triage",
             trash.display(),
@@ -2899,6 +2900,25 @@ mod tests {
         let err = recheck_after_revoke(&recorded).unwrap_err();
         assert!(err.is_permanent(), "{err}");
         assert!(err.message().contains("cannot parse"), "{err}");
+    }
+
+    #[test]
+    fn restore_reports_a_stat_error_as_a_failed_restore_not_a_taken_path() {
+        // The restore relies on the hard_link EEXIST result,
+        // not on a stat pre-check: an over-long recorded name
+        // fails the stat without the path being taken, so the
+        // restore reports the failed link instead of claiming
+        // the path is taken again — and the moved-aside copy
+        // stays for triage.
+        let dir = tempfile::TempDir::new().unwrap();
+        let trash = dir.path().join("run-1.revoke-trash-1-1");
+        std::fs::write(&trash, "{}").unwrap();
+        let live = dir.path().join("x".repeat(300));
+        let err = restore_removed_handover(&trash, &live).unwrap_err();
+        assert!(err.is_permanent(), "{err}");
+        assert!(err.message().contains("cannot put moved-aside"), "{err}");
+        assert!(!err.message().contains("taken again"), "{err}");
+        assert!(trash.exists());
     }
 
     #[test]
