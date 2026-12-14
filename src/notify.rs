@@ -2446,6 +2446,8 @@ mod tests {
             testing_graduation_streak: 0,
             testing_graduated: false,
             spawn_record: None,
+            events: Vec::new(),
+            escalation_notified: None,
             created_at: "0".to_string(),
             updated_at: "0".to_string(),
         };

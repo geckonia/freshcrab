@@ -191,6 +191,56 @@ impl TokenUsage {
     }
 }
 
+/// The metered token split for one run or one external report
+/// (#632): the raw counts by token type, so the cache/fresh split
+/// survives into the ledger attribution. `input` is uncached
+/// input only — cache reads and writes are their own fields,
+/// never folded in here.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenSplit {
+    #[serde(default)]
+    pub input: u64,
+    #[serde(default)]
+    pub output: u64,
+    #[serde(default)]
+    pub cache_read: u64,
+    #[serde(default)]
+    pub cache_write: u64,
+}
+
+impl TokenSplit {
+    /// The raw-token total, saturating.
+    pub fn total(self) -> u64 {
+        self.input
+            .saturating_add(self.output)
+            .saturating_add(self.cache_read)
+            .saturating_add(self.cache_write)
+    }
+
+    /// The fresh (uncached) tokens: input + output.
+    pub fn fresh(self) -> u64 {
+        self.input.saturating_add(self.output)
+    }
+
+    /// The cached tokens: reads + writes.
+    pub fn cached(self) -> u64 {
+        self.cache_read.saturating_add(self.cache_write)
+    }
+
+    /// Fold to the ledger's `TokenUsage`: cache tokens join the
+    /// input count at the input price, like
+    /// `CompletionFile::to_token_usage`.
+    pub fn to_token_usage(self) -> TokenUsage {
+        TokenUsage {
+            input: self
+                .input
+                .saturating_add(self.cache_read)
+                .saturating_add(self.cache_write),
+            output: self.output,
+        }
+    }
+}
+
 /// The projected spend over one scope: spent + live reservations +
 /// the new estimate, in (tokens, micros). The one projection rule:
 /// `Observer::check` reads it once for the month base and once for
@@ -270,11 +320,69 @@ struct ClientSpend {
     cost_micros: u64,
 }
 
+/// One attribution row: the metered token use for one
+/// (package, step, model, backend) key (#632). The rows are the
+/// breakdown `status` and the web UI show: metered use, not
+/// ledger spend — the ledger totals are estimate + overshoot,
+/// while a row carries the full metered split of the run or
+/// report it came from, priced at the model. A reader summing
+/// `cost_micros` over the rows gets the priced metered use, not
+/// the ledger total; the two deliberately do not agree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TokenAttribution {
+    pub package: String,
+    pub step: String,
+    pub model: String,
+    pub backend: String,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_micros: u64,
+}
+
+/// Merge attribution rows on the (package, step, model,
+/// backend) key, summing tokens and cost, sorted by the key:
+/// the one merge rule for the snapshot breakdowns, so today
+/// and month rows read the same shape.
+fn merge_attribution_rows(
+    rows: impl IntoIterator<Item = TokenAttribution>,
+) -> Vec<TokenAttribution> {
+    let mut merged: Vec<TokenAttribution> = Vec::new();
+    for row in rows {
+        if let Some(existing) = merged.iter_mut().find(|r| {
+            r.package == row.package
+                && r.step == row.step
+                && r.model == row.model
+                && r.backend == row.backend
+        }) {
+            existing.input = existing.input.saturating_add(row.input);
+            existing.output = existing.output.saturating_add(row.output);
+            existing.cache_read = existing.cache_read.saturating_add(row.cache_read);
+            existing.cache_write = existing.cache_write.saturating_add(row.cache_write);
+            existing.cost_micros = existing.cost_micros.saturating_add(row.cost_micros);
+        } else {
+            merged.push(row);
+        }
+    }
+    merged.sort_by(|a, b| {
+        (&a.package, &a.step, &a.model, &a.backend)
+            .cmp(&(&b.package, &b.step, &b.model, &b.backend))
+    });
+    merged
+}
+
 /// One UTC day's spend, per client.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct DaySpend {
     #[serde(default)]
     clients: BTreeMap<String, ClientSpend>,
+    /// Per-(package, step, model, backend) metered use for the
+    /// day (#632). Rows merge on the key; the day's rows are the
+    /// breakdown source. Absent on ledgers written before
+    /// attribution landed.
+    #[serde(default)]
+    pub attribution: Vec<TokenAttribution>,
 }
 
 /// The persisted ledger: the month it covers and the per-day spend.
@@ -623,6 +731,12 @@ pub struct BudgetSnapshot {
     /// recomputed in the UI layer; the computed allowances are
     /// already in `daily_allowances`.
     pub pacing: (Option<u64>, Option<u64>, u32),
+    /// The metered-use breakdown (#632): attribution rows for
+    /// today and for the current month, merged on
+    /// (package, step, model, backend). Metered use, not ledger
+    /// spend — see `TokenAttribution`.
+    pub attribution_today: Vec<TokenAttribution>,
+    pub attribution_month: Vec<TokenAttribution>,
 }
 
 /// The central observer: the budget settings, the persisted ledger,
@@ -1021,7 +1135,37 @@ impl Observer {
                     .map(|cap| cap.saturating_sub(spent_month.1)),
                 days_remaining_in_month(today.0, today.1, today.2),
             ),
+            attribution_today: self.attribution_today_at(today),
+            attribution_month: self.attribution_month_at(today),
         }
+    }
+
+    /// Today's attribution rows, merged on the key: the day's
+    /// rows as recorded.
+    fn attribution_today_at(&self, today: (u32, u32, u32)) -> Vec<TokenAttribution> {
+        let (year, month, day) = today;
+        let Some(spend) = self.ledger.days.get(&day_key_from_civil(year, month, day)) else {
+            return Vec::new();
+        };
+        merge_attribution_rows(spend.attribution.iter().cloned())
+    }
+
+    /// The current month's attribution rows, merged across days:
+    /// a stale ledger month reads as empty, like the month
+    /// spend — no live path records without rolling over first.
+    fn attribution_month_at(&self, today: (u32, u32, u32)) -> Vec<TokenAttribution> {
+        let (year, month, _) = today;
+        if self.ledger.month != month_key(year, month) {
+            return Vec::new();
+        }
+        let prefix = month_key(year, month);
+        merge_attribution_rows(
+            self.ledger
+                .days
+                .iter()
+                .filter(|(day, _)| day.starts_with(&prefix))
+                .flat_map(|(_, spend)| spend.attribution.iter().cloned()),
+        )
     }
 
     /// Spend in the current month: (raw tokens, micro-dollars).
@@ -1480,6 +1624,128 @@ impl Observer {
             return Ok(0);
         }
         self.record_spend(BudgetClient::Obs, model, overshoot, dry_run)
+    }
+
+    /// Record a completed run's metered actuals with attribution
+    /// (#632): the collect path's attributed twin of
+    /// `record_metered_actual`. The LEDGER spend is the overshoot
+    /// over the action-unit estimate, exactly like
+    /// `record_metered_actual` — the estimate already stands, so
+    /// only the overshoot is new spend. The ATTRIBUTION row
+    /// carries the run's full metered split (the true token use
+    /// for the package and step), priced at the model: the
+    /// breakdown shows metered use, the ledger totals show
+    /// budget spend, and the two deliberately do not sum to each
+    /// other. A zero overshoot still records the attribution row
+    /// (the run spent tokens; the estimate covered them) — only
+    /// the ledger write is skipped. An unpriced model errors, and
+    /// the caller logs it and lets the estimate stand. Returns
+    /// the ledger micros recorded for this call (the overshoot
+    /// cost, not the row's priced cost).
+    pub fn record_attributed(
+        &mut self,
+        package: &str,
+        step: &str,
+        backend: &str,
+        model: &str,
+        split: TokenSplit,
+        dry_run: &DryRun,
+    ) -> Result<u64, BudgetError> {
+        if let Some(error) = &self.degraded {
+            return Err(error.clone());
+        }
+        let today = today_utc();
+        self.prune_expired_reservations(now_unix());
+        let estimate = self.action_unit_estimate();
+        let actual = split.to_token_usage();
+        let overshoot = TokenUsage {
+            input: actual.input.saturating_sub(estimate.input),
+            output: actual.output.saturating_sub(estimate.output),
+        };
+        let mut cost = 0;
+        if overshoot.total() != 0 {
+            cost = self.record_spend_inner_at(BudgetClient::Obs, model, overshoot, today)?;
+        }
+        self.record_attribution_inner_at(package, step, backend, model, split, today)?;
+        self.save(dry_run)?;
+        Ok(cost)
+    }
+
+    /// Record metered tokens from an external watcher (#632):
+    /// the `freshcrab record-tokens` backend. An external session
+    /// has no dispatch estimate, so the full split IS the spend:
+    /// it lands in the ledger (under the Obs client) and in the
+    /// attribution rows, in one save. The caller is the watcher
+    /// that meters the session (the opencode server's per-session
+    /// counts); the numbers are metered, never estimated.
+    /// Returns the ledger micros recorded for this call.
+    pub fn record_external_metered(
+        &mut self,
+        package: &str,
+        step: &str,
+        backend: &str,
+        model: &str,
+        split: TokenSplit,
+        dry_run: &DryRun,
+    ) -> Result<u64, BudgetError> {
+        if let Some(error) = &self.degraded {
+            return Err(error.clone());
+        }
+        let today = today_utc();
+        self.prune_expired_reservations(now_unix());
+        let cost =
+            self.record_spend_inner_at(BudgetClient::Obs, model, split.to_token_usage(), today)?;
+        self.record_attribution_inner_at(package, step, backend, model, split, today)?;
+        self.save(dry_run)?;
+        Ok(cost)
+    }
+
+    /// Merge one metered split into today's attribution rows
+    /// (#632): the row for the (package, step, model, backend)
+    /// key accumulates the split, priced at the model — zero
+    /// tokens cost nothing and need no price, like `cost_of`.
+    /// The rollover runs here too, so a zero-overshoot collect
+    /// (which skips the spend write) still lands the row in the
+    /// current month.
+    fn record_attribution_inner_at(
+        &mut self,
+        package: &str,
+        step: &str,
+        backend: &str,
+        model: &str,
+        split: TokenSplit,
+        today: (u32, u32, u32),
+    ) -> Result<(), BudgetError> {
+        self.maybe_rollover_at(today)?;
+        let (year, month, day) = today;
+        let key = day_key_from_civil(year, month, day);
+        let cost = self.cost_of(model, split.to_token_usage())?;
+        let day = self.ledger.days.entry(key).or_default();
+        if let Some(row) = day.attribution.iter_mut().find(|row| {
+            row.package == package
+                && row.step == step
+                && row.model == model
+                && row.backend == backend
+        }) {
+            row.input = row.input.saturating_add(split.input);
+            row.output = row.output.saturating_add(split.output);
+            row.cache_read = row.cache_read.saturating_add(split.cache_read);
+            row.cache_write = row.cache_write.saturating_add(split.cache_write);
+            row.cost_micros = row.cost_micros.saturating_add(cost);
+        } else {
+            day.attribution.push(TokenAttribution {
+                package: package.to_string(),
+                step: step.to_string(),
+                model: model.to_string(),
+                backend: backend.to_string(),
+                input: split.input,
+                output: split.output,
+                cache_read: split.cache_read,
+                cache_write: split.cache_write,
+                cost_micros: cost,
+            });
+        }
+        Ok(())
     }
 
     pub fn record_spend(
