@@ -1497,8 +1497,9 @@ fn collect_muse_entry(
         // in place, not clobbered: it keeps its terminal state
         // for the watcher, and the routing already cleared the
         // spawn, so the run is not collected twice. A move landing
-        // between the read and the write is still clobbered — the
-        // check and the write are not atomic.
+        // between the read and the write refuses the guarded
+        // write and maps to `NotCompleted`, so it is left in
+        // place the same way.
         match mark_handover_collected(std::path::Path::new(handover_path)) {
             Ok(MarkCollectedOutcome::Marked) | Ok(MarkCollectedOutcome::Gone) => {}
             Ok(MarkCollectedOutcome::NotCompleted) => {
