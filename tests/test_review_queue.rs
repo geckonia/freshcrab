@@ -309,7 +309,8 @@ fn comment_stage_posts_once_across_runs() {
             "author": {"author": "someone", "is_own_filing": false, "is_package_maintainer": true},
             "package": {"package": "foo", "is_excluded": false, "is_security": false, "cve_ids": []},
             "server": {"status": "open", "draft": false, "mergeable": null},
-            "read_errors": []
+            "read_errors": [],
+            "validator": {"status": "clean"}
         });
         queue.set_signal_snapshot("default", "obs:42", snapshot);
         queue.save(&live_run).unwrap();
