@@ -113,11 +113,14 @@ fn assert_no_asked_review_for(source: &PullRequestClient, snapshot: &SignalSnaps
         if entry.state != "asked" {
             continue;
         }
-        eprintln!("asked review on the bad SR: {}", entry.reviewer);
+        eprintln!(
+            "asked review on the bad SR: {} reviewer parts",
+            entry.reviewer.split(", ").count()
+        );
         for part in entry.reviewer.split(", ") {
-            assert_ne!(
-                part, asked,
-                "a review is asked of the acting identity {login} on the bad SR"
+            assert!(
+                part != asked,
+                "a review is asked of the acting identity on the bad SR"
             );
             if let Some(group) = part.strip_prefix("group ") {
                 let members = source
@@ -125,7 +128,7 @@ fn assert_no_asked_review_for(source: &PullRequestClient, snapshot: &SignalSnaps
                     .unwrap_or_else(|e| panic!("cannot read members of asked group {group}: {e}"));
                 assert!(
                     !members.iter().any(|m| m == login),
-                    "the acting identity {login} is in asked group {group} on the bad SR"
+                    "the acting identity is in asked group {group} on the bad SR"
                 );
             }
         }
