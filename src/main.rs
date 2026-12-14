@@ -1375,10 +1375,10 @@ fn check_packages(packages: &Option<Vec<String>>) -> Result<(), String> {
 /// config file's `[instances]` table and the environment, so the
 /// alias variables and `_FILE` variants work here exactly as they
 /// do on the queue side. When the geectl resolver finds nothing,
-/// the daemon's documented pair is tried, so a deployment that
-/// only sets it keeps authenticating. Nothing configured anywhere
-/// reads as no credentials. An API key resolves to bearer
-/// credentials, not only the username/password pair.
+/// there are no credentials: no other source is consulted — the
+/// legacy OSC pair is gone, and nothing configured anywhere reads
+/// as no credentials. An API key resolves to bearer credentials,
+/// not only the username/password pair.
 fn obs_credentials_for_default() -> Result<(String, Option<Credentials>), GeectlError> {
     let file_config = geectl::config::load_config()?;
     let effective = geectl::config::effective_config(&file_config)?;
@@ -1392,30 +1392,8 @@ fn obs_credentials_for_default() -> Result<(String, Option<Credentials>), Geectl
         obs_default,
         &file_config.instances,
     )? {
-        Credentials::None => Ok((obs_default.to_string(), osc_credentials_from_env()?)),
+        Credentials::None => Ok((obs_default.to_string(), None)),
         creds => Ok((obs_default.to_string(), Some(creds))),
-    }
-}
-
-/// The daemon's documented OBS pair (`OSC_USERNAME` /
-/// `OSC_PASSWORD`), as geectl Basic credentials. None when either
-/// variable is unset or empty. The pair is validated with geectl's
-/// `validate_basic` (no `:` in the username, non-empty password), so
-/// a malformed pair fails fast here instead of 401ing at the first
-/// request. Tried only when the geectl resolver finds nothing.
-fn osc_credentials_from_env() -> Result<Option<Credentials>, GeectlError> {
-    let username = std::env::var("OSC_USERNAME")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    let password = std::env::var("OSC_PASSWORD")
-        .ok()
-        .filter(|v| !v.trim().is_empty());
-    match (username, password) {
-        (Some(username), Some(password)) => {
-            let (username, password) = geectl::auth::validate_basic(&username, &password)?;
-            Ok(Some(Credentials::Basic { username, password }))
-        }
-        _ => Ok(None),
     }
 }
 
@@ -1933,22 +1911,6 @@ mod tests {
             "expected the read on the custom base, got {:?}",
             http.gets()
         );
-    }
-
-    #[test]
-    fn osc_pair_is_used_when_set_and_ignored_when_incomplete() {
-        std::env::set_var("OSC_USERNAME", "someone");
-        std::env::set_var("OSC_PASSWORD", "secret");
-        let creds = osc_credentials_from_env().expect("pair reads");
-        assert!(matches!(
-            creds,
-            Some(Credentials::Basic { username, password })
-                if username == "someone" && password == "secret"
-        ));
-        std::env::remove_var("OSC_PASSWORD");
-        let creds = osc_credentials_from_env().expect("pair reads");
-        assert!(creds.is_none());
-        std::env::remove_var("OSC_USERNAME");
     }
 
     #[test]

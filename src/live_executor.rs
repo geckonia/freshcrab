@@ -100,10 +100,20 @@ pub struct WorkerContext {
     /// never the raw entry label — an unlabeled entry's worker
     /// reads the filing alias here, and a `default` alias on
     /// another URL reads `default` without the default's plain
-    /// credentials. The in-container geectl resolves this alias
-    /// to the same URL the daemon's gateway view uses, so the
-    /// worker URL and its credentials come from one resolution.
+    /// credentials. The alias alone never selects the server:
+    /// two instances can share an alias on different URLs, so
+    /// the container is pinned to the URL explicitly (see
+    /// `obs_url`), and the alias and the URL come from the one
+    /// resolution the daemon made.
     pub instance: String,
+    /// The OBS API URL the worker's geectl talks to: the URL the
+    /// daemon's gateway view resolved for this instance, pinned
+    /// as `GEECTL_OBS_URL` in the container. Empty when the
+    /// daemon resolved no URL; the container then falls back to
+    /// the config file, as before. Old context files without
+    /// this field still parse.
+    #[serde(default)]
+    pub obs_url: String,
     pub plan: UpdatePlan,
     #[serde(default)]
     pub handoff: Option<HandoffRecord>,
@@ -716,16 +726,12 @@ fn per_instance_obs_names(env_names: &[String], alias: &str) -> Vec<String> {
 }
 
 /// The plain OBS credential names in [`CREDENTIAL_ENV`]: the
-/// legacy OSC pair and the geectl pair and API key. They are the
-/// default instance's credentials.
+/// geectl pair and API key. They are the default instance's
+/// credentials.
 fn is_obs_credential_name(name: &str) -> bool {
     matches!(
         name,
-        "OSC_USERNAME"
-            | "OSC_PASSWORD"
-            | "GEECTL_OBS_USERNAME"
-            | "GEECTL_OBS_PASSWORD"
-            | "GEECTL_OBS_APIKEY"
+        "GEECTL_OBS_USERNAME" | "GEECTL_OBS_PASSWORD" | "GEECTL_OBS_APIKEY"
     )
 }
 
@@ -781,8 +787,7 @@ pub fn provider_api_key_env(model: &str) -> Option<String> {
 }
 
 /// Whether an env name is passed through to the worker container:
-/// present in the daemon's environment with a non-blank value
-/// (mirroring `obs_credentials_from_env` in main.rs).
+/// present in the daemon's environment with a non-blank value.
 /// An empty-valued name must not be passed: `podman run -e NAME`
 /// with an empty value sets it empty in the container, shadowing
 /// whatever the image carries. A non-UTF-8 value is passed when
@@ -865,6 +870,12 @@ pub struct ContainerSpec {
     /// Credential env var names to pass through (`-e NAME`),
     /// never values.
     pub env_passthrough: Vec<String>,
+    /// Explicit env assignments for the container (`-e NAME=VALUE`):
+    /// values the daemon sets itself, never passthrough — the
+    /// worker's OBS URL pin (`GEECTL_OBS_URL`), which must name
+    /// the resolved URL exactly instead of arriving through the
+    /// daemon's environment. Empty when nothing is pinned.
+    pub env_values: Vec<(String, String)>,
     /// The host geectl config file, mounted read-only at the
     /// container's config path when present: the worker's geectl
     /// reads the same `[instances]` table the daemon scanned.
@@ -895,7 +906,8 @@ pub trait ContainerSpawner {
 /// shape is pinned by a unit test: detached, removed on exit,
 /// named, confined, one read-write workdir mount,
 /// an optional read-only geectl config mount, env passthrough
-/// by name only, then the image and the agent command.
+/// by name only plus the explicit env assignments, then the image
+/// and the agent command.
 pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
     let mut argv = vec![
         "run".to_string(),
@@ -929,6 +941,10 @@ pub fn podman_run_argv(spec: &ContainerSpec) -> Vec<String> {
         argv.push("-e".to_string());
         argv.push(name.clone());
     }
+    for (name, value) in &spec.env_values {
+        argv.push("-e".to_string());
+        argv.push(format!("{name}={value}"));
+    }
     argv.push(spec.image.clone());
     argv.extend(spec.command.iter().cloned());
     argv
@@ -944,8 +960,9 @@ pub fn podman_kill_argv(container_id: &str) -> Vec<String> {
 
 /// The production spawner: `podman run` from [`podman_run_argv`].
 /// A detached run prints the container id on stdout; a failure
-/// surfaces podman's stderr, never the env values (the argv
-/// carries names only).
+/// surfaces podman's stderr, never the credential values (the argv
+/// carries credential names only; the one explicit value is the
+/// OBS URL, not a secret).
 pub struct PodmanSpawner;
 
 impl ContainerSpawner for PodmanSpawner {
@@ -1071,6 +1088,25 @@ impl LiveExecutor {
             .into_iter()
             .filter(|name| env_present_and_nonblank(name))
             .collect();
+        // Pin the worker to the URL the daemon resolved: the
+        // daemon's environment carries no `GEECTL_OBS_URL`
+        // passthrough, so without this the in-container geectl
+        // would resolve the alias from the config file alone —
+        // and a daemon running on a custom URL would file to
+        // that URL while its worker filed to production. The
+        // alias still resolves from the mounted config file, so
+        // the pin and the file agree; the pin covers the
+        // default-resolution divergence. No URL resolved means
+        // nothing to pin: an empty value would shadow the config
+        // file's URL, so the pin is omitted instead.
+        let env_values: Vec<(String, String)> = if resolved.url.is_empty() {
+            Vec::new()
+        } else {
+            vec![(
+                geectl::config::OBS_URL_VAR.to_string(),
+                resolved.url.clone(),
+            )]
+        };
         // The container runs as the workdir owner:
         // the daemon just created the workdir, so its owner is
         // the daemon user.
@@ -1086,6 +1122,7 @@ impl LiveExecutor {
             workdir_host: workdir.to_path_buf(),
             run_as,
             env_passthrough,
+            env_values,
             geectl_config: Self::geectl_config_file(),
             command: Self::agent_command(agent, run_id),
         })
@@ -1210,6 +1247,7 @@ impl UpdateExecutor for LiveExecutor {
             run_id: run_id.clone(),
             package: plan.package.clone(),
             instance: resolved.alias.clone(),
+            obs_url: resolved.url.clone(),
             plan: plan.clone(),
             handoff: handoff.cloned(),
             handoff_decision: handoff_decision.cloned(),
@@ -1702,11 +1740,10 @@ mod tests {
 
     #[test]
     fn empty_valued_env_names_are_not_passed_through() {
-        // An empty (or blank) value is filtered like
-        // `obs_credentials_from_env` does: passing
-        // the name would set it empty in the container. The
-        // probe name is unique to this test, so no parallel
-        // test reads it.
+        // An empty (or blank) value is filtered: passing the
+        // name would set it empty in the container. The probe
+        // name is unique to this test, so no parallel test reads
+        // it.
         std::env::set_var("FRESHCRAB_509_TEST_VAR", "");
         assert!(!env_present_and_nonblank("FRESHCRAB_509_TEST_VAR"));
         std::env::set_var("FRESHCRAB_509_TEST_VAR", "   ");
@@ -1728,6 +1765,7 @@ mod tests {
                 "GEECTL_OBS_USERNAME".to_string(),
                 "ANTHROPIC_API_KEY".to_string(),
             ],
+            env_values: Vec::new(),
             geectl_config: None,
             command: vec![
                 "opencode".to_string(),
@@ -1771,6 +1809,57 @@ mod tests {
     }
 
     #[test]
+    fn podman_argv_carries_explicit_env_values() {
+        // Explicit assignments ride `-e NAME=VALUE`, after the
+        // name-only passthrough and before the image: the OBS URL
+        // pin must reach the container as a value, never as a
+        // name to look up in the daemon's environment.
+        let spec = ContainerSpec {
+            image: "localhost/freshcrab-worker:latest".to_string(),
+            container_name: "freshcrab-worker-run-1".to_string(),
+            workdir_host: PathBuf::from("/srv/freshcrab/runs/run-1"),
+            run_as: "1001:1001".to_string(),
+            env_passthrough: vec!["GEECTL_OBS_USERNAME".to_string()],
+            env_values: vec![(
+                "GEECTL_OBS_URL".to_string(),
+                "https://api.suse.example".to_string(),
+            )],
+            geectl_config: None,
+            command: vec!["opencode".to_string(), "run".to_string()],
+        };
+        assert_eq!(
+            podman_run_argv(&spec),
+            vec![
+                "run",
+                "-d",
+                "--rm",
+                "--name",
+                "freshcrab-worker-run-1",
+                "--user",
+                "1001:1001",
+                "--cap-drop=ALL",
+                "--security-opt=no-new-privileges",
+                "--pids-limit=1024",
+                "--memory=8g",
+                "-v",
+                "/srv/freshcrab/runs/run-1:/work:rw",
+                "-e",
+                "HOME=/work",
+                "-e",
+                "GEECTL_OBS_USERNAME",
+                "-e",
+                "GEECTL_OBS_URL=https://api.suse.example",
+                "localhost/freshcrab-worker:latest",
+                "opencode",
+                "run",
+            ]
+            .into_iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
     fn podman_argv_mounts_the_geectl_config_read_only() {
         let spec = ContainerSpec {
             image: "localhost/freshcrab-worker:latest".to_string(),
@@ -1778,6 +1867,7 @@ mod tests {
             workdir_host: PathBuf::from("/srv/freshcrab/runs/run-1"),
             run_as: "1001:1001".to_string(),
             env_passthrough: vec!["GEECTL_OBS_USERNAME".to_string()],
+            env_values: Vec::new(),
             geectl_config: Some(PathBuf::from("/srv/freshcrab/geectl/config.toml")),
             command: vec!["opencode".to_string(), "run".to_string()],
         };
@@ -2125,6 +2215,60 @@ mod tests {
         let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
         assert_eq!(context.instance, "suse");
         assert_eq!(spawned.borrow().len(), 1);
+    }
+
+    #[test]
+    fn execute_live_pins_the_worker_to_the_resolved_obs_url() {
+        // The worker container is pinned to the URL the daemon
+        // resolved — the alias alone cannot select the server,
+        // because two instances can share an alias on different
+        // URLs. The pin rides `GEECTL_OBS_URL` in the spec, and
+        // the context carries the same URL. A context file from
+        // before the pin still parses, with an empty URL.
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = opencode_agent(dir.path());
+        let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
+        let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        let mut plan = factory_plan();
+        plan.instance = "suse".to_string();
+        let mut gateway = FakeObsGateway::new();
+        let mut suse = FakeObsGateway::new();
+        suse.resolved = Some(ResolvedInstance {
+            alias: "suse".to_string(),
+            is_default: false,
+            url: "https://api.suse.example".to_string(),
+        });
+        gateway.by_instance.insert("suse".to_string(), suse);
+        gateway.default_alias = Some("suse".to_string());
+        let view = gateway.for_instance("suse").unwrap();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, view, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        let workdir = Path::new(&spawn.workdir);
+        let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
+        let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
+        assert_eq!(context.instance, "suse");
+        assert_eq!(context.obs_url, "https://api.suse.example");
+        let specs = spawned.borrow();
+        assert_eq!(specs.len(), 1);
+        assert!(
+            specs[0].env_values.contains(&(
+                "GEECTL_OBS_URL".to_string(),
+                "https://api.suse.example".to_string()
+            )),
+            "the worker is pinned to the resolved URL: {:?}",
+            specs[0].env_values
+        );
+        // An old context file without the URL still parses.
+        let mut value: serde_json::Value = serde_json::from_str(&context_text).unwrap();
+        value.as_object_mut().unwrap().remove("obs_url");
+        let old: WorkerContext = serde_json::from_value(value).unwrap();
+        assert_eq!(old.obs_url, "");
     }
 
     #[test]
