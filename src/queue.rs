@@ -42,6 +42,7 @@ use crate::waits::WaitState;
 use crate::worker::{OcrVerdict, OcrVerdictKind};
 use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
+use geectl::obs_name::valid_obs_name;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -50,6 +51,47 @@ use std::fs::{self, OpenOptions};
 use std::path::Path;
 
 pub const STATUSES: &[&str] = &["pending", "in_progress", "done", "blocked", "escalated"];
+
+/// The board phases of the skill's batch board (`batch-status.py`,
+/// #632): the phase vocabulary an external orchestrator records
+/// through `freshcrab event`. The freshcrab projection of each
+/// phase lives in `board_phase` / `record_external_event` — the
+/// journal records the board phase, the entry status carries the
+/// freshcrab state.
+pub const BOARD_PHASES: &[&str] = &[
+    "queued",
+    "updating",
+    "gating",
+    "reviewing",
+    "fixing",
+    "ready-to-file",
+    "filed",
+    "landed",
+    "forwarded",
+    "blocked",
+    "waiting-user",
+];
+
+/// The working board phases: the ones that map onto an
+/// `in_progress` entry with the lock's step carrying the phase.
+pub const BOARD_WORKING_PHASES: &[&str] = &["updating", "gating", "reviewing", "fixing"];
+
+/// The per-event text cap for `freshcrab event` fields (ask,
+/// blocker, agent, event name): the board refuses text over 300
+/// characters with exit 2, and freshcrab keeps the same bound so
+/// an orchestrator's validation and freshcrab's agree.
+pub const EVENT_TEXT_CAP: usize = 300;
+
+/// How many journal events an entry keeps: the journal is
+/// append-only in semantics — a new event never rewrites an old
+/// one — but the store rewrites whole on every save, so the
+/// journal is capped to keep the file bounded. The oldest events
+/// drop first; the cap is per entry.
+pub const QUEUE_EVENT_JOURNAL_CAP: usize = 200;
+
+/// How many decision options an ask carries at most: a decision
+/// question with more options than this is a list, not a question.
+pub const EVENT_OPTIONS_CAP: usize = 10;
 
 /// What kind of update a queue entry is. Security (CVE-driven) updates
 /// rank above hotfixes, which rank above routine version bumps: the
@@ -799,6 +841,14 @@ pub struct HandoffRecord {
     #[serde(default)]
     pub tried: Vec<String>,
     pub unknown: String,
+    /// The decision options the ask offers, if any (#632): the
+    /// choices the human picks between when answering the unknown
+    /// (e.g. `["drop it", "ship a degraded package"]`). Empty
+    /// when the escalation carries no options. Recorded by
+    /// `freshcrab event --ask ... --options ...`; carried into
+    /// the escalation notification alongside the ask.
+    #[serde(default)]
+    pub options: Vec<String>,
     #[serde(default)]
     pub evidence: String,
     pub fingerprint: String,
@@ -832,6 +882,19 @@ pub struct HandoffRecord {
 }
 
 impl HandoffRecord {
+    /// Attach the decision options an ask offers (#632): the
+    /// choices the human picks between. Capped at
+    /// `EVENT_OPTIONS_CAP`; the text cap applies per option, like
+    /// every other handoff text field.
+    pub fn with_options(mut self, options: Vec<String>) -> Self {
+        self.options = options
+            .into_iter()
+            .map(|o| truncate_handoff_text(&o))
+            .take(EVENT_OPTIONS_CAP)
+            .collect();
+        self
+    }
+
     /// The fingerprint for a step and a question: step + question,
     /// the identity of the unknown. A re-spawned worker hitting the
     /// same fingerprint is the same unknown again.
@@ -869,6 +932,7 @@ impl HandoffRecord {
             progress,
             tried,
             unknown: unknown.clone(),
+            options: Vec::new(),
             evidence: truncate_handoff_text(evidence),
             fingerprint: Self::fingerprint_for(step, &unknown),
             attempt,
@@ -1131,6 +1195,86 @@ impl SpawnRecord {
     }
 }
 
+/// One board event on a queue entry: the append-only per-entry
+/// journal `freshcrab event` records and `status --json` / the web
+/// UI read (#632). The fields are the board's (`batch-status.py`):
+/// `time, item, from, to, event, agent, blocker, ask, next` — plus
+/// `options`, the decision options an `--ask` carries, and
+/// `instance`, because the entry identity is (package, instance).
+/// The journal lives on the entry in the store (see
+/// `QueueEntry::events`): the guarded save covers it atomically,
+/// which a sidecar file could not.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueueEvent {
+    pub time: String,
+    pub package: String,
+    #[serde(default)]
+    pub instance: String,
+    #[serde(default)]
+    pub from: String,
+    pub to: String,
+    #[serde(default)]
+    pub event: String,
+    #[serde(default)]
+    pub agent: String,
+    #[serde(default)]
+    pub blocker: Option<String>,
+    #[serde(default)]
+    pub ask: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub next: Option<String>,
+}
+
+impl QueueEvent {
+    /// A journal event stamped now, with the text fields empty:
+    /// call sites fill `blocker`, `ask`, `options`, or `next`
+    /// for the event they record.
+    pub fn now(
+        package: &str,
+        instance: &str,
+        from: &str,
+        to: &str,
+        event: &str,
+        agent: &str,
+    ) -> Self {
+        QueueEvent {
+            time: now_iso(),
+            package: package.to_string(),
+            instance: instance.to_string(),
+            from: from.to_string(),
+            to: to.to_string(),
+            event: event.to_string(),
+            agent: agent.to_string(),
+            blocker: None,
+            ask: None,
+            options: Vec::new(),
+            next: None,
+        }
+    }
+}
+
+/// One external board event, as `freshcrab event` records it
+/// (#632): the CLI's parsed arguments for
+/// `Queue::record_external_event`. `to` is a board phase
+/// (`BOARD_PHASES`); `agent` is the worker recording the event
+/// ("external" when the CLI gets no --agent); `event` is the
+/// event name printed in the board's line (default "transition");
+/// `factory_version` / `upstream_version` are only used when a
+/// `queued` event creates the entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalEvent {
+    pub to: String,
+    pub agent: String,
+    pub event: String,
+    pub blocker: Option<String>,
+    pub ask: Option<String>,
+    pub options: Vec<String>,
+    pub factory_version: Option<String>,
+    pub upstream_version: Option<String>,
+}
+
 /// One queued update.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueEntry {
@@ -1313,6 +1457,23 @@ pub struct QueueEntry {
     /// Queue files without a `spawn_record` field load with `None`.
     #[serde(default)]
     pub spawn_record: Option<SpawnRecord>,
+    /// The append-only per-entry event journal (#632): board
+    /// transitions recorded through `freshcrab event`, escalations,
+    /// decisions, and claims, oldest first, capped at
+    /// `QUEUE_EVENT_JOURNAL_CAP`. Empty on entries that predate
+    /// the journal; omitted from the serialized store while empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<QueueEvent>,
+    /// The durable "one notification per decision" marker (#632):
+    /// the escalation the notifier already told the human about,
+    /// as `reason|fingerprint`. The in-memory dedup covers one
+    /// run; this marker covers daemon restarts — a re-escalation
+    /// with the same marker notifies nothing, a new unknown
+    /// re-notifies. Cleared when a decision unparks the entry.
+    /// None on entries never escalated since this field landed;
+    /// omitted from the serialized store while none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_notified: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1564,6 +1725,8 @@ impl QueueEntry {
             testing_graduation_streak: 0,
             testing_graduated: false,
             spawn_record: None,
+            events: Vec::new(),
+            escalation_notified: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -4210,6 +4373,7 @@ impl Queue {
             return Ok(());
         }
         let at = at.ok_or_else(|| Self::no_entry_error(package, instance))?;
+        let from = Self::board_phase(&self.entries[at]);
         let entry = &mut self.entries[at];
         entry.status = "escalated".to_string();
         // An escalated entry keeps no pending filing: the human
@@ -4234,7 +4398,49 @@ impl Queue {
         entry.action_intent = None;
         entry.updated_at = now_iso();
         let event = NotifyEvent::blocked_package(entry, reason);
-        self.notifier.notify(&event);
+        // One notification per decision, durably: the marker
+        // names the (reason, fingerprint) already told. A
+        // re-escalation of the same unknown notifies nothing —
+        // the human already has the question — while a new
+        // unknown (a new fingerprint) notifies again. The
+        // in-memory dedup covers one run; this marker covers
+        // daemon restarts. The journal records the escalation
+        // either way. The marker is set only when notify()
+        // records the event: a disabled notifier (no webhook)
+        // records nothing, so no marker persists for an event
+        // nobody was told about, and a later re-escalation
+        // notifies again once a channel exists.
+        let marker = event.escalation_marker();
+        let already_notified = entry.escalation_notified.as_ref() == marker.as_ref();
+        let worker = entry
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.worker.clone())
+            .unwrap_or_default();
+        let ask = entry
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.unknown.clone());
+        let options = entry
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.options.clone())
+            .unwrap_or_default();
+        if !already_notified && self.notifier.notify(&event) {
+            entry.escalation_notified = marker;
+        }
+        let mut journal = QueueEvent::now(
+            package,
+            instance,
+            &from,
+            "waiting-user",
+            "escalated",
+            &worker,
+        );
+        journal.blocker = Some(reason.to_string());
+        journal.ask = ask;
+        journal.options = options;
+        self.push_event(at, journal);
         Ok(())
     }
 
@@ -4483,6 +4689,10 @@ impl Queue {
             // replaying an approve N times would graduate a package
             // after a single run.
             let already_approved = self.entries[at].has_recorded_approve_for(&decision.fingerprint);
+            let from = Self::board_phase(&self.entries[at]);
+            let instance = self.entries[at].instance.clone();
+            let decided_by = decision.decided_by.clone();
+            let decision_text = decision.decision.clone();
             if !Self::record_decision_tail(
                 &mut self.entries[at],
                 "record handoff decision",
@@ -4499,6 +4709,11 @@ impl Queue {
             } else if clean_go && !already_approved {
                 entry.bump_graduation_streak();
             }
+            let to = Self::board_phase(&self.entries[at]);
+            let mut journal =
+                QueueEvent::now(package, &instance, &from, to, "resolved", &decided_by);
+            journal.next = Some(decision_text);
+            self.push_event(at, journal);
             return Ok(false);
         }
         if self.entries[at].status == "escalated" {
@@ -4532,6 +4747,10 @@ impl Queue {
                     ));
                 }
             }
+            let from = Self::board_phase(&self.entries[at]);
+            let instance = self.entries[at].instance.clone();
+            let decided_by = decision.decided_by.clone();
+            let decision_text = decision.decision.clone();
             if !Self::record_decision_tail(
                 &mut self.entries[at],
                 "record handoff decision",
@@ -4547,6 +4766,15 @@ impl Queue {
             entry.escalation_reason = None;
             entry.escalated_at = None;
             entry.lock = None;
+            // A decision unparks the entry: the one-per-decision
+            // marker clears, so a later re-escalation notifies
+            // again.
+            entry.escalation_notified = None;
+            let to = Self::board_phase(&self.entries[at]);
+            let mut journal =
+                QueueEvent::now(package, &instance, &from, to, "resolved", &decided_by);
+            journal.next = Some(decision_text);
+            self.push_event(at, journal);
             return Ok(true);
         }
         // OCR-review path: a pending entry parked with an
@@ -4568,7 +4796,11 @@ impl Queue {
                 && handoff.step == OCR_REVIEW_STEP
                 && truncate_handoff_text(&handoff.fingerprint) == decision.fingerprint
             {
-                Self::record_decision_tail(
+                let from = Self::board_phase(&self.entries[at]);
+                let instance = self.entries[at].instance.clone();
+                let decided_by = decision.decided_by.clone();
+                let decision_text = decision.decision.clone();
+                let recorded = Self::record_decision_tail(
                     &mut self.entries[at],
                     "record handoff decision",
                     package,
@@ -4576,6 +4808,13 @@ impl Queue {
                     dry_run,
                     |entry, decision| entry.handoff_decision = Some(decision),
                 );
+                if recorded {
+                    let to = Self::board_phase(&self.entries[at]);
+                    let mut journal =
+                        QueueEvent::now(package, &instance, &from, to, "resolved", &decided_by);
+                    journal.next = Some(decision_text);
+                    self.push_event(at, journal);
+                }
                 return Ok(false);
             }
         }
@@ -4799,6 +5038,344 @@ impl Queue {
             }
         }
         entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// The board phase an entry projects to (#632): the phase
+    /// `status --json` and the web UI show for the entry, derived
+    /// from the freshcrab state — the journal carries the board
+    /// phase as recorded, this is the current projection.
+    pub fn board_phase(entry: &QueueEntry) -> &'static str {
+        match entry.status.as_str() {
+            "escalated" => "waiting-user",
+            "blocked" => "blocked",
+            "in_progress" => match entry.lock.as_ref().and_then(|lock| lock.step.as_deref()) {
+                Some("gating") => "gating",
+                Some("reviewing") => "reviewing",
+                Some("fixing") => "fixing",
+                _ => "updating",
+            },
+            "pending" => {
+                if entry.pending_filing.is_some() {
+                    "ready-to-file"
+                } else {
+                    "queued"
+                }
+            }
+            _ => {
+                if entry.sr_id.is_some() {
+                    "filed"
+                } else {
+                    "queued"
+                }
+            }
+        }
+    }
+
+    /// Whether the entry is STALE in the board's sense (#632):
+    /// computed from lock progress, not elapsed time alone. An
+    /// entry is stale when its lock reports no progress for the
+    /// worker limit or its content is silent (the build wait is
+    /// exempt, like the content-silence escalation), or when it
+    /// sits in a working phase with no agent (in_progress with no
+    /// lock). A `waiting-user` (escalated) or filed entry is never
+    /// stale here: it waits on a human or the forge, not on a
+    /// worker.
+    pub fn board_stale(entry: &QueueEntry, now: u64) -> bool {
+        if entry.status != "in_progress" {
+            return false;
+        }
+        match &entry.lock {
+            None => true,
+            Some(lock) => lock.is_stale(now) || lock.content_silent_updater(now),
+        }
+    }
+
+    /// Append a journal event to the entry at `at`, capping the
+    /// journal at `QUEUE_EVENT_JOURNAL_CAP` (oldest first out)
+    /// and stamping the entry updated.
+    fn push_event(&mut self, at: usize, event: QueueEvent) {
+        let entry = &mut self.entries[at];
+        entry.events.push(event);
+        if entry.events.len() > QUEUE_EVENT_JOURNAL_CAP {
+            let overflow = entry.events.len() - QUEUE_EVENT_JOURNAL_CAP;
+            entry.events.drain(..overflow);
+        }
+        entry.updated_at = now_iso();
+    }
+
+    /// Validate one `freshcrab event` text field against the
+    /// board's rules: no control characters, at most
+    /// `EVENT_TEXT_CAP` characters. A bad field is an input
+    /// error (the CLI maps it to exit 2, like the board).
+    fn validate_event_text(text: &str, field: &str) -> Result<(), QueueError> {
+        if text.chars().any(|c| c.is_control()) {
+            return Err(QueueError(format!(
+                "invalid {field}: control characters are not allowed"
+            )));
+        }
+        if text.chars().count() > EVENT_TEXT_CAP {
+            return Err(QueueError(format!(
+                "invalid {field}: over {EVENT_TEXT_CAP} characters"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Record one board event for an entry, from an external
+    /// orchestrator (#632): the `freshcrab event` backend. The
+    /// board's validation rules apply: the phase must be a known
+    /// board phase; text fields carry no control characters and
+    /// at most `EVENT_TEXT_CAP` characters; an event for an
+    /// unknown item in any phase other than `queued` is refused;
+    /// a `queued` event for an already-open item is refused
+    /// (transition it instead); `--ask` is only valid with
+    /// `--to waiting-user` and escalates through
+    /// `escalate_with_handoff_for`, so the notification carries
+    /// the ask and its options. Working phases set the lock step
+    /// directly — the board-phase vocabulary is closed, so the
+    /// step is set, not reported through `report_content` (which
+    /// only advances its own fixed step set). The `filed` /
+    /// `landed` / `forwarded` phases are refused: the submitter
+    /// and forward paths record those, never an external event.
+    /// Returns the board's print line,
+    /// `<item> <old>→<new>: <event>`.
+    pub fn record_external_event(
+        &mut self,
+        package: &str,
+        instance: &str,
+        event: &ExternalEvent,
+        dry_run: &DryRun,
+    ) -> Result<String, QueueError> {
+        // Validation first, before the dry-run gate: a bad event
+        // errors like the live path instead of reporting a
+        // would-do (the board exits 2 on bad input; the CLI maps
+        // the error kind).
+        if !BOARD_PHASES.contains(&event.to.as_str()) {
+            return Err(QueueError(format!("unknown board phase: {:?}", event.to)));
+        }
+        if !valid_obs_name(package) {
+            return Err(QueueError(format!("invalid package name: {package:?}")));
+        }
+        Self::validate_event_text(&event.agent, "agent")?;
+        Self::validate_event_text(&event.event, "event")?;
+        if let Some(blocker) = &event.blocker {
+            Self::validate_event_text(blocker, "blocker")?;
+        }
+        if let Some(ask) = &event.ask {
+            Self::validate_event_text(ask, "ask")?;
+        }
+        for option in &event.options {
+            Self::validate_event_text(option, "option")?;
+        }
+        if event.ask.is_some() && event.to != "waiting-user" {
+            return Err(QueueError(
+                "--ask is only valid with --to waiting-user".to_string(),
+            ));
+        }
+        if !event.options.is_empty() && event.ask.is_none() {
+            return Err(QueueError("--options needs --ask".to_string()));
+        }
+        if (event.factory_version.is_some() || event.upstream_version.is_some())
+            && event.to != "queued"
+        {
+            return Err(QueueError(
+                "--factory-version / --upstream-version are only valid with --to queued"
+                    .to_string(),
+            ));
+        }
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.matches_identity(package, instance));
+        let from = match at {
+            Some(at) => Self::board_phase(&self.entries[at]).to_string(),
+            None => "new".to_string(),
+        };
+        let item = if instance.is_empty() {
+            package.to_string()
+        } else {
+            format!("{package} (instance {instance})")
+        };
+        let line = format!("{item} {from}→{}: {}", event.to, event.event);
+        if !dry_run.allow(&format!("record event for {package}: {}", event.event)) {
+            return Ok(line);
+        }
+        let agent = if event.agent.is_empty() {
+            "external".to_string()
+        } else {
+            event.agent.clone()
+        };
+        match at {
+            None => {
+                if event.to != "queued" {
+                    return Err(QueueError(format!(
+                        "cannot record event for {package}: no queue entry for the package; only a queued event creates one"
+                    )));
+                }
+                let (Some(factory_version), Some(upstream_version)) =
+                    (&event.factory_version, &event.upstream_version)
+                else {
+                    return Err(QueueError(format!(
+                        "cannot create {package}: a queued event for an unknown item needs --factory-version and --upstream-version"
+                    )));
+                };
+                let mut entry = QueueEntry::new(
+                    package,
+                    factory_version,
+                    upstream_version,
+                    "event",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                );
+                entry.instance = instance.to_string();
+                self.entries.push(entry);
+                let at = self.entries.len() - 1;
+                let journal =
+                    QueueEvent::now(package, instance, &from, &event.to, &event.event, &agent);
+                self.push_event(at, journal);
+            }
+            Some(at) => {
+                if event.to == "queued" {
+                    return Err(QueueError(format!(
+                        "cannot queue {package}: the item is already open (phase {})",
+                        Self::board_phase(&self.entries[at])
+                    )));
+                }
+                if matches!(event.to.as_str(), "filed" | "landed" | "forwarded") {
+                    return Err(QueueError(format!(
+                        "cannot record {} for {package}: the {} phase is recorded by the submitter / forward path, not by an external event",
+                        event.to, event.to
+                    )));
+                }
+                if event.to == "waiting-user" {
+                    // The ask opens a decision: escalate through
+                    // the shared path, so the notification
+                    // carries the ask and its options and the
+                    // journal records the escalation (the
+                    // escalate hook appends it, so this arm
+                    // appends nothing itself).
+                    let ask = event.ask.clone().ok_or_else(|| {
+                        QueueError("--ask is required with --to waiting-user".to_string())
+                    })?;
+                    let step = self.entries[at]
+                        .lock
+                        .as_ref()
+                        .and_then(|lock| lock.step.clone())
+                        .unwrap_or_else(|| "event".to_string());
+                    let reason = event.blocker.clone().unwrap_or_else(|| ask.clone());
+                    let handoff = HandoffRecord::new(
+                        HandoffKind::Human,
+                        &step,
+                        HandoffProgress::default(),
+                        Vec::new(),
+                        &ask,
+                        "",
+                        self.entries[at].attempts,
+                        &agent,
+                        None,
+                    )
+                    .with_options(event.options.clone());
+                    self.escalate_with_handoff_for(
+                        package,
+                        instance,
+                        &reason,
+                        Some(handoff),
+                        dry_run,
+                    )?;
+                    return Ok(line);
+                }
+                if event.to == "ready-to-file" {
+                    if self.entries[at].pending_filing.is_none() {
+                        return Err(QueueError(format!(
+                            "cannot record ready-to-file for {package}: no filing is pending"
+                        )));
+                    }
+                    self.set_status_for(package, instance, "pending", dry_run)?;
+                } else if BOARD_WORKING_PHASES.contains(&event.to.as_str()) {
+                    if self.entries[at].status != "pending"
+                        && self.entries[at].status != "in_progress"
+                    {
+                        return Err(QueueError(format!(
+                            "cannot record {} for {package}: entry is {}",
+                            event.to, self.entries[at].status
+                        )));
+                    }
+                    self.lock_entry_for(package, instance, &agent, now_unix(), dry_run)?;
+                    let entry = &mut self.entries[at];
+                    entry.status = "in_progress".to_string();
+                    entry.lock.as_mut().expect("lock taken above").step = Some(event.to.clone());
+                    entry.updated_at = now_iso();
+                } else {
+                    // "blocked": the remaining board phase.
+                    self.set_status_for(package, instance, "blocked", dry_run)?;
+                }
+                let mut journal =
+                    QueueEvent::now(package, instance, &from, &event.to, &event.event, &agent);
+                journal.blocker = event.blocker.clone();
+                journal.ask = event.ask.clone();
+                journal.options = event.options.clone();
+                self.push_event(at, journal);
+            }
+        }
+        Ok(line)
+    }
+
+    /// Take the assignment lock on an entry for an external
+    /// worker (#632): the `freshcrab claim` backend, the missing
+    /// wire for the STALL half of the skill's heartbeat check.
+    /// The entry must exist and be pending or in_progress; a lock
+    /// held by a live holder is refused; a stale lock is taken
+    /// over (the reclaim semantics, not a silent steal — a
+    /// reclaimed lock's holder is dead by `reclaimable`); a lock
+    /// held by the same worker heartbeats. A fresh take bumps
+    /// `attempts`, like the dispatcher's take. The journal
+    /// records the claim; after it, `heartbeat` works for the
+    /// external worker, so lock progress feeds stale reclaim and
+    /// content-silence escalation.
+    pub fn claim_entry_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        worker: &str,
+        run: Option<&str>,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        Self::validate_event_text(worker, "worker")?;
+        if let Some(run) = run {
+            Self::validate_event_text(run, "run")?;
+        }
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        if self.entries[at].status != "pending" && self.entries[at].status != "in_progress" {
+            return Err(QueueError(format!(
+                "cannot claim {package}: entry is {}",
+                self.entries[at].status
+            )));
+        }
+        if !dry_run.allow(&format!("claim {package} for {worker}")) {
+            return Ok(());
+        }
+        let now = now_unix();
+        let stale = self.entries[at]
+            .lock
+            .as_ref()
+            .is_some_and(|lock| lock.locked_by != worker && lock.reclaimable(now));
+        if stale {
+            self.entries[at].lock = None;
+        }
+        self.lock_entry_for(package, instance, worker, now, dry_run)?;
+        let entry = &mut self.entries[at];
+        entry.status = "in_progress".to_string();
+        entry.updated_at = now_iso();
+        let from = Self::board_phase(entry);
+        let mut journal =
+            QueueEvent::now(package, instance, from, "in_progress", "claimed", worker);
+        journal.next = run.map(str::to_string);
+        self.push_event(at, journal);
         Ok(())
     }
 
