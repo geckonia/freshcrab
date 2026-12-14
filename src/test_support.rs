@@ -103,6 +103,17 @@ pub struct FakeObsGateway {
     /// step-1 pair, never re-read it or pass the plan target).
     pub resolve_changelog_target_server_calls: std::cell::RefCell<Vec<ChangelogTargetCall>>,
     pub has_open_sr: Result<bool, GeectlError>,
+    /// The canned branch_subproject_packages answer: the packages
+    /// the candidate subproject holds, or None when it does not
+    /// exist. Default Ok(None) — a fresh subproject — so tests
+    /// that never touch the collision path resolve the plain name.
+    pub branch_subproject_packages: Result<Option<Vec<String>>, GeectlError>,
+    /// Packages by candidate subproject, checked before the canned
+    /// answer: tests that need distinct answers for the plain name
+    /// and its fallback pin them here instead of the single canned
+    /// value. A project missing from the map falls through to the
+    /// canned answer.
+    pub branch_subproject_packages_by_key: BTreeMap<String, Option<Vec<String>>>,
     pub owners: Result<Vec<Owner>, GeectlError>,
     pub group_members: Result<Vec<String>, GeectlError>,
     pub reviewer_role: Result<ReviewerRole, GeectlError>,
@@ -232,6 +243,8 @@ impl FakeObsGateway {
             resolve_changelog_target_server: Ok(None),
             resolve_changelog_target_server_calls: std::cell::RefCell::new(Vec::new()),
             has_open_sr: Ok(false),
+            branch_subproject_packages: Ok(None),
+            branch_subproject_packages_by_key: BTreeMap::new(),
             owners: Ok(Vec::new()),
             group_members: Ok(Vec::new()),
             reviewer_role: Ok(ReviewerRole::None),
@@ -479,6 +492,15 @@ impl ObsGateway for FakeObsGateway {
     }
     fn acting_login(&self) -> Option<String> {
         self.acting_login.clone()
+    }
+    fn branch_subproject_packages(
+        &self,
+        project: &str,
+    ) -> Result<Option<Vec<String>>, GeectlError> {
+        if let Some(packages) = self.branch_subproject_packages_by_key.get(project) {
+            return Ok(packages.clone());
+        }
+        self.branch_subproject_packages.clone()
     }
     fn devel_project(
         &self,

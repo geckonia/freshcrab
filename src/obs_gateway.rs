@@ -159,6 +159,17 @@ pub trait ObsGateway {
     /// Basic credentials (Bearer-only, or anonymous): the caller
     /// then has no login to prove, never another instance's.
     fn acting_login(&self) -> Option<String>;
+    /// The packages a branch subproject holds, for the
+    /// per-submission subproject collision check
+    /// (`Worker::resolve_branch_project`): `None` when the project
+    /// does not exist (a 404 reads as unoccupied, never an error),
+    /// `Some(packages)` when it does — the entry names, exactly as
+    /// the project listing carries them (multibuild flavors are
+    /// separate `package:flavor` entries). A failed read is an
+    /// error: the caller escalates instead of guessing whether the
+    /// subproject is free.
+    fn branch_subproject_packages(&self, project: &str)
+        -> Result<Option<Vec<String>>, GeectlError>;
     fn devel_project(
         &self,
         project: &str,
@@ -746,6 +757,16 @@ impl ObsGateway for GeectlObsGateway<'_> {
         match self.obs.credentials() {
             geectl::auth::Credentials::Basic { username, .. } => Some(username.clone()),
             _ => None,
+        }
+    }
+    fn branch_subproject_packages(
+        &self,
+        project: &str,
+    ) -> Result<Option<Vec<String>>, GeectlError> {
+        match self.obs.list_packages(project) {
+            Ok(packages) => Ok(Some(packages)),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
     }
     fn devel_project(

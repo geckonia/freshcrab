@@ -97,8 +97,10 @@ ui_bind: 127.0.0.1
 ui_port: 8080
 ui_base_url: ""
 
-# The OBS home project the worker branches into (empty = derive it
-# from the OBS username, home:{GEECTL_OBS_USERNAME}).
+# The OBS home project the worker branches under (empty = derive it
+# from the OBS username, home:{GEECTL_OBS_USERNAME}): the base for the
+# per-submission branch subprojects (home:<user>:branches:<package>-<version>),
+# one per submission holding only that one package.
 home_project: ""
 ```
 
