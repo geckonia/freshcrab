@@ -215,6 +215,12 @@ pub struct FakeObsGateway {
     /// Tests building a view set it directly; `None` resolves
     /// labels through `by_instance` like the root gateway.
     pub resolved: Option<crate::obs_gateway::ResolvedInstance>,
+    /// The OBS API URL this fake stands in for, mirroring the
+    /// real gateway's pinned URL: the production API by default,
+    /// so a test that never pins an instance keeps the Factory
+    /// behaviour it had. A test for a foreign instance pins its
+    /// own URL here (and on the view in `by_instance`).
+    pub obs_url: String,
 }
 
 impl FakeObsGateway {
@@ -273,6 +279,7 @@ impl FakeObsGateway {
             by_instance: BTreeMap::new(),
             default_alias: None,
             resolved: None,
+            obs_url: geectl::obs::OBS_API_BASE.to_string(),
         }
     }
 }
@@ -412,43 +419,49 @@ impl ObsGateway for FakeObsGateway {
                 return Ok(ResolvedInstance {
                     alias: default_alias,
                     is_default: true,
+                    url: self.obs_url.clone(),
                 });
             }
             return Err(crate::obs_gateway::no_obs_client_error(instance));
         }
         if instance.is_empty() {
             if let Some(alias) = &self.default_alias {
-                if self.by_instance.contains_key(alias) {
+                if let Some(view) = self.by_instance.get(alias) {
                     return Ok(ResolvedInstance {
                         alias: alias.clone(),
                         is_default: true,
+                        url: view.obs_url.clone(),
                     });
                 }
             }
-            if self.by_instance.contains_key("default") {
+            if let Some(view) = self.by_instance.get("default") {
                 return Ok(ResolvedInstance {
                     alias: "default".to_string(),
                     is_default: self
                         .default_alias
                         .as_deref()
                         .is_none_or(|alias| alias == "default"),
+                    url: view.obs_url.clone(),
                 });
             }
             return Ok(ResolvedInstance {
                 alias: default_alias,
                 is_default: true,
+                url: self.obs_url.clone(),
             });
         }
-        if self.by_instance.contains_key(instance) {
+        if let Some(view) = self.by_instance.get(instance) {
             return Ok(ResolvedInstance {
                 alias: instance.to_string(),
                 is_default: Some(instance) == self.default_alias.as_deref(),
+                url: view.obs_url.clone(),
             });
         }
         if Some(instance) == self.default_alias.as_deref() {
             return Ok(ResolvedInstance {
                 alias: instance.to_string(),
                 is_default: true,
+                url: self.obs_url.clone(),
             });
         }
         Err(crate::obs_gateway::no_obs_client_error(instance))
@@ -1854,6 +1867,7 @@ mod tests {
             ResolvedInstance {
                 alias: "suse".to_string(),
                 is_default: true,
+                url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
         assert_eq!(
@@ -1861,6 +1875,7 @@ mod tests {
             ResolvedInstance {
                 alias: "suse".to_string(),
                 is_default: true,
+                url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
         assert_eq!(
@@ -1868,6 +1883,7 @@ mod tests {
             ResolvedInstance {
                 alias: "default".to_string(),
                 is_default: false,
+                url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
         assert!(gateway.resolve_instance("missing").is_err());
@@ -1878,12 +1894,14 @@ mod tests {
         view.resolved = Some(ResolvedInstance {
             alias: "suse".to_string(),
             is_default: true,
+            url: geectl::obs::OBS_API_BASE.to_string(),
         });
         assert_eq!(
             view.resolve_instance("default").unwrap(),
             ResolvedInstance {
                 alias: "suse".to_string(),
                 is_default: true,
+                url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
     }
@@ -1897,6 +1915,7 @@ mod tests {
             ResolvedInstance {
                 alias: "default".to_string(),
                 is_default: true,
+                url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
         assert_eq!(
@@ -1904,6 +1923,7 @@ mod tests {
             ResolvedInstance {
                 alias: "default".to_string(),
                 is_default: true,
+                url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
         assert!(gateway.resolve_instance("suse").is_err());

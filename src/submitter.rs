@@ -1942,6 +1942,14 @@ fn stranded_or_landed(
     if candidates.is_empty() {
         return Ok(None);
     }
+    // The stranded leg reads the entry's devel project on
+    // openSUSE:Factory: a view for another instance has no
+    // Factory target, so its devel lookup would error and the
+    // direct filing would defer forever. Only the landed leg
+    // above judges there; the stranded leg abstains.
+    if !forward_target_supported(gateway, &entry.instance) {
+        return Ok(None);
+    }
     // The entry's devel package: a renamed devel package strands
     // under its own name. The lookup always runs when candidates
     // exist, so a renamed-devel forward is judged alongside a
@@ -1975,6 +1983,22 @@ fn stranded_or_landed(
     Ok(None)
 }
 
+/// Whether this instance can be forwarded at all: a forward
+/// files to openSUSE:Factory, which exists only on the
+/// openSUSE instance. The resolved URL decides, never the
+/// alias — two instances can share an alias on different
+/// URLs. An unresolvable instance keeps the existing
+/// escalate path instead of being silently dropped, so a
+/// resolve failure answers supported here.
+fn forward_target_supported(gateway: &dyn ObsGateway, instance: &str) -> bool {
+    match gateway.resolve_instance(instance) {
+        Ok(resolved) => {
+            geectl::auth::same_api_url(&resolved.url, geectl::obs::OBS_API_BASE).unwrap_or(false)
+        }
+        Err(_) => true,
+    }
+}
+
 /// Whether the testing hold releases this forward on the
 /// package's graduation: the forward half of the direct
 /// leg's graduation exemption — a graduated package files live
@@ -1983,18 +2007,26 @@ fn stranded_or_landed(
 /// graduated package. The entry is found through the record's
 /// forward package; a package with no queue entry has no
 /// graduation to consult, so the hold applies.
-fn forward_released_by_graduation(queue: &Queue, record: &ReviewRecord) -> bool {
+fn forward_released_by_graduation(
+    queue: &Queue,
+    record: &ReviewRecord,
+    filing_instance: Option<&str>,
+) -> bool {
     let Some(package) = record.forward_package() else {
         return false;
     };
     // The graduation belongs to the record's own instance: a
     // bare-package lookup would release a tagged forward on
-    // another instance's graduation. A record labeled `default`
-    // is default-instance work, so it falls back to the unlabeled
-    // entry — the same entry the default instance's own work
-    // carries.
+    // another instance's graduation. An untagged record belongs
+    // to the filing instance, so it falls back to the unlabeled
+    // entry only when the record's instance IS the filing
+    // instance — the same entry the filing instance's own work
+    // carries. A record labeled anything else never falls back:
+    // another instance's graduation must not release it. With
+    // no filing instance known, `default` is the fallback, as
+    // before: the literal was the filing instance then.
     let entry = queue.find_for(package, &record.instance).or_else(|| {
-        if record.instance == "default" {
+        if record.instance == filing_instance.unwrap_or("default") {
             queue.find_for(package, "")
         } else {
             None
@@ -2033,6 +2065,31 @@ fn run_forward_evaluations(
     for instance in forward_candidate_instances(queue, now) {
         candidates.extend(forward_candidates(queue, &instance, now));
     }
+    // Factory-only forwarding: a forward files to
+    // openSUSE:Factory, which exists only on the openSUSE
+    // instance. A candidate on another instance's URL has no
+    // Factory target to file to — its devel lookup would error
+    // and defer forever — so it is not evaluated here at all.
+    // The skip is reported, not silent: the forward stays
+    // pending, and each cycle names the target it cannot file
+    // to.
+    let (supported, unsupported): (Vec<_>, Vec<_>) = candidates
+        .into_iter()
+        .partition(|candidate| forward_target_supported(gateway, &candidate.instance));
+    candidates = supported;
+    for candidate in unsupported {
+        report.escalated += 1;
+        report.outcomes.push(SubmitterEntryOutcome {
+            package: candidate.package.clone(),
+            forge: ForgeKind::Obs.as_str().to_string(),
+            instance: candidate.instance.clone(),
+            outcome: "escalated".to_string(),
+            reason: "forward targets openSUSE:Factory, which this instance does not serve"
+                .to_string(),
+            sr_id: None,
+            forward: true,
+        });
+    }
     // Testing mode holds the forwards too: a testing run files
     // nothing, and a forward is a filing. The hold is recorded
     // on the record — sticky across runs, so a later live run
@@ -2052,7 +2109,9 @@ fn run_forward_evaluations(
             .map(|candidate| {
                 queue
                     .find_review(&candidate.instance, &candidate.reference)
-                    .is_some_and(|record| forward_released_by_graduation(queue, record))
+                    .is_some_and(|record| {
+                        forward_released_by_graduation(queue, record, filing_instance)
+                    })
             })
             .collect();
         // A refused hold is not counted held here:
@@ -2158,7 +2217,7 @@ fn run_forward_evaluations(
                 testing_hold_withholds(
                     record.forward_withheld(),
                     record.testing_review_approved(),
-                    forward_released_by_graduation(queue, record),
+                    forward_released_by_graduation(queue, record, filing_instance),
                 )
             });
         if held {
@@ -8039,10 +8098,14 @@ mod tests {
             .add(default_entry, DedupChecks::none(), &dry)
             .expect("queue add");
         assert!(
-            !forward_released_by_graduation(&queue, &suse_record),
+            !forward_released_by_graduation(&queue, &suse_record, None),
             "a default-instance graduation releases no suse forward"
         );
-        assert!(forward_released_by_graduation(&queue, &forward_record()));
+        assert!(forward_released_by_graduation(
+            &queue,
+            &forward_record(),
+            None
+        ));
         // A graduated entry on the suse instance only.
         let mut queue = test_queue();
         let mut suse_entry = QueueEntry::new(
@@ -8058,10 +8121,121 @@ mod tests {
         queue
             .add(suse_entry, DedupChecks::none(), &dry)
             .expect("queue add");
-        assert!(forward_released_by_graduation(&queue, &suse_record));
+        assert!(forward_released_by_graduation(&queue, &suse_record, None));
         assert!(
-            !forward_released_by_graduation(&queue, &forward_record()),
+            !forward_released_by_graduation(&queue, &forward_record(), None),
             "a suse graduation releases no default forward"
+        );
+    }
+
+    #[test]
+    fn graduation_release_follows_the_filing_instance() {
+        // An untagged record belongs to the filing instance,
+        // whatever its alias: with the filing alias
+        // `production`, a `production` record falls back to the
+        // unlabeled entry and a `default` record does not — the
+        // literal `default` must not hand another instance's
+        // graduation to it. (One queue per case: an unlabeled
+        // Routine entry covers every instance, so a tagged entry
+        // for the same package never coexists with one.)
+        let dry = live();
+        let mut production_record = forward_record();
+        production_record.instance = "production".to_string();
+        let mut queue = test_queue();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        entry.testing_graduated = true;
+        queue
+            .add(entry, DedupChecks::none(), &dry)
+            .expect("queue add");
+        assert!(
+            forward_released_by_graduation(&queue, &production_record, Some("production")),
+            "a production record falls back to the unlabeled entry on the filing instance"
+        );
+        assert!(
+            !forward_released_by_graduation(&queue, &forward_record(), Some("production")),
+            "a default record takes no graduation from the filing instance's unlabeled entry"
+        );
+        // A tagged graduation still releases its own record.
+        let mut queue = test_queue();
+        let mut production_entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        production_entry.instance = "production".to_string();
+        production_entry.testing_graduated = true;
+        queue
+            .add(production_entry, DedupChecks::none(), &dry)
+            .expect("queue add");
+        assert!(forward_released_by_graduation(
+            &queue,
+            &production_record,
+            Some("production")
+        ));
+    }
+
+    #[test]
+    fn forward_evaluation_skips_a_non_factory_instance() {
+        // A forward files to openSUSE:Factory, which exists
+        // only on the openSUSE instance: a candidate on another
+        // instance's URL is not evaluated at all, and the skip
+        // is reported instead of vanishing. The same candidate
+        // on the production URL is evaluated.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.obs_url = "https://api.other.example.org".to_string();
+        let mut report = SubmitterReport::default();
+        run_forward_evaluations(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            false,
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(
+            report.forwards_evaluated, 0,
+            "a foreign instance evaluates no forward"
+        );
+        assert_eq!(report.escalated, 1);
+        assert!(
+            report.outcomes.iter().any(|outcome| outcome.forward
+                && outcome.outcome == "escalated"
+                && outcome.reason.contains("openSUSE:Factory")),
+            "the skip names the Factory target: {report:?}"
+        );
+        // Control: the same candidate on the production URL is evaluated.
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let gateway = forward_gateway();
+        let mut report = SubmitterReport::default();
+        run_forward_evaluations(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            None,
+            &dry,
+            false,
+            &mut report,
+        )
+        .unwrap();
+        assert_eq!(
+            report.forwards_evaluated, 1,
+            "the production instance evaluates its forward"
         );
     }
 

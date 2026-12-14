@@ -21219,9 +21219,7 @@ mod tests {
             "https://api.opensuse.org",
             "https://src.opensuse.org",
             &|url| {
-                if url == "https://api.other.example.org"
-                    || url == "https://api.opensuse.org"
-                {
+                if url == "https://api.other.example.org" || url == "https://api.opensuse.org" {
                     Ok(Credentials::Basic {
                         username: "u".to_string(),
                         password: "p".to_string(),

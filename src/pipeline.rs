@@ -2221,7 +2221,7 @@ pub fn run_pipeline_once(
     // Per-instance OBS clients for the watch's final-state reads:
     // an outgoing SR's final state is read on the instance it
     // lives on, never on the filing instance's client.
-    let mut delta_obs: std::collections::HashMap<String, geectl::obs::ObsClient<'_>> =
+    let mut delta_obs: std::collections::HashMap<String, (String, geectl::obs::ObsClient<'_>)> =
         std::collections::HashMap::new();
     // The filing instance's alias: the enumerated instance whose
     // URL is the effective OBS URL the pipeline files to. The
@@ -2244,7 +2244,9 @@ pub fn run_pipeline_once(
                     // takes the first URL match, and the gate's
                     // per-instance reads stay on the instance the
                     // alias names.
-                    delta_obs.entry(instance.alias.clone()).or_insert(obs_arm);
+                    delta_obs
+                        .entry(instance.alias.clone())
+                        .or_insert((instance.url.clone(), obs_arm));
                 }
             }
         }
@@ -2445,7 +2447,8 @@ pub fn run_pipeline_once(
     // fails closed for a tagged entry, so an empty scan never
     // silently routes tagged work through the default client.
     let gateway = if delta_obs.is_empty() {
-        let mut gateway = crate::obs_gateway::GeectlObsGateway::new(obs);
+        let mut gateway =
+            crate::obs_gateway::GeectlObsGateway::new(obs).with_obs_url(filing_url.clone());
         if let Some(gitea) = gitea_client.as_ref() {
             gateway = gateway.with_gitea(gitea);
         }
@@ -2455,10 +2458,11 @@ pub fn run_pipeline_once(
             obs,
             delta_obs
                 .iter()
-                .map(|(alias, client)| (alias.clone(), client)),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
             filing_alias.clone(),
             gitea_client.as_ref(),
         )
+        .with_obs_url(filing_url.clone())
     };
     let collect_report = if dry_run.live() && !config.report_only {
         // The collect worker keeps the dry-run executor: collect
@@ -2908,7 +2912,7 @@ pub fn run_pipeline_once(
     let gate_instance_obs: std::collections::HashMap<String, &geectl::obs::ObsClient<'_>> =
         delta_obs
             .iter()
-            .map(|(alias, obs)| (alias.clone(), obs))
+            .map(|(alias, (_url, obs))| (alias.clone(), obs))
             .collect();
     // The submitter runs after dispatch, on the same run: it files
     // on the filing instance, so the alias is cloned here before
@@ -4309,7 +4313,7 @@ fn run_delta_watch(
     identities: &InstanceIdentities,
     refresh_failed_obs: &std::collections::HashSet<String>,
     refresh_failed_gitea: &std::collections::HashSet<String>,
-    instance_obs: &std::collections::HashMap<String, geectl::obs::ObsClient<'_>>,
+    instance_obs: &std::collections::HashMap<String, (String, geectl::obs::ObsClient<'_>)>,
     dry_run: &DryRun,
 ) -> bool {
     // A failed baseline save leaves the baseline in memory only:
@@ -4655,7 +4659,7 @@ fn run_delta_watch(
             }
         }
         for (instance, ids) in by_instance {
-            let Some(client_obs) = instance_obs.get(&instance) else {
+            let Some((_, client_obs)) = instance_obs.get(&instance) else {
                 eprintln!(
                     "delta watch: no OBS client for instance {}; final states unread",
                     strip_newlines(&instance)
@@ -5952,8 +5956,14 @@ mod delta_watch_tests {
         )
         .unwrap();
         let mut instance_obs = std::collections::HashMap::new();
-        instance_obs.insert("api".to_string(), obs_api);
-        instance_obs.insert("other".to_string(), obs_other);
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        instance_obs.insert(
+            "other".to_string(),
+            ("https://api.example.org".to_string(), obs_other),
+        );
         run_delta_watch(
             &mut queue,
             &InstanceIdentities::new(),

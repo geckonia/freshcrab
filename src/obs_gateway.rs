@@ -91,6 +91,12 @@ pub struct ResolvedInstance {
     /// True when the resolved instance is the filing (default)
     /// instance.
     pub is_default: bool,
+    /// The OBS API URL the instance's client was built for,
+    /// verified at construction: the alias alone never selects
+    /// a server, because two instances can share an alias on
+    /// different URLs. Empty when the gateway was never given
+    /// a URL to verify.
+    pub url: String,
 }
 
 /// The refusal for a label with no OBS client: the instance is
@@ -399,6 +405,12 @@ pub struct GeectlObsGateway<'a> {
     /// map of its own, so without it the view could not say
     /// which instance it is.
     resolved: Option<ResolvedInstance>,
+    /// The OBS API URL the gateway's own (default) client was
+    /// built for, pinned by the pipeline at construction: the
+    /// URL the filing client actually talks to. None when no
+    /// URL was ever pinned; a resolution from such a gateway
+    /// reports an empty URL rather than one it did not verify.
+    obs_url: Option<String>,
 }
 
 impl<'a> GeectlObsGateway<'a> {
@@ -409,6 +421,7 @@ impl<'a> GeectlObsGateway<'a> {
             by_instance: BTreeMap::new(),
             default_alias: None,
             resolved: None,
+            obs_url: None,
         }
     }
 
@@ -422,12 +435,12 @@ impl<'a> GeectlObsGateway<'a> {
     /// wrong forge.
     pub fn from_instance_clients(
         default_obs: &'a ObsClient<'a>,
-        clients: impl IntoIterator<Item = (String, &'a ObsClient<'a>)>,
+        clients: impl IntoIterator<Item = (String, String, &'a ObsClient<'a>)>,
         default_alias: Option<String>,
         gitea: Option<&'a GiteaClient<'a>>,
     ) -> Self {
         let mut by_instance = BTreeMap::new();
-        for (alias, client) in clients {
+        for (alias, url, client) in clients {
             let mut view = GeectlObsGateway::new(client);
             // The view IS this alias: stamp the resolution it
             // answers with, so the worker URL and credentials
@@ -439,6 +452,7 @@ impl<'a> GeectlObsGateway<'a> {
             view.resolved = Some(ResolvedInstance {
                 alias: alias.clone(),
                 is_default: Some(alias.as_str()) == default_alias.as_deref(),
+                url,
             });
             if Some(alias.as_str()) == default_alias.as_deref() {
                 if let Some(gitea) = gitea {
@@ -453,6 +467,7 @@ impl<'a> GeectlObsGateway<'a> {
             by_instance,
             default_alias,
             resolved: None,
+            obs_url: None,
         }
     }
 
@@ -463,6 +478,33 @@ impl<'a> GeectlObsGateway<'a> {
     pub fn with_gitea(mut self, gitea: &'a GiteaClient<'a>) -> Self {
         self.gitea = Some(gitea);
         self
+    }
+
+    /// Pin the OBS API URL the gateway's own client was built
+    /// for: the pipeline knows it from the filing client, and
+    /// the client itself exposes no URL to read back. A
+    /// resolution from the root gateway reports this URL for
+    /// the default instance, so callers can bind the filing
+    /// identity to the verified server instead of the alias.
+    pub fn with_obs_url(mut self, url: String) -> Self {
+        self.obs_url = Some(url);
+        self
+    }
+
+    /// The verified OBS URL of the view for `alias`, when one
+    /// exists: the URL stamped on the view at construction.
+    fn view_url(&self, alias: &str) -> Option<String> {
+        self.by_instance
+            .get(alias)
+            .and_then(|view| view.resolved.as_ref().map(|resolved| resolved.url.clone()))
+    }
+
+    /// The verified OBS URL of the gateway's own (default)
+    /// client, when the pipeline pinned it: empty when no URL
+    /// was ever given, so a resolution without a pinned URL
+    /// never claims a URL it did not verify.
+    fn root_url(&self) -> String {
+        self.obs_url.clone().unwrap_or_default()
     }
 
     /// One directory listing through geectl: the current files
@@ -631,6 +673,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
                 return Ok(ResolvedInstance {
                     alias: default_alias,
                     is_default: true,
+                    url: self.root_url(),
                 });
             }
             return Err(no_obs_client_error(instance));
@@ -644,18 +687,21 @@ impl ObsGateway for GeectlObsGateway<'_> {
                     return Ok(ResolvedInstance {
                         alias: alias.clone(),
                         is_default: true,
+                        url: self.view_url(alias).unwrap_or_default(),
                     });
                 }
             }
             return Ok(ResolvedInstance {
                 alias: default_alias,
                 is_default: true,
+                url: self.root_url(),
             });
         }
         if self.by_instance.contains_key(instance) {
             return Ok(ResolvedInstance {
                 alias: instance.to_string(),
                 is_default: Some(instance) == self.default_alias.as_deref(),
+                url: self.view_url(instance).unwrap_or_default(),
             });
         }
         // A label naming the default alias is explicitly default
@@ -665,6 +711,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
             return Ok(ResolvedInstance {
                 alias: instance.to_string(),
                 is_default: true,
+                url: self.root_url(),
             });
         }
         Err(no_obs_client_error(instance))
@@ -1029,21 +1076,27 @@ mod tests {
             );
         let default_obs = ObsClient::new(&http);
         let mut clients = std::collections::HashMap::new();
-        clients.insert("default".to_string(), ObsClient::new(&http));
+        clients.insert(
+            "default".to_string(),
+            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+        );
         clients.insert(
             "suse".to_string(),
-            ObsClient::with_base_and_credentials(
-                &http,
-                "https://api.suse.example",
-                geectl::auth::Credentials::None,
-            )
-            .unwrap(),
+            (
+                "https://api.suse.example".to_string(),
+                ObsClient::with_base_and_credentials(
+                    &http,
+                    "https://api.suse.example",
+                    geectl::auth::Credentials::None,
+                )
+                .unwrap(),
+            ),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, client)| (alias.clone(), client)),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
             Some("default".to_string()),
             None,
         );
@@ -1085,21 +1138,27 @@ mod tests {
         let http = FakeHttpClient::new();
         let default_obs = ObsClient::new(&http);
         let mut clients = std::collections::HashMap::new();
-        clients.insert("default".to_string(), ObsClient::new(&http));
+        clients.insert(
+            "default".to_string(),
+            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+        );
         clients.insert(
             "suse".to_string(),
-            ObsClient::with_base_and_credentials(
-                &http,
-                "https://api.suse.example",
-                geectl::auth::Credentials::None,
-            )
-            .unwrap(),
+            (
+                "https://api.suse.example".to_string(),
+                ObsClient::with_base_and_credentials(
+                    &http,
+                    "https://api.suse.example",
+                    geectl::auth::Credentials::None,
+                )
+                .unwrap(),
+            ),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, client)| (alias.clone(), client)),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
             Some("default".to_string()),
             None,
         );
@@ -1108,6 +1167,7 @@ mod tests {
             ResolvedInstance {
                 alias: "suse".to_string(),
                 is_default: false,
+                url: "https://api.suse.example".to_string(),
             }
         );
         assert_eq!(
@@ -1115,6 +1175,7 @@ mod tests {
             ResolvedInstance {
                 alias: "default".to_string(),
                 is_default: true,
+                url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
         assert_eq!(
@@ -1122,6 +1183,7 @@ mod tests {
             ResolvedInstance {
                 alias: "default".to_string(),
                 is_default: true,
+                url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
         assert_eq!(
@@ -1133,6 +1195,7 @@ mod tests {
             ResolvedInstance {
                 alias: "suse".to_string(),
                 is_default: false,
+                url: "https://api.suse.example".to_string(),
             }
         );
         assert_eq!(
@@ -1144,6 +1207,7 @@ mod tests {
             ResolvedInstance {
                 alias: "default".to_string(),
                 is_default: true,
+                url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
         let err = match gateway.resolve_instance("missing") {
@@ -1166,21 +1230,27 @@ mod tests {
         let http = FakeHttpClient::new();
         let default_obs = ObsClient::new(&http);
         let mut clients = std::collections::HashMap::new();
-        clients.insert("default".to_string(), ObsClient::new(&http));
+        clients.insert(
+            "default".to_string(),
+            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+        );
         clients.insert(
             "suse".to_string(),
-            ObsClient::with_base_and_credentials(
-                &http,
-                "https://api.suse.example",
-                geectl::auth::Credentials::None,
-            )
-            .unwrap(),
+            (
+                "https://api.suse.example".to_string(),
+                ObsClient::with_base_and_credentials(
+                    &http,
+                    "https://api.suse.example",
+                    geectl::auth::Credentials::None,
+                )
+                .unwrap(),
+            ),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, client)| (alias.clone(), client)),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
             Some("suse".to_string()),
             None,
         );
@@ -1189,6 +1259,7 @@ mod tests {
             ResolvedInstance {
                 alias: "suse".to_string(),
                 is_default: true,
+                url: "https://api.suse.example".to_string(),
             }
         );
         assert_eq!(
@@ -1196,6 +1267,7 @@ mod tests {
             ResolvedInstance {
                 alias: "default".to_string(),
                 is_default: false,
+                url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
         assert_eq!(
@@ -1203,6 +1275,7 @@ mod tests {
             ResolvedInstance {
                 alias: "suse".to_string(),
                 is_default: true,
+                url: "https://api.suse.example".to_string(),
             }
         );
         assert_eq!(
@@ -1214,6 +1287,7 @@ mod tests {
             ResolvedInstance {
                 alias: "default".to_string(),
                 is_default: false,
+                url: geectl::obs::OBS_API_BASE.to_string(),
             }
         );
     }
@@ -1224,12 +1298,15 @@ mod tests {
         let obs = ObsClient::new(&http);
         let gateway = GeectlObsGateway::new(&obs);
         // One client only: it IS the default client, so the empty
-        // label and the `default` label both resolve to it.
+        // label and the `default` label both resolve to it. The
+        // URL is empty: this gateway never pinned one, and a
+        // resolution reports no URL it did not verify.
         assert_eq!(
             gateway.resolve_instance("").unwrap(),
             ResolvedInstance {
                 alias: "default".to_string(),
                 is_default: true,
+                url: String::new(),
             }
         );
         assert_eq!(
@@ -1237,6 +1314,7 @@ mod tests {
             ResolvedInstance {
                 alias: "default".to_string(),
                 is_default: true,
+                url: String::new(),
             }
         );
         let err = match gateway.resolve_instance("suse") {
@@ -1258,12 +1336,15 @@ mod tests {
         let http = FakeHttpClient::new();
         let default_obs = ObsClient::new(&http);
         let mut clients = std::collections::HashMap::new();
-        clients.insert("default".to_string(), ObsClient::new(&http));
+        clients.insert(
+            "default".to_string(),
+            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+        );
         let gateway = GeectlObsGateway::from_instance_clients(
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, client)| (alias.clone(), client)),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
             Some("default".to_string()),
             None,
         );
@@ -1334,18 +1415,21 @@ mod tests {
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "suse".to_string(),
-            ObsClient::with_base_and_credentials(
-                &http,
-                "https://api.suse.example",
-                geectl::auth::Credentials::None,
-            )
-            .unwrap(),
+            (
+                "https://api.suse.example".to_string(),
+                ObsClient::with_base_and_credentials(
+                    &http,
+                    "https://api.suse.example",
+                    geectl::auth::Credentials::None,
+                )
+                .unwrap(),
+            ),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
             &default_obs,
             clients
                 .iter()
-                .map(|(alias, client)| (alias.clone(), client)),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
             Some("default".to_string()),
             None,
         );
@@ -1383,24 +1467,30 @@ mod tests {
         )
         .unwrap();
         let mut clients = std::collections::HashMap::new();
-        clients.insert("default".to_string(), default_obs);
+        clients.insert(
+            "default".to_string(),
+            (geectl::obs::OBS_API_BASE.to_string(), default_obs),
+        );
         clients.insert(
             "suse".to_string(),
-            ObsClient::with_base_and_credentials(
-                &http,
-                "https://api.suse.example",
-                geectl::auth::Credentials::Basic {
-                    username: "suse-user".to_string(),
-                    password: "secret".to_string(),
-                },
-            )
-            .unwrap(),
+            (
+                "https://api.suse.example".to_string(),
+                ObsClient::with_base_and_credentials(
+                    &http,
+                    "https://api.suse.example",
+                    geectl::auth::Credentials::Basic {
+                        username: "suse-user".to_string(),
+                        password: "secret".to_string(),
+                    },
+                )
+                .unwrap(),
+            ),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
-            clients.get("default").unwrap(),
+            &clients.get("default").unwrap().1,
             clients
                 .iter()
-                .map(|(alias, client)| (alias.clone(), client)),
+                .map(|(alias, (url, client))| (alias.clone(), url.clone(), client)),
             Some("default".to_string()),
             None,
         );

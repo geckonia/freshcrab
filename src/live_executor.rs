@@ -1442,6 +1442,7 @@ mod tests {
             &ResolvedInstance {
                 alias: "suse".to_string(),
                 is_default: false,
+                url: String::new(),
             },
         );
         assert_eq!(
@@ -1472,6 +1473,7 @@ mod tests {
                 &ResolvedInstance {
                     alias: "default".to_string(),
                     is_default: true,
+                    url: String::new(),
                 },
             ),
             vec![
@@ -1512,6 +1514,7 @@ mod tests {
                 &ResolvedInstance {
                     alias: "default".to_string(),
                     is_default: false,
+                    url: String::new(),
                 },
             ),
             vec![
@@ -1548,6 +1551,7 @@ mod tests {
                 &ResolvedInstance {
                     alias: "suse".to_string(),
                     is_default: true,
+                    url: String::new(),
                 },
             ),
             vec![
@@ -1608,6 +1612,7 @@ mod tests {
                 &ResolvedInstance {
                     alias: "suse".to_string(),
                     is_default: false,
+                    url: String::new(),
                 },
             ),
             vec![
@@ -1645,6 +1650,7 @@ mod tests {
                 &ResolvedInstance {
                     alias: "suse".to_string(),
                     is_default: false,
+                    url: String::new(),
                 },
             ),
             vec![
@@ -2041,6 +2047,7 @@ mod tests {
             &ResolvedInstance {
                 alias: "default".to_string(),
                 is_default: true,
+                url: String::new(),
             },
         );
         assert!(spec.env_passthrough.iter().all(|n| candidates.contains(n)));
@@ -2100,6 +2107,7 @@ mod tests {
         suse.resolved = Some(ResolvedInstance {
             alias: "suse".to_string(),
             is_default: true,
+            url: String::new(),
         });
         gateway.by_instance.insert("suse".to_string(), suse);
         gateway.default_alias = Some("suse".to_string());
