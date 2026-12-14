@@ -260,9 +260,11 @@ use crate::discovery::{
     expand_maintainer_logins, GroupDirectory, GroupMembershipCache, TeamMembershipCache,
 };
 use crate::dry_run::DryRun;
+use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardDecision;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
+use crate::obs_gateway::retry_transient;
 use crate::queue::{
     is_today, now_iso, now_unix, unreadable_wait, DedupChecks, GuardedSave, HandoffDecision,
     HandoffKind, HandoffProgress, HandoffRecord, ItemLock, Queue, QueueEntry, ReclaimReport,
@@ -6544,11 +6546,81 @@ fn is_pool_target(branch: &Option<String>) -> bool {
     branch.as_deref().is_some_and(|b| b.starts_with("pool/"))
 }
 
+/// The qualified repositories every queued package's submissions
+/// target: `openSUSE:Factory/<package>` for each pending or
+/// in-progress entry, plus the devel repository
+/// `<devel project>/<devel package>` resolved against the default
+/// OBS instance (the first OBS instance when no default is
+/// configured). The review queue admits these alongside
+/// `config.watched_repository` (see `in_scope`), so a contributor
+/// submission to a queued package's target or devel repository is
+/// recorded even when the configured packages list does not name
+/// it — the reviewer-filtered legs never list those shapes, so
+/// without this the gate could file over them. A package whose
+/// devel name cannot be resolved contributes only its Factory
+/// repository: the gate already fails that package closed on its
+/// unresolved devel name, so the review queue need not cover a
+/// repository it cannot name. A failed client build or a failed
+/// resolution warns and skips that package's devel repository,
+/// never the whole set.
+fn queued_repositories(
+    http: &dyn geectl::http::HttpClient,
+    scan: &InstanceScan,
+    queue: &Queue,
+) -> BTreeSet<String> {
+    let mut repositories: BTreeSet<String> = BTreeSet::new();
+    let packages: Vec<String> = queue
+        .entries()
+        .iter()
+        .filter(|entry| entry.status == "pending" || entry.status == "in_progress")
+        .map(|entry| entry.package.clone())
+        .collect();
+    for package in &packages {
+        repositories.insert(format!("{FACTORY_PROJECT}/{package}"));
+    }
+    if packages.is_empty() {
+        return repositories;
+    }
+    let Some(instance) = scan
+        .instances
+        .iter()
+        .find(|instance| instance.alias == "default" && instance.obs_credentials.is_some())
+        .or_else(|| {
+            scan.instances
+                .iter()
+                .find(|instance| instance.obs_credentials.is_some())
+        })
+    else {
+        return repositories;
+    };
+    let clients = instance_clients(http, instance);
+    let Some(obs) = clients.obs else {
+        return repositories;
+    };
+    for package in &packages {
+        match retry_transient(|| obs.devel_project(FACTORY_PROJECT, package)) {
+            Ok(Some(record)) => {
+                repositories.insert(format!("{}/{}", record.project, record.package));
+            }
+            Ok(None) => {}
+            Err(error) => {
+                eprintln!(
+                    "review queue: devel name for {} could not be resolved: {error}; the gate fails that package closed",
+                    strip_newlines(package)
+                );
+            }
+        }
+    }
+    repositories
+}
+
 /// True when a submission is in the watch scope: its target
 /// repository is watched (qualified: the whole `project/package`
-/// or `owner/repo`, never a bare package name), or it is one of
-/// freshcrab's own filings (by filing instance and filing id).
-/// The maintenance and pool exclusions always win.
+/// or `owner/repo`, never a bare package name), or it targets a
+/// queued package's Factory target or devel repository
+/// (`queued_repositories`), or it is one of freshcrab's own
+/// filings (by filing instance and filing id). The maintenance
+/// and pool exclusions always win.
 /// `instance_url` is the URL of the instance being scanned: an own
 /// filing matches only on the instance it was filed to.
 fn in_scope(
@@ -6558,6 +6630,7 @@ fn in_scope(
     config: &Config,
     own_filings: &[OwnFiling],
     instance_url: &str,
+    queued_repositories: &BTreeSet<String>,
 ) -> bool {
     if is_pool_target(target_branch) {
         return false;
@@ -6566,6 +6639,9 @@ fn in_scope(
         return false;
     }
     if config.watched_repository(target_repository) {
+        return true;
+    }
+    if queued_repositories.contains(target_repository) {
         return true;
     }
     if own_filings
@@ -6595,6 +6671,9 @@ struct DiscoveredItem {
 /// resolve each result's target, filter to the watch scope, upsert
 /// the records, and re-check the records this search did not
 /// return. Returns the per-instance report.
+// The function takes its inputs flat; the queued-repositories set
+// pushes this one past clippy's argument count.
+#[allow(clippy::too_many_arguments)]
 pub fn discover_on(
     source: &dyn PullRequestSource,
     backend: PullRequestBackend,
@@ -6603,6 +6682,7 @@ pub fn discover_on(
     own_filings: &[OwnFiling],
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
+    queued_repositories: &BTreeSet<String>,
 ) -> InstanceReport {
     discover_on_with_vars(
         source,
@@ -6612,6 +6692,7 @@ pub fn discover_on(
         own_filings,
         queue,
         dry_run,
+        queued_repositories,
         &crate::sources::env_token_set,
     )
 }
@@ -6631,6 +6712,7 @@ fn discover_on_with_vars(
     own_filings: &[OwnFiling],
     queue: &mut ReviewQueue,
     _dry_run: &DryRun,
+    queued_repositories: &BTreeSet<String>,
     vars: &dyn Fn(&str) -> bool,
 ) -> InstanceReport {
     let instance_alias = &instance.alias;
@@ -6704,6 +6786,7 @@ fn discover_on_with_vars(
             config,
             own_filings,
             &instance.url,
+            queued_repositories,
         ) {
             out_of_scope_seen.insert(item.reference.to_string());
             continue;
@@ -6779,6 +6862,7 @@ fn discover_on_with_vars(
                         config,
                         own_filings,
                         &instance.url,
+                        queued_repositories,
                     ) {
                         continue;
                     }
@@ -7027,9 +7111,10 @@ pub fn discover(
             config.packages
         );
     }
-    let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+    let queued = queued_repositories(http, &scan, queue);
+    let mut queue = ReviewQueue::new(queue);
     discover_with_scan(
         config,
         own_filings,
@@ -7038,6 +7123,7 @@ pub fn discover(
         &mut queue,
         dry_run,
         scan,
+        &queued,
         crate::sources::env_token("BUGZILLA_API_KEY"),
     )
 }
@@ -7399,10 +7485,29 @@ fn discover_with_scan(
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
     scan: InstanceScan,
+    queued_repositories: &BTreeSet<String>,
     api_key: Option<String>,
 ) -> Result<DiscoveryReport, ReviewQueueError> {
-    let mut summary: DiscoveryReport =
-        run_arms(http, scan, config, own_filings, queue, dry_run, discover_on)?;
+    let mut summary: DiscoveryReport = run_arms(
+        http,
+        scan,
+        config,
+        own_filings,
+        queue,
+        dry_run,
+        |source, backend, instance, config, own_filings, queue, dry_run| {
+            discover_on(
+                source,
+                backend,
+                instance,
+                config,
+                own_filings,
+                queue,
+                dry_run,
+                queued_repositories,
+            )
+        },
+    )?;
     // The Bugzilla re-check runs after the OBS/Gitea arms: it
     // retires bug records the poll no longer lists, on a fresh
     // by-id read, even when the poll truncated and the sweep never
@@ -8566,9 +8671,10 @@ pub fn refresh_signals(
     freshness: &str,
     now: u64,
 ) -> Result<SignalReport, ReviewQueueError> {
-    let mut queue = ReviewQueue::new(queue);
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
+    let queued = queued_repositories(http, &scan, queue);
+    let mut queue = ReviewQueue::new(queue);
     refresh_with_scan(
         config,
         own_filings,
@@ -8576,6 +8682,7 @@ pub fn refresh_signals(
         &mut queue,
         dry_run,
         scan,
+        &queued,
         freshness,
         now,
     )
@@ -8595,6 +8702,7 @@ fn refresh_with_scan(
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
     scan: InstanceScan,
+    queued_repositories: &BTreeSet<String>,
     freshness: &str,
     now: u64,
 ) -> Result<SignalReport, ReviewQueueError> {
@@ -8616,6 +8724,7 @@ fn refresh_with_scan(
                 queue,
                 dry_run,
                 now,
+                queued_repositories,
             )
         },
     )
@@ -8652,6 +8761,7 @@ fn refresh_on(
     queue: &mut ReviewQueue,
     dry_run: &DryRun,
     now: u64,
+    queued_repositories: &BTreeSet<String>,
 ) -> SignalInstanceReport {
     let instance_alias = &instance.alias;
     let mut report = SignalInstanceReport {
@@ -8699,6 +8809,7 @@ fn refresh_on(
                     config,
                     own_filings,
                     &instance.url,
+                    queued_repositories,
                 ) {
                     report.skipped_out_of_scope += 1;
                     // The record retargeted out of scope: its last
@@ -22323,6 +22434,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
             &is_set,
         );
         assert_eq!(report.new_records, 1);
@@ -22367,6 +22479,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
             &is_set,
         );
         assert_eq!(report.terminal_marked, 0);
@@ -22817,6 +22930,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.searched, 4);
         // Only the watched package is in scope: gcc is excluded,
@@ -22826,6 +22940,203 @@ mod tests {
         assert_eq!(report.new_records, 1);
         assert!(queue.find("default", "obs:1").is_some());
         assert!(queue.find("default", "obs:2").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn queued_repositories_covers_factory_and_devel_repos() {
+        // Pending entries contribute their Factory target plus the
+        // resolved devel repository; a package with no devel
+        // contributes only its Factory target.
+        let path = tmp_path("queued-repos");
+        let mut store = Queue::open(&path).unwrap();
+        store
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        store
+            .add(
+                QueueEntry::new(
+                    "bar",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:foo\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"><title>bar</title></package>",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "bar\n",
+            );
+        let scan = InstanceScan {
+            instances: vec![test_instance()],
+            unscannable: Vec::new(),
+        };
+        let repos = queued_repositories(&http, &scan, &store);
+        assert_eq!(
+            repos,
+            BTreeSet::from([
+                "openSUSE:Factory/foo".to_string(),
+                "devel:foo/foo".to_string(),
+                "openSUSE:Factory/bar".to_string(),
+            ])
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn queued_repositories_without_an_obs_instance_is_factory_only() {
+        // No instance carries OBS credentials, so no devel name can
+        // be resolved: the set keeps only the Factory targets.
+        let path = tmp_path("queued-repos-no-obs");
+        let mut store = Queue::open(&path).unwrap();
+        store
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![Instance {
+                obs_credentials: None,
+                ..test_instance()
+            }],
+            unscannable: Vec::new(),
+        };
+        let repos = queued_repositories(&http, &scan, &store);
+        assert_eq!(repos, BTreeSet::from(["openSUSE:Factory/foo".to_string()]));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn discover_on_admits_queued_repositories() {
+        // With a non-empty packages list naming only
+        // devel:other/other, a contributor submission to a queued
+        // package's devel repository is still recorded — the
+        // reviewer-filtered legs never list it, so the review
+        // queue is the only place the gate can see it. A
+        // submission to an unrelated project for the same package
+        // name stays out: the admission is by qualified
+        // repository, never by bare package name.
+        let path = tmp_path("queued-scope");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let mut config = test_config();
+        config.packages = vec!["devel:other/other".to_string()];
+        let queued: BTreeSet<String> = [
+            "openSUSE:Factory/foo".to_string(),
+            "devel:foo/foo".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let source = FakeSource::new(vec![
+            summary(PullRequestRef::Obs(1), "bump foo", "devel:foo/foo"),
+            summary(PullRequestRef::Obs(2), "bump foo", "home:alice/foo"),
+            summary(PullRequestRef::Obs(3), "bump other", "devel:other/other"),
+            summary(PullRequestRef::Obs(4), "bump foo", "openSUSE:Factory/foo"),
+        ]);
+        let report = discover_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            &mut queue,
+            &dry(),
+            &queued,
+        );
+        assert_eq!(report.searched, 4);
+        assert_eq!(report.in_scope, 3);
+        assert_eq!(report.new_records, 3);
+        assert!(queue.find("default", "obs:1").is_some());
+        assert!(queue.find("default", "obs:2").is_none());
+        assert!(queue.find("default", "obs:3").is_some());
+        assert!(queue.find("default", "obs:4").is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn refresh_on_keeps_queued_repository_in_scope() {
+        // The record's snapshot targets devel:foo/foo, and the
+        // server still shows it there. The qualified watch list
+        // names only devel:other/other, but foo is queued and its
+        // devel repository is in the queued set: the fresh
+        // snapshot is stored, not skipped as out of scope.
+        let mut config = test_config();
+        config.packages = vec!["devel:other/other".to_string()];
+        let queued: BTreeSet<String> = ["devel:foo/foo".to_string()].into_iter().collect();
+        let shown = {
+            let mut pr = obs_pr_with_reviews(vec![]);
+            pr.target.repository = "devel:foo/foo".to_string();
+            pr
+        };
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(shown))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()));
+        let path = tmp_path("refresh-queued");
+        let live_run = live();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(ReviewRecord::new(
+            "obs:123", "default", "obs", "bump foo", "someone", None,
+        ));
+        queue.set_signal_snapshot(
+            "default",
+            "obs:123",
+            serde_json::to_value(base_snapshot()).unwrap(),
+        );
+        queue.save(&live_run).unwrap();
+        let report = refresh_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &config,
+            &[],
+            "test-token",
+            &mut queue,
+            &live_run,
+            1000,
+            &queued,
+        );
+        assert_eq!(report.refreshed, 1);
+        assert_eq!(report.skipped_out_of_scope, 0);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -22852,6 +23163,7 @@ mod tests {
             }],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         // gcc is excluded, but the request is freshcrab's own filing.
         assert_eq!(report.in_scope, 1);
@@ -22920,6 +23232,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.searched, 2);
         // foo is watched; bar targets a pool/ branch and is excluded.
@@ -22952,6 +23265,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.searched, 3);
         assert_eq!(report.in_scope, 1);
@@ -22981,6 +23295,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.in_scope, 0);
         assert!(queue.find("default", "obs:1").is_none());
@@ -23013,6 +23328,7 @@ mod tests {
             }],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         // gcc is excluded, and the id is not ours on this
         // instance, so the request is out of scope.
@@ -23049,6 +23365,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.unresolved, 1);
         assert_eq!(report.in_scope, 0);
@@ -23073,6 +23390,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert!(report.error.is_some());
         assert_eq!(report.searched, 0);
@@ -23285,6 +23603,7 @@ mod tests {
             &mut queue,
             &dry(),
             scan,
+            &BTreeSet::new(),
             None,
         )
         .unwrap();
@@ -23336,6 +23655,7 @@ mod tests {
             &mut queue,
             &dry(),
             scan,
+            &BTreeSet::new(),
             None,
         )
         .unwrap();
@@ -23390,6 +23710,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.terminal_marked, 2);
         assert_eq!(queue.find("default", "obs:55").unwrap().status, "terminal");
@@ -23417,6 +23738,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.terminal_marked, 0);
         assert_eq!(queue.find("default", "obs:57").unwrap().status, "open");
@@ -23455,6 +23777,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.terminal_marked, 0);
         let record = queue.find("default", "obs:58").unwrap();
@@ -23507,6 +23830,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.terminal_marked, 0);
         let record = queue.find("default", "obs:58").unwrap();
@@ -23576,6 +23900,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.terminal_marked, 1);
         let record = queue.find("default", "obs:60").unwrap();
@@ -23627,6 +23952,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.terminal_marked, 0);
         assert_eq!(report.updated_records, 0);
@@ -23671,6 +23997,7 @@ mod tests {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.terminal_marked, 0);
         assert_eq!(report.updated_records, 0);
@@ -28539,6 +28866,7 @@ mod tests {
             &mut queue,
             &live_run,
             1000,
+            &BTreeSet::new(),
         );
         assert_eq!(report.refreshed, 0);
         let record = queue.find("default", "obs:123").unwrap();
@@ -29402,6 +29730,7 @@ mod tests {
             &mut queue,
             &live_run,
             1000,
+            &BTreeSet::new(),
         );
         assert_eq!(report.refreshed, 1);
         assert_eq!(report.failed, 0);
@@ -29474,6 +29803,7 @@ mod tests {
             &mut queue,
             &live_run,
             1000,
+            &BTreeSet::new(),
         );
         assert_eq!(report.refreshed, 1);
         let record = queue.find("default", "obs:123").unwrap();
@@ -29512,6 +29842,7 @@ mod tests {
             &mut queue,
             &live_run,
             2000,
+            &BTreeSet::new(),
         );
         assert_eq!(report.refreshed, 1);
         let record = queue.find("default", "obs:123").unwrap();
@@ -29547,6 +29878,7 @@ mod tests {
             &mut queue,
             &live_run,
             1000,
+            &BTreeSet::new(),
         );
         assert_eq!(report.refreshed, 1);
         let record = queue.find("default", "obs:123").unwrap();
@@ -29598,6 +29930,7 @@ mod tests {
             &mut queue,
             &live_run,
             1000,
+            &BTreeSet::new(),
         );
         assert_eq!(report.refreshed, 0);
         assert_eq!(report.skipped_out_of_scope, 1);
@@ -29651,6 +29984,7 @@ mod tests {
             &mut queue,
             &live_run,
             1000,
+            &BTreeSet::new(),
         );
         assert_eq!(report.refreshed, 0);
         assert_eq!(report.skipped_out_of_scope, 1);

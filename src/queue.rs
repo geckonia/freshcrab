@@ -9007,6 +9007,18 @@ mod tests {
     }
 
     #[test]
+    fn unknown_items_list_loads_empty_from_a_file_without_the_field() {
+        // A queue file written before the durable list carries no
+        // `unknown_items` key: it loads with an empty list, never
+        // a load failure.
+        let path = tmp_path();
+        fs::write(&path, "{\"entries\": []}\n").unwrap();
+        let q = Queue::open(&path).unwrap();
+        assert!(q.unknown_items().is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn unknown_items_retirement_is_scoped_to_the_polling_instance() {
         // A complete poll for one instance retires only that
         // instance's records: another instance's listed key
