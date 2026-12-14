@@ -332,25 +332,65 @@ pub struct ReviewBinding {
     pub target_commit: Option<String>,
 }
 
+impl ReviewBinding {
+    /// Fill a missing target pin from the other binding: a missing
+    /// pin is a read gap (an OBS search summary carries none, a
+    /// show read carries the target's current revision), not a
+    /// change — so when the repositories and the source commit
+    /// match, the merged binding carries whichever side knows the
+    /// pin. When the endpoints or the source commit differ, or
+    /// both sides know different pins, nothing carries across: a
+    /// different endpoint or a moved head is a different request,
+    /// and a moved pin fails the exact comparison below. The
+    /// upsert and the pre-act checks merge the pins before
+    /// comparing, so a summary upsert never erases a known pin
+    /// and a pin learned from a show read does not reset the
+    /// classification or skip the act.
+    fn fill_missing_pin(&self, other: &Self) -> Self {
+        if self.target_commit.is_none()
+            && self.source_repository == other.source_repository
+            && self.source_commit == other.source_commit
+            && self.target_repository == other.target_repository
+        {
+            let mut filled = self.clone();
+            filled.target_commit = other.target_commit.clone();
+            filled
+        } else {
+            self.clone()
+        }
+    }
+
+    /// Compare two bindings after merging missing pins both
+    /// ways: the same missing-pin merge the upsert applies,
+    /// for the pre-act checks — a record discovered from a
+    /// search summary carries no target pin, so a show read
+    /// that learned the pin must match the record instead of
+    /// skipping every act on it. A pin that moved (both sides
+    /// know different pins), a moved source commit, or
+    /// different endpoints still fail: only a missing pin is
+    /// filled, never a known one overwritten.
+    fn matches_after_pin_merge(&self, other: &Self) -> bool {
+        self.fill_missing_pin(other) == other.fill_missing_pin(self)
+    }
+}
+
 impl PartialEq for ReviewBinding {
-    /// Binding identity is the request, not the read — with one
-    /// exception for a missing pin. The source and target
-    /// repositories and the source commit are identity. The target
-    /// commit is identity only when both sides carry one: a Gitea
-    /// base SHA that moved is a different request, so a verdict
-    /// graded against the old base must not survive onto the new
-    /// one. A missing pin is not a change: an OBS search summary
-    /// carries none and a show read carries the target's current
-    /// revision, so discovery storing None and the pre-act
-    /// re-check reading Some name the same request — comparing
-    /// them would fire the binding-change reset on every refresh.
+    /// Binding identity is the request, not the read — and the
+    /// comparison is exact: the source and target repositories
+    /// and both commits are identity, with no wildcard for a
+    /// missing pin. A Gitea base SHA that moved is a different
+    /// request, so a verdict graded against the old base must not
+    /// survive onto the new one. A missing pin is a read gap, not
+    /// a change — an OBS search summary carries none and a show
+    /// read carries the target's current revision — and it is
+    /// handled explicitly where the bindings meet (the upsert and
+    /// the pre-act checks merge the pins before this
+    /// comparison), never by the comparison itself.
     fn eq(&self, other: &Self) -> bool {
         self.source_repository == other.source_repository
             && self.source_commit == other.source_commit
             && self.target_repository == other.target_repository
-            && (self.target_commit.is_none()
-                || other.target_commit.is_none()
-                || self.target_commit == other.target_commit)
+            && self.target_commit == other.target_commit
     }
 }
 
@@ -3781,7 +3821,26 @@ impl<'a> ReviewQueue<'a> {
                 // reset as an audit event. A legacy record with
                 // no binding that discovery first supplies one
                 // for is a change too.
-                if existing.binding != record.binding {
+                // Merge the incoming and stored bindings' pins
+                // before the exact comparison: a missing pin is a
+                // read gap (an OBS search summary carries none, a
+                // show read carries the target's current revision),
+                // not a change — so the comparison sees whichever
+                // pin either side knows, a summary upsert never
+                // erases a known pin, and a pin learned from a
+                // show read does not reset the classification. A
+                // pin that moved (Some(A) to Some(B)) still fails
+                // the exact comparison and resets. The stored
+                // binding below takes the merged incoming one.
+                let (incoming_binding, stored_binding) = match (&record.binding, &existing.binding)
+                {
+                    (Some(incoming), Some(stored)) => (
+                        Some(incoming.fill_missing_pin(stored)),
+                        Some(stored.fill_missing_pin(incoming)),
+                    ),
+                    _ => (record.binding.clone(), existing.binding.clone()),
+                };
+                if stored_binding != incoming_binding {
                     // A changed binding is a moved key: the stamp
                     // was bound to the old content, so it goes with
                     // the classification — a verdict never survives
@@ -3916,7 +3975,7 @@ impl<'a> ReviewQueue<'a> {
                 }
                 existing.title = record.title;
                 existing.author = record.author;
-                existing.binding = record.binding;
+                existing.binding = incoming_binding;
                 if !record.instance_url.is_empty() {
                     existing.instance_url = record.instance_url;
                 }
@@ -9432,7 +9491,7 @@ fn reconcile_inputs(
             let binding_matches = record
                 .binding
                 .as_ref()
-                .is_some_and(|stored| binding_of(&fresh) == *stored);
+                .is_some_and(|stored| binding_of(&fresh).matches_after_pin_merge(stored));
             ReconcileInputs::Ready(Box::new(fresh), binding_matches)
         }
         Err(e) if matches!(e.kind(), ErrorKind::NetworkError | ErrorKind::Timeout) => {
@@ -10104,22 +10163,19 @@ fn hash_fingerprint(
     snapshot: &SignalSnapshot,
     binding: &Option<ReviewBinding>,
 ) -> String {
-    // The binding's target commit is blanked before hashing: a
-    // refresh that re-reads the binding (None from a search
-    // summary, Some from a show read) must not flip the
-    // fingerprint, or every comment reposts and every grace
-    // restarts (same class as the blanked snapshot fields above).
-    // The fingerprint is the repost/restart guard, not the
-    // validity guard: a Gitea base move is caught by the
-    // binding-change reset (`PartialEq` above), which drops the
-    // verdict, grace, and stamp before any fingerprint
-    // comparison can authorize action on the new base. The source
-    // commit stays: a moved head must still move the fingerprint.
-    let binding = binding.as_ref().map(|binding| ReviewBinding {
-        target_commit: None,
-        ..binding.clone()
-    });
-    let text = serde_json::to_string(&(ruleset_version, snapshot, &binding)).unwrap_or_default();
+    // The binding hashes whole, target commit included: a Gitea
+    // base move must flip the fingerprint, or retained action
+    // history suppresses the fresh action on the new base when
+    // the parsed signals are unchanged — the binding-change
+    // reset drops the verdict, grace, and stamp, but the posted
+    // actions stay, and only a changed fingerprint reposts them.
+    // A refresh cannot flip it through the pin: the stored
+    // binding never loses a known pin (the upsert merges pins
+    // before comparing), so the pin is stable once learned, and
+    // learning it is a one-time move, not a per-refresh flip.
+    // The source commit stays: a moved head must still move the
+    // fingerprint.
+    let text = serde_json::to_string(&(ruleset_version, snapshot, binding)).unwrap_or_default();
     // FNV-1a, not std's DefaultHasher: the fingerprint is
     // persisted, and std does not guarantee its hash algorithm
     // across releases — a toolchain bump must not flip every
@@ -11930,7 +11986,9 @@ fn verify_canary_action(
     // stale by definition — a post-landing push moves it — and
     // the push cannot un-land the write. Only an Open request
     // must still read with the recorded binding.
-    if fresh.status == PullRequestStatus::Open && binding_of(&fresh) != *binding {
+    if fresh.status == PullRequestStatus::Open
+        && !binding_of(&fresh).matches_after_pin_merge(binding)
+    {
         return Some("binding mismatch".to_string());
     }
     match kind {
@@ -12068,7 +12126,11 @@ fn verify_canary_action(
                 Err(e) => return Some(format!("diff read failed: {e}")),
             };
             let signal = parse_diff(&text);
-            match follow_up_landed(fresh.status, binding_of(&fresh) == *binding, &signal) {
+            match follow_up_landed(
+                fresh.status,
+                binding_of(&fresh).matches_after_pin_merge(binding),
+                &signal,
+            ) {
                 LandedProof::Landed => None,
                 LandedProof::NotLanded => Some("follow-up not landed".to_string()),
                 LandedProof::Inconclusive => Some("follow-up landing inconclusive".to_string()),
@@ -12536,10 +12598,12 @@ pub struct OpenBinding<'a> {
 
 /// The live binding and status re-check, right before acting:
 /// the pull request is re-read and its fresh binding
-/// compared with the recorded one — a head or base change or a
+/// compared with the recorded one — missing pins merged
+/// first, so a summary-discovered record matches a show read
+/// that learned the target pin. A head or base change or a
 /// close between classify and act produces a stale verdict, so
-/// anything but Open with the exact recorded binding fails
-/// closed and the item is skipped. No binding recorded: nothing
+/// anything but Open with the recorded binding fails closed
+/// and the item is skipped. No binding recorded: nothing
 /// to re-check against — fail closed, never act unpinned. The
 /// four arms shared this block; the follow-up arm calls it twice
 /// (first check and re-read before the write), with `context`
@@ -12580,7 +12644,7 @@ pub fn recheck_open_binding<'a>(
         );
         return Err(PreActSkip::Other);
     }
-    if binding_of(&fresh) != *stored_binding {
+    if !binding_of(&fresh).matches_after_pin_merge(stored_binding) {
         eprintln!(
             "warning: binding for {} on {instance_alias} changed {since}; skipping{when}",
             record.reference
@@ -15788,7 +15852,7 @@ pub fn follow_up_trivial_on(
         if !matches!(
             follow_up_landed(
                 fresh.status,
-                binding_of(&fresh) == *stored_binding,
+                binding_of(&fresh).matches_after_pin_merge(stored_binding),
                 &fresh_diff
             ),
             LandedProof::NotLanded
@@ -19885,6 +19949,90 @@ mod tests {
         assert!(record.stamp_key.is_some());
         assert!(record.hotfix);
         assert!(!record
+            .audit_log
+            .iter()
+            .any(|e| e.contains("binding changed")));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_summary_missing_pin_keeps_known_pin() {
+        // The pin sequence that must reset exactly once: a known
+        // pin survives a summary upsert that carries none, and
+        // the verdict graded against the old pin drops only when
+        // a later show read carries a different one. `Some(A) ->
+        // None -> Some(B)` must not carry the old verdict or
+        // grace onto B.
+        let path = tmp_path("upsert-summary-pin");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let binding = |target_commit: Option<&str>| ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: target_commit.map(str::to_string),
+        };
+        queue.upsert(ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(binding(Some("targetmd5"))),
+        ));
+        assert!(queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                &"a".repeat(64)
+            )
+            .unwrap());
+        assert!(queue.find("default", "obs:42").unwrap().hotfix);
+        // A summary upsert carries no pin: the known pin stays,
+        // and the classification, verdict, and stamp survive.
+        queue.upsert(ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(binding(None)),
+        ));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(
+            record.binding.as_ref().unwrap().target_commit.as_deref(),
+            Some("targetmd5")
+        );
+        assert_eq!(record.verdict.as_deref(), Some("FIXABLE"));
+        assert!(record.stamp_key.is_some());
+        assert!(record.hotfix);
+        assert!(!record
+            .audit_log
+            .iter()
+            .any(|e| e.contains("binding changed")));
+        // A show read with a different pin is a different
+        // request: the verdict graded against the old pin drops.
+        queue.upsert(ReviewRecord::new(
+            "obs:42",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(binding(Some("othertargetmd5"))),
+        ));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(
+            record.binding.as_ref().unwrap().target_commit.as_deref(),
+            Some("othertargetmd5")
+        );
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hotfix);
+        assert!(record
             .audit_log
             .iter()
             .any(|e| e.contains("binding changed")));
@@ -31105,12 +31253,11 @@ mod tests {
     }
 
     #[test]
-    fn binding_identity_ignores_target_commit() {
-        // The target commit is a read-time pin, not request
-        // identity: discovery stores the search summary's None,
-        // a show read carries Some — the two bindings name the
-        // same request, so the pre-act re-check and the
-        // binding-change reset must not treat them as different.
+    fn binding_identity_is_exact_on_target_commit() {
+        // The target commit is identity, exactly: a missing pin
+        // is not a wildcard — the upsert merges pins before
+        // comparing, so the comparison itself must not equate a
+        // binding that lacks the pin with one that carries it.
         // The source commit stays identity: a moved head is a
         // different request.
         let discovered = ReviewBinding {
@@ -31121,10 +31268,131 @@ mod tests {
         };
         let mut shown = discovered.clone();
         shown.target_commit = Some("targetmd5".to_string());
-        assert_eq!(discovered, shown);
+        assert_ne!(discovered, shown);
+        let mut moved_pin = discovered.clone();
+        moved_pin.target_commit = Some("othertargetmd5".to_string());
+        assert_ne!(shown, moved_pin);
+        assert_eq!(shown, shown.clone());
         let mut moved = discovered.clone();
         moved.source_commit = Some("newsrcmd5".to_string());
         assert_ne!(discovered, moved);
+    }
+
+    #[test]
+    fn pre_act_binding_match_merges_missing_pin() {
+        // The pre-act comparison merges missing pins the way the
+        // upsert does: a record discovered from a search summary
+        // carries no target pin, so a show read that learned the
+        // pin must match instead of skipping every act on it.
+        // Only a missing pin is filled — a moved pin, a moved
+        // source commit, or different endpoints still fail.
+        let discovered = ReviewBinding {
+            source_repository: "home:alice/pkg".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "openSUSE:Factory/pkg".to_string(),
+            target_commit: None,
+        };
+        let mut shown = discovered.clone();
+        shown.target_commit = Some("targetmd5".to_string());
+        assert!(discovered.matches_after_pin_merge(&shown));
+        assert!(shown.matches_after_pin_merge(&discovered));
+        let mut moved_pin = discovered.clone();
+        moved_pin.target_commit = Some("othertargetmd5".to_string());
+        assert!(!shown.matches_after_pin_merge(&moved_pin));
+        let mut moved_source = discovered.clone();
+        moved_source.source_commit = Some("newsrcmd5".to_string());
+        assert!(!moved_source.matches_after_pin_merge(&shown));
+        let mut moved_target = discovered.clone();
+        moved_target.target_repository = "openSUSE:Factory/other".to_string();
+        assert!(!moved_target.matches_after_pin_merge(&shown));
+        assert!(discovered.matches_after_pin_merge(&discovered.clone()));
+    }
+
+    #[test]
+    fn recheck_open_binding_learns_pin_from_show() {
+        // A summary-discovered record (no target pin) re-checked
+        // against a show read that carries the target revision
+        // passes: the pin is a read gap, not a change. A record
+        // that already knows a pin still fails closed on a show
+        // read with a different pin, and a moved source commit
+        // fails closed either way.
+        let mut discovered = fake_pr_binding();
+        discovered.target_commit = None;
+        let record = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(discovered),
+        );
+        let reference = "obs:123".parse::<PullRequestRef>().unwrap();
+        let shown = fake_pr(
+            PullRequestRef::Obs(123),
+            PullRequestStatus::Open,
+            "devel:foo/foo",
+            None,
+        );
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(shown));
+        let open = match recheck_open_binding(
+            &source,
+            &record,
+            &reference,
+            "default",
+            RecheckContext::First,
+        ) {
+            Ok(open) => open,
+            // PreActSkip carries no Debug; a failed re-check is
+            // the failure itself, not a value to print.
+            Err(_) => panic!("show-pinned recheck must pass"),
+        };
+        assert!(open.binding.target_commit.is_none());
+        assert_eq!(open.fresh.target.commit.as_deref(), Some("targetmd5"));
+        // A show read with a different pin is a different request —
+        // but only a record that already knows a pin can tell: the
+        // summary-discovered record above has none to compare
+        // against, so any pin it learns is the pin.
+        let pinned = ReviewRecord::new(
+            "obs:123",
+            "default",
+            "obs",
+            "bump foo",
+            "someone",
+            Some(fake_pr_binding()),
+        );
+        let mut moved = fake_pr(
+            PullRequestRef::Obs(123),
+            PullRequestStatus::Open,
+            "devel:foo/foo",
+            None,
+        );
+        moved.target.commit = Some("othertargetmd5".to_string());
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(moved));
+        assert!(recheck_open_binding(
+            &source,
+            &pinned,
+            &reference,
+            "default",
+            RecheckContext::First,
+        )
+        .is_err());
+        // A moved source commit is a different request too.
+        let mut moved_source = fake_pr(
+            PullRequestRef::Obs(123),
+            PullRequestStatus::Open,
+            "devel:foo/foo",
+            None,
+        );
+        moved_source.source.commit = Some("newsrcmd5".to_string());
+        let source = FakeSource::new(vec![]).with_show("obs:123", Ok(moved_source));
+        assert!(recheck_open_binding(
+            &source,
+            &record,
+            &reference,
+            "default",
+            RecheckContext::First,
+        )
+        .is_err());
     }
 
     #[test]
@@ -31148,11 +31416,14 @@ mod tests {
     }
 
     #[test]
-    fn fingerprints_ignore_target_commit() {
-        // Same class as the binding identity: a refresh that
-        // re-reads the binding must not move either fingerprint,
-        // or the grace restarts and the triage comment reposts on
-        // every refresh.
+    fn fingerprints_keep_target_commit() {
+        // The target commit is part of the fingerprint: a Gitea
+        // base move must move both fingerprints, or retained
+        // action history suppresses the fresh action on the new
+        // base when the parsed signals are unchanged. A refresh
+        // cannot flip them through the pin — the stored binding
+        // never loses a known pin — so keeping the pin here costs
+        // no per-refresh repost.
         let discovered = ReviewBinding {
             source_repository: "home:alice/pkg".to_string(),
             source_commit: Some("srcmd5".to_string()),
@@ -31162,13 +31433,29 @@ mod tests {
         let mut shown = discovered.clone();
         shown.target_commit = Some("targetmd5".to_string());
         let snapshot = trivial_snapshot();
-        assert_eq!(
+        assert_ne!(
             classification_fingerprint("1", &snapshot, &Some(discovered.clone())),
             classification_fingerprint("1", &snapshot, &Some(shown.clone()))
         );
-        assert_eq!(
+        assert_ne!(
             content_fingerprint("1", &snapshot, &Some(discovered)),
-            content_fingerprint("1", &snapshot, &Some(shown))
+            content_fingerprint("1", &snapshot, &Some(shown.clone()))
+        );
+        // The same binding still fingerprints the same.
+        assert_eq!(
+            classification_fingerprint("1", &snapshot, &Some(shown.clone())),
+            classification_fingerprint("1", &snapshot, &Some(shown.clone()))
+        );
+        // A moved Gitea base flips both fingerprints.
+        let mut moved_base = shown.clone();
+        moved_base.target_commit = Some("otherbasemd5".to_string());
+        assert_ne!(
+            classification_fingerprint("1", &snapshot, &Some(shown.clone())),
+            classification_fingerprint("1", &snapshot, &Some(moved_base.clone()))
+        );
+        assert_ne!(
+            content_fingerprint("1", &snapshot, &Some(shown)),
+            content_fingerprint("1", &snapshot, &Some(moved_base))
         );
     }
 
