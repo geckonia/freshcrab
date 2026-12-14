@@ -14007,8 +14007,7 @@ pub fn request_changes_on(
             Ok(true) => {}
             Ok(false) => {
                 eprintln!(
-                    "warning: no review is asked of {} for {} on {instance_alias}; skipping (no authority to request changes)",
-                    asked_reviewer_for(backend, login),
+                    "warning: no review is asked of the acting identity for {} on {instance_alias}; skipping (no authority to request changes)",
                     record.reference
                 );
                 report.skipped_other += 1;
@@ -14016,7 +14015,7 @@ pub fn request_changes_on(
             }
             Err(e) => {
                 eprintln!(
-                    "warning: cannot prove a team or group ask for {login} for {} on {instance_alias}: {e}; skipping (authority unverifiable)",
+                    "warning: cannot prove a team or group ask for the acting identity for {} on {instance_alias}: {e}; skipping (authority unverifiable)",
                     record.reference
                 );
                 report.skipped_other += 1;
