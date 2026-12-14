@@ -19,6 +19,8 @@ on:
       - 'config.yaml'
       - 'worker/brief.md'
       - 'worker/muse-spawn-template.md'
+      - 'worker/external-spawn-template.md'
+      - 'worker/external-delegate-template.md'
   pull_request:
     paths:
       - Dockerfile
@@ -28,6 +30,8 @@ on:
       - 'config.yaml'
       - 'worker/brief.md'
       - 'worker/muse-spawn-template.md'
+      - 'worker/external-spawn-template.md'
+      - 'worker/external-delegate-template.md'
 
 permissions:
   contents: read
