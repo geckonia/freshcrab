@@ -2190,6 +2190,18 @@ struct QueueRow {
     is_record: bool,
     /// The store state string.
     state: String,
+    /// The batch-board phase for an updater entry (queued,
+    /// updating, gating, reviewing, fixing, ready-to-file,
+    /// filed, landed, forwarded, blocked, waiting-user); empty
+    /// for a review record, which the board does not cover.
+    phase: String,
+    /// True when an in-progress entry's lock is stale (no
+    /// progress, or the updater went silent outside the build
+    /// step); false for records and for entries that are not
+    /// in progress.
+    stale: bool,
+    /// The open human question for an escalated entry, if any.
+    ask: Option<String>,
     /// The update kind: routine / security / hotfix for entries;
     /// hotfix for a hotfix record, empty for other records
     /// (records carry no update kind).
@@ -2324,6 +2336,12 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config) -> Q
         queue: queue_of_entry(entry, &snapshot.hygiene_watched),
         is_record: false,
         state: entry.status.clone(),
+        phase: Queue::board_phase(entry).to_string(),
+        stale: Queue::board_stale(entry, snapshot.snapshot_at),
+        ask: entry
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.unknown.clone()),
         kind: update_kind_str(entry.kind).to_string(),
         priority,
         priority_overridden: overridden,
@@ -2355,6 +2373,11 @@ fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
         queue: queue_of_record(record),
         is_record: true,
         state: record.status.clone(),
+        // Records have no board phase: the board tracks updater
+        // entries, and a review record is not one.
+        phase: String::new(),
+        stale: false,
+        ask: None,
         kind: if record.hotfix {
             "hotfix".to_string()
         } else {
@@ -2607,15 +2630,16 @@ fn render_dashboard(
     ));
     out.push_str("<button type=\"submit\">Filter</button>\n</form>\n");
     out.push_str(&format!("<p>{shown} of {total} shown (page {page})</p>\n"));
-    out.push_str("<table><thead><tr><th>Handle</th><th>Title</th><th>Queue</th><th>State</th><th>Kind</th><th>Priority</th><th>Updated</th><th>Lock</th><th>Cooldown</th><th>Grace</th></tr></thead>\n<tbody>\n");
+    out.push_str("<table><thead><tr><th>Handle</th><th>Title</th><th>Queue</th><th>State</th><th>Phase</th><th>Kind</th><th>Priority</th><th>Updated</th><th>Lock</th><th>Cooldown</th><th>Grace</th></tr></thead>\n<tbody>\n");
     for row in &page_rows {
         out.push_str(&format!(
-            "<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}{}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+            "<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}{}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
             escape_html(&row_href(row)),
             escape_html(&row.handle),
             escape_html(&row.title),
             escape_html(row.queue),
             escape_html(&row.state),
+            escape_html(&phase_text(row)),
             escape_html(&row.kind),
             escape_html(row.priority.as_str()),
             if row.priority_overridden { " (override)" } else { "" },
@@ -2703,6 +2727,21 @@ fn select_options(values: &[&str], active: Option<&str>) -> String {
         out.push_str(&format!(">{value}</option>"));
     }
     out
+}
+
+/// The phase cell: the board phase for an entry, "—" for a
+/// record, with a stale marker when the entry's lock is stale.
+fn phase_text(row: &QueueRow) -> String {
+    let phase = if row.phase.is_empty() {
+        "—".to_string()
+    } else {
+        row.phase.clone()
+    };
+    if row.stale {
+        format!("{phase} (stale)")
+    } else {
+        phase
+    }
 }
 
 /// The lock cell: holder and step while in progress, "—" when
@@ -3043,6 +3082,25 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
             format_micros(reserved_micros)
         ));
     }
+    // The metered-use breakdown by package and phase, same
+    // wording as `render_budget_section` in status.rs, so the
+    // dashboard and `freshcrab status` can never disagree.
+    if !snapshot.attribution_month.is_empty() {
+        out.push_str("<h3>By package and phase (metered use)</h3>\n<ul>\n");
+        for row in &snapshot.attribution_month {
+            out.push_str(&format!(
+                "<li>{} {} {}/{}: {} fresh + {} cached tokens ({})</li>\n",
+                escape_html(&row.package),
+                escape_html(&row.step),
+                escape_html(&row.model),
+                escape_html(&row.backend),
+                row.input.saturating_add(row.output),
+                row.cache_read.saturating_add(row.cache_write),
+                format_micros(row.cost_micros),
+            ));
+        }
+        out.push_str("</ul>\n");
+    }
     let mut kinds = String::new();
     for row in &panel.caps {
         if !kinds.is_empty() {
@@ -3126,6 +3184,8 @@ fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
         "spent_month": {"tokens": snapshot.spent_month.0, "micros": snapshot.spent_month.1},
         "month_caps": {"tokens": snapshot.month_caps.0, "micros": snapshot.month_caps.1},
         "spent_today": {"tokens": snapshot.spent_today.0, "micros": snapshot.spent_today.1},
+        "attribution_today": snapshot.attribution_today,
+        "attribution_month": snapshot.attribution_month,
         "daily_allowances": {"tokens": snapshot.daily_allowances.0, "micros": snapshot.daily_allowances.1},
         "pacing": {
             "remaining_tokens": snapshot.pacing.0,
@@ -4178,6 +4238,7 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
 mod tests {
     use super::*;
     use crate::dispatcher::ForgeDispatchCounts;
+    use crate::observer::TokenAttribution;
     use crate::queue::{
         DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock, PendingFiling,
     };
@@ -6598,6 +6659,87 @@ mod tests {
         assert_eq!(response.status, 404);
         let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(json["error"], "no such route");
+    }
+
+    #[test]
+    fn queue_rows_carry_board_phase_stale_and_ask() {
+        // The board fields on the row: a working entry reads its
+        // lock step as the phase, a stale lock marks stale, an
+        // escalated entry reads waiting-user with the ask, and a
+        // review record carries none of them.
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        // Lock times are relative to the snapshot stamp, not
+        // wall time: the canned snapshot stamps 1_700_000_000.
+        let now = snapshot.snapshot_at;
+        let mut working = test_entry("working", UpdateKind::Routine);
+        working.status = "in_progress".to_string();
+        working.lock = Some(ItemLock::new("worker-1", now));
+        let row = entry_row(&working, &snapshot, &config);
+        assert_eq!(row.phase, "updating");
+        assert!(!row.stale);
+        assert_eq!(row.ask, None);
+        let mut stale = test_entry("stale", UpdateKind::Routine);
+        stale.status = "in_progress".to_string();
+        stale.lock = Some(ItemLock::new("worker-1", now - 3600));
+        let row = entry_row(&stale, &snapshot, &config);
+        assert_eq!(row.phase, "updating");
+        assert!(row.stale);
+        let mut waiting = test_entry("waiting", UpdateKind::Routine);
+        waiting.status = "escalated".to_string();
+        waiting.handoff = Some(
+            HandoffRecord::new(
+                HandoffKind::Human,
+                "updating",
+                HandoffProgress::default(),
+                Vec::new(),
+                "which path?",
+                "no devel project",
+                1,
+                "worker-1",
+                None,
+            )
+            .with_options(vec!["drop it".to_string(), "ship it".to_string()]),
+        );
+        let row = entry_row(&waiting, &snapshot, &config);
+        assert_eq!(row.phase, "waiting-user");
+        assert!(!row.stale);
+        assert_eq!(row.ask.as_deref(), Some("which path?"));
+        let record = test_record("obs:9", "default");
+        let row = record_row(&record, &config, now_unix());
+        assert_eq!(row.phase, "");
+        assert!(!row.stale);
+        assert_eq!(row.ask, None);
+    }
+
+    #[test]
+    fn budget_json_and_panel_carry_attribution() {
+        // The metered-use breakdown reaches both the JSON API
+        // and the rendered panel, with the fresh/cache split.
+        let row = TokenAttribution {
+            package: "foo".to_string(),
+            step: "build".to_string(),
+            model: "test-model".to_string(),
+            backend: "opencode".to_string(),
+            input: 100,
+            output: 50,
+            cache_read: 20,
+            cache_write: 5,
+            cost_micros: 225,
+        };
+        let mut budget = canned_budget();
+        budget.snapshot.attribution_today = vec![row.clone()];
+        budget.snapshot.attribution_month = vec![row];
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+        let json = budget_json(&panel);
+        assert_eq!(json["attribution_today"][0]["package"], "foo");
+        assert_eq!(json["attribution_today"][0]["cache_read"], 20);
+        assert_eq!(json["attribution_month"][0]["step"], "build");
+        let html = render_budget_panel(&panel);
+        assert!(html.contains("By package and phase (metered use)"));
+        assert!(html.contains("foo build test-model/opencode: 150 fresh + 25 cached tokens"));
     }
 
     #[test]
