@@ -287,7 +287,16 @@ pub(crate) fn read_workdir_file(
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&path)
     }
-    .map_err(|e| workdir_read_io_error(what, &path, e))?;
+    .map_err(|e| {
+        if crate::atomic::is_symlink_loop(&e) {
+            // A symlink loop is a non-regular file like the
+            // pre-check refuses: the same file must not read
+            // as transient here and permanent there.
+            WorkdirReadError::Other(format!("{what} {} is not a regular file", path.display()))
+        } else {
+            workdir_read_io_error(what, &path, e)
+        }
+    })?;
     // Validate the opened fd, not the path: the fd is the
     // file the read sees, whatever the path names now.
     let opened = file

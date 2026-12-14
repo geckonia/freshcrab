@@ -15,7 +15,7 @@
 //! wrote since, and the watcher marks a `revoked` run with a
 //! completion file `completed` instead of dropping it.
 
-use crate::atomic::{atomic_write, atomic_write_if_unchanged, hash_bytes};
+use crate::atomic::{atomic_write, atomic_write_if_unchanged, hash_bytes, is_symlink_loop};
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
 use crate::live_executor::{read_workdir_file, WorkdirReadError, MAX_COMPLETION_FILE_BYTES};
@@ -1486,6 +1486,15 @@ fn remove_unclaimed_handover(fresh: RecheckedFile) -> Result<RevokeAttempt, Revo
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok(RevokeAttempt::Changed);
         }
+        Err(e) if is_symlink_loop(&e) => {
+            // A symlink loop is a non-regular file like the
+            // re-check read refuses: permanent, not a transient
+            // open failure.
+            return Err(RevokeError::Permanent(format!(
+                "cannot open handover file {} for removal: {e}",
+                fresh.live.display()
+            )));
+        }
         Err(e) => {
             return Err(RevokeError::Transient(format!(
                 "cannot open handover file {} for removal: {e}",
@@ -2619,6 +2628,22 @@ mod tests {
         let untouched = read_handover_file(&recorded);
         assert_eq!(untouched.state, HANDOVER_STATE_REQUESTED);
         assert_eq!(untouched.revoked, None);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revoke_errors_when_a_parent_component_is_a_symlink_loop() {
+        // The loop sits in a parent component, so the metadata
+        // pre-check never sees the file itself: the no-follow
+        // open fails ELOOP, and the same file must read as
+        // permanent there as it does under the pre-check.
+        let dir = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink("b", dir.path().join("a")).unwrap();
+        std::os::unix::fs::symlink("a", dir.path().join("b")).unwrap();
+        let recorded = dir.path().join("a").join("run-1.json");
+        let err = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap_err();
+        assert!(err.is_permanent(), "{err}");
+        assert!(err.message().contains("is not a regular file"), "{err}");
     }
 
     #[test]
