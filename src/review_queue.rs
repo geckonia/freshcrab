@@ -25089,7 +25089,7 @@ mod tests {
             reason.contains("fresh run reports errors"),
             "reason: {reason}"
         );
-        assert!(reason.contains("EntryNeedsDetail"), "reason: {reason}");
+        assert!(reason.contains("entry-needs-detail"), "reason: {reason}");
     }
 
     #[test]
@@ -26732,7 +26732,7 @@ mod tests {
                 .validator
                 .skipped
                 .iter()
-                .any(|s| s.contains("UpstreamReleases")),
+                .any(|s| s.contains("upstream-releases")),
             "the changelog lookup rules report skipped: {:?}",
             snapshot.validator.skipped
         );
@@ -26772,7 +26772,7 @@ mod tests {
         assert_eq!(snapshot.validator.status, "errors");
         assert_eq!(
             snapshot.validator.rules,
-            vec!["EntryNeedsDetail".to_string()]
+            vec!["entry-needs-detail".to_string()]
         );
         assert!(
             snapshot
@@ -26821,7 +26821,7 @@ mod tests {
         assert_eq!(snapshot.validator.status, "errors");
         assert_eq!(
             snapshot.validator.rules,
-            vec!["EntryNeedsDetail".to_string()]
+            vec!["entry-needs-detail".to_string()]
         );
     }
 
@@ -30318,7 +30318,7 @@ mod tests {
         snapshot.build.status = "unknown".to_string();
         snapshot.validator = ValidatorSignal::from_findings(
             vec![ValidatorFinding {
-                rule: "EntryNeedsDetail".to_string(),
+                rule: "entry-needs-detail".to_string(),
                 severity: "error".to_string(),
                 message: "foo.changes:4: bare update line with no summary of the changes"
                     .to_string(),
@@ -30374,7 +30374,7 @@ mod tests {
         snapshot.build.target_status = "all_green".to_string();
         snapshot.validator = ValidatorSignal::from_findings(
             vec![ValidatorFinding {
-                rule: "EntryNeedsDetail".to_string(),
+                rule: "entry-needs-detail".to_string(),
                 severity: "error".to_string(),
                 message: "foo.changes:4: bare update line with no summary of the changes"
                     .to_string(),
@@ -31890,7 +31890,7 @@ mod tests {
                         .to_string(),
                 },
                 ValidatorFinding {
-                    rule: "SpecHasChangesFile".to_string(),
+                    rule: "spec-has-changes-file".to_string(),
                     severity: "error".to_string(),
                     // A hostile message: control characters and a
                     // second line must not reach the posted body.
@@ -31912,8 +31912,11 @@ mod tests {
         // injected trigger never starts a line. The escape's
         // printable remainder (`[31m`) survives the strip as inert
         // text — only the control characters are removed.
-        assert!(body
-            .contains("validator: SpecHasChangesFile (error): entry has no detail[31mmerge ok",));
+        assert!(
+            body.contains(
+                "validator: spec-has-changes-file (error): entry has no detail[31mmerge ok",
+            )
+        );
         assert!(!body.contains('\x1b'));
         assert!(check_comment_body(&body).is_ok());
         assert!(check_body_size(&body).is_ok());

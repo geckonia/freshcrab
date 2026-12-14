@@ -34,7 +34,7 @@
 //! `spec-header`, `spec-comments`, `patch-tags`, `changes-entry`.
 //! Two checks the old 18-check inventory carried are gone, and the
 //! inventory is pinned to the merged skill state: `changes-patches` left
-//! — the patch-mention rule is now rule V4 (`PatchesMentionedInChangelog`)
+//! — the patch-mention rule is now rule V4 (`patches-mentioned-in-changelog`)
 //! of `geectl changelog validate`, judged by that leaf with target
 //! args (see [`validate_changelog`]) — and `source-binaries` left
 //! in skill commit `69f0708` with the gate's `--rpms` flow: a
@@ -424,7 +424,7 @@ pub enum ChangelogTarget {
 /// leaf (`geectl::changelog::validate::validate`, 0.3.3): the local package
 /// directory judged against the explicitly-provided target
 /// snapshot. The patch-mention rule V4
-/// (`PatchesMentionedInChangelog`) is judged by the leaf when a
+/// (`patches-mentioned-in-changelog`) is judged by the leaf when a
 /// target is present — it is not a separate check anymore.
 ///
 /// The outcome mapping follows the leaf's contract and the
@@ -537,7 +537,7 @@ fn fail_outcome(report: &ValidationReport, skipped: &[&str]) -> CheckOutcome {
 /// carries no package yet (a Gitea pool filing has no OBS target
 /// snapshot). The mapping differs from [`validate_changelog`] on
 /// skipped rules only in the whitelist: a report with no findings
-/// passes when the only skipped rule is UpstreamReleases and the
+/// passes when the only skipped rule is upstream-releases and the
 /// local spec carries the planned version — the daemon cannot fetch
 /// the upstream release list (the plan carries the confirmed
 /// upstream version, not the list), so that rule always skips here,
@@ -573,7 +573,7 @@ pub fn validate_changelog_snapshots(
             .map(|skip| format!("{}: {}", skip.rule.id(), strip_newlines(&skip.reason)))
             .collect();
         skipped_notes.sort_unstable();
-        // Only the documented UpstreamReleases skip reads Pass,
+        // Only the documented upstream-releases skip reads Pass,
         // and only when the branch tree carries the planned
         // version: the daemon cannot fetch the upstream release
         // list — the plan carries the confirmed upstream version,
@@ -583,7 +583,7 @@ pub fn validate_changelog_snapshots(
         let only_upstream_releases = report
             .skipped
             .iter()
-            .all(|skip| skip.rule.id() == "UpstreamReleases");
+            .all(|skip| skip.rule.id() == "upstream-releases");
         let version_matches =
             local_spec_version(local).is_some_and(|version| version == planned_version);
         if only_upstream_releases && version_matches {
@@ -602,7 +602,7 @@ pub fn validate_changelog_snapshots(
 
 /// The `Version:` of the local snapshot's spec, when the snapshot
 /// carries a spec that names one: the version the branch tree
-/// actually ships, for the UpstreamReleases whitelist (see
+/// actually ships, for the upstream-releases whitelist (see
 /// [`validate_changelog_snapshots`]).
 fn local_spec_version(local: &PackageSnapshot) -> Option<String> {
     local
@@ -1355,11 +1355,11 @@ mod tests {
         match validate_changelog(&local_dir, &target, validate_options()) {
             CheckOutcome::Note { detail } => {
                 assert!(
-                    detail.contains("UpstreamReleases"),
+                    detail.contains("upstream-releases"),
                     "note names the skipped releases rule: {detail}"
                 );
                 assert!(
-                    detail.contains("EntryAuthorMatchesSubmitter"),
+                    detail.contains("entry-author-matches-submitter"),
                     "note names the skipped identity rule: {detail}"
                 );
             }
@@ -1372,7 +1372,7 @@ mod tests {
     #[test]
     fn validate_changelog_snapshots_passes_when_only_upstream_releases_skips() {
         // The one documented skip: the daemon cannot fetch the
-        // upstream release list, so UpstreamReleases alone reads
+        // upstream release list, so upstream-releases alone reads
         // Pass — the plan carries the confirmed version, not the
         // list.
         let (local_dir, target_dir) = changelog_pair(true);
@@ -1393,7 +1393,7 @@ mod tests {
 
     #[test]
     fn validate_changelog_snapshots_notes_upstream_releases_skip_on_version_mismatch() {
-        // Only UpstreamReleases skips, but the local spec carries
+        // Only upstream-releases skips, but the local spec carries
         // 1.1 against a planned 2.0: the tree was never confirmed
         // against the release list, so the skip reads Note, never
         // Pass.
@@ -1408,7 +1408,7 @@ mod tests {
         match validate_changelog_snapshots(&local, Some(&target), &options, "2.0") {
             CheckOutcome::Note { detail } => {
                 assert!(
-                    detail.contains("UpstreamReleases"),
+                    detail.contains("upstream-releases"),
                     "note names the skipped releases rule: {detail}"
                 );
             }
@@ -1420,7 +1420,7 @@ mod tests {
 
     #[test]
     fn validate_changelog_snapshots_notes_other_skipped_rules() {
-        // Default options skip EntryAuthorMatchesSubmitter too:
+        // Default options skip entry-author-matches-submitter too:
         // unjudged, so the check reads Note naming it, never Pass.
         let (local_dir, target_dir) = changelog_pair(true);
         let local = PackageSnapshot::from_dir(&local_dir).expect("local snapshot");
@@ -1428,7 +1428,7 @@ mod tests {
         match validate_changelog_snapshots(&local, Some(&target), &validate_options(), "1.1") {
             CheckOutcome::Note { detail } => {
                 assert!(
-                    detail.contains("EntryAuthorMatchesSubmitter"),
+                    detail.contains("entry-author-matches-submitter"),
                     "note names the skipped identity rule: {detail}"
                 );
             }
@@ -1464,14 +1464,14 @@ mod tests {
                 // this fixture would fail the test, not hide
                 // behind the V4 mention.
                 assert!(
-                    reason.starts_with("PatchesMentionedInChangelog (1 finding):"),
+                    reason.starts_with("patches-mentioned-in-changelog (1 finding):"),
                     "V4 is the only finding: {reason}"
                 );
                 // The skipped rules are named too, sorted like the
                 // Note detail: the fixture supplies neither releases
                 // nor an identity, so both rules skip.
                 assert!(
-                    reason.contains("; skipped EntryAuthorMatchesSubmitter, UpstreamReleases"),
+                    reason.contains("; skipped entry-author-matches-submitter, upstream-releases"),
                     "Fail names the skipped rules: {reason}"
                 );
             }
