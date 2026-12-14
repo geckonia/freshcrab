@@ -1381,7 +1381,12 @@ pub struct PendingFiling {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GateStamp {
     /// The tree key: sha256 over `<md5>  <name>\n` per file, names
-    /// sorted (gate.sh `key()`).
+    /// sorted (gate.sh `key()`). The skill's gate.sh stamp is the
+    /// source of truth for this key: the stamp gate.sh records
+    /// for a tree names it, and this computation is the same
+    /// algorithm, pinned by the test vectors to the pinned skill
+    /// version (Dockerfile `PACKAGING_SKILL_TAG`). A skill worker
+    /// takes the key from the stamp, never a recomputation.
     pub tree: String,
     /// The file md5s the tree covers (name -> md5; no `_link`, no
     /// `_service:*` — a missing file reads `"-"` and stays in the
@@ -1600,7 +1605,11 @@ impl QueueEntry {
     /// `<md5>  <name>\n` per file, names sorted, over the whole map
     /// — a missing file (`"-"`) hashes like any other line. Only
     /// the nothing-tracked check reads the present files
-    /// (gate.sh `present()`); the key does not.
+    /// (gate.sh `present()`); the key does not. The skill's
+    /// gate.sh stamp is the source of truth for this key — the
+    /// stamp names it, this function recomputes the same
+    /// algorithm — so a skill worker takes the key from the
+    /// stamp, never a recomputation.
     pub fn gate_tree_key(files: &BTreeMap<String, String>) -> String {
         let mut hasher = Sha256::new();
         for (name, md5) in files {
@@ -1887,7 +1896,10 @@ impl QueueEntry {
     /// tree (a 12-or-more hex prefix of the tree key). A review
     /// naming another tree is refused and drops any recorded
     /// review, like the skill's RED verdict. Returns false when
-    /// there is no stamp or the named tree is not this tree.
+    /// there is no stamp or the named tree is not this tree. A
+    /// BLOCK verdict never records here — it maps onto the
+    /// verdict sidecar instead (see `SkillVerdict::to_ocr_verdict`
+    /// in `worker.rs`).
     pub fn record_gate_review(&mut self, tree_prefix: &str, review_sha256: &str) -> bool {
         let Some(stamp) = &mut self.gate_stamp else {
             return false;
@@ -12274,6 +12286,36 @@ mod tests {
             q.find("foo").unwrap().ocr_verdict.as_ref().unwrap().tree(),
             tree
         );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn ocr_verdict_from_skill_block_records_as_nogo() {
+        // The skill mapping plugs into the submitter's verdict
+        // leg: a BLOCK verdict file maps to a NoGo sidecar, and
+        // recording it on the entry keeps the NoGo (a GO leg
+        // never files on it).
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let tree = format!("abcdef012345{}", "ab".repeat(26));
+        let text =
+            "BLOCK — tree abcdef012345\n1. foo.spec:42 Version does not match the tarball.\n";
+        let verdict = crate::worker::parse_skill_verdict(text, "verdict.txt")
+            .expect("skill BLOCK parses")
+            .to_ocr_verdict(&tree, "2026-12-14T18:00:00Z")
+            .expect("BLOCK maps to NoGo");
+        q.record_ocr_verdict("foo", "", verdict, &tree, &live())
+            .expect("mapped NoGo records");
+        let recorded = q
+            .find("foo")
+            .unwrap()
+            .ocr_verdict
+            .as_ref()
+            .expect("verdict recorded");
+        assert_eq!(recorded.kind(), OcrVerdictKind::NoGo);
+        assert_eq!(recorded.tree(), tree.as_str());
+        assert_eq!(recorded.grader(), "skill-changes-review");
         let _ = fs::remove_file(&path);
     }
 
