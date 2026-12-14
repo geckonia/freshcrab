@@ -1509,27 +1509,168 @@ pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, Stri
     Ok(MarkCollectedOutcome::Marked)
 }
 
+/// Resolve `.` and `..` in a path lexically, without touching
+/// the filesystem: `..` drops the previous normal component,
+/// and at the root it is a no-op, matching how the kernel
+/// resolves the path. A relative path with nothing left to
+/// drop keeps the `..`, so an escape above its base stays
+/// visible instead of silently collapsing.
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                // Drop only a normal component: `pop` reports
+                // success for a trailing `..` too, so popping
+                // blind would eat every second leading `..`
+                // and hide an escape above the base.
+                match out.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                    _ => {
+                        out.push("..");
+                    }
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Whether the completion file the handover file names exists:
 /// an empty `completion_path` proves nothing — resolving it
 /// against the handover dir yields the dir itself, which always
-/// exists — so it reads as absent, never as present. Only a
-/// regular file counts, and the metadata is not followed: a
+/// exists — so it reads as absent, never as present. The path
+/// is confined to the run directory (the dir holding the
+/// handover file): an absolute path outside it, or a relative
+/// path escaping it via `..`, reads as absent, never as
+/// present — the watcher-written path is not trusted to stay
+/// inside the run. The confinement is by resolution, not by
+/// spelling: on Unix every component below the run directory is
+/// opened without following symlinks, so a symlinked intermediate
+/// directory escapes nothing. Only a regular file counts, and a
 /// symlink at the path proves nothing either, matching the
 /// collect reader's regular-file check (`read_workdir_file`).
 fn completion_file_present(file: &HandoverFile, live: &Path) -> bool {
     if file.completion_path.is_empty() {
         return false;
     }
+    let Some(run_dir) = live.parent() else {
+        return false;
+    };
+    let run_dir = normalize_path_lexically(run_dir);
+    if run_dir.as_os_str().is_empty() {
+        // No directory to confine to: the handover file has
+        // no parent to hold the completion inside of. A
+        // relative live path whose parent normalizes to empty
+        // ("." or a bare filename) reads as absent too — the
+        // check fails closed, and production paths are
+        // absolute.
+        return false;
+    }
     let completion = Path::new(&file.completion_path);
     let completion = if completion.is_absolute() {
         completion.to_path_buf()
     } else {
-        match live.parent() {
-            Some(parent) => parent.join(completion),
-            None => completion.to_path_buf(),
-        }
+        run_dir.join(completion)
     };
-    std::fs::symlink_metadata(&completion).is_ok_and(|m| m.is_file())
+    let completion = normalize_path_lexically(&completion);
+    if !completion.starts_with(&run_dir) {
+        return false;
+    }
+    let Ok(relative) = completion.strip_prefix(&run_dir) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        confined_regular_file(&run_dir, relative)
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::symlink_metadata(&completion).is_ok_and(|m| m.is_file())
+    }
+}
+
+/// Whether `relative` names a regular file inside `run_dir`,
+/// resolved component by component without following a symlink
+/// in any component: the run directory is opened, then each
+/// intermediate component is opened with `O_DIRECTORY` plus
+/// `O_NOFOLLOW` and the final component with `O_NOFOLLOW`, so
+/// a symlink at any depth fails the open instead of escaping
+/// the run directory, and the verdict comes from `fstat` on
+/// the opened file, not from the path that named it. The opens
+/// go through rustix, not raw libc: this crate forbids `unsafe`
+/// code, and the safe wrapper is what buys `openat` here. The
+/// final open is nonblocking, so a FIFO at the completion path
+/// reads as absent instead of blocking the open forever. A
+/// non-UTF-8 or NUL-bearing component, a missing component, or
+/// an empty relative path all read as absent.
+#[cfg(unix)]
+fn confined_regular_file(run_dir: &Path, relative: &Path) -> bool {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Component;
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => parts.push(name),
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    let Some((last, parents)) = parts.split_last() else {
+        return false;
+    };
+    let run_dir = match std::ffi::CString::new(run_dir.as_os_str().as_bytes()) {
+        Ok(path) => path,
+        Err(_) => return false,
+    };
+    let Ok(mut dir) = rustix::fs::open(
+        run_dir.as_c_str(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    for parent in parents {
+        let name = match std::ffi::CString::new(parent.as_bytes()) {
+            Ok(name) => name,
+            Err(_) => return false,
+        };
+        match rustix::fs::openat(
+            &dir,
+            name.as_c_str(),
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(next) => dir = next,
+            Err(_) => return false,
+        }
+    }
+    let name = match std::ffi::CString::new(last.as_bytes()) {
+        Ok(name) => name,
+        Err(_) => return false,
+    };
+    // The final open carries `O_NONBLOCK`: a FIFO at the
+    // completion path would block forever on open. The
+    // intermediates need none — `O_DIRECTORY` already fails
+    // them on non-directories.
+    let Ok(file) = rustix::fs::openat(
+        &dir,
+        name.as_c_str(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    std::fs::File::from(file)
+        .metadata()
+        .is_ok_and(|m| m.is_file())
 }
 
 /// True when the Muse run behind the handover file at `path`
@@ -2842,6 +2983,57 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn completion_file_present_ignores_a_symlinked_intermediate() {
+        // A symlink in an intermediate component escapes the
+        // run directory even though the spelled path stays
+        // inside it: `work/evil -> /etc` with
+        // `work/evil/passwd` must read as absent, while the
+        // same path through a real directory reads as present.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let run_dir = dir.path().join("work").join("run-1");
+        let target = run_dir.join("evil-target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("passwd"), "x").unwrap();
+        std::os::unix::fs::symlink(&target, run_dir.join("evil")).unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = run_dir
+            .join("evil")
+            .join("passwd")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert!(!handover_completion_present(&recorded));
+        std::fs::remove_file(run_dir.join("evil")).unwrap();
+        std::fs::create_dir(run_dir.join("evil")).unwrap();
+        std::fs::write(run_dir.join("evil").join("passwd"), "x").unwrap();
+        assert!(handover_completion_present(&recorded));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn completion_file_present_ignores_a_fifo() {
+        // A FIFO at the completion path reads as absent — and
+        // must never block the open: the final open carries
+        // `O_NONBLOCK`, so a worker-planted FIFO stalls
+        // nothing. Without it this test hangs on the open.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let fifo = dir
+            .path()
+            .join("work")
+            .join("run-1")
+            .join("completion.json");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        assert!(!handover_completion_present(&recorded));
+    }
+
+    #[test]
     fn mark_collected_errors_on_a_claimed_directory() {
         // A directory at the claimed path is corruption, not an
         // absent run: the mark surfaces it instead of routing
@@ -2936,6 +3128,96 @@ mod tests {
         )
         .unwrap();
         assert!(!handover_completion_present(&recorded));
+    }
+
+    #[test]
+    fn completion_present_ignores_absolute_path_outside_run_dir() {
+        // The watcher-written path is not trusted to stay
+        // inside the run: an absolute path to a real file
+        // outside the run directory reads as absent, so
+        // revoke proceeds instead of parking the run on a
+        // file that is not its completion.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let outside_dir = tempfile::TempDir::new().unwrap();
+        let outside = outside_dir.path().join("completion.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = outside.to_string_lossy().into_owned();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert!(!handover_completion_present(&recorded));
+        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Removed);
+        assert!(!recorded.exists());
+    }
+
+    #[test]
+    fn completion_present_ignores_dotdot_escape() {
+        // A relative path escaping the run directory via `..`
+        // reads as absent even when the file it names exists.
+        let dir = tempfile::TempDir::new().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let recorded = write_handover_file(&handover_dir, "run-1.json", HANDOVER_STATE_REQUESTED);
+        let escape = dir.path().join("escape.json");
+        std::fs::write(&escape, "{}").unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = "../escape.json".to_string();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert!(!handover_completion_present(&recorded));
+        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Removed);
+        assert!(!recorded.exists());
+    }
+
+    #[test]
+    fn completion_present_reads_relative_path_inside_run_dir() {
+        // A relative path staying inside the run directory
+        // reads as present, including one that collapses an
+        // interior `..` back inside.
+        let dir = tempfile::TempDir::new().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        assert!(!handover_completion_present(&recorded));
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = "work/run-1/completion.json".to_string();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert!(handover_completion_present(&recorded));
+        file.completion_path = "work/run-1/../run-1/completion.json".to_string();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert!(handover_completion_present(&recorded));
+    }
+
+    #[test]
+    fn normalize_path_lexically_keeps_leading_dotdot() {
+        // A `..` with nothing left to drop stays in the path:
+        // collapsing it would hide an escape above the base.
+        assert_eq!(
+            normalize_path_lexically(Path::new("../../a")),
+            PathBuf::from("../../a")
+        );
+        assert_eq!(
+            normalize_path_lexically(Path::new("../..")),
+            PathBuf::from("../..")
+        );
+        assert_eq!(
+            normalize_path_lexically(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(
+            normalize_path_lexically(Path::new("/../etc/passwd")),
+            PathBuf::from("/etc/passwd")
+        );
+        assert_eq!(
+            normalize_path_lexically(Path::new("work/run-1/../run-1/completion.json")),
+            PathBuf::from("work/run-1/completion.json")
+        );
     }
 
     #[test]
