@@ -182,7 +182,39 @@ impl<'de> Deserialize<'de> for LegOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownItem {
     pub handle: String,
+    /// The target repository as listed, for the human-review
+    /// summary: the unparsable string itself when the target
+    /// could not be split, the summary target when the detail
+    /// read failed.
+    pub target: String,
     pub reason: String,
+}
+
+impl UnknownItem {
+    /// True when the reason is stable: a property of the item's
+    /// own data that a fresh read cannot change, so the item is
+    /// exempt from the gate once listed — an unparsable target,
+    /// an unprovable maintainer grant, an ask shape the daemon
+    /// cannot evaluate, or a team ask that carries no verifiable
+    /// identity. Every other reason is transient: a read that may
+    /// succeed next run (the detail budget reached, a failed
+    /// fetch, a failed group/maintainer/team read), so the item
+    /// is never listed and keeps failing until it is
+    /// reclassified. The default is transient: a reason added
+    /// later fails closed until it is classified here.
+    pub fn reason_is_stable(reason: &str) -> bool {
+        reason == "target repository is not project/package"
+            || reason.starts_with("unprovable maintainer grant for ")
+            || reason.starts_with("unrecognized review target part: ")
+            || (reason.starts_with("team review ")
+                && reason.ends_with(": membership cannot be verified"))
+    }
+
+    /// True when this item's reason is stable (see
+    /// `reason_is_stable`).
+    pub fn is_stable(&self) -> bool {
+        Self::reason_is_stable(&self.reason)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -261,6 +293,9 @@ impl From<&SourceItem> for ReviewRow {
 pub(crate) trait DiscoveryRow {
     fn author(&self) -> &str;
     fn target_repository(&self) -> &str;
+    /// The stable identity for the unknown-items list: the same
+    /// string the classifiers use as the unknown handle.
+    fn handle(&self) -> String;
 }
 
 impl DiscoveryRow for PullRequestSummary {
@@ -271,6 +306,10 @@ impl DiscoveryRow for PullRequestSummary {
     fn target_repository(&self) -> &str {
         &self.target.repository
     }
+
+    fn handle(&self) -> String {
+        self.reference.to_string()
+    }
 }
 
 impl DiscoveryRow for ReviewRow {
@@ -280,6 +319,10 @@ impl DiscoveryRow for ReviewRow {
 
     fn target_repository(&self) -> &str {
         &self.target
+    }
+
+    fn handle(&self) -> String {
+        self.handle.clone()
     }
 }
 
@@ -306,6 +349,12 @@ pub struct ReviewerDiscovery {
     /// Items whose detail fetch failed: rows with state "?" and a
     /// reason, while the leg still counts as known.
     pub unknown_items: Vec<UnknownItem>,
+    /// The stable identities of the rows that reached a classifier
+    /// this run: kept rows only, never cap-dropped ones. The
+    /// durable unknown-items list prunes against this set — a
+    /// listed item reclassified on a fresh detail read leaves the
+    /// list, a listed item absent from the poll stays.
+    pub seen_handles: BTreeSet<String>,
     pub obs_leg: LegOutcome,
     pub gitea_leg: LegOutcome,
     pub github_leg: LegOutcome,
@@ -605,6 +654,33 @@ pub fn reviewer_discovery(
 /// so its buckets cannot be trusted. (`LegOutcome` defaults to
 /// `Known`, so the UNKNOWN is set explicitly.)
 ///
+/// The OBS and Gitea legs list only the acting user's review
+/// queue: each search carries `reviewer` with the leg's identity,
+/// so the server returns only open requests with a review
+/// addressed to that login — direct user reviews on OBS, the token
+/// owner's review requests on Gitea. The instance-wide open set is
+/// never listed: its rows would eat the row cap and detail budget
+/// before any actionable row is classified. That loses two shapes
+/// the unfiltered poll used to find: bucket A (a submission to a
+/// package the user maintains, with no reviewer asked — the
+/// filtered search only returns rows carrying a review addressed
+/// to the user, so bucket A never fires on a filtered row) and rows
+/// carrying only a by_project/by_package ask (no by_user review to
+/// match the filter). Those submissions are not silently filed
+/// over: the review-queue flow still lists open requests
+/// unfiltered, and it records in-flight ones naming queued
+/// packages — every queued package's Factory target and devel
+/// repository are admitted alongside the configured watch scope
+/// (see `queued_repositories` in review_queue.rs), so a
+/// contributor submission to either is recorded even with a
+/// non-empty packages list — and the gate reads such a record
+/// targeting the devel project as foreign_in_flight, which stops
+/// the filing. A leg with no
+/// identity lists unfiltered and reads UNKNOWN on the missing
+/// identity, never "nothing pending". Group reviews are outside
+/// the poll: the unified search has no group filter, and the
+/// classifiers skip `by_group` asks, so they would cost detail
+/// reads for rows that never bucket.
 /// `packages` scopes the legs to queued packages (the Factory name
 /// plus the devel name of each queued package): a row is in scope
 /// when its target package is in the set, decided on the fetched
@@ -612,12 +688,12 @@ pub fn reviewer_discovery(
 /// summary target outside the set proves nothing, and only fresh
 /// data drops a row. A row whose detail target names no package
 /// is kept — it cannot be proven irrelevant, so dropping it would
-/// be a silent loss. In scoped mode every open row costs a detail
-/// fetch, so the row cap and detail budget are derived from the
-/// queued set size (see the pipeline's scoped budgets): the queue
-/// bounds which rows are fetched, not just which rows can bucket.
-/// `None` means unscoped: every open request is classified, and
-/// the budgets are the only bound.
+/// be a silent loss. In scoped mode every listed row costs a
+/// detail fetch, so the row cap and detail budget are derived from
+/// the queued set size (see the pipeline's scoped budgets): the
+/// queue bounds which rows are fetched, not just which rows can
+/// bucket. `None` means unscoped: every open request is classified,
+/// and the budgets are the only bound.
 /// The scope filter is the ninth parameter: the legs need the
 /// queued set alongside the budgets, and the codebase carries
 /// this allow for the same shape elsewhere (review_queue.rs).
@@ -649,6 +725,7 @@ pub fn reviewer_discovery_split(
                 .search(&PullRequestSearch {
                     backend: Some(PullRequestBackend::Obs),
                     states: vec![PullRequestStatus::Open],
+                    reviewer: obs_user.map(str::to_string),
                     ..PullRequestSearch::default()
                 })
                 .map_err(|error| error.to_string())
@@ -681,6 +758,7 @@ pub fn reviewer_discovery_split(
                 .search(&PullRequestSearch {
                     backend: Some(PullRequestBackend::Gitea),
                     states: vec![PullRequestStatus::Open],
+                    reviewer: gitea_user.map(str::to_string),
                     ..PullRequestSearch::default()
                 })
                 .map_err(|error| error.to_string())
@@ -822,6 +900,7 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     let (kept, truncated) = cap_leg(rows, row_limit, leg, host, packages, forge, discovery);
     let shown = kept.len();
     for row in kept {
+        discovery.seen_handles.insert(row.handle());
         classify(user, &row, discovery);
     }
     if truncated {
@@ -945,12 +1024,14 @@ fn detail<T>(
     lookups: &mut usize,
     max_detail_lookups: usize,
     handle: &str,
+    target: &str,
     discovery: &mut ReviewerDiscovery,
     read: impl FnOnce() -> Result<T, GeectlError>,
 ) -> Option<T> {
     if !spend_lookup(lookups, max_detail_lookups) {
         discovery.unknown_items.push(UnknownItem {
             handle: handle.to_string(),
+            target: target.to_string(),
             reason: "detail budget reached".to_string(),
         });
         return None;
@@ -960,6 +1041,7 @@ fn detail<T>(
         Err(error) => {
             discovery.unknown_items.push(UnknownItem {
                 handle: handle.to_string(),
+                target: target.to_string(),
                 reason: format!("detail fetch failed: {error}"),
             });
             None
@@ -1155,9 +1237,14 @@ fn classify_obs(
     directory: &mut GroupDirectory<'_>,
 ) {
     let handle = summary.reference.to_string();
-    let Some(pull_request) = detail(lookups, max_detail_lookups, &handle, discovery, || {
-        source.show(&summary.reference)
-    }) else {
+    let Some(pull_request) = detail(
+        lookups,
+        max_detail_lookups,
+        &handle,
+        &summary.target.repository,
+        discovery,
+        || source.show(&summary.reference),
+    ) else {
         return;
     };
     // Scope is decided on the fetched detail target, not the
@@ -1186,6 +1273,7 @@ fn classify_obs(
         else {
             discovery.unknown_items.push(UnknownItem {
                 handle: handle.clone(),
+                target: pull_request.target.repository.clone(),
                 reason: "target repository is not project/package".to_string(),
             });
             return;
@@ -1206,6 +1294,7 @@ fn classify_obs(
             Err(reason) => {
                 discovery.unknown_items.push(UnknownItem {
                     handle: handle.clone(),
+                    target: summary.target.repository.clone(),
                     reason,
                 });
             }
@@ -1246,6 +1335,7 @@ fn classify_obs(
     } else if let Some(reason) = unknown {
         discovery.unknown_items.push(UnknownItem {
             handle: handle.clone(),
+            target: summary.target.repository.clone(),
             reason,
         });
     }
@@ -1366,9 +1456,14 @@ fn classify_gitea(
     discovery: &mut ReviewerDiscovery,
 ) {
     let handle = summary.reference.to_string();
-    let Some(pull_request) = detail(lookups, max_detail_lookups, &handle, discovery, || {
-        source.show(&summary.reference)
-    }) else {
+    let Some(pull_request) = detail(
+        lookups,
+        max_detail_lookups,
+        &handle,
+        &summary.target.repository,
+        discovery,
+        || source.show(&summary.reference),
+    ) else {
         return;
     };
     // Scope is decided on the fetched detail target, not the
@@ -1438,6 +1533,7 @@ fn classify_gitea(
     if let Some(reason) = unknown {
         discovery.unknown_items.push(UnknownItem {
             handle: handle.clone(),
+            target: summary.target.repository.clone(),
             reason,
         });
     }
@@ -1544,6 +1640,7 @@ pub(crate) fn classify_github(
     if let Some(reason) = unknown {
         discovery.unknown_items.push(UnknownItem {
             handle: row.handle.clone(),
+            target: row.target.clone(),
             reason,
         });
     }
@@ -3731,6 +3828,104 @@ mod tests {
     }
 
     #[test]
+    fn obs_and_gitea_legs_search_only_the_acting_users_review_queue() {
+        // The legs list the acting user's review queue, not the
+        // instance-wide open set: each search carries `reviewer`
+        // with the leg's identity, so the server returns only open
+        // requests with a review addressed to that login.
+        let source = FakeSource::new(vec![summary(
+            PullRequestRef::Obs(1),
+            "bob",
+            PullRequestStatus::Open,
+        )]);
+        let mut lookups = 0usize;
+        let _discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            0,
+            10,
+            &mut lookups,
+            None,
+        );
+        let searches = source.searches();
+        assert_eq!(searches.len(), 2);
+        assert_eq!(searches[0].backend, Some(PullRequestBackend::Obs));
+        assert_eq!(searches[0].reviewer.as_deref(), Some("carol"));
+        assert_eq!(searches[1].backend, Some(PullRequestBackend::Gitea));
+        assert_eq!(searches[1].reviewer.as_deref(), Some("carol"));
+    }
+
+    #[test]
+    fn leg_without_identity_lists_unfiltered_and_reads_unknown() {
+        // A leg with no identity cannot scope its search: it lists
+        // unfiltered and reads UNKNOWN on the missing identity,
+        // never "nothing pending".
+        let source = FakeSource::new(vec![]);
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            None,
+            Some("carol"),
+            0,
+            10,
+            &mut lookups,
+            None,
+        );
+        let searches = source.searches();
+        assert_eq!(searches.len(), 2);
+        assert!(searches[0].reviewer.is_none());
+        assert!(matches!(discovery.obs_leg, LegOutcome::Unknown(_)));
+        assert_eq!(searches[1].reviewer.as_deref(), Some("carol"));
+        assert_eq!(discovery.gitea_leg, LegOutcome::Known);
+    }
+
+    #[test]
+    fn seen_handles_cover_kept_rows_not_cap_dropped_ones() {
+        // The durable unknown-items list prunes against the kept
+        // rows: a cap-dropped row never got a fresh detail read,
+        // so it must not prune a listed item. The unknown items
+        // carry the summary target for the human-review summary.
+        let source = FakeSource::new(vec![
+            summary(PullRequestRef::Obs(1), "bob", PullRequestStatus::Open),
+            summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open),
+            summary(PullRequestRef::Obs(3), "bob", PullRequestStatus::Open),
+        ]);
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            2,
+            10,
+            &mut lookups,
+            None,
+        );
+        assert!(matches!(
+            discovery.obs_leg,
+            LegOutcome::Truncated { shown: 2 }
+        ));
+        assert!(matches!(
+            discovery.gitea_leg,
+            LegOutcome::Truncated { shown: 2 }
+        ));
+        assert_eq!(discovery.seen_handles.len(), 2);
+        assert!(discovery.seen_handles.contains("obs:1"));
+        assert!(discovery.seen_handles.contains("obs:2"));
+        assert!(!discovery.seen_handles.contains("obs:3"));
+        assert_eq!(discovery.unknown_items.len(), 4);
+        for item in &discovery.unknown_items {
+            assert_eq!(item.target, "devel:foo/foo");
+        }
+    }
+
+    #[test]
     fn leg_outcome_round_trips_through_its_stored_string() {
         for outcome in [
             LegOutcome::Known,
@@ -5586,6 +5781,43 @@ mod tests {
     }
 
     #[test]
+    fn unknown_reason_stability_splits_stable_from_transient() {
+        // Stable: a property of the item's own data — an
+        // unparsable target, an unprovable maintainer grant, an
+        // ask shape the daemon cannot evaluate, a team ask that
+        // carries no verifiable identity. Transient: a read that
+        // may succeed next run. An unrecognized reason defaults
+        // to transient: it fails closed until classified here.
+        for reason in [
+            "target repository is not project/package",
+            "unprovable maintainer grant for scarabeusiv: the entry collides with a group id and carries neither whois email nor realname",
+            "unrecognized review target part: \"group foo\"",
+            "team review @123 carries no team id: membership cannot be verified",
+            "team review foo-team carries no resolvable org: membership cannot be verified",
+            "team review carries no team slug: membership cannot be verified",
+        ] {
+            assert!(
+                UnknownItem::reason_is_stable(reason),
+                "{reason} must read stable"
+            );
+        }
+        for reason in [
+            "detail budget reached",
+            "detail fetch failed: boom",
+            "group list read failed: boom",
+            "maintainer read failed: boom",
+            "project maintainer read failed: boom",
+            "team membership read failed: boom",
+            "something new",
+        ] {
+            assert!(
+                !UnknownItem::reason_is_stable(reason),
+                "{reason} must read transient"
+            );
+        }
+    }
+
+    #[test]
     fn four_leg_completion_covers_every_leg() {
         let discovery = ReviewerDiscovery::default();
         assert!(discovery.is_complete());
@@ -5622,6 +5854,7 @@ mod tests {
         let mut discovery = ReviewerDiscovery::default();
         discovery.unknown_items.push(UnknownItem {
             handle: "github:github.com:geckonia/freshcrab#12".to_string(),
+            target: "geckonia/freshcrab".to_string(),
             reason: "detail budget reached".to_string(),
         });
         assert!(!discovery.is_complete());

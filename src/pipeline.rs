@@ -2330,7 +2330,7 @@ pub fn run_pipeline_once(
     // below borrows them.
     let github = github_discovery_sources(http, config);
     let gitlab = gitlab_discovery_sources(http, config);
-    let (identities, fresh_discovery, discovery_save_failed) = match &instance_scan {
+    let (identities, fresh_discovery, discovery_save_failed, listed_before) = match &instance_scan {
         Ok(scan) => run_reviewer_discovery(
             geectl_http,
             &github,
@@ -2342,7 +2342,18 @@ pub fn run_pipeline_once(
         ),
         Err(e) => {
             eprintln!("reviewer discovery: cannot enumerate instances: {e}");
-            (InstanceIdentities::new(), None, false)
+            // No discovery ran, so nothing merged: the current
+            // list is the pre-run list.
+            (
+                InstanceIdentities::new(),
+                None,
+                false,
+                queue
+                    .unknown_items()
+                    .iter()
+                    .map(|item| item.key.clone())
+                    .collect(),
+            )
         }
     };
 
@@ -3122,7 +3133,8 @@ pub fn run_pipeline_once(
         discovery_for_gate(fresh_discovery),
         gate_instance_obs,
         filing_alias.clone(),
-    );
+    )
+    .with_listed_unknowns(listed_before);
     let dispatcher = Dispatcher::new(&worker, config, dry_run, testing.enabled(), &gate_source)
         .with_down_set(down_set)
         .with_maintenance_gitea_alias(maintenance_gitea_alias)
@@ -3371,7 +3383,12 @@ fn run_reviewer_discovery(
     dry_run: &DryRun,
     scan: crate::review_queue::InstanceScan,
     filing_url: &str,
-) -> (InstanceIdentities, Option<ReviewerDiscoveryRecord>, bool) {
+) -> (
+    InstanceIdentities,
+    Option<ReviewerDiscoveryRecord>,
+    bool,
+    std::collections::BTreeSet<String>,
+) {
     run_reviewer_discovery_with(
         geectl_http,
         github,
@@ -3518,8 +3535,8 @@ fn devel_project_with_retry(
 /// kept row in total, shared across all four legs (two per row per
 /// leg on average; the GitHub/GitLab legs spend 0-1 reads per row).
 /// The budgets are derived from the queued set size, never
-/// uncapped: the search still returns every open row on the
-/// instance, and fetching the detail for each of them would
+/// uncapped: the reviewer-filtered list can still hold many rows
+/// per name, and fetching the detail for each of them would
 /// exhaust rate limits and stall dispatch.
 fn scoped_discovery_budgets(set_len: usize) -> (usize, usize) {
     let rows = set_len.saturating_mul(10).max(50);
@@ -3806,13 +3823,19 @@ fn run_direct_forge_legs<S, H, I, C>(
                 strip_newlines(host)
             ));
         }
-        // The per-host unknown items and warnings join the
-        // group's own: completeness is judged on the run as a
-        // whole, and the daemon surfaces every host's warning.
+        // The per-host unknown items, warnings and seen handles
+        // join the group's own: completeness is judged on the run
+        // as a whole, the daemon surfaces every host's warning,
+        // and the durable unknown-items list prunes against every
+        // host's seen rows — a per-host seen set dropped here
+        // would leave its listed unknowns unprunable.
         discovery
             .unknown_items
             .append(&mut leg_discovery.unknown_items);
         discovery.warnings.append(&mut leg_discovery.warnings);
+        discovery
+            .seen_handles
+            .append(&mut leg_discovery.seen_handles);
         let bucket_items = review_bucket_items(forge, leg_discovery.bucket_rows_for(forge));
         if Some(host) == primary.as_ref() {
             discovery.set_leg_for(forge, leg.clone());
@@ -3832,19 +3855,36 @@ fn run_reviewer_discovery_with(
     dry_run: &DryRun,
     scan: crate::review_queue::InstanceScan,
     filing_url: &str,
-) -> (InstanceIdentities, Option<ReviewerDiscoveryRecord>, bool) {
+) -> (
+    InstanceIdentities,
+    Option<ReviewerDiscoveryRecord>,
+    bool,
+    std::collections::BTreeSet<String>,
+) {
+    // The listed-unknown keys as of BEFORE this run's discovery:
+    // the run merges its fresh unknowns into the queue below, so a
+    // snapshot taken after would already list them and the gate
+    // would never fail a fresh unknown closed. The gate reads this
+    // snapshot, so a fresh stable unknown fails once and is exempt
+    // from the next run on; a transient unknown is never listed
+    // and keeps failing until it is reclassified.
+    let listed_before: std::collections::BTreeSet<String> = queue
+        .unknown_items()
+        .iter()
+        .map(|item| item.key.clone())
+        .collect();
     let mut identities = InstanceIdentities::new();
     let mut instances = Vec::new();
     // Scope the legs to the queued packages (Factory name plus
-    // devel name): on a busy instance the unscoped search returns
-    // far more open requests than the fixed budgets cover, so the
-    // legs truncate and the gate fails closed on every package,
-    // every run, forever. Scoped, the queue bounds the work — but
-    // the budgets are derived from the queued set size, never
-    // uncapped: the search still returns every open row on the
-    // instance, and fetching the detail (show plus maintainer
-    // and team reads) for each of them would exhaust rate limits
-    // and stall dispatch. Each queued name can draw several open
+    // devel name): on a busy instance the open set holds far more
+    // requests than the fixed budgets cover, so the legs truncate
+    // and the gate fails closed on every package, every run,
+    // forever. Scoped, the queue bounds the work — but the budgets
+    // are derived from the queued set size, never uncapped: the
+    // search returns the reviewer's queue, and fetching the detail
+    // (show plus maintainer and team reads) for each of them would
+    // exhaust rate limits and stall dispatch. Each queued name can
+    // draw several open
     // requests, so the row cap allows ten rows per name (at
     // least the unscoped 50); the detail budget allows eight
     // reads per kept row in total, shared across all four legs.
@@ -4176,6 +4216,27 @@ fn run_reviewer_discovery_with(
                 strip_newlines(alias)
             );
         }
+        // Merge this run's unknowns into the durable list: only
+        // stably unclassifiable items list; a listed item is a
+        // known-unknown, never retried blindly, and exempt at the
+        // gate only while its current reason stays stable. The
+        // merge runs before the record save below, so the list
+        // persists in the same save.
+        let (added, removed) = queue.merge_unknown_items(
+            alias,
+            &discovery.unknown_items,
+            &discovery.seen_handles,
+            &now_iso(),
+            dry_run,
+        );
+        if added > 0 || removed > 0 {
+            eprintln!(
+                "reviewer discovery: {} unknown items list: {} added, {} removed",
+                strip_newlines(alias),
+                added,
+                removed
+            );
+        }
         instances.push(record);
     }
     for (alias, reason) in &scan.unscannable {
@@ -4311,7 +4372,7 @@ fn run_reviewer_discovery_with(
             save_failed = true;
         }
     }
-    (identities, fresh, save_failed)
+    (identities, fresh, save_failed, listed_before)
 }
 
 /// The project half of a target repository, from the forge's
@@ -4957,6 +5018,13 @@ struct PipelineGateSource<'h, 'o> {
     obs: &'o geectl::obs::ObsClient<'h>,
     identities: InstanceIdentities,
     reviewer_discovery: Option<ReviewerDiscoveryRecord>,
+    /// The durable unknown-items list's keys (`{alias}:{handle}`),
+    /// for the gate's listed-unknown exemption: an unknown item
+    /// whose key is listed is a recorded known-unknown, exempt
+    /// only while this run's reason for it is stable — a listed
+    /// item failing for a transient reason still fails the gate.
+    /// Empty unless the caller sets it.
+    listed_unknowns: std::collections::BTreeSet<String>,
     /// One OBS client per instance: the same numeric request id
     /// on two instances is two requests, and reading both on the
     /// filing instance's client misjudges the second. The map
@@ -4999,9 +5067,17 @@ impl<'h, 'o> PipelineGateSource<'h, 'o> {
             obs,
             identities,
             reviewer_discovery,
+            listed_unknowns: std::collections::BTreeSet::new(),
             instance_obs,
             filing_alias,
         }
+    }
+
+    /// The durable unknown-items list's keys, for the gate's
+    /// listed-unknown exemption (see `listed_unknowns`).
+    fn with_listed_unknowns(mut self, listed_unknowns: std::collections::BTreeSet<String>) -> Self {
+        self.listed_unknowns = listed_unknowns;
+        self
     }
 
     /// The OBS client for one entry's preflight reads, resolved
@@ -5246,7 +5322,13 @@ impl GateSource for PipelineGateSource<'_, '_> {
         // buckets from an UNKNOWN or truncated leg — or with
         // unreadable items — are not "nothing pending". The same
         // fail-closed conditions as `ReviewerDiscovery::check_complete`,
-        // over the stored record's leg strings. But only on the
+        // over the stored record's leg strings. Listed unknowns are
+        // the exception: a listed item is a recorded known-unknown,
+        // so it does not fail the gate — but only when this run's
+        // reason is stable (see below); a transient reason keeps
+        // failing until the item is reclassified. Only unlisted or
+        // transiently unknown items fail closed.
+        // This applies only on the
         // filing instance, when it is known: partiality on another
         // instance means that instance's buckets are incomplete,
         // not this package's filing state — a second instance's
@@ -5279,12 +5361,40 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 if !self.instance_in_gate_scope(entry, &instance.alias) {
                     continue;
                 }
-                if !instance.unknown_items.is_empty() {
+                // Listed unknowns are known-unknowns: recorded on
+                // the durable list, never acted upon, and not a
+                // gate failure — but only when this run's reason
+                // is stable. The list holds stably unclassifiable
+                // items only (see `merge_unknown_items`); an item
+                // listed for a stable reason that this run fails
+                // transiently is not exempt — the transient read
+                // may succeed next run, so it keeps failing until
+                // the item is reclassified. Only unlisted or
+                // transiently unknown items fail closed. The
+                // record stores each unknown as "{handle}:
+                // {reason}", and the list keys on
+                // "{alias}:{handle}".
+                let unlisted: Vec<&String> = instance
+                    .unknown_items
+                    .iter()
+                    .filter(|item| {
+                        !item
+                            .split_once(": ")
+                            .map(|(handle, reason)| {
+                                crate::discovery::UnknownItem::reason_is_stable(reason)
+                                    && self
+                                        .listed_unknowns
+                                        .contains(&format!("{}:{handle}", instance.alias))
+                            })
+                            .unwrap_or(false)
+                    })
+                    .collect();
+                if !unlisted.is_empty() {
                     input_errors.push(format!(
                         "reviewer discovery: {} unknown item(s) on instance {}, first {}",
-                        instance.unknown_items.len(),
+                        unlisted.len(),
                         instance.alias,
-                        instance.unknown_items[0]
+                        unlisted[0]
                     ));
                 }
                 for (leg, outcome) in [
@@ -6584,7 +6694,7 @@ mod discovery_tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(false);
         let http = FakeHttpClient::new();
-        let (identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[],
             &[],
@@ -6676,7 +6786,7 @@ mod discovery_tests {
             None,
         ));
         let http = FakeHttpClient::new();
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[],
             &[],
@@ -6730,7 +6840,7 @@ mod discovery_tests {
         let dry_run = DryRun::new(false);
         queue.record_reviewer_discovery(previous_record_with("gone"), &dry_run);
         let http = FakeHttpClient::new();
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[],
             &[],
@@ -6767,7 +6877,7 @@ mod discovery_tests {
                 "no creds\nforged line".to_string(),
             )],
         };
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[],
             &[],
@@ -6825,7 +6935,7 @@ mod discovery_tests {
         let mut queue = Queue::open(&path).unwrap();
         let dry_run = DryRun::new(true);
         let http = FakeHttpClient::new();
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[],
             &[],
@@ -7009,7 +7119,7 @@ mod discovery_tests {
         let dry_run = DryRun::new(false);
         let http = FakeHttpClient::new()
             .with(
-                "https://staging.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "https://staging.opensuse.org/search/request?match=review%5B%40by_user%3D%27scarabeusiv%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
                 "<collection matches=\"0\"></collection>",
             )
             .with(
@@ -7017,7 +7127,7 @@ mod discovery_tests {
                 "{\"login\": \"scarabeusiv\"}",
             )
             .with(
-                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
                 "[]",
             );
         let scan = InstanceScan {
@@ -7048,7 +7158,7 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        let (identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[],
             &[],
@@ -7110,7 +7220,7 @@ mod discovery_tests {
         let dry_run = DryRun::new(false);
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "https://api.opensuse.org/search/request?match=review%5B%40by_user%3D%27scarabeusiv%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
                 "<collection matches=\"0\"></collection>",
             )
             .with(
@@ -7118,7 +7228,7 @@ mod discovery_tests {
                 "{\"login\": \"scarabeusiv\"}",
             )
             .with(
-                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
                 "[]",
             );
         let scan = InstanceScan {
@@ -7149,7 +7259,7 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        let (identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[],
             &[],
@@ -7184,7 +7294,7 @@ mod discovery_tests {
     fn geectl_http_empty() -> FakeHttpClient {
         FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "https://api.opensuse.org/search/request?match=review%5B%40by_user%3D%27scarabeusiv%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
                 "<collection matches=\"0\"></collection>",
             )
             .with(
@@ -7192,7 +7302,7 @@ mod discovery_tests {
                 "{\"login\": \"scarabeusiv\"}",
             )
             .with(
-                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
                 "[]",
             )
     }
@@ -7612,7 +7722,7 @@ mod discovery_tests {
             &["geckonia/other".to_string()],
             Some("test-token".to_string()),
         );
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[github_default, github_enterprise],
             &[],
@@ -7718,7 +7828,7 @@ mod discovery_tests {
             &["geckonia/other".to_string()],
             Some("test-token".to_string()),
         );
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[github_default, github_enterprise],
             &[],
@@ -7798,7 +7908,7 @@ mod discovery_tests {
             &["geckonia/other".to_string()],
             Some("test-token".to_string()),
         );
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[github_default, github_enterprise],
             &[],
@@ -7894,7 +8004,7 @@ mod discovery_tests {
             &["geckonia/other".to_string()],
             Some("test-token".to_string()),
         );
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[github_default, github_enterprise],
             &[],
@@ -7928,6 +8038,109 @@ mod discovery_tests {
             .unknown_items
             .iter()
             .any(|item| item.starts_with("github:github.com:geckonia/freshcrab#30")));
+    }
+
+    #[test]
+    fn listed_unknown_snapshot_predates_the_run_and_github_reclassification_prunes() {
+        // The gate's listed set is the list as of BEFORE this run's
+        // discovery: a fresh unknown fails once and is exempt from
+        // the next run on. And a per-host seen set that never
+        // reaches the group's discovery would leave its listed
+        // unknowns unprunable: a GitHub row reclassified on a
+        // fresh read must leave the list. Run 1's unknown is a
+        // stably unverifiable team ask (no slug): a transient read
+        // failure never lists, so it could not seed the listing
+        // run 2 prunes.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        queue_pending(&mut queue, &["freshcrab"]);
+        let dry_run = DryRun::new(false);
+        let http = geectl_http_empty();
+        // Run 1's row asks a team with no slug: stably
+        // unverifiable, so the unknown lists. Run 2's row asks
+        // the real team and the membership read succeeds, so
+        // the row buckets and the listing prunes.
+        let rows_run1 = r#"[{"number": 12, "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": [{"slug": ""}]}]"#;
+        let rows_run2 = r#"[{"number": 12, "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": [{"slug": "reviewers"}]}]"#;
+        let key = "default:github:github.com:geckonia/freshcrab#12".to_string();
+        // Run 1: the team ask carries no slug, so the row
+        // reads UNKNOWN for a stable reason and lists.
+        let forge_http_run1 = FakeHttpClient::new()
+            .with("https://api.github.com/user", "{\"login\": \"octocat\"}")
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=51",
+                rows_run1,
+            );
+        let github_run1 = GitHubSource::new(
+            &forge_http_run1,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            Some("test-token".to_string()),
+        );
+        let (_identities, fresh, save_failed, listed_before) = run_reviewer_discovery_with(
+            &http,
+            &[github_run1],
+            &[],
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+            geectl::obs::OBS_API_BASE,
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert!(
+            !listed_before.contains(&key),
+            "the snapshot predates the run: a fresh unknown is not listed yet"
+        );
+        assert_eq!(fresh.instances[0].unknown_items.len(), 1);
+        assert!(fresh.instances[0].unknown_items[0].starts_with(
+            "github:github.com:geckonia/freshcrab#12: team review carries no team slug: membership cannot be verified"
+        ));
+        assert_eq!(queue.unknown_items().len(), 1);
+        assert_eq!(queue.unknown_items()[0].key, key);
+        // Run 2: the membership read succeeds, so the row buckets
+        // and the listing prunes.
+        let forge_http_run2 = FakeHttpClient::new()
+            .with("https://api.github.com/user", "{\"login\": \"octocat\"}")
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=51",
+                rows_run2,
+            )
+            .with(
+                "https://api.github.com/orgs/geckonia/teams/reviewers/memberships/octocat",
+                "{\"state\": \"active\"}",
+            );
+        let github_run2 = GitHubSource::new(
+            &forge_http_run2,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            Some("test-token".to_string()),
+        );
+        let (_identities, fresh, save_failed, listed_before) = run_reviewer_discovery_with(
+            &http,
+            &[github_run2],
+            &[],
+            &mut queue,
+            &dry_run,
+            default_dual_scan(),
+            geectl::obs::OBS_API_BASE,
+        );
+        assert!(!save_failed, "healthy-path discovery save succeeds");
+        assert!(
+            listed_before.contains(&key),
+            "the run-2 snapshot carries the run-1 listing"
+        );
+        assert!(
+            queue.unknown_items().is_empty(),
+            "the reclassified row leaves the list"
+        );
+        let fresh = fresh.expect("fresh discovery record returned");
+        assert!(fresh.instances[0].unknown_items.is_empty());
+        assert_eq!(fresh.instances[0].bucket_github.len(), 1);
+        assert_eq!(
+            fresh.instances[0].bucket_github[0].reference,
+            "github:geckonia/freshcrab#12"
+        );
     }
 
     #[test]
@@ -7970,7 +8183,7 @@ mod discovery_tests {
             "gitlab.example.org",
             Some("test-token".to_string()),
         );
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[],
             &[gitlab_first, gitlab_second],
@@ -8046,7 +8259,7 @@ mod discovery_tests {
             "gitlab.example.com",
             Some("test-token".to_string()),
         );
-        let (identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[github],
             &[gitlab],
@@ -8147,7 +8360,7 @@ mod discovery_tests {
             &["geckonia/freshcrab".to_string()],
             None,
         );
-        let (identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[github],
             &[],
@@ -8209,7 +8422,7 @@ mod discovery_tests {
             &["geckonia/freshcrab".to_string()],
             Some("test-token".to_string()),
         );
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[github],
             &[],
@@ -8244,7 +8457,7 @@ mod discovery_tests {
         let dry_run = DryRun::new(false);
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/search/request?match=state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
+                "https://api.opensuse.org/search/request?match=review%5B%40by_user%3D%27scarabeusiv%27%20and%20%40state%3D%27new%27%5D%20and%20state%5B%40name%3D%27new%27%20or%20%40name%3D%27review%27%5D",
                 "<collection matches=\"0\"></collection>",
             )
             .with(
@@ -8252,7 +8465,7 @@ mod discovery_tests {
                 "{\"login\": \"scarabeusiv\"}",
             )
             .with(
-                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "https://src.opensuse.org/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
                 "[]",
             )
             .with(
@@ -8260,7 +8473,7 @@ mod discovery_tests {
                 "{\"login\": \"scarabeusiv\"}",
             )
             .with(
-                "https://gitea.example.com/api/v1/repos/issues/search?type=pulls&state=open&page=1&limit=50",
+                "https://gitea.example.com/api/v1/repos/issues/search?type=pulls&state=open&review_requested=true&page=1&limit=50",
                 "[]",
             );
         let forge_http = forge_http_with_rows();
@@ -8317,7 +8530,7 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[github],
             &[gitlab],
@@ -8737,7 +8950,7 @@ mod discovery_tests {
         std::fs::remove_file(&path).unwrap();
         std::fs::create_dir(&path).unwrap();
         let http = FakeHttpClient::new();
-        let (_identities, fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[],
             &[],
@@ -8759,7 +8972,7 @@ mod discovery_tests {
         // reload keeps the record — the rescue save the flag
         // forces lands the mutation instead of dropping it.
         std::fs::remove_dir(&path).unwrap();
-        let (_identities, _fresh, save_failed) = run_reviewer_discovery_with(
+        let (_identities, _fresh, save_failed, _listed_before) = run_reviewer_discovery_with(
             &http,
             &[],
             &[],
@@ -8789,6 +9002,7 @@ mod gate_tests {
     use crate::target::Target;
     use crate::waits::{judge_build, BuildWaitVerdict};
     use geectl::auth::Credentials;
+    use std::collections::BTreeSet;
 
     fn tmp_path() -> String {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -10817,6 +11031,144 @@ mod gate_tests {
                 .input_errors
                 .iter()
                 .any(|e| e.contains("reviewer discovery: gitea leg not known on instance default")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+    }
+
+    #[test]
+    fn gate_input_passes_listed_unknown_items_and_fails_unlisted_ones() {
+        // A listed unknown with a stable reason is a recorded
+        // known-unknown: it does not fail the gate. An unlisted
+        // unknown still fails closed — and so does a listed
+        // unknown whose reason this run is transient: the
+        // transient read may succeed next run, so it keeps
+        // failing until the item is reclassified. The list keys
+        // on "{alias}:{handle}".
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = gate_entry("1.9", "2.0");
+        let record = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
+            recorded_at: "2026-12-14T15:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "default".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: LegOutcome::Known,
+                gitea_leg: LegOutcome::Known,
+                unknown_items: vec![
+                    "obs:59129: target repository is not project/package".to_string(),
+                    "obs:99999: detail budget reached".to_string(),
+                ],
+                ..Default::default()
+            }],
+        };
+        // Only obs:59129 listed: the gate fails on obs:99999.
+        let listed: BTreeSet<String> = ["default:obs:59129".to_string()].into_iter().collect();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record.clone()),
+            std::collections::HashMap::new(),
+            Some("default".to_string()),
+        )
+        .with_listed_unknowns(listed);
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("1 unknown item(s)")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert!(
+            input.input_errors.iter().any(|e| e.contains("obs:99999")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        // Both listed: the stable obs:59129 is exempt, but the
+        // transient obs:99999 still fails — listing exempts only
+        // a stable reason, never a transient re-read.
+        let listed: BTreeSet<String> = [
+            "default:obs:59129".to_string(),
+            "default:obs:99999".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            std::collections::HashMap::new(),
+            Some("default".to_string()),
+        )
+        .with_listed_unknowns(listed);
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("1 unknown item(s)")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert!(
+            input.input_errors.iter().any(|e| e.contains("obs:99999")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert!(
+            !input.input_errors.iter().any(|e| e.contains("obs:59129")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+    }
+
+    #[test]
+    fn gate_input_still_fails_a_failed_leg_with_listed_unknowns() {
+        // The listed-unknown exemption covers unknown items only:
+        // an UNKNOWN leg still fails the gate closed.
+        let path = tmp_path();
+        let queue = Queue::open(&path).unwrap();
+        let entry = gate_entry("1.9", "2.0");
+        let record = ReviewerDiscoveryRecord {
+            unresolved_devel_packages: Vec::new(),
+            recorded_at: "2026-12-14T15:00:00Z".to_string(),
+            instances: vec![ReviewerDiscoveryInstance {
+                alias: "default".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: LegOutcome::Known,
+                gitea_leg: LegOutcome::Unknown("search failed".to_string()),
+                unknown_items: vec![
+                    "obs:59129: target repository is not project/package".to_string()
+                ],
+                ..Default::default()
+            }],
+        };
+        let listed: BTreeSet<String> = ["default:obs:59129".to_string()].into_iter().collect();
+        let source = PipelineGateSource::new(
+            gate_obs(),
+            InstanceIdentities::new(),
+            Some(record),
+            std::collections::HashMap::new(),
+            Some("default".to_string()),
+        )
+        .with_listed_unknowns(listed);
+        let input = source.gate_input(&queue, "foo", &entry).unwrap();
+        assert!(
+            input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("reviewer discovery: gitea leg not known on instance default")),
+            "input_errors was: {:?}",
+            input.input_errors
+        );
+        assert!(
+            !input
+                .input_errors
+                .iter()
+                .any(|e| e.contains("unknown item(s)")),
             "input_errors was: {:?}",
             input.input_errors
         );

@@ -15,6 +15,7 @@ use geectl::pull_request::{
     PullRequest, PullRequestBackend, PullRequestEndpoint, PullRequestRef, PullRequestStatus,
     PullRequestSummary, ReviewOpinion,
 };
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::path::Path;
@@ -133,6 +134,7 @@ fn discovery_persists_and_reloads() {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.new_records, 1);
         queue.save(&live_run).unwrap();
@@ -165,6 +167,7 @@ fn discovery_in_dry_run_writes_nothing() {
         &[],
         &mut queue,
         &dry_run,
+        &BTreeSet::new(),
     );
     assert_eq!(report.new_records, 1);
     queue.save(&dry_run).unwrap();
@@ -189,6 +192,7 @@ fn discovery_marks_merged_records_terminal_across_runs() {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         queue.save(&live_run).unwrap();
     }
@@ -209,6 +213,7 @@ fn discovery_marks_merged_records_terminal_across_runs() {
             &[],
             &mut queue,
             &dry(),
+            &BTreeSet::new(),
         );
         assert_eq!(report.terminal_marked, 1);
         queue.save(&live_run).unwrap();

@@ -51,7 +51,7 @@ use crate::discovery::{
 use crate::ident::package_of_target;
 use crate::notify::strip_newlines;
 use crate::observer::{BudgetSnapshot, Observer};
-use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, VerdictProof};
+use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, UnknownItemRecord, VerdictProof};
 use crate::review_queue::{
     action_cap_rows, enumerate_instances, format_cap, format_cap_with, instance_clients,
     parked_follow_up_intent, today_action_usage, CredentialRef, Instance, InstanceScan,
@@ -597,6 +597,7 @@ pub fn run_status_on_with_search_deadline(
     out.push_str(&escalated_section(&data, packages));
     out.push_str(&in_progress_section(&data, packages));
     out.push_str(&parked_section(&data));
+    out.push_str(&unknown_items_section(&data));
     out.push_str(&orphaned_section(scan, &data));
     out.push_str(&review_action_caps_section(&data));
     out.push_str(&last_cycle_dispatch_section(&data));
@@ -1434,6 +1435,61 @@ fn parked_section(data: &StatusData) -> String {
     out
 }
 
+/// The unknown items needing human review: the durable list's
+/// entries, as a human-review summary — the queue parsed, and
+/// these could not be classified, each with its id, target and
+/// reason, so a human can triage them. Listed items are never
+/// acted upon and never fail the gate; the section keeps them
+/// visible instead of silently dropping them. An empty list
+/// renders its none line like the other sections; an unreadable
+/// store warns like them too.
+fn unknown_items_section(data: &StatusData) -> String {
+    let mut out = String::new();
+    let Some(queue) = data.queue.as_ref() else {
+        return data.store_warning("items needing human review");
+    };
+    let items = queue.unknown_items();
+    if items.is_empty() {
+        out.push_str(&format!(
+            "== items needing human review (store-read from {}): none need human review\n",
+            strip_newlines(&data.queue_path)
+        ));
+        return out;
+    }
+    out.push_str(&format!(
+        "== items needing human review (store-read from {}): {} need human review\n",
+        strip_newlines(&data.queue_path),
+        items.len()
+    ));
+    out.push_str(&format!(
+        "we parsed your queue and these {} need human review because they could not be classified:\n",
+        items.len()
+    ));
+    for item in items {
+        out.push_str(&format!("{}\n", unknown_item_row(item)));
+    }
+    out
+}
+
+/// One unknown item, one line: id, target and reason.
+/// Store-controlled fields render stripped, like the other
+/// sections' rows: a newline in a reason would forge rows in the
+/// operator view. An item with no target renders `no target
+/// recorded` (the target was unparsable or never listed).
+fn unknown_item_row(item: &UnknownItemRecord) -> String {
+    let target = if item.target.is_empty() {
+        "no target recorded".to_string()
+    } else {
+        strip_newlines(&item.target)
+    };
+    format!(
+        "{} — {} — {}",
+        strip_newlines(&item.key),
+        target,
+        strip_newlines(&item.reason)
+    )
+}
+
 /// The credential source a stored credential reference names:
 /// the source component of "<forge>:<instance>:<source>" — the
 /// environment variable name, never the value. A malformed or
@@ -1877,19 +1933,19 @@ mod tests {
             &missing_config_path(),
         )
         .unwrap();
-        // Sixteen lines: the live header, its credential-source
+        // Seventeen lines: the live header, its credential-source
         // row (unknown: the missing store names no source), the
         // held-filings, held-forwards, escalated-entries,
-        // in-progress, parked, and orphaned sections (all
-        // store-read sections render even for a missing store),
-        // the caps usage line, the last-cycle dispatch line, the
-        // budget warning line (no ledger beside the missing
-        // store), the Jira section (header, health, projects —
-        // not configured: no Jira selection in the missing
-        // config), and the config warning twice — once for the
-        // default caps, once for the default budget (no config
-        // file, so both sections warn).
-        assert_eq!(view.lines().count(), 16, "view was: {view}");
+        // in-progress, parked, items-needing-human-review, and
+        // orphaned sections (all store-read sections render even
+        // for a missing store), the caps usage line, the
+        // last-cycle dispatch line, the budget warning line (no
+        // ledger beside the missing store), the Jira section
+        // (header, health, projects — not configured: no Jira
+        // selection in the missing config), and the config warning
+        // twice — once for the default caps, once for the default
+        // budget (no config file, so both sections warn).
+        assert_eq!(view.lines().count(), 17, "view was: {view}");
         assert!(
             view.contains("== badalias (https://example.invalidforged): 0 row(s)"),
             "view was: {view}"
@@ -2775,6 +2831,87 @@ mod tests {
         drop(records);
         queue.save(&live()).unwrap();
         drop(queue);
+    }
+
+    /// A canned store holding one listed unknown item for
+    /// `default:obs:59129`, saved to `path`.
+    fn store_with_unknown_items(path: &str) {
+        let mut queue = Queue::open(path).unwrap();
+        queue.merge_unknown_items(
+            "default",
+            &[crate::discovery::UnknownItem {
+                handle: "obs:59129".to_string(),
+                target: "home:alice/ptest".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &std::collections::BTreeSet::new(),
+            "2026-12-14T15:00:00Z",
+            &live(),
+        );
+        queue.save(&live()).unwrap();
+        drop(queue);
+    }
+
+    #[test]
+    fn unknown_items_section_lists_entries_with_id_target_and_reason() {
+        // The section is a human-review summary: the count, the
+        // plain sentence, and one row per item with its id, target
+        // and reason, so a human can triage them.
+        let path = missing_queue_path();
+        store_with_unknown_items(&path);
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== items needing human review (store-read from"),
+            "unknown-items section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("1 need human review"),
+            "count missing; view was: {view}"
+        );
+        assert!(
+            view.contains(
+                "we parsed your queue and these 1 need human review because they could not be classified:"
+            ),
+            "summary sentence missing; view was: {view}"
+        );
+        assert!(
+            view.contains(
+                "default:obs:59129 — home:alice/ptest — target repository is not project/package"
+            ),
+            "unknown-item row missing; view was: {view}"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn unknown_items_section_renders_none_when_empty() {
+        let path = missing_queue_path();
+        let view = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &path,
+            &missing_config_path(),
+        )
+        .unwrap();
+        assert!(
+            view.contains("== items needing human review (store-read from"),
+            "unknown-items section missing; view was: {view}"
+        );
+        assert!(
+            view.contains("none need human review"),
+            "empty unknown-items section missing; view was: {view}"
+        );
     }
 
     #[test]

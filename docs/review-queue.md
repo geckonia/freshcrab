@@ -186,8 +186,13 @@ incomplete instead of reporting nothing pending.
   no backend filter is given (OBS first, then Gitea), plus the
   GitHub and GitLab legs, scoped to the watch scope: submissions
   whose target is a watched package (all of Factory except
-  `exclusions`, per `config.yaml`) and submissions freshcrab filed
-  (matched by the `sr_id` recorded on the queue entry). The GitHub
+  `exclusions`, per `config.yaml`), submissions targeting a queued
+  package's Factory target or devel repository (recorded even when
+  the configured packages list does not name them — the
+  reviewer-filtered discovery legs never list those shapes, so the
+  review queue is the only place the gate can see them), and
+  submissions freshcrab filed (matched by the `sr_id` recorded on
+  the queue entry). The GitHub
   and GitLab legs poll their direct sources once per run and
   classify the polled rows: open, asked of the acting user by exact
   login — a team ask re-verified per row through team membership on
