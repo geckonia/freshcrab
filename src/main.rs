@@ -26,9 +26,10 @@ use freshcrab::factory::FactoryClient;
 use freshcrab::http::UreqClient;
 use freshcrab::notify::Notifier;
 use freshcrab::obs_gateway::OBS_CREDENTIAL_SOURCES;
+use freshcrab::observer::{Observer, TokenSplit};
 use freshcrab::queue::{
-    now_unix, testing_graduation_fingerprint_for, GuardedSave, HandoffDecision, HandoffProgress,
-    Queue, HEARTBEAT_SAVE_ATTEMPTS, HEARTBEAT_SAVE_RETRY_DELAY,
+    now_unix, testing_graduation_fingerprint_for, ExternalEvent, GuardedSave, HandoffDecision,
+    HandoffProgress, Queue, HEARTBEAT_SAVE_ATTEMPTS, HEARTBEAT_SAVE_RETRY_DELAY,
 };
 use freshcrab::review_queue::{PendingGrade, ReviewQueue, VerdictFinding};
 use freshcrab::sources::registry::DownSet;
@@ -65,6 +66,35 @@ type HeartbeatArgs = (
     bool,
     Option<String>,
 );
+
+/// The `event` subcommand's args (package, phase, agent, event
+/// name, blocker, ask, options, instance, factory version,
+/// upstream version), carried from detection — before the hygiene
+/// branch moves `cli.command` — to the event arm below, after
+/// the config load and dry-run resolve.
+type EventArgs = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Vec<String>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
+/// The `claim` subcommand's args (package, worker, run,
+/// instance), carried the same way.
+type ClaimArgs = (String, String, Option<String>, Option<String>);
+
+/// The `record-tokens` subcommand's args (package, step,
+/// model, backend, input, output, cache read, cache write),
+/// carried the same way. No instance: the ledger attribution is
+/// keyed on (package, step, model, backend), so the flag would
+/// name nothing.
+type RecordTokensArgs = (String, String, String, String, u64, u64, u64, u64);
 /// The `record-verdict` subcommand's args (instance, reference,
 /// role, verdict, grader, grade, touches-secrets, touches-auth,
 /// touches-secrecy, borderline, stamp key), carried from detection
@@ -126,6 +156,24 @@ fn refuse_unused_flags(
         }
     }
     None
+}
+
+/// Validate one `event` / `claim` / `record-tokens` text field
+/// against the board's rules (no control characters, at most
+/// `EVENT_TEXT_CAP` characters): a bad field is a usage error
+/// (exit 2, like the board). The backend re-validates (it is not
+/// CLI-only); this is the exit-code mapping.
+fn check_event_text(text: &str, field: &str) -> Result<(), ExitCode> {
+    if text.chars().any(|c| c.is_control())
+        || text.chars().count() > freshcrab::queue::EVENT_TEXT_CAP
+    {
+        eprintln!(
+            "invalid {field}: over {} characters or control characters",
+            freshcrab::queue::EVENT_TEXT_CAP
+        );
+        return Err(ExitCode::from(2));
+    }
+    Ok(())
 }
 
 /// Run a review-record operator action: open the queue store, act on
@@ -345,8 +393,14 @@ fn main() -> ExitCode {
     // hygiene and daemon: the caps section reads the named
     // config, so a custom deployment sees its own caps instead
     // of the defaults.
-    let mut status_config: Option<(usize, String)> = None;
-    if let Some(freshcrab::cli::Commands::Status { limit, config }) = &cli.command {
+    let mut status_config: Option<(usize, String, bool, bool)> = None;
+    if let Some(freshcrab::cli::Commands::Status {
+        limit,
+        config,
+        json,
+        in_flight,
+    }) = &cli.command
+    {
         if let Some(code) = refuse_unused(cli.live, "live", "status", "the view is read-only") {
             return code;
         }
@@ -365,7 +419,29 @@ fn main() -> ExitCode {
         ) {
             return code;
         }
-        status_config = Some((*limit, config.clone().unwrap_or_else(|| cli.config.clone())));
+        // --limit caps the live view only: it is refused with
+        // --json / --in-flight, which render the store-read doc.
+        if (*json || *in_flight)
+            && matches
+                .subcommand_matches("status")
+                .is_some_and(|m| m.value_source("limit") == Some(ValueSource::CommandLine))
+        {
+            eprintln!("--limit has no effect on status --json / --in-flight: the live view is not rendered");
+            return ExitCode::from(2);
+        }
+        // --packages scopes the --json view only: the --in-flight
+        // answer is global, so a --packages filter would be
+        // silently ignored — refuse it instead of answering globally.
+        if *in_flight && matches.value_source("packages") == Some(ValueSource::CommandLine) {
+            eprintln!("--packages has no effect on status --in-flight: the answer is global, not per-package");
+            return ExitCode::from(2);
+        }
+        status_config = Some((
+            *limit,
+            config.clone().unwrap_or_else(|| cli.config.clone()),
+            *json,
+            *in_flight,
+        ));
     }
     // The clear-backoff subcommand is detected before the hygiene
     // branch (which moves `cli.command`): it is an operator action
@@ -489,6 +565,194 @@ fn main() -> ExitCode {
             instance.clone(),
         ));
     }
+    // The event subcommand is detected before the hygiene branch
+    // (which moves `cli.command`): it records a board event on a
+    // queue entry, like heartbeat reports progress, so only its
+    // args are kept here and the run happens after the dry-run
+    // mode resolves. Input validation runs here: a bad event is a
+    // usage error (exit 2, like the board), not a store error —
+    // the backend re-validates (it is not CLI-only).
+    let mut event_args: Option<EventArgs> = None;
+    if let Some(freshcrab::cli::Commands::Event {
+        package,
+        to,
+        agent,
+        event,
+        blocker,
+        ask,
+        options,
+        instance,
+        factory_version,
+        upstream_version,
+    }) = &cli.command
+    {
+        if let Some(code) = refuse_unused_flags(
+            &matches,
+            "event",
+            &[
+                ("packages", "the event names one package"),
+                ("review_ruleset", "the event lands in the queue store"),
+                ("review_decide", "record one event per run"),
+                ("testing", "the event files nothing"),
+                ("no_testing", "the event files nothing"),
+            ],
+        ) {
+            return code;
+        }
+        if !freshcrab::queue::BOARD_PHASES.contains(&to.as_str()) {
+            eprintln!(
+                "--to {to:?} is not a known board phase ({}); the board phases are fixed",
+                freshcrab::queue::BOARD_PHASES.join(", ")
+            );
+            return ExitCode::from(2);
+        }
+        if !valid_obs_name(package) {
+            eprintln!("invalid package name: {package:?}");
+            return ExitCode::from(2);
+        }
+        if let Err(code) = check_event_text(agent, "agent") {
+            return code;
+        }
+        if let Err(code) = check_event_text(event, "event") {
+            return code;
+        }
+        if let Some(blocker) = blocker {
+            if let Err(code) = check_event_text(blocker, "blocker") {
+                return code;
+            }
+        }
+        if let Some(ask) = ask {
+            if let Err(code) = check_event_text(ask, "ask") {
+                return code;
+            }
+        }
+        for option in options {
+            if let Err(code) = check_event_text(option, "option") {
+                return code;
+            }
+        }
+        if ask.is_some() && to != "waiting-user" {
+            eprintln!("--ask is only valid with --to waiting-user");
+            return ExitCode::from(2);
+        }
+        if !options.is_empty() && ask.is_none() {
+            eprintln!("--options needs --ask");
+            return ExitCode::from(2);
+        }
+        if (factory_version.is_some() || upstream_version.is_some()) && to != "queued" {
+            eprintln!("--factory-version / --upstream-version are only valid with --to queued");
+            return ExitCode::from(2);
+        }
+        event_args = Some((
+            package.clone(),
+            to.clone(),
+            agent.clone(),
+            event.clone(),
+            blocker.clone(),
+            ask.clone(),
+            options.clone(),
+            instance.clone(),
+            factory_version.clone(),
+            upstream_version.clone(),
+        ));
+    }
+    // The claim subcommand is detected the same way: it takes
+    // the assignment lock for an external worker, so only its
+    // args are kept here and the run happens after the dry-run
+    // mode resolves.
+    let mut claim_args: Option<ClaimArgs> = None;
+    if let Some(freshcrab::cli::Commands::Claim {
+        package,
+        worker,
+        run,
+        instance,
+    }) = &cli.command
+    {
+        if let Some(code) = refuse_unused_flags(
+            &matches,
+            "claim",
+            &[
+                ("packages", "the claim names one package"),
+                ("review_ruleset", "the claim lands in the queue store"),
+                ("review_decide", "record one claim per run"),
+                ("testing", "the claim files nothing"),
+                ("no_testing", "the claim files nothing"),
+            ],
+        ) {
+            return code;
+        }
+        if !valid_obs_name(package) {
+            eprintln!("invalid package name: {package:?}");
+            return ExitCode::from(2);
+        }
+        if let Err(code) = check_event_text(worker, "worker") {
+            return code;
+        }
+        if let Some(run) = run {
+            if let Err(code) = check_event_text(run, "run") {
+                return code;
+            }
+        }
+        claim_args = Some((
+            package.clone(),
+            worker.clone(),
+            run.clone(),
+            instance.clone(),
+        ));
+    }
+    // The record-tokens subcommand is detected the same way: it
+    // records metered tokens from an external watcher, so only
+    // its args are kept here and the run happens after the
+    // dry-run mode resolves.
+    let mut record_tokens_args: Option<RecordTokensArgs> = None;
+    if let Some(freshcrab::cli::Commands::RecordTokens {
+        package,
+        step,
+        model,
+        backend,
+        input,
+        output,
+        cache_read,
+        cache_write,
+    }) = &cli.command
+    {
+        if let Some(code) = refuse_unused_flags(
+            &matches,
+            "record-tokens",
+            &[
+                ("packages", "the record names one package"),
+                ("review_ruleset", "the record lands in the budget ledger"),
+                ("review_decide", "record one report per run"),
+                ("testing", "the record files nothing"),
+                ("no_testing", "the record files nothing"),
+            ],
+        ) {
+            return code;
+        }
+        if !valid_obs_name(package) {
+            eprintln!("invalid package name: {package:?}");
+            return ExitCode::from(2);
+        }
+        if let Err(code) = check_event_text(step, "step") {
+            return code;
+        }
+        if let Err(code) = check_event_text(model, "model") {
+            return code;
+        }
+        if let Err(code) = check_event_text(backend, "backend") {
+            return code;
+        }
+        record_tokens_args = Some((
+            package.clone(),
+            step.clone(),
+            model.clone(),
+            backend.clone(),
+            *input,
+            *output,
+            *cache_read,
+            *cache_write,
+        ));
+    }
     if let Some(freshcrab::cli::Commands::Hygiene {
         config,
         project,
@@ -604,7 +868,47 @@ fn main() -> ExitCode {
         None
     };
 
-    if let Some((limit, status_config_path)) = status_config {
+    if let Some((limit, status_config_path, json, in_flight)) = status_config {
+        // The store-read answers (--json, --in-flight) run before
+        // the live view: they read the store, the config, and the
+        // ledger once, with no forge scan — and --in-flight exits
+        // 1 while work is live, so a restart timer waits.
+        if in_flight {
+            return match freshcrab::status::run_status_in_flight(
+                &queue_path,
+                &status_config_path,
+                json,
+            ) {
+                Ok((text, busy)) => {
+                    print!("{text}");
+                    ExitCode::from(u8::from(busy))
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        if json {
+            if let Err(e) = check_packages(&packages) {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+            return match freshcrab::status::run_status_json(
+                packages.as_deref(),
+                &queue_path,
+                &status_config_path,
+            ) {
+                Ok(text) => {
+                    println!("{text}");
+                    ExitCode::from(0)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
         // The status view is live and read-only: it searches the
         // forges and prints the view, touching no state — so it runs
         // here, before the config load and the rest of the pipeline
@@ -959,6 +1263,114 @@ fn main() -> ExitCode {
             );
         }
         return ExitCode::from(0);
+    }
+
+    // Record one board event (`event`): an operator action on
+    // the queue store, like decide — it runs after the dry-run
+    // mode resolves. Dry-run by default: pass --live before event
+    // to write. The backend prints the board's line; a store
+    // error exits 1, the input errors were refused at detection
+    // (exit 2).
+    if let Some((
+        package,
+        to,
+        agent,
+        event_name,
+        blocker,
+        ask,
+        options,
+        instance,
+        factory_version,
+        upstream_version,
+    )) = event_args
+    {
+        let event = ExternalEvent {
+            to,
+            agent,
+            event: event_name,
+            blocker,
+            ask,
+            options,
+            factory_version,
+            upstream_version,
+        };
+        let instance = instance.unwrap_or_default();
+        match run_queue_action(&queue_path, &dry_run, |queue| {
+            let line = queue.record_external_event(&package, &instance, &event, &dry_run)?;
+            Ok((line, true))
+        }) {
+            Ok(line) => {
+                println!("{line}");
+                return ExitCode::from(0);
+            }
+            Err(code) => return code,
+        }
+    }
+
+    // Take the assignment lock for an external worker (`claim`):
+    // an operator action on the queue store, like event. After
+    // it, `heartbeat` works for the worker, so lock progress feeds
+    // stale reclaim and content-silence escalation.
+    if let Some((package, worker, run, instance)) = claim_args {
+        let instance = instance.unwrap_or_default();
+        match run_queue_action(&queue_path, &dry_run, |queue| {
+            queue.claim_entry_for(&package, &instance, &worker, run.as_deref(), &dry_run)?;
+            Ok(((), true))
+        }) {
+            Ok(()) => {
+                if dry_run.enabled() {
+                    eprintln!("would claim {package} for {worker}");
+                } else {
+                    eprintln!("claimed {package} for {worker}");
+                }
+                return ExitCode::from(0);
+            }
+            Err(code) => return code,
+        }
+    }
+
+    // Record metered tokens from an external watcher
+    // (`record-tokens`): an operator action on the budget ledger,
+    // like event on the queue store. The observer initializes
+    // with the config's budget settings — the daemon's bootstrap,
+    // so a missing ledger is created instead of failing the
+    // first record; a rollover saves in live mode (the load
+    // takes the dry-run guard). An unpriced model errors
+    // (exit 1): the watcher must use a priced model.
+    if let Some((package, step, model, backend, input, output, cache_read, cache_write)) =
+        record_tokens_args
+    {
+        let split = TokenSplit {
+            input,
+            output,
+            cache_read,
+            cache_write,
+        };
+        let mut observer = match Observer::initialize(&config.observer, &queue_path, &dry_run) {
+            Ok(observer) => observer,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        };
+        match observer.record_external_metered(&package, &step, &backend, &model, split, &dry_run) {
+            Ok(cost) => {
+                if dry_run.enabled() {
+                    eprintln!(
+                        "would record {input} input + {output} output tokens for {package} ({step})"
+                    );
+                } else {
+                    eprintln!(
+                        "recorded {input} input + {output} output tokens for {package} ({step}); {cost} micro-dollars"
+                    );
+                }
+                return ExitCode::from(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        }
     }
 
     // Report progress on a locked queue item (`heartbeat`): an

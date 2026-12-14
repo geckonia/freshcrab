@@ -798,6 +798,26 @@ fn testing_before_status_is_rejected() {
 }
 
 #[test]
+fn packages_before_status_in_flight_is_rejected() {
+    // `--packages` with `status --in-flight` is refused: the
+    // answer is global, so the filter would be silently ignored.
+    // No config is read.
+    let out = freshcrab()
+        .args(["--packages", "foo", "status", "--in-flight"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("--packages has no effect on status --in-flight"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn no_testing_before_status_is_rejected() {
     // `--no-testing` is refused the same way: the view takes no
     // testing mode at all, so neither direction may pass silently.

@@ -157,6 +157,14 @@ pub enum Commands {
         /// rows shown per instance (default 40; 0 = uncapped). Declines take at most half the rows so open rows always get a share; when open rows are short, the leftover slots backfill from declines. The cut is announced.
         #[arg(long, value_name = "n", default_value_t = 40)]
         limit: usize,
+
+        /// print the store-read JSON document instead of the live view: open items in the board's open shape, counts, the budget with its attribution breakdown, and the in-flight answer; no live forge scan
+        #[arg(long)]
+        json: bool,
+
+        /// answer only whether work is in flight, for a restart gate: exit 0 when idle, 1 while work is live; store-read only, so the answer survives a container restart
+        #[arg(long)]
+        in_flight: bool,
     },
 
     /// clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default; pass --live before clear-backoff to write (--live is a top-level flag, not a clear-backoff flag)
@@ -272,6 +280,103 @@ pub enum Commands {
         /// the instance the item lives on: the reference carries no host and the entry identity is (package, instance), so the same ref or package on two instances is two items — without this, an ambiguous target is refused
         #[arg(long, value_name = "instance")]
         instance: Option<String>,
+    },
+
+    /// record one board event for a queue entry, from an external orchestrator: the phase transition lands in the per-entry event journal; dry-run by default, pass --live before event to write (--live is a top-level flag, not an event flag). A queued event for an unknown item creates the entry (needs --factory-version and --upstream-version); --ask opens a decision (waiting-user only) and the notification carries the ask and its options; resolution goes through decide, not --resolve
+    Event {
+        /// the package whose entry the event records
+        #[arg(value_name = "package")]
+        package: String,
+
+        /// the board phase the item moves to: queued, updating, gating, reviewing, fixing, ready-to-file, filed, landed, forwarded, blocked, waiting-user
+        #[arg(long, value_name = "phase")]
+        to: String,
+
+        /// the worker recording the event (default "external")
+        #[arg(long, value_name = "id", default_value = "external")]
+        agent: String,
+
+        /// the event name printed in the board's line (default "transition")
+        #[arg(long, value_name = "name", default_value = "transition")]
+        event: String,
+
+        /// the blocker the event reports, if any
+        #[arg(long, value_name = "text")]
+        blocker: Option<String>,
+
+        /// the question the human answers (waiting-user only): opens a decision
+        #[arg(long, value_name = "text")]
+        ask: Option<String>,
+
+        /// the decision options, comma-separated (needs --ask)
+        #[arg(long, value_name = "a,b,c", value_delimiter = ',')]
+        options: Vec<String>,
+
+        /// the instance the item lives on (the entry identity is (package, instance))
+        #[arg(long, value_name = "instance")]
+        instance: Option<String>,
+
+        /// the Factory version, for a queued event creating the entry
+        #[arg(long, value_name = "version")]
+        factory_version: Option<String>,
+
+        /// the upstream version, for a queued event creating the entry
+        #[arg(long, value_name = "version")]
+        upstream_version: Option<String>,
+    },
+
+    /// take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content-silence escalation work for it; dry-run by default, pass --live before claim to write (--live is a top-level flag, not a claim flag)
+    Claim {
+        /// the package whose entry to claim
+        #[arg(value_name = "package")]
+        package: String,
+
+        /// the worker taking the lock
+        #[arg(long, value_name = "id")]
+        worker: String,
+
+        /// the run the claim belongs to, recorded in the journal
+        #[arg(long, value_name = "id")]
+        run: Option<String>,
+
+        /// the instance the item lives on (the entry identity is (package, instance))
+        #[arg(long, value_name = "instance")]
+        instance: Option<String>,
+    },
+
+    /// record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry-run by default, pass --live before record-tokens to write (--live is a top-level flag, not a record-tokens flag)
+    RecordTokens {
+        /// the package the tokens belong to
+        #[arg(long, value_name = "pkg")]
+        package: String,
+
+        /// the step or phase the tokens were spent in
+        #[arg(long, value_name = "step")]
+        step: String,
+
+        /// the model that spent the tokens (must be priced in the config)
+        #[arg(long, value_name = "model")]
+        model: String,
+
+        /// the backend that spent the tokens (opencode | muse)
+        #[arg(long, value_name = "backend")]
+        backend: String,
+
+        /// uncached input tokens
+        #[arg(long, value_name = "n")]
+        input: u64,
+
+        /// output tokens
+        #[arg(long, value_name = "n")]
+        output: u64,
+
+        /// input tokens served from cache
+        #[arg(long, value_name = "n", default_value_t = 0)]
+        cache_read: u64,
+
+        /// input tokens written to cache
+        #[arg(long, value_name = "n", default_value_t = 0)]
+        cache_write: u64,
     },
 }
 
@@ -826,7 +931,7 @@ mod tests {
         // Daemon: the caps section reads the named config.
         let cli = Cli::try_parse_from(["freshcrab", "status", "--config", "c.yaml"]).unwrap();
         match cli.command {
-            Some(Commands::Status { limit, config }) => {
+            Some(Commands::Status { limit, config, .. }) => {
                 assert_eq!(limit, 40);
                 assert_eq!(config.as_deref(), Some("c.yaml"));
             }
@@ -848,7 +953,7 @@ mod tests {
         ])
         .unwrap();
         match cli.command {
-            Some(Commands::Status { limit, config }) => {
+            Some(Commands::Status { limit, config, .. }) => {
                 assert_eq!(limit, 40);
                 assert_eq!(config.as_deref(), Some("b.yaml"));
             }
@@ -860,7 +965,7 @@ mod tests {
     fn status_subcommand_args_parse() {
         let cli = Cli::try_parse_from(["freshcrab", "status", "--limit", "5"]).unwrap();
         match cli.command {
-            Some(Commands::Status { limit, config }) => {
+            Some(Commands::Status { limit, config, .. }) => {
                 assert_eq!(limit, 5);
                 assert_eq!(config, None);
             }
@@ -875,7 +980,7 @@ mod tests {
         let cli =
             Cli::try_parse_from(["freshcrab", "status", "--limit", "5", "--limit", "20"]).unwrap();
         match cli.command {
-            Some(Commands::Status { limit, config }) => {
+            Some(Commands::Status { limit, config, .. }) => {
                 assert_eq!(limit, 20);
                 assert_eq!(config, None);
             }
@@ -1265,5 +1370,172 @@ mod tests {
         ])
         .unwrap_err();
         assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn status_json_and_in_flight_flags_parsed() {
+        let cli = Cli::try_parse_from(["freshcrab", "status", "--json"]).unwrap();
+        match cli.command {
+            Some(Commands::Status {
+                json, in_flight, ..
+            }) => {
+                assert!(json);
+                assert!(!in_flight);
+            }
+            _ => panic!("expected the status subcommand"),
+        }
+        let cli = Cli::try_parse_from(["freshcrab", "status", "--in-flight", "--json"]).unwrap();
+        match cli.command {
+            Some(Commands::Status {
+                json, in_flight, ..
+            }) => {
+                assert!(json);
+                assert!(in_flight);
+            }
+            _ => panic!("expected the status subcommand"),
+        }
+    }
+
+    #[test]
+    fn event_full_flags_parsed() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "event",
+            "foo",
+            "--to",
+            "waiting-user",
+            "--agent",
+            "worker-1",
+            "--event",
+            "ask",
+            "--blocker",
+            "no devel project",
+            "--ask",
+            "which unblock path?",
+            "--options",
+            "drop it,ship it",
+            "--instance",
+            "default",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Event {
+                package,
+                to,
+                agent,
+                event,
+                blocker,
+                ask,
+                options,
+                instance,
+                factory_version,
+                upstream_version,
+            }) => {
+                assert_eq!(package, "foo");
+                assert_eq!(to, "waiting-user");
+                assert_eq!(agent, "worker-1");
+                assert_eq!(event, "ask");
+                assert_eq!(blocker.as_deref(), Some("no devel project"));
+                assert_eq!(ask.as_deref(), Some("which unblock path?"));
+                assert_eq!(options, vec!["drop it".to_string(), "ship it".to_string()]);
+                assert_eq!(instance.as_deref(), Some("default"));
+                assert!(factory_version.is_none());
+                assert!(upstream_version.is_none());
+            }
+            _ => panic!("expected the event subcommand"),
+        }
+    }
+
+    #[test]
+    fn event_defaults_parsed() {
+        let cli = Cli::try_parse_from(["freshcrab", "event", "foo", "--to", "updating"]).unwrap();
+        match cli.command {
+            Some(Commands::Event { agent, event, .. }) => {
+                assert_eq!(agent, "external");
+                assert_eq!(event, "transition");
+            }
+            _ => panic!("expected the event subcommand"),
+        }
+    }
+
+    #[test]
+    fn event_missing_to_rejected() {
+        let err = Cli::try_parse_from(["freshcrab", "event", "foo"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn claim_flags_parsed() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "claim",
+            "foo",
+            "--worker",
+            "worker-1",
+            "--run",
+            "run-9",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::Claim {
+                package,
+                worker,
+                run,
+                instance,
+            }) => {
+                assert_eq!(package, "foo");
+                assert_eq!(worker, "worker-1");
+                assert_eq!(run.as_deref(), Some("run-9"));
+                assert!(instance.is_none());
+            }
+            _ => panic!("expected the claim subcommand"),
+        }
+    }
+
+    #[test]
+    fn record_tokens_flags_parsed() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "record-tokens",
+            "--package",
+            "foo",
+            "--step",
+            "build",
+            "--model",
+            "test-model",
+            "--backend",
+            "opencode",
+            "--input",
+            "100",
+            "--output",
+            "50",
+            "--cache-read",
+            "20",
+            "--cache-write",
+            "5",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::RecordTokens {
+                package,
+                step,
+                model,
+                backend,
+                input,
+                output,
+                cache_read,
+                cache_write,
+            }) => {
+                assert_eq!(package, "foo");
+                assert_eq!(step, "build");
+                assert_eq!(model, "test-model");
+                assert_eq!(backend, "opencode");
+                assert_eq!(input, 100);
+                assert_eq!(output, 50);
+                assert_eq!(cache_read, 20);
+                assert_eq!(cache_write, 5);
+            }
+            _ => panic!("expected the record-tokens subcommand"),
+        }
     }
 }

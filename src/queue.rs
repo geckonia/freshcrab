@@ -5198,6 +5198,57 @@ impl Queue {
             format!("{package} (instance {instance})")
         };
         let line = format!("{item} {from}→{}: {}", event.to, event.event);
+        // State checks before the dry-run gate, so a dry-run
+        // event for a missing, already-open, or wrong-state item
+        // errors like the live path instead of reporting a
+        // would-do (the decide prelude rule).
+        match at {
+            None if event.to != "queued" => {
+                return Err(QueueError(format!(
+                    "cannot record event for {package}: no queue entry for the package; only a queued event creates one"
+                )));
+            }
+            None if event.factory_version.is_none() || event.upstream_version.is_none() => {
+                return Err(QueueError(format!(
+                    "cannot create {package}: a queued event for an unknown item needs --factory-version and --upstream-version"
+                )));
+            }
+            Some(at) if event.to == "queued" => {
+                return Err(QueueError(format!(
+                    "cannot queue {package}: the item is already open (phase {})",
+                    Self::board_phase(&self.entries[at])
+                )));
+            }
+            Some(_) if matches!(event.to.as_str(), "filed" | "landed" | "forwarded") => {
+                return Err(QueueError(format!(
+                    "cannot record {} for {package}: the {} phase is recorded by the submitter / forward path, not by an external event",
+                    event.to, event.to
+                )));
+            }
+            Some(at)
+                if event.to == "ready-to-file" && self.entries[at].pending_filing.is_none() =>
+            {
+                return Err(QueueError(format!(
+                    "cannot record ready-to-file for {package}: no filing is pending"
+                )));
+            }
+            Some(at)
+                if BOARD_WORKING_PHASES.contains(&event.to.as_str())
+                    && self.entries[at].status != "pending"
+                    && self.entries[at].status != "in_progress" =>
+            {
+                return Err(QueueError(format!(
+                    "cannot record {} for {package}: entry is {}",
+                    event.to, self.entries[at].status
+                )));
+            }
+            Some(_) if event.to == "waiting-user" && event.ask.is_none() => {
+                return Err(QueueError(
+                    "--ask is required with --to waiting-user".to_string(),
+                ));
+            }
+            _ => {}
+        }
         if !dry_run.allow(&format!("record event for {package}: {}", event.event)) {
             return Ok(line);
         }
@@ -5208,11 +5259,6 @@ impl Queue {
         };
         match at {
             None => {
-                if event.to != "queued" {
-                    return Err(QueueError(format!(
-                        "cannot record event for {package}: no queue entry for the package; only a queued event creates one"
-                    )));
-                }
                 let (Some(factory_version), Some(upstream_version)) =
                     (&event.factory_version, &event.upstream_version)
                 else {
@@ -5236,18 +5282,6 @@ impl Queue {
                 self.push_event(at, journal);
             }
             Some(at) => {
-                if event.to == "queued" {
-                    return Err(QueueError(format!(
-                        "cannot queue {package}: the item is already open (phase {})",
-                        Self::board_phase(&self.entries[at])
-                    )));
-                }
-                if matches!(event.to.as_str(), "filed" | "landed" | "forwarded") {
-                    return Err(QueueError(format!(
-                        "cannot record {} for {package}: the {} phase is recorded by the submitter / forward path, not by an external event",
-                        event.to, event.to
-                    )));
-                }
                 if event.to == "waiting-user" {
                     // The ask opens a decision: escalate through
                     // the shared path, so the notification
@@ -5286,21 +5320,8 @@ impl Queue {
                     return Ok(line);
                 }
                 if event.to == "ready-to-file" {
-                    if self.entries[at].pending_filing.is_none() {
-                        return Err(QueueError(format!(
-                            "cannot record ready-to-file for {package}: no filing is pending"
-                        )));
-                    }
                     self.set_status_for(package, instance, "pending", dry_run)?;
                 } else if BOARD_WORKING_PHASES.contains(&event.to.as_str()) {
-                    if self.entries[at].status != "pending"
-                        && self.entries[at].status != "in_progress"
-                    {
-                        return Err(QueueError(format!(
-                            "cannot record {} for {package}: entry is {}",
-                            event.to, self.entries[at].status
-                        )));
-                    }
                     self.lock_entry_for(package, instance, &agent, now_unix(), dry_run)?;
                     let entry = &mut self.entries[at];
                     entry.status = "in_progress".to_string();
