@@ -105,16 +105,19 @@ step in that record, with its decision applied, instead of starting cold.
    - Freeze the tree: make no further edits after this point. If
      you must edit after grading, grade again — the verdict must
      judge the exact final tree.
-   - Take the tree key from the skill's gate.sh stamp: the stamp
-     gate.sh records for the branch checkout is the source of
-     truth for the gate-stamp tree — use the key its GREEN line
-     prints when gate.sh ran on this checkout, never a
-     recomputation. Otherwise compute the key exactly as key()
-     does: one line `<md5>  <name>` per file in the branch
-     package except `_link` and `_service:*`, names sorted,
-     sha256 over the whole text. The two must agree whenever a
-     stamp exists; the submitter refuses a filing whose tree the
-     stored stamp does not name. This is the gate-stamp tree.
+   - Take the tree key from the skill's gate.sh stamp: read the
+     `tree` field of the stamp file gate.sh wrote,
+     `$HOME/.local/state/opensuse-packaging/gate/obs/<package>/<project>.json`
+     (`<package>` is this run's package, `<project>` its branch
+     project). The VERDICT: GREEN line prints only the first 12
+     hex chars of the key — that prefix is not the gate-stamp
+     tree; the completion file needs the full 64-hex key.
+     Otherwise compute the key exactly as key() does: one line
+     `<md5>  <name>` per file in the branch package except
+     `_link` and `_service:*`, names sorted, sha256 over the
+     whole text. The two must agree whenever a stamp exists; the
+     submitter refuses a filing whose tree the stored stamp does
+     not name. This is the gate-stamp tree.
    - Run the grader over the final diff: `ocr review --format json
      --audience agent` in the branch checkout. The review input is
      the branch's diff against the devel source; if the checkout is
@@ -359,7 +362,7 @@ You work in a fresh clone on the configured worker host; run cargo, `gh`, `geect
 
 7. **Hand the filing over — you never file in this run.** A separate submitter agent run files the SR, after the gate-stamp re-check. You prepare the filing and prove the final tree is graded:
    - Freeze the tree: make no further edits after this point. If you must edit after grading, grade again — the verdict must judge the exact final tree.
-   - Take the tree key from the skill's gate.sh stamp: the stamp gate.sh records for the branch checkout is the source of truth for the gate-stamp tree — use the key its GREEN line prints when gate.sh ran on this checkout, never a recomputation. Otherwise compute the key exactly as key() does: one line `<md5>  <name>` per file in the branch package except `_link` and `_service:*`, names sorted, sha256 over the whole text. The two must agree whenever a stamp exists; the submitter refuses a filing whose tree the stored stamp does not name. This is the gate-stamp tree.
+   - Take the tree key from the skill's gate.sh stamp: read the `tree` field of the stamp file gate.sh wrote, `$HOME/.local/state/opensuse-packaging/gate/obs/<package>/<project>.json` (`<package>` is this run's package, `<project>` its branch project). The VERDICT: GREEN line prints only the first 12 hex chars of the key — that prefix is not the gate-stamp tree; the completion file needs the full 64-hex key. Otherwise compute the key exactly as key() does: one line `<md5>  <name>` per file in the branch package except `_link` and `_service:*`, names sorted, sha256 over the whole text. The two must agree whenever a stamp exists; the submitter refuses a filing whose tree the stored stamp does not name. This is the gate-stamp tree.
    - Write the completion file (see "Completion file") in the per-run workdir — the directory holding this brief — and report `--step file --pending-filing` through the heartbeat CLI. The filing is pending with the submitter run once both are done.
    - Never file in this run, by any path: no `geectl request file`, no `geectl request refile`, no SR creation of any kind. The SR carries exactly one new `.changes` entry — the submitter run enforces that, not you.
    - Never write `verdict.json`: the OCR delegate grades the final diff and writes the verdict sidecar. Your completion file carries `verdict: null`.
