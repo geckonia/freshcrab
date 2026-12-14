@@ -1154,7 +1154,7 @@ fn main() -> ExitCode {
     let (obs_url, credentials) = match obs_credentials_for_default() {
         Ok(credentials) => credentials,
         Err(e) => {
-            eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
+            eprintln!("invalid OBS credentials ({OBS_CREDENTIAL_SOURCES}): {e}");
             return ExitCode::from(1);
         }
     };
@@ -1369,6 +1369,14 @@ fn check_packages(packages: &Option<Vec<String>>) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// The credential sources `obs_credentials_for_default` reads,
+/// named in its error: the geectl config file's `[instances]`
+/// table and the environment — the plain pair, the per-instance
+/// alias variables, the `_FILE` variants, and the API key.
+/// A failure can come from any of them, so the error names all
+/// of them instead of only the plain pair.
+const OBS_CREDENTIAL_SOURCES: &str = "geectl config file, GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD, GEECTL_OBS_*_<ALIAS>, _FILE variants, or GEECTL_OBS_APIKEY";
 
 /// The default instance's OBS credentials, resolved the way the
 /// review queue resolves them: geectl's per-URL resolver over the
@@ -1678,7 +1686,7 @@ fn run_hygiene_enforce_cli(
     let (obs_url, credentials) = match obs_credentials_for_default() {
         Ok(credentials) => credentials,
         Err(e) => {
-            eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
+            eprintln!("invalid OBS credentials ({OBS_CREDENTIAL_SOURCES}): {e}");
             return ExitCode::from(1);
         }
     };
@@ -1816,7 +1824,7 @@ fn run_hygiene_cli(config_path: String, projects: Vec<String>) -> ExitCode {
     let (obs_url, credentials) = match obs_credentials_for_default() {
         Ok(credentials) => credentials,
         Err(e) => {
-            eprintln!("invalid OBS credentials (GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD): {e}");
+            eprintln!("invalid OBS credentials ({OBS_CREDENTIAL_SOURCES}): {e}");
             return ExitCode::from(1);
         }
     };
