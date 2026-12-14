@@ -1101,6 +1101,21 @@ impl SpawnRecord {
         }
     }
 
+    /// An external-watcher spawn: no container, the handover
+    /// file is the spawn's record — the same shape as a Muse
+    /// spawn, with the backend naming the watcher that owns it.
+    pub fn new_external(run_id: &str, handover_path: &str, workdir: &str) -> Self {
+        SpawnRecord {
+            run_id: run_id.to_string(),
+            backend: AgentBackend::External,
+            container_id: None,
+            container_name: None,
+            started_at: now_iso(),
+            workdir: workdir.to_string(),
+            handover_path: Some(handover_path.to_string()),
+        }
+    }
+
     /// The container running this spawn, when it has one: the id,
     /// else the name. The one id-else-name resolution: the
     /// live-executor consumers (the reclaim kill pass and the
@@ -1576,14 +1591,14 @@ impl QueueEntry {
         self.package == package && self.instance == instance
     }
 
-    /// True when this entry's Muse run finished: its handover
-    /// file shows a completion. Reclaim and
+    /// True when this entry's handover run finished: its
+    /// handover file shows a completion. Reclaim and
     /// content-silence escalation both leave such a run parked
     /// for collect, which owns it — reclaiming or escalating it
     /// would drop the run collect is about to finish.
     pub(crate) fn muse_spawn_finished(&self) -> bool {
         self.spawn_record.as_ref().is_some_and(|spawn| {
-            spawn.backend == AgentBackend::Muse
+            spawn.backend.is_handover()
                 && spawn.handover_path.as_deref().is_some_and(|path| {
                     crate::handover::handover_completion_present(Path::new(path))
                 })
@@ -3559,6 +3574,17 @@ impl Queue {
         } else {
             Ok(parent.to_path_buf())
         }
+    }
+
+    /// The path this queue was opened from: the handover
+    /// executor writes it into the handover file so an external
+    /// watcher can run the heartbeat CLI against the same
+    /// queue. The executor absolutizes it at write time — the
+    /// watcher's cwd is not the daemon's, so a relative path
+    /// would be unresolvable there. The data dir is its parent
+    /// (`data_dir`).
+    pub fn path(&self) -> &str {
+        &self.path
     }
 
     /// All entries, in queue order.

@@ -1,0 +1,247 @@
+# The handover watcher contract
+
+The handover protocol is how the daemon hands one update item to a
+worker it does not spawn: the daemon writes a handover file, a
+watcher claims it, runs the worker, and the daemon collects the
+result. This document is the contract a third-party watcher is
+written against. The file format is the schema: the field names in
+`src/handover.rs` (`HandoverFile`) are the contract, and a missing
+or mistyped field fails the reader fail-closed.
+
+## The two backends
+
+- `muse` — the Muse backend. The watcher runs on the configured
+  worker host over SSH; the worker clones fresh into a worktree
+  there, reports through the worktree's `freshcrab` (no binary on
+  the host), cannot meter its own usage, and its verdict sidecar
+  must name the pinned OCR delegate (`muse-ocr-delegate:<run_id>`).
+- `external` — a generic external watcher (an `opencode serve`
+  container, or any watcher written against this document). The
+  watcher runs container-local: tools on PATH, the `freshcrab`
+  binary available for the heartbeat, metered usage accepted, and
+  the verdict sidecar must name the configured review agent
+  (`{grader_prefix}:{run_id}`, from the `agent.grader_prefix`
+  config key). The daemon never spawns the external watcher; the
+  operator runs it and points it at the handover dir.
+
+The daemon selects the backend from the `agent.backend` config
+key (`opencode | muse | external | auto`). `auto` never selects
+`external`: the daemon cannot spawn the watcher, so the backend
+is explicit-only.
+
+## The handover file
+
+The daemon writes `<data-dir>/handover/<run_id>.json` and the
+spawn record points at it. The watcher reads it read-only,
+except for the claim rename and the state transitions below.
+
+- `run_id` — the run id. It names the workdir, the completion
+  and verdict paths, and the grader string.
+- `backend` — `muse` or `external`. The brief variant, the
+  grader binding, and the metering rule follow it.
+- `package`, `instance` — the entry identity. The heartbeat
+  carries the entry's own `(package, instance)` label, never
+  the resolved alias: the queue entry is labeled with the raw
+  label, and a heartbeat naming the alias lands on no entry.
+- `brief_text` — the rendered worker brief for this run: the
+  same seven steps, with the backend's variant spliced in.
+- `workdir` — the per-run workdir. The completion file, the
+  verdict sidecar, and the agent log live here. The watcher
+  must make this directory visible to the worker at the path
+  the file names (for the external backend, mount the daemon's
+  data dir into the watcher container at the daemon's path).
+- `completion_path`, `verdict_path`, `log_path` — the exact
+  paths the worker and the review agent write.
+- `config_path`, `queue_path` — the daemon's config and queue
+  paths, so the watcher runs the heartbeat CLI against the
+  same files (`freshcrab --config <config_path> --queue
+  <queue_path> --live heartbeat ...`). For the external
+  backend the operator mounts both into the watcher container
+  at the daemon's paths.
+- `expected_grader` — the grader string the verdict sidecar
+  must carry (`{identity}:{run_id}`). The watcher hands this
+  string to the review agent, which writes it verbatim.
+- `max_run_secs` — the absolute backstop for the run, in
+  seconds (default 6 hours).
+- `state` — `requested`, `completed`, `collected`, `revoked`,
+  or `failed` (see below).
+- `heartbeat` — the entry identity for heartbeat reports
+  (`package`, `instance` as labeled on the queue entry).
+
+## States and who owns each transition
+
+| State | Written by | Meaning |
+| --- | --- | --- |
+| `requested` | daemon | The item is handed over. The watcher has not claimed it yet. |
+| `completed` | watcher | The worker finished and the completion + verdict pair is on disk. The watcher attests the pair by writing this state; the daemon collects only an attested pair. |
+| `collected` | daemon | The daemon collected the pair. Never written by the watcher. |
+| `revoked` | daemon | The daemon revoked the run (see below). |
+| `failed` | watcher | The worker stopped terminally without a completion. The daemon re-spawns or escalates from the report. |
+
+The watcher claims a `requested` file by renaming it to
+`<run_id>.claimed.json` — the rename is the claim; no lock
+file, no second writer. The daemon reads the claimed variant
+first, so a claimed run is never stranded. The watcher
+transitions a claimed file to `completed` (both files present)
+or `failed` (terminal stop, no completion) and nothing else.
+The daemon transitions to `collected` after a successful
+collect, and to `revoked` on revoke.
+
+## The completion + verdict pair
+
+When the worker finishes, it writes `completion.json` in the
+workdir (see the brief's "Completion file" section for the
+exact shape) and reports `--step file --pending-filing`
+through the heartbeat CLI. The completion carries
+`verdict: null` — the worker never writes its own verdict.
+
+The review agent grades the final diff and writes
+`verdict.json` in the same workdir, in the `OcrVerdictShape`
+form: `verdict` (`Go` or `NoGo`), `findings` (each `file`,
+`line`, `evidence`, `grade` — `Low` or `Nit`), `tree` (the
+gate-stamp tree the agent recomputed from the branch files),
+`grader` (the `expected_grader` string from the handover
+file, verbatim), `model` (the grading model, or `null`), `at`
+(the grading time, RFC 3339 UTC). A GO carries zero lows
+(nits allowed); a NO-GO carries at least one low.
+
+The watcher marks the handover `completed` only when both
+files are present. A sidecar without a completion, or a
+completion without a sidecar, stays parked — the daemon never
+files on half a pair.
+
+### Sidecar replacement
+
+One verdict per tree: the first verdict for a tree stands.
+When the worker fixes the tree after a NO-GO and the review
+agent grades the new tree, the new verdict replaces the old
+one — the latest grading of the latest tree supersedes. The
+claim procedure is: write a temp file in the verdict dir,
+read the verdict at the path if one is present — same tree,
+stop and report (another delegate already graded this tree);
+different tree, replace atomically with `mv` (same dir, so
+the rename is atomic); absent, claim with `ln` (the link
+fails if a verdict appeared between the read and the link,
+so re-read and apply the rules instead of writing over it).
+The daemon binds the verdict to the completion by tree
+anyway: a verdict grading any other tree than the
+completion's gate-stamp tree escalates, so a stale verdict
+can never file.
+
+### Grader binding
+
+Collect refuses a sidecar whose `grader` differs from the
+handover file's `expected_grader` — the run escalates
+without a verdict, so a worker forging a GO with a free-form
+grader cannot file on it. The run-id suffix binds the
+verdict to this run; a verdict copied from another run names
+another run id and fails the binding. The daemon binds the
+verdict to the completion by tree anyway (see above), and a
+completion carrying its own verdict is refused outright.
+
+The trust model, stated plainly: the binding is role
+separation between two separate agent sessions — the worker
+and the review agent, each spawned by the watcher with its
+own brief — plus the grader string and the tree check. It is
+NOT filesystem containment. The external worker shares the
+watcher container's filesystem and can reach the workdir,
+the verdict path, and the handover file; the Muse worker
+likewise writes into the daemon-host workdir (the
+completion lives there). A worker that deliberately forges
+the verdict file and marks the handover `completed`
+defeats the binding; the protocol assumes cooperative
+agents in separate roles, as does the Muse backend. The bar
+above the container backend still stands: there the worker
+writes its own verdict with no separate reviewer, no grader
+binding, and no attestation at all. The hardening that
+would close the forgery path is watcher-side verdict
+writing — the watcher writes `verdict.json` from the review
+agent's report instead of the review agent writing the
+file — which needs a watcher change and is not in this
+protocol version.
+
+## Heartbeat
+
+Report progress through the CLI — it is the contract surface,
+no library link needed. Run it live (dry-run only logs the
+would-do): `freshcrab --config <config_path> --queue
+<queue_path> --live heartbeat <package> --step <step>
+[--branch-project …] [--gate-stamp-tree …]
+[--pending-filing]`. The Muse backend has no `freshcrab`
+binary on the host and reports through the worktree's cargo
+run instead (see the Muse brief variant); the external
+backend reports through the binary on PATH.
+
+The step names are fixed: `branch`, `bump`, `build`,
+`validate`, `file`. Report at every step boundary, and at
+least every 10 minutes inside a long step, even when nothing
+new exists to report — a step that never reports reads as a
+hung worker, except while an updater waits on a build (the
+build step is reported once at submission and a long OBS
+build is working, not stuck). A bare heartbeat with no step
+and no refs is a keep-alive: it proves liveness, never new
+content.
+
+A failed report fails the step: if the lock is gone
+(reclaimed mid-run, or never taken), stop and escalate
+instead of working on an assignment the daemon no longer
+believes is held. The daemon treats a lock with no progress
+for 30 minutes as stale, and reclaims a stale lock once it
+is over 1 hour old.
+
+## Revoke handling
+
+The daemon revokes a run by writing `revoked` into the
+handover file (or removing the file when the watcher never
+claimed it). The watcher must notice the revoke and stop the
+worker: close it, mutate nothing further, and report the
+terminal stop. The worker never drops a finished run: when
+the daemon revokes a run that already finished, the watcher
+marks it `completed` instead of dropping it, and the daemon
+escalates it for triage — the verdict cannot be filed
+without the watcher's attestation, but the finished work is
+not lost. A handover already `collected` stays parked for
+collect and is never revoked.
+
+## Run time
+
+Past `max_run_secs` the daemon revokes the run and the
+watcher closes the worker. If the worker cannot complete in
+time, it reports a terminal stop instead of going silent:
+the watcher marks the handover `failed` and the daemon
+re-spawns or escalates from the report. A silent worker is
+indistinguishable from a dead one — the daemon reclaims its
+lock and another worker redoes the item.
+
+## Metering
+
+A Muse worker cannot meter its own usage: its completion
+carries `tokens_*` and `model` as `null`, and the daemon
+commits the observer's estimate instead. Any reported tokens
+on a Muse completion are refused fail-closed.
+
+An external watcher meters its own usage: its completion
+carries the metered token counts and model, or `null` when
+its backend does not report them, and the daemon commits
+the metered spend. Tokens without a model cannot be priced,
+so a completion reporting tokens without a model is refused.
+Never invent numbers: report what the backend metered,
+nothing else. The spend is priced at the observer's
+action-unit model, never at the agent-reported model.
+
+## Fail-closed rules
+
+- Anything missing or contradictory fails the collection,
+  and the filing never happens: a missing completion, a
+  missing sidecar, an unattested step, a worker-written
+  verdict, a tree mismatch, an unbound grader, a malformed
+  gate tree or branch project, metered tokens a Muse worker
+  cannot have, tokens without a model.
+- An unknown or unterminated brief placeholder fails the
+  render instead of spawning a worker with a half-filled
+  brief.
+- A heartbeat against a gone lock stops the worker instead
+  of continuing on an assignment the daemon no longer holds.
+- A verdict for a tree the review agent did not grade is
+  never written; a missing verdict parks the run, a wrong
+  one files a bogus SR.

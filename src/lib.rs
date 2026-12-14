@@ -52,3 +52,25 @@ pub mod waits;
 pub mod watcher;
 pub mod webui;
 pub mod worker;
+
+/// Resolve `path` to an absolute path: an absolute path passes
+/// through unchanged; a relative one resolves against the
+/// current directory at call time. A `current_dir()` failure
+/// leaves the path as given, and the caller must refuse it —
+/// the handover executor checks the result is absolute.
+/// The handover file carries the daemon's config and
+/// queue paths for a watcher in another container, whose cwd
+/// is not the daemon's, so those stored paths must be absolute:
+/// the CLI defaults are relative (`config.yaml`, `queue.json`),
+/// and a relative path in the handover file would be
+/// unresolvable where the watcher runs.
+pub(crate) fn absolute_path(path: &str) -> std::path::PathBuf {
+    let path = std::path::Path::new(path);
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    match std::env::current_dir() {
+        Ok(cwd) => cwd.join(path),
+        Err(_) => path.to_path_buf(),
+    }
+}

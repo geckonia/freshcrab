@@ -109,6 +109,35 @@ pub struct HandoverFile {
     pub max_run_secs: u64,
     #[serde(default)]
     pub observer_reservation: Option<String>,
+    /// The grader string the verdict sidecar must carry
+    /// (`{identity}:{run_id}`): `muse-ocr-delegate:{run_id}`
+    /// for the Muse backend, `{grader_prefix}:{run_id}` for
+    /// the external backend, where the prefix is the
+    /// operator-configured review-agent identity. The watcher
+    /// hands this string to the review agent, and collect
+    /// refuses a sidecar whose grader differs. Defaulted for
+    /// handover files written before this field existed: a
+    /// Muse file with an empty value falls back to the pinned
+    /// delegate string at collect, an external file with an
+    /// empty value fails closed (it could only come from a
+    /// writer that never set it).
+    #[serde(default)]
+    pub expected_grader: String,
+    /// The daemon's config path, absolute: the watcher runs
+    /// in another container, so it can run the heartbeat CLI
+    /// against the same config
+    /// (`freshcrab --config <config_path> --queue <queue_path>
+    /// --live heartbeat ...`) only when the path does not
+    /// depend on the daemon's cwd. The executor absolutizes it
+    /// at write time. Defaulted for handover files written
+    /// before this field existed.
+    #[serde(default)]
+    pub config_path: String,
+    /// The daemon's queue path, absolute, as above.
+    /// Defaulted for handover files written before this field
+    /// existed.
+    #[serde(default)]
+    pub queue_path: String,
     pub state: String,
     pub created_at: String,
     #[serde(default)]
@@ -263,6 +292,17 @@ const MUSE_TOOLS_HEADING: &str = "### Tools via SSH";
 const MUSE_STEP_7_HEADING: &str = "### Step 7 (Muse)";
 const MUSE_COMPLETION_HEADING: &str = "### Completion file (Muse)";
 
+/// The external-watcher variant appendix in `worker/brief.md`:
+/// the same three subsections, container-local — tools on PATH
+/// with the `freshcrab` binary available, a step 7 that lets
+/// the completion carry metered usage, and a completion section
+/// that names the configured grader instead of the OCR delegate.
+const EXTERNAL_VARIANT_HEADING: &str = "## External variant";
+/// The subsection headings inside the variant appendix.
+const EXTERNAL_TOOLS_HEADING: &str = "### Tools on PATH";
+const EXTERNAL_STEP_7_HEADING: &str = "### Step 7 (External)";
+const EXTERNAL_COMPLETION_HEADING: &str = "### Completion file (External)";
+
 /// Extract one subsection from the variant appendix: the text
 /// after `heading` up to the next `### ` heading or the end of
 /// the appendix. `None` when the heading is absent or the
@@ -293,19 +333,40 @@ fn section_end(text: &str, start: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-/// Drop the Muse variant appendix from a brief: the opencode
-/// renderer passes the brief through verbatim, and the appendix
-/// is the Muse renderer's source, never content the opencode
-/// worker sees (worker/brief.md). A brief without the appendix
-/// is returned unchanged.
-pub fn strip_muse_variant_appendix(brief_md: &str) -> String {
-    let Some(pos) = brief_md.find(MUSE_VARIANT_HEADING) else {
+/// Drop one variant appendix from a brief: the appendix is a
+/// renderer's source, never content another worker sees. A brief
+/// without the appendix is returned unchanged.
+fn strip_variant_appendix(brief_md: &str, heading: &str) -> String {
+    let Some(pos) = brief_md.find(heading) else {
         return brief_md.to_string();
     };
     let end = section_end(brief_md, pos);
     let mut out = brief_md[..pos].to_string();
     out.push_str(&brief_md[end..]);
     out
+}
+
+/// Drop the Muse variant appendix from a brief: the opencode
+/// renderer passes the brief through verbatim, and the appendix
+/// is the Muse renderer's source, never content the opencode
+/// worker sees (worker/brief.md). A brief without the appendix
+/// is returned unchanged.
+pub fn strip_muse_variant_appendix(brief_md: &str) -> String {
+    strip_variant_appendix(brief_md, MUSE_VARIANT_HEADING)
+}
+
+/// Drop the external-watcher variant appendix from a brief:
+/// the same rule as the Muse appendix, for the external
+/// renderer's source.
+pub fn strip_external_variant_appendix(brief_md: &str) -> String {
+    strip_variant_appendix(brief_md, EXTERNAL_VARIANT_HEADING)
+}
+
+/// Drop both handover variant appendices from a brief: the
+/// opencode renderer passes the brief through verbatim, and
+/// neither appendix is content the opencode worker sees.
+pub fn strip_handover_variant_appendices(brief_md: &str) -> String {
+    strip_external_variant_appendix(&strip_muse_variant_appendix(brief_md))
 }
 
 /// Render the Muse brief from the repo brief: the same 7 steps,
@@ -394,15 +455,28 @@ pub fn render_muse_brief(
         let completion_end = section_end(&brief, completion_start);
         let completion = format!("## Completion file\n\n{completion}");
         brief.replace_range(completion_start..completion_end, &completion);
-        // Drop the appendix itself: it was the source.
+        // Drop the appendix itself: it was the source — and
+        // the external appendix too, so a Muse brief never
+        // carries the other variant's source.
         let appendix_start = brief
             .find(MUSE_VARIANT_HEADING)
             .ok_or_else(|| "brief lost its Muse variant appendix during render".to_string())?;
         let appendix_end = section_end(&brief, appendix_start);
         brief.replace_range(appendix_start..appendix_end, "");
+        brief = strip_external_variant_appendix(&brief);
     }
     // Assignment block: the concrete item, up front.
-    let assignment = format!(
+    Ok(format!(
+        "{}{brief}",
+        assignment_block(plan, resolved_alias, run_id)
+    ))
+}
+
+/// The assignment block both handover renderers prepend: the
+/// concrete item, up front, in one place so the two briefs
+/// cannot drift on what the worker is told.
+fn assignment_block(plan: &UpdatePlan, resolved_alias: &str, run_id: &str) -> String {
+    format!(
         "## Assignment\n\n- Package: {} (instance {})\n- Factory version: {} → upstream {}\n- Devel project: {}\n- Branch project: {}\n- Target: {}\n- Run id: {}\n\n",
         plan.package,
         resolved_alias,
@@ -412,8 +486,95 @@ pub fn render_muse_brief(
         plan.branch_project.as_deref().unwrap_or("<unresolved>"),
         plan.target,
         run_id,
-    );
-    Ok(format!("{assignment}{brief}"))
+    )
+}
+
+/// Render the external-watcher's brief from the repo brief: the
+/// same 7 steps, with the external variant appendix spliced in —
+/// the container-local tools section in place of "Tools in the
+/// container", the external step 7 in place of step 7, and the
+/// external completion section in place of "Completion file" —
+/// plus the assignment block. The tools section names the
+/// daemon's config and queue paths, so the watcher runs the
+/// heartbeat CLI against the same files the daemon holds. Both
+/// appendices are dropped from the output: they are the source,
+/// not content. The same fail-closed shape as the Muse render:
+/// a brief with no appendix and no external sections fails
+/// instead of handing the watcher a brief that tells it to file
+/// or to run a grader it cannot run. `config_path` and
+/// `queue_path` are the daemon's paths (see `HandoverFile`):
+/// the watcher container mounts them at those paths.
+pub fn render_external_brief(
+    brief_md: &str,
+    plan: &UpdatePlan,
+    run_id: &str,
+    resolved_alias: &str,
+    data_dir: &Path,
+    config_path: &str,
+    queue_path: &str,
+) -> Result<String, String> {
+    let mut brief = brief_md.to_string();
+    if !brief.contains("\n## Tools on PATH\n") {
+        let appendix_start = brief
+            .find(EXTERNAL_VARIANT_HEADING)
+            .ok_or_else(|| "brief has no External variant appendix to render from".to_string())?;
+        let appendix_end = section_end(&brief, appendix_start);
+        let appendix = brief[appendix_start..appendix_end].to_string();
+        let tools = variant_subsection(&appendix, EXTERNAL_TOOLS_HEADING).ok_or_else(|| {
+            "External variant appendix has no Tools on PATH subsection".to_string()
+        })?;
+        let step_7 = variant_subsection(&appendix, EXTERNAL_STEP_7_HEADING)
+            .ok_or_else(|| "External variant appendix has no Step 7 subsection".to_string())?;
+        let completion =
+            variant_subsection(&appendix, EXTERNAL_COMPLETION_HEADING).ok_or_else(|| {
+                "External variant appendix has no Completion file subsection".to_string()
+            })?;
+        // Tools: replace "## Tools in the container" with the
+        // variant tools, promoted to a top-level section.
+        let tools_start = brief
+            .find("## Tools in the container")
+            .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
+        let tools_end = section_end(&brief, tools_start);
+        let tools = format!("## Tools on PATH\n\n{tools}")
+            .replace("<data-dir>", &data_dir.to_string_lossy())
+            .replace("<run_id>", run_id)
+            .replace("<config-path>", config_path)
+            .replace("<queue-path>", queue_path);
+        brief.replace_range(tools_start..tools_end, &tools);
+        // Step 7: replace from the "7. " line to the next section,
+        // whatever shape step 7 has in the base brief — bounded
+        // to the Steps section, as in the Muse render.
+        let steps_start = brief
+            .find("## Steps (in order)")
+            .ok_or_else(|| "brief has no Steps section".to_string())?;
+        let steps_end = section_end(&brief, steps_start);
+        let step_start = brief[steps_start..steps_end]
+            .find("\n7. ")
+            .map(|i| steps_start + i + 1)
+            .ok_or_else(|| "brief step 7 has an unknown shape".to_string())?;
+        let step_end = section_end(&brief, step_start);
+        brief.replace_range(step_start..step_end, step_7.trim_matches('\n'));
+        // Completion file: replace the whole section, anchored
+        // to a top-level heading as in the Muse render.
+        let completion_start = brief
+            .find("\n## Completion file\n")
+            .map(|i| i + 1)
+            .ok_or_else(|| "brief has no Completion file section to replace".to_string())?;
+        let completion_end = section_end(&brief, completion_start);
+        let completion = format!("## Completion file\n\n{completion}");
+        brief.replace_range(completion_start..completion_end, &completion);
+        // Drop both appendices: they were the source.
+        let appendix_start = brief
+            .find(EXTERNAL_VARIANT_HEADING)
+            .ok_or_else(|| "brief lost its External variant appendix during render".to_string())?;
+        let appendix_end = section_end(&brief, appendix_start);
+        brief.replace_range(appendix_start..appendix_end, "");
+        brief = strip_muse_variant_appendix(&brief);
+    }
+    Ok(format!(
+        "{}{brief}",
+        assignment_block(plan, resolved_alias, run_id)
+    ))
 }
 
 /// The watcher spawn template: the wrapper
@@ -422,10 +583,18 @@ pub fn render_muse_brief(
 /// so the text is reviewed as a file, not buried in a cron body.
 const SPAWN_TEMPLATE_MD: &str = include_str!("../worker/muse-spawn-template.md");
 
+/// The external-watcher spawn template: the wrapper the
+/// watcher passes to the worker, with the rendered brief
+/// embedded. Loaded from `worker/external-spawn-template.md`
+/// so the text is reviewed as a file, not buried in a cron body.
+const EXTERNAL_SPAWN_TEMPLATE_MD: &str = include_str!("../worker/external-spawn-template.md");
+
 /// Placeholders the spawn template may use. The renderer fills
 /// every one; an unknown placeholder is a template bug, not a
-/// missing field.
-const SPAWN_PLACEHOLDERS: [&str; 15] = [
+/// missing field. The last three come from the handover file:
+/// the external watcher needs the expected grader and the
+/// daemon's config and queue paths to do its work.
+const SPAWN_PLACEHOLDERS: [&str; 18] = [
     "run_id",
     "package",
     "instance",
@@ -441,6 +610,9 @@ const SPAWN_PLACEHOLDERS: [&str; 15] = [
     "max_run_secs",
     "handover_path",
     "data_dir",
+    "expected_grader",
+    "config_path",
+    "queue_path",
 ];
 
 /// The watcher OCR-delegate template: the
@@ -450,10 +622,21 @@ const SPAWN_PLACEHOLDERS: [&str; 15] = [
 /// reviewed as a file, not buried in a cron body.
 const DELEGATE_TEMPLATE_MD: &str = include_str!("../worker/muse-ocr-delegate-template.md");
 
+/// The external-watcher delegate template: the wrapper the
+/// watcher passes to its review agent, with the run's paths,
+/// the completion's tree, and the expected grader embedded.
+/// Loaded from `worker/external-delegate-template.md` so the
+/// text is reviewed as a file, not buried in a cron body.
+const EXTERNAL_DELEGATE_TEMPLATE_MD: &str = include_str!("../worker/external-delegate-template.md");
+
 /// Placeholders the OCR-delegate template may use. The renderer
 /// fills every one; an unknown placeholder is a template bug,
-/// not a missing field.
-const DELEGATE_PLACEHOLDERS: [&str; 9] = [
+/// not a missing field. `expected_grader` is the grader string
+/// the verdict sidecar must carry, from the handover file —
+/// both templates write it verbatim instead of spelling the
+/// identity themselves, so the handover file is the one place
+/// that names it.
+const DELEGATE_PLACEHOLDERS: [&str; 10] = [
     "run_id",
     "package",
     "branch_project",
@@ -463,6 +646,7 @@ const DELEGATE_PLACEHOLDERS: [&str; 9] = [
     "verdict_path",
     "handover_path",
     "data_dir",
+    "expected_grader",
 ];
 
 /// The values the watcher fills into the OCR delegate template:
@@ -479,6 +663,10 @@ pub struct OcrDelegateBrief {
     pub verdict_path: String,
     pub handover_path: String,
     pub data_dir: String,
+    /// The grader string the verdict sidecar must carry
+    /// (`{identity}:{run_id}`), from the handover file: the
+    /// watcher fills it, the delegate writes it verbatim.
+    pub expected_grader: String,
 }
 
 /// Render the watcher spawn brief for one handover item: fill
@@ -586,7 +774,7 @@ fn render_spawn_brief_template(
     handover_path: &Path,
     data_dir: &Path,
 ) -> Result<String, String> {
-    let values: [(&str, String); 14] = [
+    let values: [(&str, String); 17] = [
         ("run_id", item.run_id.clone()),
         ("package", item.package.clone()),
         ("instance", item.instance.clone()),
@@ -604,6 +792,9 @@ fn render_spawn_brief_template(
             handover_path.to_string_lossy().into_owned(),
         ),
         ("data_dir", data_dir.to_string_lossy().into_owned()),
+        ("expected_grader", item.expected_grader.clone()),
+        ("config_path", item.config_path.clone()),
+        ("queue_path", item.queue_path.clone()),
     ];
     render_template(
         template,
@@ -622,13 +813,31 @@ pub fn render_ocr_delegate_brief(brief: &OcrDelegateBrief) -> Result<String, Str
     render_ocr_delegate_brief_template(DELEGATE_TEMPLATE_MD, brief)
 }
 
+/// Render the watcher spawn brief for one external handover
+/// item: the same fill as the Muse render, over the
+/// external-watcher spawn template.
+pub fn render_external_spawn_brief(
+    item: &HandoverFile,
+    handover_path: &Path,
+    data_dir: &Path,
+) -> Result<String, String> {
+    render_spawn_brief_template(EXTERNAL_SPAWN_TEMPLATE_MD, item, handover_path, data_dir)
+}
+
+/// Render the external review-agent brief for one completed
+/// external run: the same fill as the OCR delegate render, over
+/// the external delegate template.
+pub fn render_external_delegate_brief(brief: &OcrDelegateBrief) -> Result<String, String> {
+    render_ocr_delegate_brief_template(EXTERNAL_DELEGATE_TEMPLATE_MD, brief)
+}
+
 /// The template-parameterised render, so tests can drive the
 /// fail-closed paths without touching the shipped template.
 fn render_ocr_delegate_brief_template(
     template: &str,
     brief: &OcrDelegateBrief,
 ) -> Result<String, String> {
-    let values: [(&str, String); 9] = [
+    let values: [(&str, String); 10] = [
         ("run_id", brief.run_id.clone()),
         ("package", brief.package.clone()),
         ("branch_project", brief.branch_project.clone()),
@@ -638,6 +847,7 @@ fn render_ocr_delegate_brief_template(
         ("verdict_path", brief.verdict_path.clone()),
         ("handover_path", brief.handover_path.clone()),
         ("data_dir", brief.data_dir.clone()),
+        ("expected_grader", brief.expected_grader.clone()),
     ];
     render_template(
         template,
@@ -694,23 +904,78 @@ pub(crate) fn remove_orphan_handover_file(path: &str, dry_run: &DryRun, context:
     }
 }
 
-/// The Muse-backend executor: renders the
-/// brief + context into `<data-dir>/handover/<run_id>.json`,
-/// writes the spawn record (via the `Started` return), and
-/// returns `Started`; dry-run logs `Planned`; live without a
-/// configured backend refuses. No worker exists yet — the
-/// watcher claims the file and spawns one.
-pub struct MuseExecutor {
+/// The grader string the handover file carries for a run:
+/// `{identity}:{run_id}`. The Muse backend pins the identity
+/// to the OCR delegate; the external backend takes it from
+/// the configured `grader_prefix`. A missing prefix fails
+/// here, at dispatch — never a handover file with no grader
+/// to bind the sidecar to. Any other backend hands nothing
+/// over, so it fails too instead of rendering a brief for a
+/// worker that does not exist.
+pub fn expected_grader(
+    backend: AgentBackend,
+    grader_prefix: Option<&str>,
+    run_id: &str,
+) -> Result<String, String> {
+    match backend {
+        AgentBackend::Muse => Ok(crate::worker::muse_delegate_grader(run_id)),
+        AgentBackend::External => {
+            let Some(prefix) = grader_prefix else {
+                return Err(
+                    "external backend has no grader_prefix configured; refusing to hand over a run no grader is bound to"
+                        .to_string(),
+                );
+            };
+            Ok(format!("{prefix}:{run_id}"))
+        }
+        other => Err(format!(
+            "backend {} hands nothing over through a handover file",
+            other.as_str()
+        )),
+    }
+}
+
+/// The handover executor: renders the brief + context into
+/// `<data-dir>/handover/<run_id>.json`, writes the spawn
+/// record (via the `Started` return), and returns `Started`;
+/// dry-run logs `Planned`; live without a configured backend
+/// refuses. No worker exists yet — the watcher claims the file
+/// and spawns one. One executor serves both handover backends
+/// (`muse` and `external`): the brief variant, the grader
+/// string, and the spawn record follow `backend`, and the
+/// config and queue paths go into the handover file so an
+/// external watcher can run the heartbeat CLI against the
+/// same files.
+pub struct HandoverExecutor {
     /// The daemon's data dir: the handover dir lives under it.
     data_dir: PathBuf,
     /// The `agent:` section, when configured. `None` means the
     /// live executor is not configured and live mode refuses.
     agent: Option<AgentSettings>,
+    /// The handover backend this executor serves.
+    backend: AgentBackend,
+    /// The daemon's config path, written into the handover
+    /// file for the watcher (see `HandoverFile::config_path`).
+    config_path: String,
+    /// The daemon's queue path, as above.
+    queue_path: String,
 }
 
-impl MuseExecutor {
-    pub fn new(data_dir: PathBuf, agent: Option<AgentSettings>) -> Self {
-        Self { data_dir, agent }
+impl HandoverExecutor {
+    pub fn new(
+        data_dir: PathBuf,
+        agent: Option<AgentSettings>,
+        backend: AgentBackend,
+        config_path: String,
+        queue_path: String,
+    ) -> Self {
+        Self {
+            data_dir,
+            agent,
+            backend,
+            config_path,
+            queue_path,
+        }
     }
 
     /// The handover dir: `<data-dir>/handover`.
@@ -719,7 +984,7 @@ impl MuseExecutor {
     }
 }
 
-impl UpdateExecutor for MuseExecutor {
+impl UpdateExecutor for HandoverExecutor {
     fn execute(
         &self,
         plan: &UpdatePlan,
@@ -730,11 +995,17 @@ impl UpdateExecutor for MuseExecutor {
         handoff_decision: Option<&HandoffDecision>,
     ) -> Result<Execution, String> {
         if !dry_run.live() {
+            let backend_name = match self.backend {
+                AgentBackend::Muse => "Muse",
+                AgentBackend::External => "external",
+                other => other.as_str(),
+            };
             dry_run.note(&format!(
-                "would hand {} {} -> {} to the Muse backend (handover file under {})",
+                "would hand {} {} -> {} to the {} backend (handover file under {})",
                 plan.package,
                 plan.factory_version,
                 plan.upstream_version,
+                backend_name,
                 self.handover_dir().display()
             ));
             report(
@@ -747,12 +1018,39 @@ impl UpdateExecutor for MuseExecutor {
             return Ok(Execution::Planned);
         }
         let Some(agent) = &self.agent else {
-            return Err(
-                "live Muse executor is not configured yet (no agent: section); \
-                 refusing to hand over an unexecuted plan"
-                    .to_string(),
-            );
+            return Err(format!(
+                "live {} handover executor is not configured yet (no agent: section); refusing to hand over an unexecuted plan",
+                self.backend.as_str()
+            ));
         };
+        // The handover file and the external brief carry the
+        // daemon's config and queue paths for a watcher in
+        // another container, whose cwd is not the daemon's: a
+        // relative path (the CLI defaults are `config.yaml` /
+        // `queue.json`) would be unresolvable there, so both are
+        // absolutized here, at write time. Absolutizing the
+        // stored paths instead would break the deleted-cwd
+        // refusal: a bare queue filename must keep failing
+        // `data_dir()` after the cwd is deleted (see
+        // `Queue::data_dir`). A `current_dir()` failure refuses
+        // the handover instead of handing over a file the
+        // watcher cannot use.
+        let config_path = crate::absolute_path(&self.config_path);
+        if !config_path.is_absolute() {
+            return Err(format!(
+                "cannot resolve absolute config path for handover of {}: the current directory is gone",
+                plan.package
+            ));
+        }
+        let queue_path = crate::absolute_path(&self.queue_path);
+        if !queue_path.is_absolute() {
+            return Err(format!(
+                "cannot resolve absolute queue path for handover of {}: the current directory is gone",
+                plan.package
+            ));
+        }
+        let config_path = config_path.to_string_lossy().into_owned();
+        let queue_path = queue_path.to_string_lossy().into_owned();
         // Resolve the entry's instance through the gateway
         // before reporting or writing anything: the brief and the
         // handover file name the resolved alias, never the raw
@@ -771,13 +1069,38 @@ impl UpdateExecutor for MuseExecutor {
             )
         })?;
         let run_id = new_run_id();
-        let brief_text = render_muse_brief(
-            WORKER_BRIEF_MD,
-            plan,
-            &run_id,
-            &resolved.alias,
-            &self.data_dir,
-        )?;
+        // The brief variant follows the backend: the Muse
+        // worker gets the SSH brief, the external watcher the
+        // container-local one. A backend that is not a handover
+        // backend never reaches this executor (see
+        // `executor_for_dispatch`), so anything else fails
+        // closed here instead of rendering a brief for it.
+        let brief_text = match self.backend {
+            AgentBackend::Muse => render_muse_brief(
+                WORKER_BRIEF_MD,
+                plan,
+                &run_id,
+                &resolved.alias,
+                &self.data_dir,
+            )?,
+            AgentBackend::External => render_external_brief(
+                WORKER_BRIEF_MD,
+                plan,
+                &run_id,
+                &resolved.alias,
+                &self.data_dir,
+                &config_path,
+                &queue_path,
+            )?,
+            other => {
+                return Err(format!(
+                    "backend {} hands nothing over through a handover file",
+                    other.as_str()
+                ));
+            }
+        };
+        let expected_grader =
+            expected_grader(self.backend, agent.grader_prefix.as_deref(), &run_id)?;
         // Report before writing: a failed report fails the
         // execution, and no handover file must outlive an entry
         // the daemon no longer believes is held — a file written
@@ -797,7 +1120,7 @@ impl UpdateExecutor for MuseExecutor {
         let handover_path = handover_dir.join(format!("{run_id}.json"));
         let file = HandoverFile {
             run_id: run_id.clone(),
-            backend: AgentBackend::Muse,
+            backend: self.backend,
             package: plan.package.clone(),
             instance: resolved.alias.clone(),
             factory_version: plan.factory_version.clone(),
@@ -828,6 +1151,9 @@ impl UpdateExecutor for MuseExecutor {
             // null and the watcher treats a null reservation as
             // unreserved.
             observer_reservation: None,
+            expected_grader,
+            config_path,
+            queue_path,
             state: HANDOVER_STATE_REQUESTED.to_string(),
             created_at: rfc3339_from_unix(now_unix()),
             revoked: None,
@@ -835,13 +1161,27 @@ impl UpdateExecutor for MuseExecutor {
         let text = serde_json::to_string_pretty(&file)
             .map_err(|e| format!("cannot serialize handover file for {run_id}: {e}"))?;
         atomic_write(&handover_path, &text)?;
-        Ok(Execution::Started {
-            spawn: SpawnRecord::new_muse(
+        // The spawn record names the backend that owns the run:
+        // collect routes on it, and the down-check reads it.
+        let spawn = match self.backend {
+            AgentBackend::Muse => SpawnRecord::new_muse(
                 &run_id,
                 &handover_path.to_string_lossy(),
                 &workdir.to_string_lossy(),
             ),
-        })
+            AgentBackend::External => SpawnRecord::new_external(
+                &run_id,
+                &handover_path.to_string_lossy(),
+                &workdir.to_string_lossy(),
+            ),
+            other => {
+                return Err(format!(
+                    "backend {} hands nothing over through a handover file",
+                    other.as_str()
+                ));
+            }
+        };
+        Ok(Execution::Started { spawn })
     }
 }
 
@@ -1906,6 +2246,20 @@ mod tests {
             max_run_secs: 6 * 60 * 60,
             backend: AgentBackend::Muse,
             agent: None,
+            grader_prefix: None,
+        }
+    }
+
+    fn external_agent() -> AgentSettings {
+        AgentSettings {
+            command: "opencode".to_string(),
+            model: String::new(),
+            container_image: String::new(),
+            workdir_root: String::new(),
+            max_run_secs: 6 * 60 * 60,
+            backend: AgentBackend::External,
+            agent: None,
+            grader_prefix: Some("skill-changes-review".to_string()),
         }
     }
 
@@ -2069,6 +2423,9 @@ mod tests {
             },
             max_run_secs: 21_600,
             observer_reservation: None,
+            expected_grader: "muse-ocr-delegate:run-1".to_string(),
+            config_path: String::new(),
+            queue_path: String::new(),
             state: HANDOVER_STATE_REQUESTED.to_string(),
             created_at: "2026-12-12T09:58:29Z".to_string(),
             revoked: None,
@@ -2266,6 +2623,7 @@ mod tests {
             verdict_path: "/srv/freshcrab/handover/work/muse-run-1/verdict.json".to_string(),
             handover_path: "/srv/freshcrab/handover/muse-run-1.claimed.json".to_string(),
             data_dir: "/srv/freshcrab".to_string(),
+            expected_grader: "muse-ocr-delegate:muse-run-1".to_string(),
         }
     }
 
@@ -2296,15 +2654,16 @@ mod tests {
         // The verdict claim is atomic: a second delegate's link
         // fails instead of overwriting the first verdict.
         assert!(brief.contains("ln <temp> /srv/freshcrab/handover/work/muse-run-1/verdict.json"));
-        assert!(brief.contains("the first verdict stands"));
+        assert!(brief.contains("the first verdict for a tree stands"));
+        assert!(brief.contains("the latest grading of the latest tree supersedes"));
         assert!(!brief.contains("`mv` it into place"));
         // The temp name is unique per delegate, and a failed
         // link reports the cause it observed, not a guess.
         assert!(brief.contains("mktemp <verdict-dir>/verdict.XXXXXX"));
         assert!(brief.contains(
-            "check whether a verdict is now present at /srv/freshcrab/handover/work/muse-run-1/verdict.json"
+            "read the verdict at /srv/freshcrab/handover/work/muse-run-1/verdict.json if one is present"
         ));
-        assert!(brief.contains("report the link error instead"));
+        assert!(brief.contains("instead of writing over it"));
         for name in DELEGATE_PLACEHOLDERS {
             assert!(
                 !brief.contains(&format!("{{{{{name}}}}}")),
@@ -2470,7 +2829,13 @@ mod tests {
     #[test]
     fn execute_writes_a_valid_handover_and_parks() {
         let dir = tempfile::TempDir::new().unwrap();
-        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            "/srv/freshcrab/config.yaml".to_string(),
+            "/srv/freshcrab/queue.json".to_string(),
+        );
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -2495,6 +2860,12 @@ mod tests {
         assert_eq!(value["revoked"], serde_json::Value::Null);
         assert_eq!(value["handoff"], serde_json::Value::Null);
         assert_eq!(value["max_run_secs"], 21600);
+        assert_eq!(
+            value["expected_grader"],
+            format!("muse-ocr-delegate:{}", spawn.run_id)
+        );
+        assert_eq!(value["config_path"], "/srv/freshcrab/config.yaml");
+        assert_eq!(value["queue_path"], "/srv/freshcrab/queue.json");
         assert_eq!(value["target"], serde_json::json!("factory"));
         assert_eq!(value["kind"], "routine");
         assert_eq!(value["plan"]["package"], "foo");
@@ -2515,12 +2886,201 @@ mod tests {
     }
 
     #[test]
+    fn execute_writes_an_external_handover_with_the_configured_grader() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(external_agent()),
+            AgentBackend::External,
+            "/srv/freshcrab/config.yaml".to_string(),
+            "/srv/freshcrab/queue.json".to_string(),
+        );
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        assert_eq!(spawn.backend, AgentBackend::External);
+        assert_eq!(spawn.container_id, None);
+        let handover_path = spawn.handover_path.clone().unwrap();
+        let back = HandoverFile::read_from(Path::new(&handover_path)).unwrap();
+        assert_eq!(back.backend, AgentBackend::External);
+        assert_eq!(
+            back.expected_grader,
+            format!("skill-changes-review:{}", back.run_id)
+        );
+        assert_eq!(back.config_path, "/srv/freshcrab/config.yaml");
+        assert_eq!(back.queue_path, "/srv/freshcrab/queue.json");
+        // The external brief is container-local: tools on PATH
+        // with the freshcrab binary and the daemon's real paths,
+        // and no trace of the Muse variant.
+        assert!(back.brief_text.contains("## Tools on PATH"));
+        assert!(back.brief_text.contains(
+            "freshcrab --config /srv/freshcrab/config.yaml --queue /srv/freshcrab/queue.json --live heartbeat"
+        ));
+        assert!(!back.brief_text.contains("## Tools via SSH"));
+        assert!(!back.brief_text.contains("## Muse variant"));
+        assert!(!back.brief_text.contains("## External variant"));
+        // The completion section accepts metered usage.
+        assert!(back.brief_text.contains("your metered token counts"));
+    }
+
+    #[test]
+    fn execute_absolutizes_relative_config_and_queue_paths() {
+        // The daemon is normally invoked with the relative CLI
+        // defaults (`config.yaml` / `queue.json`); the watcher
+        // container's cwd is not the daemon's, so the written
+        // file and brief must carry absolute paths.
+        let dir = tempfile::TempDir::new().unwrap();
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(external_agent()),
+            AgentBackend::External,
+            "config.yaml".to_string(),
+            "queue.json".to_string(),
+        );
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        let handover_path = spawn.handover_path.clone().unwrap();
+        let back = HandoverFile::read_from(Path::new(&handover_path)).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(back.config_path, cwd.join("config.yaml").to_str().unwrap());
+        assert_eq!(back.queue_path, cwd.join("queue.json").to_str().unwrap());
+        assert!(back.brief_text.contains(&format!(
+            "freshcrab --config {} --queue {} --live heartbeat",
+            cwd.join("config.yaml").display(),
+            cwd.join("queue.json").display()
+        )));
+    }
+
+    #[test]
+    fn execute_external_without_a_grader_prefix_refuses() {
+        // The executor fails closed when the agent section
+        // carries no grader prefix: no handover file, no spawn.
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = external_agent();
+        agent.grader_prefix = None;
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(agent),
+            AgentBackend::External,
+            "/srv/freshcrab/config.yaml".to_string(),
+            "/srv/freshcrab/queue.json".to_string(),
+        );
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let err = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap_err();
+        assert!(err.contains("grader_prefix"), "{err}");
+        assert!(dir.path().read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn expected_grader_names_the_review_agent_for_the_run() {
+        assert_eq!(
+            expected_grader(AgentBackend::Muse, None, "run-1").unwrap(),
+            "muse-ocr-delegate:run-1"
+        );
+        assert_eq!(
+            expected_grader(
+                AgentBackend::External,
+                Some("skill-changes-review"),
+                "run-1"
+            )
+            .unwrap(),
+            "skill-changes-review:run-1"
+        );
+        assert!(expected_grader(AgentBackend::External, None, "run-1").is_err());
+        assert!(expected_grader(AgentBackend::Opencode, None, "run-1").is_err());
+        assert!(expected_grader(AgentBackend::Auto, None, "run-1").is_err());
+    }
+
+    #[test]
+    fn render_external_brief_fails_closed_without_the_appendix() {
+        // No appendix at all, and a Muse-only appendix: both
+        // fail instead of handing the watcher a container brief.
+        let plain = "# Update worker brief\n\n## Tools in the container\n\n## Steps (in order)\n\n7. file\n\n## Completion file\n";
+        assert!(render_external_brief(
+            plain,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv"),
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .is_err());
+        let muse_only = format!("{plain}\n## Muse variant\n\n### Tools via SSH\n\ntools\n\n### Step 7 (Muse)\n\nstep\n\n### Completion file (Muse)\n\ncompletion\n");
+        assert!(render_external_brief(
+            &muse_only,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv"),
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn render_external_spawn_brief_fills_every_placeholder() {
+        let mut item = spawn_fixture();
+        item.backend = AgentBackend::External;
+        item.expected_grader = "skill-changes-review:run-1".to_string();
+        item.config_path = "/srv/freshcrab/config.yaml".to_string();
+        item.queue_path = "/srv/freshcrab/queue.json".to_string();
+        let brief = render_external_spawn_brief(
+            &item,
+            Path::new("/srv/freshcrab/handover/run-1.json"),
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        assert!(brief.contains("skill-changes-review:run-1"));
+        assert!(brief.contains("/srv/freshcrab/config.yaml"));
+        assert!(brief.contains("/srv/freshcrab/queue.json"));
+        assert!(brief.contains("external watcher container"));
+        assert!(!brief.contains("{{"));
+    }
+
+    #[test]
+    fn render_external_delegate_brief_fills_every_placeholder() {
+        let mut brief = delegate_fixture();
+        brief.expected_grader = "skill-changes-review:muse-run-1".to_string();
+        let rendered = render_external_delegate_brief(&brief).unwrap();
+        assert!(rendered.contains("skill-changes-review:muse-run-1"));
+        assert!(rendered.contains("the latest grading of the latest tree supersedes"));
+        assert!(!rendered.contains("{{"));
+    }
+
+    #[test]
     fn execute_writes_the_resolved_alias_for_an_unlabeled_entry() {
         // The handover file and its brief name the resolved alias
         // for an unlabeled entry, not the empty label: the worker
         // files through the filing alias, so the file must say so.
         let dir = tempfile::TempDir::new().unwrap();
-        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            String::new(),
+            String::new(),
+        );
         let mut plan = factory_plan();
         plan.instance = String::new();
         let gateway = FakeObsGateway::new();
@@ -2555,7 +3115,13 @@ mod tests {
         // Heartbeat the unlabeled entry using the handover's own
         // heartbeat identity: it must land on the entry.
         let dir = tempfile::TempDir::new().unwrap();
-        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            String::new(),
+            String::new(),
+        );
         let mut plan = factory_plan();
         plan.instance = String::new();
         let gateway = FakeObsGateway::new();
@@ -2599,7 +3165,13 @@ mod tests {
         // The collect path reads the handover the daemon wrote:
         // the read must return the same run id and state.
         let dir = tempfile::TempDir::new().unwrap();
-        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            String::new(),
+            String::new(),
+        );
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -2662,7 +3234,13 @@ mod tests {
     #[test]
     fn execute_dry_run_plans_and_writes_nothing() {
         let dir = tempfile::TempDir::new().unwrap();
-        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            String::new(),
+            String::new(),
+        );
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(true);
@@ -2676,7 +3254,13 @@ mod tests {
     #[test]
     fn execute_live_without_backend_refuses() {
         let dir = tempfile::TempDir::new().unwrap();
-        let executor = MuseExecutor::new(dir.path().to_path_buf(), None);
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            None,
+            AgentBackend::Muse,
+            String::new(),
+            String::new(),
+        );
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -2693,7 +3277,13 @@ mod tests {
         // been reclaimed mid-run, and no handover file must
         // outlive an entry the daemon no longer believes is held.
         let dir = tempfile::TempDir::new().unwrap();
-        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            String::new(),
+            String::new(),
+        );
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);

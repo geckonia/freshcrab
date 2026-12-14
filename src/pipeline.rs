@@ -35,9 +35,9 @@ use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardVerdict;
 use crate::handover::{
-    mark_handover_collected, HandoverFile, HandoverReadError, MarkCollectedOutcome, MuseExecutor,
-    HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED,
-    HANDOVER_STATE_REQUESTED, HANDOVER_STATE_REVOKED,
+    mark_handover_collected, HandoverExecutor, HandoverFile, HandoverReadError,
+    MarkCollectedOutcome, HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED,
+    HANDOVER_STATE_FAILED, HANDOVER_STATE_REQUESTED, HANDOVER_STATE_REVOKED,
 };
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::live_executor::{
@@ -67,9 +67,9 @@ use crate::sources::{env_token, ForgeKind, ForgeSource, PollScope};
 use crate::testing::Testing;
 use crate::watcher::{WatchCoverage, Watcher};
 use crate::worker::{
-    merge_muse_verdict, read_verdict_sidecar, stable_merge_escalation_reason,
-    validate_muse_completion, DryRunExecutor, MuseCompletion, MuseVerdictMerge, UpdateExecutor,
-    Worker, WorkerOutcome,
+    merge_handover_verdict, merge_muse_verdict, read_verdict_sidecar,
+    stable_merge_escalation_reason, validate_external_completion, validate_muse_completion,
+    DryRunExecutor, MuseCompletion, MuseVerdictMerge, UpdateExecutor, Worker, WorkerOutcome,
 };
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs::{BuildResults, DevelRecord};
@@ -799,8 +799,8 @@ pub(crate) fn collect_finished_runs(
             .spawn_record
             .as_ref()
             .expect("filtered on spawn_record");
-        if spawn.backend == AgentBackend::Muse {
-            if collect_muse_entry(
+        if spawn.backend.is_handover() {
+            if collect_handover_entry(
                 queue,
                 observer,
                 &router,
@@ -1036,7 +1036,7 @@ fn escalate_revoked_finished_run(
         );
         return Ok(false);
     };
-    if let Err(e) = validate_muse_completion(&completion, spawn, entry) {
+    if let Err(e) = validate_collected_handover_completion(&completion, spawn, entry) {
         route_crash_handoff(
             queue,
             router,
@@ -1085,8 +1085,49 @@ fn escalate_revoked_finished_run(
 /// cleared (routed or crash-pathed) and `Ok(false)` when the
 /// entry stays parked with its spawn. An error aborts the whole
 /// collect, like the opencode crash path's `?`.
+/// Validate a handover completion for the backend that
+/// wrote it: Muse completions refuse metered tokens and a
+/// model, external completions accept them. Anything else has
+/// no handover validation and fails closed — collect only
+/// calls this for handover spawns.
+fn validate_collected_handover_completion(
+    completion: &MuseCompletion,
+    spawn: &SpawnRecord,
+    entry: &QueueEntry,
+) -> Result<(), String> {
+    match spawn.backend {
+        AgentBackend::Muse => validate_muse_completion(completion, spawn, entry),
+        AgentBackend::External => validate_external_completion(completion, spawn, entry),
+        other => Err(format!(
+            "backend {} has no handover completion validation",
+            other.as_str()
+        )),
+    }
+}
+
+/// Convert a handover pair to the filing shape: Muse
+/// completions force tokens and model null, external ones
+/// keep the metered values for the spend commit.
+fn convert_handover_completion(
+    completion: &MuseCompletion,
+    verdict: crate::worker::OcrVerdict,
+    backend: AgentBackend,
+) -> MuseCompletion {
+    match backend {
+        AgentBackend::External => completion.to_completion_file_metered(verdict),
+        _ => completion.to_completion_file(verdict),
+    }
+}
+
+/// Collect one handover run (Muse or external): the same
+/// lifecycle for both backends — the handover file is the
+/// liveness signal, the completion + verdict sidecar pair is
+/// the proof, and the grader binding comes from the handover
+/// file. The backends differ only in what the completion may
+/// carry (metered tokens and a model for external, never for
+/// Muse) and in how the pair converts to the filing shape.
 #[allow(clippy::too_many_arguments)]
-fn collect_muse_entry(
+fn collect_handover_entry(
     queue: &mut Queue,
     observer: &mut Option<&mut Observer>,
     router: &CollectRouter<'_>,
@@ -1107,7 +1148,7 @@ fn collect_muse_entry(
     // clear the spawn while the run may still mutate the branch.
     let Some(handover_path) = spawn.handover_path.as_deref() else {
         eprintln!(
-            "collect: {}: Muse spawn record carries no handover path, leaving parked",
+            "collect: {}: handover spawn record carries no handover path, leaving parked",
             entry.package
         );
         if heartbeat_parked_log(queue, entry, now, dry_run) {
@@ -1346,6 +1387,15 @@ fn collect_muse_entry(
             (false, true) => "over max_run_secs",
             (false, false) => unreachable!(),
         };
+        // The crash reason names the backend that is still
+        // running: the Muse wording is frozen (it is a handoff
+        // fingerprint), and the external worker gets its own
+        // name instead of inheriting it.
+        let backend_name = match spawn.backend {
+            AgentBackend::Muse => "Muse",
+            AgentBackend::External => "external",
+            other => other.as_str(),
+        };
         route_crash_handoff(
             queue,
             router,
@@ -1353,7 +1403,7 @@ fn collect_muse_entry(
             report,
             entry,
             &spawn.workdir,
-            &format!("Muse worker still running: {why}"),
+            &format!("{backend_name} worker still running: {why}"),
             dry_run,
         )?;
         return Ok(true);
@@ -1362,7 +1412,7 @@ fn collect_muse_entry(
     // entry (shapes, timestamps, null tokens/model): a worker
     // that died without attesting takes the crash path, like the
     // opencode invalid completion.
-    if let Err(e) = validate_muse_completion(&completion, spawn, entry) {
+    if let Err(e) = validate_collected_handover_completion(&completion, spawn, entry) {
         route_crash_handoff(
             queue,
             router,
@@ -1429,7 +1479,45 @@ fn collect_muse_entry(
         }
         return Ok(false);
     }
-    let (outcome, converted) = match merge_muse_verdict(&completion, sidecar.as_ref()) {
+    // The grader binding is the run's, not the handover
+    // file's: the file's grader is only a record of what the
+    // executor bound at dispatch. A Muse run always merges
+    // against the run-derived delegate grader, so a handover
+    // file naming another run cannot smuggle that run's
+    // verdict in through the generic comparison; an external
+    // run validates the file's grader against the dispatched
+    // run identity first — it must name this run — and only
+    // then merges against it. A Muse file from before the
+    // field existed still falls back to the pinned delegate
+    // string; an external file with no grader could only come
+    // from a writer that never set it, so it escalates
+    // instead of merging against nothing.
+    let merge = match spawn.backend {
+        AgentBackend::Muse => merge_muse_verdict(&completion, sidecar.as_ref()),
+        AgentBackend::External => match handover.expected_grader.as_str() {
+            "" => MuseVerdictMerge::Escalated {
+                reason: "handover file carries no expected grader for the external run".to_string(),
+                verdict: None,
+            },
+            expected if handover_grader_names_run(expected, &completion.run_id) => {
+                merge_handover_verdict(
+                    &completion,
+                    sidecar.as_ref(),
+                    expected,
+                    "the expected grader",
+                )
+            }
+            _ => MuseVerdictMerge::Escalated {
+                reason: "handover file names a grader for another run".to_string(),
+                verdict: None,
+            },
+        },
+        other => MuseVerdictMerge::Escalated {
+            reason: format!("backend {} has no handover grader binding", other.as_str()),
+            verdict: None,
+        },
+    };
+    let (outcome, converted) = match merge {
         MuseVerdictMerge::Parked => {
             if heartbeat_parked_log(queue, entry, now, dry_run) {
                 report.save_failed = true;
@@ -1443,7 +1531,7 @@ fn collect_muse_entry(
             // NO-GO: convert the pair to the opencode shape and
             // let Worker::collect record the verdict and build the
             // ocr-review handoff, exactly like the opencode NO-GO.
-            let converted = completion.to_completion_file(verdict);
+            let converted = convert_handover_completion(&completion, verdict, spawn.backend);
             (worker.collect(entry, queue, &converted), Some(converted))
         }
         MuseVerdictMerge::Escalated {
@@ -1470,7 +1558,7 @@ fn collect_muse_entry(
             )
         }
         MuseVerdictMerge::ReadyToFile { verdict } => {
-            let converted = completion.to_completion_file(verdict);
+            let converted = convert_handover_completion(&completion, verdict, spawn.backend);
             (worker.collect(entry, queue, &converted), Some(converted))
         }
     };
@@ -1881,7 +1969,13 @@ const MUSE_CLAIM_WINDOW_SECS: u64 = 20 * 60;
 /// evidence either — the run itself is handled by the
 /// reclaim/escalation paths — so it is skipped (loudly) instead
 /// of declaring the backend down.
-fn muse_backend_down(queue: &Queue, now: u64) -> bool {
+/// Whether a handover backend is down: a live handover still
+/// `requested` past the claim window means the watcher is not
+/// claiming, so the dispatcher falls back instead of queuing
+/// behind a dead watcher. The backend names which spawn
+/// records to watch — a Muse handover says nothing about the
+/// external watcher, and the reverse.
+fn handover_backend_down(queue: &Queue, now: u64, backend: AgentBackend) -> bool {
     for entry in queue.entries() {
         if entry.status != "in_progress" && entry.status != "pending" {
             continue;
@@ -1889,7 +1983,7 @@ fn muse_backend_down(queue: &Queue, now: u64) -> bool {
         let Some(spawn) = &entry.spawn_record else {
             continue;
         };
-        if spawn.backend != AgentBackend::Muse {
+        if spawn.backend != backend {
             continue;
         }
         let Some(path) = spawn.handover_path.as_deref() else {
@@ -1905,7 +1999,8 @@ fn muse_backend_down(queue: &Queue, now: u64) -> bool {
             Err(WorkdirReadError::NotFound(_)) => continue,
             Err(e) => {
                 eprintln!(
-                    "muse backend check: handover file {path} unreadable ({e}); not outage evidence"
+                    "{} backend check: handover file {path} unreadable ({e}); not outage evidence",
+                    backend.as_str()
                 );
                 continue;
             }
@@ -1917,7 +2012,8 @@ fn muse_backend_down(queue: &Queue, now: u64) -> bool {
             Some(created) => created,
             None => {
                 eprintln!(
-                    "muse backend check: handover file {path} has unparsable created_at; not outage evidence"
+                    "{} backend check: handover file {path} has unparsable created_at; not outage evidence",
+                    backend.as_str()
                 );
                 continue;
             }
@@ -1930,13 +2026,39 @@ fn muse_backend_down(queue: &Queue, now: u64) -> bool {
     false
 }
 
-/// Resolve the queue data dir for a Muse dispatch: a `current_dir()`
-/// failure refuses the dispatch instead of the daemon unwinding out
-/// of it (see `Queue::data_dir`).
-fn muse_data_dir(queue: &Queue) -> Result<std::path::PathBuf, String> {
-    queue
+/// Whether a handover grader names this run: the grader is
+/// `{identity}:{run_id}`, so the run part after the last colon
+/// must be this run's id and the identity part must be
+/// non-empty. The identity itself is the dispatcher's — the
+/// collect step does not re-derive it from config — so the
+/// check binds the file to the run, not to a prefix: a grader
+/// naming another run fails even when the sidecar matches it.
+fn handover_grader_names_run(grader: &str, run_id: &str) -> bool {
+    match grader.rsplit_once(':') {
+        Some((identity, run)) => !identity.is_empty() && run == run_id,
+        None => false,
+    }
+}
+
+/// Resolve the queue data dir for a handover dispatch: a
+/// `current_dir()` failure refuses the dispatch instead of the
+/// daemon unwinding out of it (see `Queue::data_dir`). The
+/// dir is resolved to absolute once, here: a relative queue
+/// path with a directory component (`data/queue.json`) would
+/// otherwise hand the executor a relative parent, and the
+/// workdir, completion, verdict and log paths derived from it
+/// — plus the brief rendered from it — would resolve against
+/// the watcher's working directory instead of the daemon's.
+fn handover_data_dir(queue: &Queue) -> Result<std::path::PathBuf, String> {
+    let dir = queue
         .data_dir()
-        .map_err(|e| format!("cannot resolve queue data dir for Muse dispatch: {e}"))
+        .map_err(|e| format!("cannot resolve queue data dir for handover dispatch: {e}"))?;
+    if dir.is_absolute() {
+        return Ok(dir);
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(dir))
+        .map_err(|e| format!("cannot resolve absolute queue data dir for handover dispatch: {e}"))
 }
 
 /// The executor the dispatcher drives: the `agent:` section's
@@ -1980,17 +2102,42 @@ fn executor_for_dispatch(
     let Some(agent) = &config.agent else {
         return Ok(Box::new(DryRunExecutor));
     };
-    // The Muse check reads handover files, so it runs only when
-    // the selected backend can fall back to or from Muse.
-    let muse_down = || muse_backend_down(queue, now);
+    // The handover checks read handover files, so they run
+    // only when the selected backend can fall back to or from a
+    // handover backend.
+    let handover_down = |backend| handover_backend_down(queue, now, backend);
     let opencode_down = queue.llm_backend_outage().is_some();
     match agent.backend {
         AgentBackend::Opencode => Ok(opencode_executor(agent)),
         AgentBackend::Muse => {
-            if !muse_down() {
-                Ok(Box::new(MuseExecutor::new(
-                    muse_data_dir(queue)?,
+            if !handover_down(AgentBackend::Muse) {
+                Ok(Box::new(HandoverExecutor::new(
+                    handover_data_dir(queue)?,
                     Some(agent.clone()),
+                    AgentBackend::Muse,
+                    config.path.clone(),
+                    queue.path().to_string(),
+                )))
+            } else if agent.opencode_configured() && !opencode_down {
+                Ok(opencode_executor(agent))
+            } else {
+                Ok(Box::new(DryRunExecutor))
+            }
+        }
+        AgentBackend::External => {
+            // The daemon never spawns the external watcher — it
+            // hands the item over through a handover file, and
+            // the watcher claims it. When the watcher is down
+            // (a live handover still `requested` past the claim
+            // window) the item falls back to opencode when that
+            // path is configured, exactly like the Muse arm.
+            if !handover_down(AgentBackend::External) {
+                Ok(Box::new(HandoverExecutor::new(
+                    handover_data_dir(queue)?,
+                    Some(agent.clone()),
+                    AgentBackend::External,
+                    config.path.clone(),
+                    queue.path().to_string(),
                 )))
             } else if agent.opencode_configured() && !opencode_down {
                 Ok(opencode_executor(agent))
@@ -2001,10 +2148,13 @@ fn executor_for_dispatch(
         AgentBackend::Auto => {
             if !opencode_down {
                 Ok(opencode_executor(agent))
-            } else if !muse_down() {
-                Ok(Box::new(MuseExecutor::new(
-                    muse_data_dir(queue)?,
+            } else if !handover_down(AgentBackend::Muse) {
+                Ok(Box::new(HandoverExecutor::new(
+                    handover_data_dir(queue)?,
                     Some(agent.clone()),
+                    AgentBackend::Muse,
+                    config.path.clone(),
+                    queue.path().to_string(),
                 )))
             } else {
                 Ok(Box::new(DryRunExecutor))
@@ -12407,6 +12557,7 @@ mod tests {
                 max_run_secs: 6 * 60 * 60,
                 backend: AgentBackend::Opencode,
                 agent: None,
+                grader_prefix: None,
             }),
             ..Config::default()
         }
@@ -12463,7 +12614,34 @@ mod tests {
             max_run_secs: 6 * 60 * 60,
             backend: AgentBackend::Opencode,
             agent: None,
+            grader_prefix: None,
         }
+    }
+
+    #[test]
+    fn handover_data_dir_resolves_relative_queue_parent() {
+        // A relative queue with a directory component
+        // (`data/queue.json`) resolves the data dir to absolute
+        // once, before the executor derives paths and renders
+        // the brief: a watcher in another working directory
+        // must find the same files.
+        let queue = Queue::open_read("data/queue.json").unwrap();
+        let dir = handover_data_dir(&queue).unwrap();
+        assert!(dir.is_absolute());
+        assert_eq!(dir, std::env::current_dir().unwrap().join("data"));
+        // Every path the executor derives — the handover dir
+        // the workdir, completion, verdict and log paths and
+        // the handover file live under — inherits the resolved
+        // dir, so a watcher in another working directory
+        // resolves the same files.
+        let executor = HandoverExecutor::new(
+            dir,
+            None,
+            AgentBackend::External,
+            String::new(),
+            String::new(),
+        );
+        assert!(executor.handover_dir().is_absolute());
     }
 
     #[test]
@@ -12666,6 +12844,9 @@ mod tests {
             },
             max_run_secs: 6 * 60 * 60,
             observer_reservation: None,
+            expected_grader: String::new(),
+            config_path: String::new(),
+            queue_path: String::new(),
             state: HANDOVER_STATE_REQUESTED.to_string(),
             created_at: crate::handover::rfc3339_from_unix(now - age_secs),
             revoked: None,
@@ -12679,7 +12860,7 @@ mod tests {
         // Exactly at the claim window: still `requested` past it
         // means the watcher never claimed it.
         let (dir, queue, now) = stale_muse_setup("m7-down-stale", MUSE_CLAIM_WINDOW_SECS);
-        assert!(muse_backend_down(&queue, now));
+        assert!(handover_backend_down(&queue, now, AgentBackend::Muse));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12688,7 +12869,7 @@ mod tests {
         // Just written: the watcher has had no chance to claim it
         // yet, so it is not a down signal.
         let (dir, queue, now) = stale_muse_setup("m7-down-fresh", 0);
-        assert!(!muse_backend_down(&queue, now));
+        assert!(!handover_backend_down(&queue, now, AgentBackend::Muse));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12699,7 +12880,7 @@ mod tests {
         // signal.
         let (dir, queue, now) = stale_muse_setup("m7-down-claimed", MUSE_CLAIM_WINDOW_SECS);
         std::fs::remove_file(dir.join("handover").join("run-1.json")).unwrap();
-        assert!(!muse_backend_down(&queue, now));
+        assert!(!handover_backend_down(&queue, now, AgentBackend::Muse));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12715,6 +12896,7 @@ mod tests {
             max_run_secs: 6 * 60 * 60,
             backend: AgentBackend::Muse,
             agent: None,
+            grader_prefix: None,
         }
     }
 
@@ -12725,7 +12907,7 @@ mod tests {
         // reclaim/escalation paths.
         let (dir, queue, now) = stale_muse_setup("m7-down-unreadable", MUSE_CLAIM_WINDOW_SECS);
         std::fs::write(dir.join("handover").join("run-1.json"), "{not json").unwrap();
-        assert!(!muse_backend_down(&queue, now));
+        assert!(!handover_backend_down(&queue, now, AgentBackend::Muse));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12740,7 +12922,7 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
         value["created_at"] = serde_json::Value::String("not-a-date".to_string());
         std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
-        assert!(!muse_backend_down(&queue, now));
+        assert!(!handover_backend_down(&queue, now, AgentBackend::Muse));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13465,6 +13647,16 @@ mod tests {
         .unwrap()
     }
 
+    fn external_go_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::go(
+            tree.to_string(),
+            "skill-changes-review:run-1".to_string(),
+            Some("review-model".to_string()),
+            "2026-12-13T08:00:00Z".to_string(),
+        )
+        .unwrap()
+    }
+
     /// The Muse round-trip: run the worker to a filing, then hand
     /// the collect step a Muse spawn (handover file + Muse
     /// completion + delegate verdict) attesting exactly that
@@ -13485,10 +13677,26 @@ mod tests {
         MuseCompletion,
         OcrVerdict,
     ) {
+        muse_valid_setup_for(AgentBackend::Muse, tag, handover_state, stale_lock)
+    }
+
+    fn muse_valid_setup_for(
+        backend: AgentBackend,
+        tag: &str,
+        handover_state: &str,
+        stale_lock: bool,
+    ) -> (
+        std::path::PathBuf,
+        Queue,
+        DryRun,
+        std::path::PathBuf,
+        MuseCompletion,
+        OcrVerdict,
+    ) {
         let dir = test_dir(tag);
         let handover_dir = dir.join("handover");
         std::fs::create_dir_all(&handover_dir).unwrap();
-        // Mirror the production writer (MuseExecutor::execute):
+        // Mirror the production writer (HandoverExecutor::execute):
         // the run workdir lives under the handover dir, so the
         // completion file sits inside the handover dir the
         // completion check confines to.
@@ -13511,14 +13719,21 @@ mod tests {
             panic!("expected run() to reach ReadyToFile, got {run_outcome:?}");
         };
         let handover_path = handover_dir.join("run-1.json");
-        let spawn = SpawnRecord::new_muse(
-            "run-1",
-            handover_path.to_str().unwrap(),
-            workdir.to_str().unwrap(),
-        );
+        let spawn = match backend {
+            AgentBackend::External => SpawnRecord::new_external(
+                "run-1",
+                handover_path.to_str().unwrap(),
+                workdir.to_str().unwrap(),
+            ),
+            _ => SpawnRecord::new_muse(
+                "run-1",
+                handover_path.to_str().unwrap(),
+                workdir.to_str().unwrap(),
+            ),
+        };
         queue
             .record_spawn_for("foo", "", spawn, &dry)
-            .expect("record Muse spawn");
+            .expect("record handover spawn");
         let now = now_unix();
         let locked_at = if stale_lock { now - 3600 } else { now };
         queue
@@ -13528,7 +13743,7 @@ mod tests {
         // the rest is a faithful fixture, not a second contract.
         let handover = HandoverFile {
             run_id: "run-1".to_string(),
-            backend: AgentBackend::Muse,
+            backend,
             package: "foo".to_string(),
             instance: String::new(),
             factory_version: "1.9".to_string(),
@@ -13556,12 +13771,35 @@ mod tests {
             },
             max_run_secs: 6 * 60 * 60,
             observer_reservation: None,
+            expected_grader: if backend == AgentBackend::External {
+                "skill-changes-review:run-1".to_string()
+            } else {
+                String::new()
+            },
+            config_path: String::new(),
+            queue_path: String::new(),
             state: handover_state.to_string(),
             created_at: "2026-12-13T08:00:00Z".to_string(),
             revoked: None,
         };
         std::fs::write(&handover_path, serde_json::to_string(&handover).unwrap()).unwrap();
-        let verdict = muse_go_verdict(&filing.tree);
+        let verdict = match backend {
+            AgentBackend::External => external_go_verdict(&filing.tree),
+            _ => muse_go_verdict(&filing.tree),
+        };
+        // An external completion carries the watcher's metered
+        // usage; a Muse completion carries none.
+        let (tokens_input, tokens_cache_read, tokens_cache_write, tokens_out, model) = match backend
+        {
+            AgentBackend::External => (
+                Some(1_000_000),
+                Some(2_000_000),
+                Some(0),
+                Some(500_000),
+                Some("anthropic/claude-opus-4-1".to_string()),
+            ),
+            _ => (None, None, None, None, None),
+        };
         let completion = MuseCompletion {
             run_id: "run-1".to_string(),
             package: "foo".to_string(),
@@ -13570,16 +13808,27 @@ mod tests {
             branch_project: filing.source_project.clone(),
             pending_filing: Some(*filing),
             verdict: None,
-            tokens_input: None,
-            tokens_cache_read: None,
-            tokens_cache_write: None,
-            tokens_out: None,
+            tokens_input,
+            tokens_cache_read,
+            tokens_cache_write,
+            tokens_out,
             started_at: 1000,
             finished_at: 2000,
-            model: None,
+            model,
             log_tail: vec![],
         };
         (dir, queue, dry, workdir, completion, verdict)
+    }
+
+    /// Rewrite the handover file's `expected_grader` in place, for the
+    /// mismatched-run tests: the setup writes a faithful fixture, and
+    /// the mismatch is the tampered field, not the setup.
+    fn rewrite_handover_grader(dir: &std::path::Path, grader: &str) {
+        let path = dir.join("handover").join("run-1.json");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        value["expected_grader"] = serde_json::Value::String(grader.to_string());
+        std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
     }
 
     fn muse_collect(
@@ -13621,6 +13870,79 @@ mod tests {
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
         assert!(stored.pending_filing.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_external_completed_valid_files_and_keeps_metered_spend() {
+        // The external round-trip: a handover spawn with the
+        // configured grader, a completion carrying metered usage,
+        // and a sidecar from that grader — collect files the
+        // pending filing and commits the metered spend, like the
+        // opencode path. If the conversion nulled the tokens,
+        // the ledger would hold nothing.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup_for(AgentBackend::External, "external-valid", "completed", false);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let queue_path = dir.join("queue.json");
+        let mut settings = ObserverSettings {
+            action_unit_model: "anthropic/claude-opus-4-1".to_string(),
+            ..ObserverSettings::default()
+        };
+        settings.model_prices.insert(
+            "anthropic/claude-opus-4-1".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1000,
+                output_per_million_micros: 5000,
+            },
+        );
+        let mut observer =
+            Observer::initialize(&settings, queue_path.to_str().unwrap(), &dry).unwrap();
+        let report = muse_collect(&mut queue, &dry, &mut Some(&mut observer));
+        assert_eq!(report.filed, 0);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.stuck, 0);
+        assert!(report
+            .outcomes
+            .iter()
+            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert!(stored.pending_filing.is_some());
+        // Ledger input folds cache reads and writes into the
+        // input count: 1M uncached + 2M cached + 0 written.
+        assert_eq!(observer.spent_in_current_month().0, 3_500_000);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_external_unbound_grader_escalates() {
+        // The sidecar names the Muse delegate instead of the
+        // configured review agent: the binding fails and the run
+        // escalates without a verdict.
+        let (dir, mut queue, dry, workdir, completion, _verdict) = muse_valid_setup_for(
+            AgentBackend::External,
+            "external-unbound",
+            "completed",
+            false,
+        );
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &muse_go_verdict(&completion.gate_stamp_tree));
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        // An Escalated outcome with a handoff routes through the
+        // fix loop, like the NO-GO: stuck, not escalated.
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.escalated, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert_eq!(stored.status, "pending");
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.step, "collect");
+        assert_eq!(
+            handoff.unknown,
+            "verdict grader is not the expected grader for this run"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13743,6 +14065,80 @@ mod tests {
         assert_eq!(report.escalated, 0);
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_mismatched_run_grader_escalates() {
+        // The handover file names another run's delegate and the
+        // sidecar is that delegate's verdict: the generic
+        // comparison would have filed on it. The Muse binding is
+        // the run-derived delegate, so the merge escalates.
+        let (dir, mut queue, dry, workdir, completion, _) =
+            muse_valid_setup("muse-mismatched-run", "completed", false);
+        rewrite_handover_grader(&dir, "muse-ocr-delegate:other-run");
+        let verdict = OcrVerdict::go(
+            completion.gate_stamp_tree.clone(),
+            "muse-ocr-delegate:other-run".to_string(),
+            None,
+            "2026-12-13T08:00:00Z".to_string(),
+        )
+        .unwrap();
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        // An Escalated outcome with a handoff routes through the
+        // fix loop, like the NO-GO: stuck, not escalated.
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.escalated, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert_eq!(stored.status, "pending");
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.step, "collect");
+        assert_eq!(
+            handoff.unknown,
+            "verdict grader is not the OCR delegate for this run"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_external_mismatched_run_grader_escalates() {
+        // The handover file names another run's grader and the
+        // sidecar is that run's verdict: the generic comparison
+        // would have filed on it. The file's grader must name
+        // the dispatched run, so the merge escalates.
+        let (dir, mut queue, dry, workdir, completion, _) = muse_valid_setup_for(
+            AgentBackend::External,
+            "external-mismatched-run",
+            "completed",
+            false,
+        );
+        rewrite_handover_grader(&dir, "skill-changes-review:other-run");
+        let verdict = OcrVerdict::go(
+            completion.gate_stamp_tree.clone(),
+            "skill-changes-review:other-run".to_string(),
+            None,
+            "2026-12-13T08:00:00Z".to_string(),
+        )
+        .unwrap();
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        // An Escalated outcome with a handoff routes through the
+        // fix loop, like the NO-GO: stuck, not escalated.
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.escalated, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert_eq!(stored.status, "pending");
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.step, "collect");
+        assert_eq!(
+            handoff.unknown,
+            "handover file names a grader for another run"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14811,6 +15207,9 @@ mod tests {
             },
             max_run_secs: 21_600,
             observer_reservation: None,
+            expected_grader: String::new(),
+            config_path: String::new(),
+            queue_path: String::new(),
             state: "requested".to_string(),
             created_at: "2026-12-12T09:58:29Z".to_string(),
             revoked: None,

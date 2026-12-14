@@ -20,7 +20,7 @@
 use crate::atomic::atomic_write;
 use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
-use crate::handover::{new_run_id_with_prefix, strip_muse_variant_appendix};
+use crate::handover::{new_run_id_with_prefix, strip_handover_variant_appendices};
 use crate::obs_gateway::{ObsGateway, ResolvedInstance};
 use crate::observer::TokenUsage;
 use crate::queue::{
@@ -401,6 +401,22 @@ impl CompletionFile {
         }
     }
 
+    /// Convert an external completion into the filing shape:
+    /// the verdict rides along, and the metered tokens and
+    /// model are kept — the external invariant, the mirror of
+    /// the Muse one. An external watcher meters its own usage,
+    /// so forcing them null would drop the metered spend the
+    /// collect step commits (see `route_collected_outcome`).
+    /// The wired path validates first (`validate_for` refuses
+    /// tokens without a model), so a converted completion is
+    /// always priceable.
+    pub fn to_completion_file_metered(&self, verdict: OcrVerdict) -> CompletionFile {
+        CompletionFile {
+            verdict: Some(verdict),
+            ..self.clone()
+        }
+    }
+
     /// Whether the completion carries any metered token count:
     /// the one "carries metered tokens" rule `validate_for` and
     /// the collect spend recording both read — a fifth token kind
@@ -650,7 +666,10 @@ pub fn render_opencode_brief(
         plan.target,
         run_id,
     );
-    format!("{assignment}{}", strip_muse_variant_appendix(brief_md))
+    format!(
+        "{assignment}{}",
+        strip_handover_variant_appendices(brief_md)
+    )
 }
 
 /// The credential env vars the spawner passes through to the
@@ -1337,6 +1356,7 @@ mod tests {
             max_run_secs: 6 * 60 * 60,
             backend: AgentBackend::Opencode,
             agent: None,
+            grader_prefix: None,
         }
     }
 
@@ -2044,10 +2064,14 @@ mod tests {
 
     #[test]
     fn execute_live_refuses_a_non_opencode_backend() {
-        // A Muse (or auto) backend handed to the opencode
+        // A non-opencode backend handed to the opencode
         // spawner fails fast instead of proceeding
         // to report plus mkdir and failing obscurely.
-        for backend in [AgentBackend::Muse, AgentBackend::Auto] {
+        for backend in [
+            AgentBackend::Muse,
+            AgentBackend::External,
+            AgentBackend::Auto,
+        ] {
             let dir = tempfile::TempDir::new().unwrap();
             let mut agent = opencode_agent(dir.path());
             agent.backend = backend;
