@@ -209,8 +209,12 @@ pub const DEFAULT_AGENT_MAX_RUN_SECS: u64 = 6 * 60 * 60;
 /// agent runs a dispatched item. `opencode` (the default) spawns
 /// the worker container; `muse` hands the item to the Muse
 /// backend through a handover file and no container is involved;
-/// `auto` prefers the configured primary with fallback on
-/// backend-down.
+/// `external` hands the item to a generic external watcher
+/// through a handover file — the watcher is out of band (an
+/// `opencode serve` container, or any third-party watcher written
+/// against `docs/handover-watcher.md`), so the daemon never
+/// spawns it; `auto` prefers the configured primary with
+/// fallback on backend-down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentBackend {
@@ -219,18 +223,32 @@ pub enum AgentBackend {
     Opencode,
     /// The Muse backend: handover file + watcher.
     Muse,
+    /// A generic external watcher: handover file + watcher,
+    /// container-local brief, metered usage accepted, and a
+    /// configured grader identity instead of the pinned OCR
+    /// delegate.
+    External,
     /// Configured primary with fallback on backend-down.
     Auto,
 }
 
 impl AgentBackend {
-    /// The config spelling (`opencode` | `muse` | `auto`).
+    /// The config spelling (`opencode` | `muse` | `external` | `auto`).
     pub fn as_str(&self) -> &'static str {
         match self {
             AgentBackend::Opencode => "opencode",
             AgentBackend::Muse => "muse",
+            AgentBackend::External => "external",
             AgentBackend::Auto => "auto",
         }
+    }
+
+    /// True for the backends that hand an item over through a
+    /// handover file instead of spawning a worker: the item's
+    /// lifecycle is claim-by-rename, completion + verdict
+    /// sidecar, and collect — never a container the daemon owns.
+    pub fn is_handover(&self) -> bool {
+        matches!(self, AgentBackend::Muse | AgentBackend::External)
     }
 }
 
@@ -271,18 +289,29 @@ pub struct AgentSettings {
     /// Absent means the flag is omitted and the default agent
     /// runs. Optional; blank reads as absent.
     pub agent: Option<String>,
+    /// The review-agent identity the `external` backend expects
+    /// its verdict sidecar to carry (`agent.grader_prefix`):
+    /// the daemon renders the expected grader as
+    /// `{prefix}:{run_id}` into the handover file, and collect
+    /// refuses a sidecar whose grader is anything else.
+    /// Required (non-blank) when `backend` is `external`;
+    /// ignored for every other backend. The prefix names the
+    /// review agent, never a person: no whitespace and no `:`
+    /// (the `:` separates the prefix from the run id).
+    pub grader_prefix: Option<String>,
 }
 
 impl AgentSettings {
     /// Whether the opencode path can run from this section:
     /// a model, a container image, and a workdir root all present.
-    /// `backend: muse` leaves them blank by design, so a
-    /// Muse-configured section usually answers false — the
-    /// fallback to opencode is only available when they are set.
+    /// A handover backend (`muse`, `external`) leaves them blank
+    /// by design, so a handover-configured section usually
+    /// answers false — the fallback to opencode is only
+    /// available when they are set.
     /// The price check stays in config validation: `auto`
     /// requires a priced model at load, so a fallback under
-    /// `auto` is always priced. Under `muse` the model is
-    /// never priced at spawn (the spawner checks only
+    /// `auto` is always priced. Under a handover backend the
+    /// model is never priced at spawn (the spawner checks only
     /// non-blank fields; the observer prices its own
     /// action-unit model), so a fallback there runs
     /// unpriced rather than failing.
@@ -292,11 +321,11 @@ impl AgentSettings {
         // must not select the opencode path here only to fail
         // fast there. The model must also have the load-time
         // shape, spelled once in `valid_model_name` (no
-        // whitespace, `:`, or `=`): under `muse` the three
-        // fields pass load unvalidated, so a muse-configured
-        // model like `test model` or `a:b` would select the
-        // opencode fallback here only to die in the spawner
-        // instead of refusing cleanly.
+        // whitespace, `:`, or `=`): under a handover backend
+        // the three fields pass load unvalidated, so a
+        // handover-configured model like `test model` or `a:b`
+        // would select the opencode fallback here only to die
+        // in the spawner instead of refusing cleanly.
         !self.model.trim().is_empty()
             && valid_model_name(&self.model)
             && !self.container_image.trim().is_empty()
@@ -600,6 +629,16 @@ pub struct Config {
     /// other config — it only affects notification
     /// rendering. Trailing slashes are stripped at load.
     pub ui_base_url: Option<String>,
+    /// The path this config was loaded from (`load_config`):
+    /// the handover executor writes it into the handover file
+    /// so an external watcher can run the heartbeat CLI against
+    /// the same config. The executor absolutizes it at write
+    /// time — the watcher's cwd is not the daemon's, so a
+    /// relative path would be unresolvable there. Empty when the
+    /// config was built from text (`load_config_text`) or by
+    /// default — never a configured value, only the load path.
+    /// Not a config key.
+    pub path: String,
 }
 
 impl Default for Config {
@@ -654,6 +693,7 @@ impl Default for Config {
             ui_bind: DEFAULT_UI_BIND.to_string(),
             ui_port: DEFAULT_UI_PORT,
             ui_base_url: None,
+            path: String::new(),
         }
     }
 }
@@ -1612,6 +1652,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         ui_bind: validate_ui_bind(require_string(map, "ui_bind")?)?,
         ui_port: require_int(map, "ui_port", 1, 65535)? as u16,
         ui_base_url,
+        path: String::new(),
     })
 }
 
@@ -2206,15 +2247,16 @@ const AGENT_KEYS: &[&str] = &[
     "max_run_secs",
     "backend",
     "agent",
+    "grader_prefix",
 ];
 
 /// Validate the `agent:` section into `AgentSettings`. Absent
 /// (or an empty section) means the live executor is not
 /// configured: `None`, and live mode keeps refusing. A present
 /// section requires a model, a container image, and a workdir
-/// root — unless `backend` is `muse`, which runs no container
-/// and prices nothing, so those three are optional and ignored
-/// there;
+/// root — unless `backend` is a handover backend (`muse`,
+/// `external`), which runs no container and prices nothing,
+/// so those three are optional and ignored there;
 /// `auto` requires them like `opencode` does (it needs the
 /// opencode path available as a fallback). The model must have
 /// a price entry in `observer:` prices, or the spend cannot be
@@ -2227,7 +2269,12 @@ const AGENT_KEYS: &[&str] = &[
 /// `container_image` and `workdir_root` are trimmed before the
 /// required checks, so a whitespace-only value is rejected at
 /// load; `max_run_secs` defaults to 6 hours and must be >= 1;
-/// `backend` defaults to `opencode` (`opencode | muse | auto`).
+/// `backend` defaults to `opencode`
+/// (`opencode | muse | external | auto`). `external` requires
+/// a `grader_prefix`: the review-agent identity the daemon
+/// renders into the handover file as `{prefix}:{run_id}` — a
+/// blank prefix, or one containing whitespace or `:`, fails
+/// at load, so a misconfigured watcher can never collect.
 fn require_agent(
     map: &serde_yaml::Mapping,
     model_prices: &BTreeMap<String, ModelPrice>,
@@ -2256,10 +2303,11 @@ fn require_agent(
         "" => AgentBackend::Opencode,
         "opencode" => AgentBackend::Opencode,
         "muse" => AgentBackend::Muse,
+        "external" => AgentBackend::External,
         "auto" => AgentBackend::Auto,
         other => {
             return Err(ConfigError(format!(
-                "agent backend: unknown backend {other:?} (opencode | muse | auto)"
+                "agent backend: unknown backend {other:?} (opencode | muse | external | auto)"
             )));
         }
     };
@@ -2277,7 +2325,7 @@ fn require_agent(
         Some(agent)
     };
     // The opencode path needs a priced model, a container image,
-    // and a workdir root; the Muse backend needs none of the
+    // and a workdir root; a handover backend needs none of the
     // three (no container, no priced model) and ignores them.
     let model = require_section_string(section, "model", "agent")?;
     // Trimmed before the required checks below: a whitespace-only
@@ -2289,7 +2337,7 @@ fn require_agent(
     let workdir_root = require_section_string(section, "workdir_root", "agent")?
         .trim()
         .to_string();
-    if backend != AgentBackend::Muse {
+    if !backend.is_handover() {
         if model.is_empty() {
             return Err(ConfigError(
                 "agent model: required when the agent: section is present".to_string(),
@@ -2314,6 +2362,33 @@ fn require_agent(
             ));
         }
     }
+    // The external backend's grader identity: the review
+    // agent the verdict sidecar must name. Required when the
+    // backend is `external` — without it the daemon could not
+    // tell the watcher which grader to expect, and collect
+    // would have nothing to bind the sidecar to. A prefix
+    // containing whitespace or `:` cannot render as
+    // `{prefix}:{run_id}`, so it fails at load like a bad
+    // model name. Other backends ignore it.
+    let grader_prefix = require_section_string(section, "grader_prefix", "agent")?;
+    let grader_prefix = grader_prefix.trim().to_string();
+    let grader_prefix = if backend == AgentBackend::External {
+        if grader_prefix.is_empty() {
+            return Err(ConfigError(
+                "agent grader_prefix: required when backend is external".to_string(),
+            ));
+        }
+        if grader_prefix.contains(char::is_whitespace) || grader_prefix.contains(':') {
+            return Err(ConfigError(format!(
+                "agent grader_prefix: invalid grader prefix {grader_prefix:?}"
+            )));
+        }
+        Some(grader_prefix)
+    } else if grader_prefix.is_empty() {
+        None
+    } else {
+        Some(grader_prefix)
+    };
     let max_run_secs = require_section_int(
         section,
         "max_run_secs",
@@ -2330,6 +2405,7 @@ fn require_agent(
         max_run_secs,
         backend,
         agent,
+        grader_prefix,
     }))
 }
 
@@ -2777,7 +2853,9 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
 pub fn load_config(path: &str) -> Result<Config, ConfigError> {
     let text = fs::read_to_string(path)
         .map_err(|e| ConfigError(format!("cannot read config file {path}: {e}")))?;
-    load_config_text(&text)
+    let mut config = load_config_text(&text)?;
+    config.path = path.to_string();
+    Ok(config)
 }
 
 /// Load and validate config from a YAML string (used by the tests).
@@ -4409,6 +4487,76 @@ mod tests {
         // Unknown backend, wrong type.
         assert!(load_config_text("agent:\n  backend: carrier-pigeon\n").is_err());
         assert!(load_config_text("agent:\n  backend: 7\n").is_err());
+    }
+
+    #[test]
+    fn agent_backend_external_needs_a_grader_prefix() {
+        // The external backend runs no container and prices
+        // nothing, like Muse — but it needs the review-agent
+        // identity, so a bare `backend: external` section fails
+        // at load instead of handing over a run no grader is
+        // bound to.
+        let err = load_config_text("agent:\n  backend: external\n").unwrap_err();
+        assert!(err.to_string().contains("grader_prefix"), "{err}");
+        let cfg = load_config_text(
+            "agent:\n  backend: external\n  grader_prefix: skill-changes-review\n",
+        )
+        .unwrap();
+        let agent = cfg.agent.clone().unwrap();
+        assert_eq!(agent.backend, AgentBackend::External);
+        assert_eq!(agent.model, "");
+        assert_eq!(agent.container_image, "");
+        assert_eq!(agent.workdir_root, "");
+        assert_eq!(agent.grader_prefix.as_deref(), Some("skill-changes-review"));
+        assert!(!agent.opencode_configured());
+        assert!(cfg.require_agent_for_live(true).is_ok());
+    }
+
+    #[test]
+    fn agent_backend_external_rejects_an_unrenderable_grader_prefix() {
+        // A prefix that cannot render as `{prefix}:{run_id}`
+        // fails at load: blank, whitespace, or a `:` in it.
+        for prefix in ["", "   ", "has space", "has:colon"] {
+            let err = load_config_text(&format!(
+                "agent:\n  backend: external\n  grader_prefix: '{prefix}'\n",
+            ))
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("grader_prefix"),
+                "prefix {prefix:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn agent_backend_external_spelling() {
+        // The config spelling round-trips: `external` parses,
+        // and `as_str` spells it back.
+        assert_eq!(AgentBackend::External.as_str(), "external");
+        let cfg = load_config_text(
+            "agent:\n  backend: external\n  grader_prefix: skill-changes-review\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.as_ref().unwrap().backend, AgentBackend::External);
+    }
+
+    #[test]
+    fn absolute_path_keeps_absolute_and_resolves_relative() {
+        // The handover file carries the daemon's config and
+        // queue paths for a watcher whose cwd is not the
+        // daemon's, so they must be absolute. An absolute path
+        // passes through; a relative one resolves against the
+        // current directory.
+        assert_eq!(
+            crate::absolute_path("/srv/freshcrab/config.yaml")
+                .to_str()
+                .unwrap(),
+            "/srv/freshcrab/config.yaml"
+        );
+        assert_eq!(
+            crate::absolute_path("config.yaml"),
+            std::env::current_dir().unwrap().join("config.yaml")
+        );
     }
 
     #[test]

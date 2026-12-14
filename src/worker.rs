@@ -874,25 +874,30 @@ pub fn muse_completion_proof_failure(
     None
 }
 
-/// Validate the Muse deltas of a completion: the shared shape
-/// first, then the two Muse deltas. The shared
+/// Validate the handover deltas of a completion: the shared
+/// shape first, then the two handover deltas. The shared
 /// `CompletionFile::validate_for` pins the run id, the
 /// package, the timestamps, and the log-tail cap — the same
-/// checks it runs for opencode. The Muse deltas are
-/// value-level, not shape-level: the gate-stamp tree and the
-/// branch project must have their shapes, not merely be
-/// non-empty (both flow into the re-spawn prompt and the
-/// delegate's shell commands), and the metered tokens
-/// and model must be null (a Muse worker cannot meter its own
-/// Hatch usage, so any reported tokens are fabricated and the
-/// observer's estimate stands). A worker-written verdict is NOT
+/// checks it runs for opencode — and refuses tokens without
+/// a model, so metered tokens always price. The handover
+/// deltas are value-level, not shape-level: the gate-stamp
+/// tree and the branch project must have their shapes, not
+/// merely be non-empty (both flow into the re-spawn prompt
+/// and the delegate's shell commands). Whether metered tokens
+/// and a model are accepted is the backend's: a Muse worker
+/// cannot meter its own Hatch usage, so any reported tokens
+/// are fabricated and the observer's estimate stands
+/// (`metered` false); an external watcher meters its own
+/// usage, so its reported tokens and model are real and
+/// accepted (`metered` true). A worker-written verdict is NOT
 /// rejected here: the merge routes it to Escalated, where the
 /// reason names it — the run finished and attested its steps,
 /// only the verdict is untrusted.
-pub(crate) fn validate_muse_completion(
+pub(crate) fn validate_handover_completion(
     completion: &MuseCompletion,
     spawn: &SpawnRecord,
     entry: &QueueEntry,
+    metered: bool,
 ) -> Result<(), String> {
     completion.validate_for(spawn, entry)?;
     if !valid_gate_stamp_tree(&completion.gate_stamp_tree) {
@@ -907,16 +912,43 @@ pub(crate) fn validate_muse_completion(
             completion.branch_project
         ));
     }
-    if completion.has_tokens() {
-        return Err(
-            "completion reports metered tokens: a Muse worker cannot meter its own usage"
-                .to_string(),
-        );
-    }
-    if completion.model.is_some() {
-        return Err("completion reports a model: a Muse worker's model is not metered".to_string());
+    if !metered {
+        if completion.has_tokens() {
+            return Err(
+                "completion reports metered tokens: a Muse worker cannot meter its own usage"
+                    .to_string(),
+            );
+        }
+        if completion.model.is_some() {
+            return Err(
+                "completion reports a model: a Muse worker's model is not metered".to_string(),
+            );
+        }
     }
     Ok(())
+}
+
+/// Validate the Muse deltas of a completion: the handover
+/// validation with metering refused — a Muse worker cannot
+/// meter its own usage.
+pub(crate) fn validate_muse_completion(
+    completion: &MuseCompletion,
+    spawn: &SpawnRecord,
+    entry: &QueueEntry,
+) -> Result<(), String> {
+    validate_handover_completion(completion, spawn, entry, false)
+}
+
+/// Validate the external deltas of a completion: the handover
+/// validation with metering accepted — an external watcher
+/// meters its own usage, so its reported tokens and model are
+/// real and kept for the metered-spend commit.
+pub(crate) fn validate_external_completion(
+    completion: &MuseCompletion,
+    spawn: &SpawnRecord,
+    entry: &QueueEntry,
+) -> Result<(), String> {
+    validate_handover_completion(completion, spawn, entry, true)
 }
 
 /// Whether a string is a valid OBS branch-project name:
@@ -1064,15 +1096,24 @@ pub enum MuseVerdictMerge {
     },
 }
 
-/// Merge a Muse completion with its verdict sidecar into the
-/// collect decision. The verdict KIND is
-/// judged here, unlike [`muse_completion_proven`]: a NO-GO
-/// sidecar with a matching tree is a proven completion whose
-/// verdict refuses the filing, so it escalates with the verdict
-/// attached instead of parking.
-pub fn merge_muse_verdict(
+/// Merge a handover completion with its verdict sidecar into
+/// the collect decision, binding the sidecar to the expected
+/// grader the handover file carries (`{identity}:{run_id}`).
+/// The verdict KIND is judged here, unlike
+/// [`muse_completion_proven`]: a NO-GO sidecar with a
+/// matching tree is a proven completion whose verdict refuses
+/// the filing, so it escalates with the verdict attached
+/// instead of parking.
+/// `expected_label` names the binding the mismatch reason
+/// reports: `the OCR delegate` for the Muse path (the
+/// pre-existing wording, kept so in-flight retry fingerprints
+/// keep matching) and `the expected grader` for the generic
+/// handover path.
+pub fn merge_handover_verdict(
     completion: &MuseCompletion,
     verdict_sidecar: Option<&OcrVerdict>,
+    expected_grader: &str,
+    expected_label: &str,
 ) -> MuseVerdictMerge {
     if let Some(failure) = muse_completion_proof_failure(completion, verdict_sidecar) {
         return match failure {
@@ -1099,25 +1140,33 @@ pub fn merge_muse_verdict(
     // Proven, so the sidecar is present (a missing one is a
     // failure, handled above).
     let verdict = verdict_sidecar.expect("proven pair carries a sidecar");
-    // The verdict must be bound to the delegate for this run:
-    // the grader names `muse-ocr-delegate:<run_id>`, and the
-    // run id is the completion's own — already proved equal to
-    // the spawn record's by `validate_for` before the merge
-    // runs. A sidecar with any other grader is not the
-    // delegate's verdict: it escalates without one, so a worker
-    // forging a GO with a free-form grader cannot file on it.
+    // The verdict must be bound to the review agent for this
+    // run: the grader names the expected grader from the
+    // handover file, and the run id is the completion's own —
+    // already proved equal to the spawn record's by
+    // `validate_for` before the merge runs. A sidecar with any
+    // other grader is not the review agent's verdict: it
+    // escalates without one, so a worker forging a GO with a
+    // free-form grader cannot file on it.
     // Residual, stated plainly: a worker that knows the
-    // convention can write the exact grader string too — the
-    // second half of the boundary is collect's handover-state
-    // attestation (the watcher must have marked the pair
-    // complete), and the bar is still strictly above opencode,
-    // where the worker writes its own verdict with no binding
-    // and no attestation at all.
-    if verdict.grader() != muse_delegate_grader(&completion.run_id) {
+    // convention can write the exact grader string too. The
+    // binding is role separation between two separate agent
+    // sessions (worker vs review agent), not filesystem
+    // containment — the external worker shares the watcher
+    // container's filesystem and the Muse worker likewise
+    // writes into the daemon-host workdir, so a worker that
+    // deliberately forges the verdict file and the
+    // attestation defeats it; the protocol assumes cooperative
+    // agents in separate roles. The bar is still strictly
+    // above opencode, where the worker writes its own verdict
+    // with no separate reviewer, no binding, and no
+    // attestation at all.
+    if verdict.grader() != expected_grader {
         return MuseVerdictMerge::Escalated {
             reason: format!(
-                "verdict grader {} is not the OCR delegate for this run",
-                verdict.grader()
+                "verdict grader {} is not {} for this run",
+                verdict.grader(),
+                expected_label
             ),
             verdict: None,
         };
@@ -1133,6 +1182,19 @@ pub fn merge_muse_verdict(
     }
 }
 
+/// Merge a Muse completion with its verdict sidecar: the
+/// handover merge with the grader pinned to the OCR delegate
+/// for the run. The mismatch wording stays the Muse one, so
+/// retry fingerprints from before the generic handover merge
+/// keep matching.
+pub fn merge_muse_verdict(
+    completion: &MuseCompletion,
+    verdict_sidecar: Option<&OcrVerdict>,
+) -> MuseVerdictMerge {
+    let expected = muse_delegate_grader(&completion.run_id);
+    merge_handover_verdict(completion, verdict_sidecar, &expected, "the OCR delegate")
+}
+
 /// The stable escalation class for a merge-Escalated reason:
 /// the handoff fingerprint is step + reason, so a reason
 /// embedding worker-controlled values is a fresh fingerprint
@@ -1144,9 +1206,15 @@ pub fn merge_muse_verdict(
 /// reason is logged by the caller before escalating (like the
 /// crash path), so the detail lives in the agent log, not the
 /// fingerprint.
+/// The grader mismatch has two classes: the Muse one keeps
+/// the pre-existing wording (`the OCR delegate`), so
+/// in-flight Muse retry fingerprints keep matching; the
+/// generic handover one uses `the expected grader`.
 pub(crate) fn stable_merge_escalation_reason(reason: &str) -> String {
-    if reason.starts_with("verdict grader ") {
+    if reason.ends_with("is not the OCR delegate for this run") {
         "verdict grader is not the OCR delegate for this run".to_string()
+    } else if reason.starts_with("verdict grader ") {
+        "verdict grader is not the expected grader for this run".to_string()
     } else if reason.starts_with("verdict grades tree ") {
         "verdict grades a different tree than the completion".to_string()
     } else {
@@ -7606,8 +7674,9 @@ mod tests {
         // shared helpers' output — a re-spelled gate or reason in
         // either reader breaks this. The proven cases use a
         // delegate-graded verdict: the grader binding is the
-        // second half of the attestation boundary, so a GO
-        // graded by anyone else escalates (pinned below).
+        // check that the verdict came from the review agent for
+        // this run, so a GO graded by anyone else escalates
+        // (pinned below).
         let go = OcrVerdict::go(
             "abc123".to_string(),
             muse_delegate_grader(&muse_completion().run_id),
@@ -7650,10 +7719,9 @@ mod tests {
             other => panic!("expected Escalated with verdict, got {other:?}"),
         }
         // Proven GO, but the grader is not the delegate for
-        // this run: the merge escalates without a verdict — the
-        // binding is the second half of the attestation boundary,
-        // so a worker forging a GO with a free-form grader
-        // cannot file on it.
+        // this run: the merge escalates without a verdict — a
+        // worker forging a GO with a free-form grader cannot
+        // file on it.
         let unbound = OcrVerdict::go(
             "abc123".to_string(),
             "ocr-run-1".to_string(),
@@ -7761,6 +7829,14 @@ mod tests {
         // to fixed classes; the fixed-phrase reasons pass through.
         assert_eq!(
             stable_merge_escalation_reason(
+                "verdict grader ocr-run-1 is not the expected grader for this run"
+            ),
+            "verdict grader is not the expected grader for this run"
+        );
+        // The Muse wording keeps its own class, so in-flight
+        // Muse retry fingerprints keep matching.
+        assert_eq!(
+            stable_merge_escalation_reason(
                 "verdict grader ocr-run-1 is not the OCR delegate for this run"
             ),
             "verdict grader is not the OCR delegate for this run"
@@ -7840,6 +7916,31 @@ mod tests {
         let mut wrong_run = muse_completion();
         wrong_run.run_id = "other-run".to_string();
         assert!(wrong_run.validate_for(&spawn, &entry("foo")).is_err());
+    }
+
+    #[test]
+    fn external_completion_accepts_metered_tokens_and_model() {
+        // An external watcher meters its own usage: a completion
+        // carrying real token counts and a model validates, and
+        // the same completion still fails the Muse validation —
+        // the metered/unmetered line is the backend's, not the
+        // shape's.
+        let spawn = SpawnRecord::new_external("muse-run-1", "/tmp/handover.json", "/tmp/work");
+        let mut completion = muse_completion();
+        completion.gate_stamp_tree = "a".repeat(64);
+        completion.tokens_input = Some(1_000);
+        completion.tokens_cache_read = Some(500);
+        completion.tokens_cache_write = Some(100);
+        completion.tokens_out = Some(200);
+        completion.model = Some("opencode-model".to_string());
+        validate_external_completion(&completion, &spawn, &entry("foo"))
+            .expect("external completion with metered usage validates");
+        let muse_spawn = SpawnRecord::new_muse("muse-run-1", "/tmp/handover.json", "/tmp/work");
+        assert!(validate_muse_completion(&completion, &muse_spawn, &entry("foo")).is_err());
+        // Tokens without a model cannot be priced, for either
+        // backend: the shared rule refuses them.
+        completion.model = None;
+        assert!(validate_external_completion(&completion, &spawn, &entry("foo")).is_err());
     }
 
     #[test]
@@ -8562,6 +8663,44 @@ mod tests {
     }
 
     #[test]
+    fn external_merge_accepts_the_configured_grader() {
+        // A GO on the completion's exact tree, graded by the
+        // review agent the handover file names: the merge binds
+        // it and the run is ready to file. Any other grader —
+        // including the Muse delegate's — escalates.
+        let sidecar = OcrVerdict::go(
+            "abc123".to_string(),
+            "skill-changes-review:muse-run-1".to_string(),
+            Some("review-model".to_string()),
+            "2026-12-13T08:00:00Z".to_string(),
+        )
+        .expect("grader names the review agent");
+        match merge_handover_verdict(
+            &muse_completion(),
+            Some(&sidecar),
+            "skill-changes-review:muse-run-1",
+            "the expected grader",
+        ) {
+            MuseVerdictMerge::ReadyToFile { verdict } => {
+                assert_eq!(verdict.grader(), "skill-changes-review:muse-run-1");
+            }
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+        match merge_handover_verdict(
+            &muse_completion(),
+            Some(&sidecar),
+            "muse-ocr-delegate:muse-run-1",
+            "the expected grader",
+        ) {
+            MuseVerdictMerge::Escalated { reason, verdict } => {
+                assert!(reason.contains("grader"), "unexpected reason: {reason}");
+                assert_eq!(verdict, None);
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn muse_completion_read_opt_absent_is_none() {
         let dir = muse_test_workdir();
         assert_eq!(MuseCompletion::read_from_opt(&dir).unwrap(), None);
@@ -8619,6 +8758,33 @@ mod tests {
         assert_eq!(converted.tokens_cache_write, None);
         assert_eq!(converted.tokens_out, None);
         assert_eq!(converted.model, None);
+    }
+
+    #[test]
+    fn external_completion_to_completion_file_metered_keeps_the_metering() {
+        // The mirror of the Muse invariant: an external
+        // completion's metered tokens and model survive the
+        // conversion, so the collect spend commit sees them.
+        let verdict = OcrVerdict::go(
+            "abc123".to_string(),
+            "skill-changes-review:muse-run-1".to_string(),
+            Some("review-model".to_string()),
+            "2026-12-13T08:00:00Z".to_string(),
+        )
+        .expect("grader names the review agent");
+        let mut metered = muse_completion();
+        metered.tokens_input = Some(1000);
+        metered.tokens_cache_read = Some(200);
+        metered.tokens_cache_write = Some(300);
+        metered.tokens_out = Some(400);
+        metered.model = Some("opencode-model".to_string());
+        let converted = metered.to_completion_file_metered(verdict.clone());
+        assert_eq!(converted.verdict, Some(verdict));
+        assert_eq!(converted.tokens_input, Some(1000));
+        assert_eq!(converted.tokens_cache_read, Some(200));
+        assert_eq!(converted.tokens_cache_write, Some(300));
+        assert_eq!(converted.tokens_out, Some(400));
+        assert_eq!(converted.model, Some("opencode-model".to_string()));
     }
 
     #[test]

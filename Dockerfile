@@ -37,11 +37,13 @@ RUN zypper --non-interactive refresh && \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
-# The brief and the Muse templates are baked into the binary by include_str! in
+# The brief and the spawn/delegate templates are baked into the binary by include_str! in
 # src/handover.rs, so the builder stage needs the files too.
 COPY worker/brief.md ./worker/brief.md
 COPY worker/muse-spawn-template.md ./worker/muse-spawn-template.md
 COPY worker/muse-ocr-delegate-template.md ./worker/muse-ocr-delegate-template.md
+COPY worker/external-spawn-template.md ./worker/external-spawn-template.md
+COPY worker/external-delegate-template.md ./worker/external-delegate-template.md
 RUN cargo build --release --locked
 
 # --- Stage 2: fetch the packaging skill ------------------------------------
