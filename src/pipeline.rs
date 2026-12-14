@@ -1121,7 +1121,7 @@ fn collect_muse_entry(
     // heartbeat — the run has no state to prove — but any other
     // read failure is corruption, not absence, and takes the
     // crash path like an unreadable completion.
-    let handover = match HandoverFile::read_live(std::path::Path::new(handover_path)) {
+    let mut handover = match HandoverFile::read_live(std::path::Path::new(handover_path)) {
         Ok(handover) => handover,
         Err(HandoverReadError::NotFound) => {
             // The handover is gone: the revoke removed it before a
@@ -1207,7 +1207,10 @@ fn collect_muse_entry(
     // escalation both leave finished runs for collect, which
     // owns them, and collect would never finish this one. It
     // escalates for triage instead (see
-    // `escalate_revoked_finished_run`).
+    // `escalate_revoked_finished_run`) — unless a fresh read
+    // shows the watcher marked the pair `completed` since the
+    // `read_live` above, in which case the pair is attested
+    // and the normal path below files it.
     if handover.state == HANDOVER_STATE_REVOKED {
         if !crate::handover::handover_completion_present(std::path::Path::new(handover_path)) {
             eprintln!(
@@ -1216,9 +1219,75 @@ fn collect_muse_entry(
             );
             return Ok(false);
         }
-        return escalate_revoked_finished_run(
-            queue, observer, router, report, entry, spawn, config, dry_run, testing, now,
-        );
+        // The completion re-read above is a second read after the
+        // `read_live` at the top: the watcher may have marked the
+        // pair `completed` in between, and then the verdict is
+        // attested — file it through the normal completed path
+        // below instead of escalating a run the watcher did
+        // attest. The fresh read replaces the stale one, so the
+        // attested-pair checks below see `completed`, not
+        // `revoked` — but only when it names this run: the
+        // run-id check from the first read repeats here, so a
+        // replaced file for another run is never accepted as
+        // attested. A fresh unreadable or `failed` read takes
+        // the crash path, as the first read does. Any other
+        // fresh outcome (still revoked, or the file gone)
+        // escalates as before: the safe direction, and the
+        // escalation reason still holds.
+        match HandoverFile::read_live(std::path::Path::new(handover_path)) {
+            Ok(fresh)
+                if fresh.state == HANDOVER_STATE_COMPLETED && fresh.run_id == spawn.run_id =>
+            {
+                handover = fresh
+            }
+            Ok(fresh) if fresh.run_id != spawn.run_id => {
+                route_crash_handoff(
+                    queue,
+                    router,
+                    observer,
+                    report,
+                    entry,
+                    &spawn.workdir,
+                    &format!(
+                        "handover run id mismatch: handover names {} but the spawn is {}",
+                        fresh.run_id, spawn.run_id
+                    ),
+                    dry_run,
+                )?;
+                return Ok(true);
+            }
+            Ok(fresh) if fresh.state == HANDOVER_STATE_FAILED => {
+                route_crash_handoff(
+                    queue,
+                    router,
+                    observer,
+                    report,
+                    entry,
+                    &spawn.workdir,
+                    "handover state is failed: the watcher reported a terminal stop without a completion file",
+                    dry_run,
+                )?;
+                return Ok(true);
+            }
+            Err(HandoverReadError::Other(e)) => {
+                route_crash_handoff(
+                    queue,
+                    router,
+                    observer,
+                    report,
+                    entry,
+                    &spawn.workdir,
+                    &format!("handover file unreadable: {e}"),
+                    dry_run,
+                )?;
+                return Ok(true);
+            }
+            _ => {
+                return escalate_revoked_finished_run(
+                    queue, observer, router, report, entry, spawn, config, dry_run, testing, now,
+                );
+            }
+        }
     }
     // Completion presence comes before the freshness crash: a
     // finished run's lock goes stale — the worker stops
