@@ -464,10 +464,66 @@ reviewers decline.
 
 ### Cheap mechanical signals
 
-- source_validator.
+- Validator registry run: `validator.status`, `validator.rules`,
+  `validator.skipped` — see Validator.
 - Every added or removed patch named literally in `.changes`.
 - `.changes` edits insertion-only.
 - Tarball bytes equal to the Source URL.
+
+### Validator
+
+The review queue runs the geectl validator registry over the OBS
+file sets — source at the reviewed revision, target at current —
+and classifies from the run. OBS submissions only; a Gitea record
+carries no validator run. The registry runs five validators:
+copyright (warning), changelog (error), source-files (error),
+version-downgrade (error), source-urls (error; skipped in review —
+no downloader, so URL mismatches stay uncovered).
+
+Signal paths on the snapshot:
+
+- `validator.status`: `clean` | `warnings` | `errors` | `unknown` | `not-applicable`.
+- `validator.rules`: the finding rule ids, in registry order.
+- `validator.skipped`: the rules the run could not run, verbatim
+  from the registry.
+- `validator.findings`: each finding's rule, severity, and message,
+  for the record and for comment rendering.
+- `validator.reason`: why the status is `unknown`, when it is.
+- `validator.source_srcmd5`, `validator.target_srcmd5`: the
+  revisions the file sets were read at.
+
+Status derivation: `errors` if any error finding, `warnings` if
+any warning finding and no errors, `clean` otherwise, `unknown`
+if the fetch failed or the run errored. A Gitea record carries
+`not-applicable`: no validator run exists for it, so it matches no
+validator rule and falls through to the build rules. Skipped rules
+never change the status on their own; a finding with an unrecognized
+severity reads as warnings, never clean.
+
+Ruleset rules (version 6): `validator-errors` requests changes on
+`validator.status` `errors`; `validator-warnings` posts a triage
+comment on `warnings`, and accept stays eligible. `validator-unknown`
+escalates on `unknown` (OBS records only — a Gitea record carries
+`not-applicable`): a run that never graded — no single submit, a
+missing source package, an unresolvable link, or a missing pin —
+goes to the human tier instead of falling through to a later rule.
+The validator rules are the 12th, 13th, and 14th of 20 rules, after
+`failed-build-submit` and before `review-asked-pending`: a submit-side
+build failure escalates first, and a validator verdict fires instead
+of parking on the pending ask. Request-changes and comment bodies render rule plus
+message; auto comments never quote raw submission text.
+
+Accept-stage freshness guard (OBS records only): before an accept posts, the accept
+stage re-proves the graded trees — the source re-listed at the
+reviewed revision against the graded `source_srcmd5`, the target
+re-listed at current. A moved target, or a linked side whose
+expanded tree the listing cannot prove unchanged, re-runs the
+registry on the fresh trees. The accept proceeds only on a clean
+re-run with the live diff still trivial-only; anything else
+refuses the accept for the run, and the next refresh re-grades
+the submission. A run that never graded (`unknown`), or a graded
+tree whose identity cannot be proven, refuses and escalates for a
+human decision.
 
 ### Risk flags
 

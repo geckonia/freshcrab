@@ -2632,8 +2632,10 @@ pub struct SignalSnapshot {
     pub server: ServerSignal,
     /// The validator signal: the validator registry run over the
     /// submission's file sets. `status` is `clean` | `warnings` |
-    /// `errors` | `unknown`. Unknown for snapshots written before
-    /// the signal existed, so an unread check never reads as clean.
+    /// `errors` | `unknown` | `not-applicable`. Unknown for snapshots
+    /// written before the signal existed, so an unread check never
+    /// reads as clean; `not-applicable` for records the validator
+    /// never runs over (Gitea).
     #[serde(default)]
     pub validator: ValidatorSignal,
     /// Signal reads that failed, in the form `signal: error`.
@@ -2907,14 +2909,18 @@ pub struct ValidatorFinding {
 
 /// The validator signal: the validator registry run over the
 /// submission's file sets. `status` is `clean` | `warnings` |
-/// `errors` | `unknown`. The status comes from the findings, in
-/// order: `unknown` when the run never happened (the fetch failed
-/// or the run errored, named in `reason`), `errors` when any
-/// finding is an error, `warnings` when any finding is a warning
-/// (or has an unrecognized severity) and none is an error, `clean`
-/// only when there are no findings at all. Skipped rules never
-/// change the status on their own: a run that could not run some
-/// rules still reports the status its findings support.
+/// `errors` | `unknown` | `not-applicable`. The status comes from
+/// the findings, in order: `unknown` when the run never happened
+/// (the fetch failed or the run errored, named in `reason`),
+/// `errors` when any finding is an error, `warnings` when any
+/// finding is a warning (or has an unrecognized severity) and none
+/// is an error, `clean` only when there are no findings at all.
+/// `not-applicable` is not a run outcome at all: a record the
+/// validator never runs over (Gitea) carries it, so it matches no
+/// validator rule and falls through to the build rules. Skipped
+/// rules never change the status on their own: a run that could
+/// not run some rules still reports the status its findings
+/// support.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatorSignal {
     #[serde(default = "default_unknown")]
@@ -2973,6 +2979,23 @@ impl ValidatorSignal {
             reason,
             source_srcmd5,
             target_srcmd5,
+        }
+    }
+
+    /// A signal for a record the validator never runs over
+    /// (Gitea): no run exists for it, so the status matches no
+    /// validator rule and the record falls through to the build
+    /// rules. Distinct from `unknown`, which is an OBS run that
+    /// never graded and escalates for a human.
+    pub fn not_applicable() -> Self {
+        ValidatorSignal {
+            status: "not-applicable".to_string(),
+            rules: Vec::new(),
+            findings: Vec::new(),
+            skipped: Vec::new(),
+            reason: None,
+            source_srcmd5: None,
+            target_srcmd5: None,
         }
     }
 
@@ -7568,9 +7591,11 @@ pub fn read_signals(
     // The validator registry run over the submission's file sets
     // (leaf 3): an OBS record with a single submit action reads
     // the source at the reviewed rev and the target at current
-    // and carries the run's signal; anything else stays unknown
-    // — Gitea is a follow-up leaf, and a record that never
-    // reached the single-submit check never ran.
+    // and carries the run's signal; a Gitea record carries
+    // `not-applicable` — no validator run exists for it, so it
+    // matches no validator rule. A record that never reached the
+    // single-submit check never ran, and stays `unknown` by the
+    // default arm.
     let validator = match (&reference, &obs_request, &submit_listings) {
         (PullRequestRef::Obs(_), Some(request), Some((source_listing, target_listing))) => {
             read_validator_signal(
@@ -7597,6 +7622,7 @@ pub fn read_signals(
                 .unwrap_or(NO_TARGET_PROJECT);
             ValidatorSignal::unknown(Some(reason.to_string()))
         }
+        (PullRequestRef::Gitea { .. }, _, _) => ValidatorSignal::not_applicable(),
         _ => ValidatorSignal::default(),
     };
 
@@ -12392,10 +12418,12 @@ enum ValidatorFreshness {
     /// identity cannot be proven (no srcmd5 on the graded run
     /// or the fresh listing): refuse and escalate for a human
     /// — the design routes unknown to the human tier, and the
-    /// ruleset carries no rule for it (the accept rules never
-    /// inspect the validator), so waving an ungraded or
+    /// ruleset carries `validator-unknown` for it, so waving an ungraded or
     /// unprovable submission through would accept evidence
-    /// that was never produced.
+    /// that was never produced. The guard stays as the accept
+    /// path's own check: classification runs before the accept
+    /// stage, and the guard refuses here even when a record
+    /// reaches accept without a human verdict.
     Ungraded(String),
 }
 
@@ -24310,7 +24338,10 @@ mod tests {
         // `Ungraded` here proves the guard decided before any
         // read.
         let source = FakeSource::new(vec![]);
-        let snapshot = base_snapshot();
+        // The fixture carries a graded clean run now, so the
+        // never-ran signal is set explicitly here.
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::unknown(None);
         assert_eq!(snapshot.validator.status, "unknown");
         let ValidatorFreshness::Ungraded(reason) =
             check_validator_freshness(&source, &PullRequestRef::Obs(123), &snapshot)
@@ -28033,10 +28064,9 @@ mod tests {
     }
 
     #[test]
-    fn read_signals_validator_gitea_stays_unknown() {
-        // Gitea records are not validated in the first cut: the
-        // signal stays the default unknown, and no OBS read is
-        // attempted for it.
+    fn read_signals_validator_gitea_is_not_applicable() {
+        // Gitea records are not validated: the signal is
+        // `not-applicable`, and no OBS read is attempted for it.
         let source = FakeSource::new(vec![])
             .with_show(
                 "gitea:alice/foo#7",
@@ -28057,7 +28087,7 @@ mod tests {
             )
             .with_diff("gitea:alice/foo#7", Ok(BUMP_DIFF.to_string()));
         let snapshot = validator_snapshot_for(&source, "gitea:alice/foo#7", "gitea");
-        assert_eq!(snapshot.validator.status, "unknown");
+        assert_eq!(snapshot.validator.status, "not-applicable");
         assert_eq!(snapshot.validator.reason, None);
         assert!(
             snapshot.read_errors.is_empty(),
@@ -29291,7 +29321,9 @@ mod tests {
             },
             read_errors: Vec::new(),
             stamp_inputs: None,
-            validator: ValidatorSignal::default(),
+            // A graded clean run: the fixture is the green record,
+            // and the unknown case is pinned by its own tests.
+            validator: ValidatorSignal::clean(Some("srcmd5".to_string()), None),
         }
     }
 
@@ -29361,7 +29393,7 @@ mod tests {
     #[test]
     fn ruleset_shipped_file_loads() {
         let ruleset = shipped_ruleset();
-        assert_eq!(ruleset.version, "5");
+        assert_eq!(ruleset.version, "6");
         assert!(
             ruleset.rules.iter().any(|r| r.name == "clean-bump"),
             "shipped ruleset carries the clean-bump rule"
@@ -29384,6 +29416,10 @@ mod tests {
         assert!(
             ruleset.rules.iter().any(|r| r.name == "validator-warnings"),
             "shipped ruleset carries the validator-warnings rule"
+        );
+        assert!(
+            ruleset.rules.iter().any(|r| r.name == "validator-unknown"),
+            "shipped ruleset carries the validator-unknown rule"
         );
     }
 
@@ -29677,19 +29713,113 @@ mod tests {
     }
 
     #[test]
-    fn classify_validator_unknown_and_clean_fall_through() {
+    fn classify_validator_unknown_is_human_escalation() {
         let ruleset = shipped_ruleset();
-        // Unknown (the run never happened) matches no validator
-        // rule: the record falls through to the accept rules, and
-        // the fail-closed default is the human tier only when
-        // nothing else matches.
+        // Unknown (the run never happened) escalates on its own
+        // rule: with no read error the failed-read rule does not
+        // catch it, so without `validator-unknown` the record
+        // would fall through to the accept rules instead. The
+        // fixture carries a graded clean run, so the signal is
+        // set explicitly here.
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::unknown(Some(
+            "validator: source package home:alice/foo not found".to_string(),
+        ));
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "human");
+        assert_eq!(verdict.action, "escalate-human");
+        assert_eq!(verdict.rule.as_deref(), Some("validator-unknown"));
+        assert!(verdict.question.is_some());
+        // Clean matches no validator rule and falls through.
         let verdict = classify(&ruleset, &base_snapshot());
         assert_eq!(verdict.rule.as_deref(), Some("clean-bump"));
-        // Clean likewise matches no validator rule.
+    }
+
+    #[test]
+    fn classify_validator_unknown_beats_a_pending_review_ask() {
+        let ruleset = shipped_ruleset();
+        // Every live Factory SR carries a pending review-team
+        // ask, so an unknown run that waited behind
+        // review-asked-pending could never escalate on a real SR:
+        // the validator verdict precedes the ask hold. The build
+        // is unknown here on purpose: the verdict does not wait
+        // on builds either — except a submit-side build failure,
+        // which keeps its human escalation above the validator.
         let mut snapshot = base_snapshot();
-        snapshot.validator = ValidatorSignal::clean(Some("srcmd5".to_string()), None);
+        snapshot.review.state = "asked_pending".to_string();
+        snapshot.build.status = "unknown".to_string();
+        snapshot.validator = ValidatorSignal::unknown(Some(
+            "validator: link of home:alice/foo does not resolve".to_string(),
+        ));
         let verdict = classify(&ruleset, &snapshot);
-        assert_eq!(verdict.rule.as_deref(), Some("clean-bump"));
+        assert_eq!(verdict.tier, "human");
+        assert_eq!(verdict.action, "escalate-human");
+        assert_eq!(verdict.rule.as_deref(), Some("validator-unknown"));
+    }
+
+    #[test]
+    fn classify_validator_unknown_beats_clean_bump_and_accept_trivial() {
+        let ruleset = shipped_ruleset();
+        // An ungraded record that is otherwise a clean bump
+        // escalates instead of getting the automatic comment.
+        let mut snapshot = base_snapshot();
+        snapshot.validator = ValidatorSignal::unknown(Some(
+            "validator: submit action names no target project".to_string(),
+        ));
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.rule.as_deref(), Some("validator-unknown"));
+        // And a trivial diff with an unknown run is an
+        // escalation, never auto accept-trivial.
+        let mut snapshot = base_snapshot();
+        snapshot.diff.files = vec!["foo.changes".to_string()];
+        snapshot.diff.spec_changed = false;
+        snapshot.diff.version_bump_only = false;
+        snapshot.diff.trivial_only = true;
+        snapshot.diff.new_version = None;
+        snapshot.validator = ValidatorSignal::unknown(Some(
+            "validator: source listing carries no srcmd5 and the submit action names no source rev; refusing to read at latest"
+                .to_string(),
+        ));
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "human");
+        assert_eq!(verdict.action, "escalate-human");
+        assert_eq!(verdict.rule.as_deref(), Some("validator-unknown"));
+    }
+
+    #[test]
+    fn classify_gitea_record_reaches_build_unknown() {
+        let ruleset = shipped_ruleset();
+        // A Gitea record carries no validator run: the signal is
+        // `not-applicable`, so the validator-unknown rule never
+        // fires for it and the record holds on build-unknown
+        // instead of escalating to a human. The snapshot comes
+        // from `read_signals`, the same fixture the signal test
+        // pins: no OBS read is attempted for it.
+        let source = FakeSource::new(vec![])
+            .with_show(
+                "gitea:alice/foo#7",
+                Ok({
+                    let mut pr = fake_pr(
+                        PullRequestRef::Gitea {
+                            owner: "alice".to_string(),
+                            repo: "foo".to_string(),
+                            number: 7,
+                        },
+                        PullRequestStatus::Open,
+                        "alice/foo",
+                        Some("main"),
+                    );
+                    pr.author = "alice".to_string();
+                    pr
+                }),
+            )
+            .with_diff("gitea:alice/foo#7", Ok(BUMP_DIFF.to_string()));
+        let snapshot = validator_snapshot_for(&source, "gitea:alice/foo#7", "gitea");
+        assert_eq!(snapshot.validator.status, "not-applicable");
+        let verdict = classify(&ruleset, &snapshot);
+        assert_eq!(verdict.tier, "mid");
+        assert_eq!(verdict.action, "hold");
+        assert_eq!(verdict.rule.as_deref(), Some("build-unknown"));
     }
 
     #[test]
@@ -29883,7 +30013,7 @@ mod tests {
         assert_eq!(clean_record.tier, "auto");
         assert_eq!(clean_record.action.as_deref(), Some("comment"));
         assert_eq!(clean_record.matched_rule.as_deref(), Some("clean-bump"));
-        assert_eq!(clean_record.ruleset_version.as_deref(), Some("5"));
+        assert_eq!(clean_record.ruleset_version.as_deref(), Some("6"));
         assert_eq!(clean_record.status, "triaged");
         let failed_record = queue.find("default", "obs:124").unwrap();
         assert_eq!(failed_record.tier, "human");
@@ -30706,7 +30836,7 @@ mod tests {
         assert_eq!(item.reference, "obs:124");
         assert_eq!(item.instance, "default");
         assert_eq!(item.tier, "human");
-        assert_eq!(item.ruleset_version.as_deref(), Some("5"));
+        assert_eq!(item.ruleset_version.as_deref(), Some("6"));
         assert!(item.signal_snapshot.is_some());
         assert!(item.question.contains("signal read failed"));
 
@@ -30830,7 +30960,7 @@ mod tests {
         assert!(body.contains("author: someone (package maintainer)"));
         assert!(body.contains("package: foo"));
         assert!(body.contains("server: open"));
-        assert!(body.contains("validator: unknown"));
+        assert!(body.contains("validator: clean"));
         assert!(!body.contains("ruleset"));
         assert!(check_comment_body(&body).is_ok());
     }
@@ -36858,13 +36988,14 @@ mod tests {
     }
 
     #[test]
-    fn accept_trivial_on_escalates_an_ungraded_submission() {
-        // The snapshot's validator never ran, so the guard
-        // escalates for a human instead of posting on
-        // ungraded evidence. This test builds its own queue
-        // with the plain trivial snapshot: `accept_queue`
-        // stores the graded one. The fake serves no guard
-        // reads at all, proving the decision precedes them.
+    fn accept_trivial_on_never_acts_on_an_ungraded_submission() {
+        // The snapshot's validator never ran, so the shipped
+        // ruleset escalates it at classify time: the record
+        // never reaches accept as an auto verdict, and the
+        // accept stage posts nothing on ungraded evidence.
+        // The freshness guard's own escalation is pinned at
+        // the guard level; accept simply never acts on a
+        // submission the ruleset did not grade.
         let path = tmp_path("accept-ungraded");
         {
             let live_run = live();
@@ -36878,10 +37009,14 @@ mod tests {
                 "someone",
                 Some(fake_pr_binding()),
             ));
+            // The fixture carries a graded clean run now, so the
+            // never-ran signal is set explicitly here.
+            let mut snapshot = trivial_snapshot();
+            snapshot.validator = ValidatorSignal::unknown(None);
             queue.set_signal_snapshot(
                 "default",
                 "obs:123",
-                serde_json::to_value(trivial_snapshot()).unwrap(),
+                serde_json::to_value(snapshot).unwrap(),
             );
             queue.save(&live_run).unwrap();
         }
@@ -36889,6 +37024,11 @@ mod tests {
             let live_run = live();
             let mut store = Queue::open(&path).unwrap();
             classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+            let queue = ReviewQueue::new(&mut store);
+            let record = queue.find("default", "obs:123").unwrap();
+            assert_eq!(record.status, "escalated");
+            assert_eq!(record.tier, "human");
+            assert_eq!(record.matched_rule.as_deref(), Some("validator-unknown"));
         }
         let source = FakeSource::new(vec![])
             .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
@@ -36897,7 +37037,7 @@ mod tests {
         let report = run_graded_accept(&path, &source);
         assert_eq!(report.posted, 0);
         assert_eq!(report.graces_started, 0);
-        assert_eq!(report.escalated, 1);
+        assert_eq!(report.escalated, 0);
         assert!(source.posted().is_empty());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -43638,7 +43778,7 @@ mod tests {
                     .unwrap()
                     .ruleset_version
                     .as_deref(),
-                Some("5")
+                Some("6")
             );
             q.lock_record("default", "obs:123", "worker-1", 1000, &live_run)
                 .unwrap();
@@ -43695,7 +43835,7 @@ mod tests {
                     .unwrap()
                     .ruleset_version
                     .as_deref(),
-                Some("5")
+                Some("6")
             );
             // Park it again, now classified: the park carries the
             // real fingerprint and survives the next classify.

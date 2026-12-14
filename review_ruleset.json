@@ -1,5 +1,5 @@
 {
-  "version": "5",
+  "version": "6",
   "rules": [
     {
       "name": "failed-read",
@@ -187,6 +187,19 @@
       ],
       "action": "comment",
       "message": "The validator registry reports warnings for this submission; a triage comment is posted. Human accept stays eligible."
+    },
+    {
+      "name": "validator-unknown",
+      "when": [
+        {
+          "op": "eq",
+          "path": "validator.status",
+          "value": "unknown"
+        }
+      ],
+      "action": "escalate-human",
+      "message": "The validator run never graded this submission, so the item cannot be judged green.",
+      "question": "The validator run never graded this submission — what does the run's reason say, and does a human need to take this one?"
     },
     {
       "name": "review-asked-pending",

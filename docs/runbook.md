@@ -662,6 +662,18 @@ while it is `pending` the fix work is queued; `blocked` or
 `escalated` means it needs a human (see `worker/brief.md` for what
 escalates).
 
+## Validator freshness at accept
+
+Before an accept posts, the accept stage re-proves the trees the
+validator run graded: the source re-listed at the reviewed
+revision, the target re-listed at current, the registry re-run on
+the fresh trees when either moved. An accept refused on that
+re-prove is refused for the run only — nothing is broken, and the
+next cycle re-grades the submission and classifies it again. A
+submission whose run never graded, or whose graded tree cannot be
+proven, escalates for a human decision instead; that one needs a
+human, the refused accept does not.
+
 ## Tools in the container
 
 All worker tools are the distro versions, installed with zypper from
