@@ -691,41 +691,33 @@ fn per_host_token_names(env_names: &[String]) -> Vec<String> {
 }
 
 /// The per-instance OBS credential variables for the selected
-/// instance only: the `GEECTL_OBS_USERNAME_<ALIAS>` /
-/// `GEECTL_OBS_PASSWORD_<ALIAS>` / `GEECTL_OBS_APIKEY_<ALIAS>`
-/// names in `env_names` whose `<ALIAS>` is the uppercased alias
-/// of the instance the worker runs for. `alias` is the RESOLVED
-/// alias (see `ObsGateway::resolve_instance`): the filing alias
-/// for an unlabeled entry, the label itself for a tagged one —
-/// never the raw entry label, so a worker for a named filing
-/// alias receives that alias's variables instead of the
-/// `_DEFAULT` set. Every other alias's variables are withheld:
-/// a worker never receives another instance's credentials.
-/// `_FILE` variants are host paths, meaningless inside the
-/// container, so they are never passed: a suffix of exactly
-/// `FILE` or starting with `FILE_` is excluded. Sorted,
-/// deduplicated: the passthrough order is deterministic. The
-/// plain pair is already in [`CREDENTIAL_ENV`], so it never
+/// instance only: the username, password, and API-key names
+/// [`geectl::auth::obs_alias_vars`] derives for the alias, when
+/// present in `env_names`. `alias` is the RESOLVED alias (see
+/// `ObsGateway::resolve_instance`): the filing alias for an
+/// unlabeled entry, the label itself for a tagged one — never
+/// the raw entry label, so a worker for a named filing alias
+/// receives that alias's variables instead of the `_DEFAULT`
+/// set. Every other alias's variables are withheld: a worker
+/// never receives another instance's credentials. The `_FILE`
+/// variants [`geectl::auth::obs_alias_vars`] also derives are
+/// host paths, meaningless inside the container, so they are
+/// never passed. Deriving the names from geectl keeps the
+/// spelling in one place: an alias named `file` keeps its own
+/// variables instead of losing them to a `_FILE` exclusion.
+/// Sorted, deduplicated: the passthrough order is deterministic.
+/// The plain pair is already in [`CREDENTIAL_ENV`], so it never
 /// appears here.
 fn per_instance_obs_names(env_names: &[String], alias: &str) -> Vec<String> {
-    let alias = alias.to_ascii_uppercase();
+    let (username_var, password_var, _, apikey_var, _) = geectl::auth::obs_alias_vars(alias);
+    let wanted = [
+        username_var.as_str(),
+        password_var.as_str(),
+        apikey_var.as_str(),
+    ];
     let mut names: Vec<String> = env_names
         .iter()
-        .filter(|name| {
-            let Some(suffix) = name
-                .strip_prefix("GEECTL_OBS_USERNAME_")
-                .or_else(|| name.strip_prefix("GEECTL_OBS_PASSWORD_"))
-                .or_else(|| name.strip_prefix("GEECTL_OBS_APIKEY_"))
-            else {
-                return false;
-            };
-            suffix == alias
-                && suffix != "FILE"
-                && !suffix.starts_with("FILE_")
-                && suffix
-                    .chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-        })
+        .filter(|name| wanted.contains(&name.as_str()))
         .cloned()
         .collect();
     names.sort();
@@ -734,13 +726,15 @@ fn per_instance_obs_names(env_names: &[String], alias: &str) -> Vec<String> {
 }
 
 /// The plain OBS credential names in [`CREDENTIAL_ENV`]: the
-/// geectl pair and API key. They are the default instance's
-/// credentials.
+/// geectl pair and API key, named by geectl's `OBS_*_VAR`
+/// constants. They are the default instance's credentials.
 fn is_obs_credential_name(name: &str) -> bool {
-    matches!(
-        name,
-        "GEECTL_OBS_USERNAME" | "GEECTL_OBS_PASSWORD" | "GEECTL_OBS_APIKEY"
-    )
+    [
+        geectl::auth::OBS_USERNAME_VAR,
+        geectl::auth::OBS_PASSWORD_VAR,
+        geectl::auth::OBS_APIKEY_VAR,
+    ]
+    .contains(&name)
 }
 
 /// The fixed credential env names for one resolved instance:
@@ -1609,6 +1603,74 @@ mod tests {
                 "GEECTL_OBS_APIKEY_SUSE",
                 "GEECTL_OBS_PASSWORD_SUSE",
                 "GEECTL_OBS_USERNAME_SUSE",
+                "ANTHROPIC_API_KEY",
+            ]
+            .into_iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn credential_env_names_keep_a_file_alias_own_vars() {
+        // An alias named `file` keeps its own variables: the
+        // names derive from geectl, so `GEECTL_OBS_USERNAME_FILE`
+        // is the alias's username variable, not a file variant —
+        // and the `_FILE` variants for that alias still never
+        // pass, since they are host paths.
+        let env = [
+            "GEECTL_OBS_USERNAME_FILE".to_string(),
+            "GEECTL_OBS_PASSWORD_FILE".to_string(),
+            "GEECTL_OBS_APIKEY_FILE".to_string(),
+            "GEECTL_OBS_PASSWORD_FILE_FILE".to_string(),
+            "GEECTL_OBS_APIKEY_FILE_FILE".to_string(),
+        ];
+        assert_eq!(
+            credential_env_names_in(
+                "anthropic/claude-opus-4-1",
+                &env,
+                &ResolvedInstance {
+                    alias: "file".to_string(),
+                    is_default: false,
+                    url: String::new(),
+                },
+            ),
+            vec![
+                "GITHUB_TOKEN",
+                "GITLAB_TOKEN",
+                "GEECTL_OBS_APIKEY_FILE",
+                "GEECTL_OBS_PASSWORD_FILE",
+                "GEECTL_OBS_USERNAME_FILE",
+                "ANTHROPIC_API_KEY",
+            ]
+            .into_iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+        );
+        // The same holds for a `file_*` alias: its own
+        // variables pass, its `_FILE` variants do not.
+        let env = [
+            "GEECTL_OBS_USERNAME_FILE_SUSE".to_string(),
+            "GEECTL_OBS_PASSWORD_FILE_SUSE".to_string(),
+            "GEECTL_OBS_APIKEY_FILE_SUSE".to_string(),
+            "GEECTL_OBS_PASSWORD_FILE_FILE_SUSE".to_string(),
+        ];
+        assert_eq!(
+            credential_env_names_in(
+                "anthropic/claude-opus-4-1",
+                &env,
+                &ResolvedInstance {
+                    alias: "file_suse".to_string(),
+                    is_default: false,
+                    url: String::new(),
+                },
+            ),
+            vec![
+                "GITHUB_TOKEN",
+                "GITLAB_TOKEN",
+                "GEECTL_OBS_APIKEY_FILE_SUSE",
+                "GEECTL_OBS_PASSWORD_FILE_SUSE",
+                "GEECTL_OBS_USERNAME_FILE_SUSE",
                 "ANTHROPIC_API_KEY",
             ]
             .into_iter()
