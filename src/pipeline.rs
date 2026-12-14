@@ -2360,13 +2360,16 @@ pub fn run_pipeline_once(
             for instance in &scan.instances {
                 let obs_arm = instance_clients(geectl_http, instance).obs;
                 if let Some(obs_arm) = obs_arm {
-                    // One OBS client per alias: two scan entries
-                    // sharing an alias (the two defaults) must not
-                    // overwrite each other — the first entry in
-                    // scan order wins, matching how `filing_alias`
-                    // above takes the first URL match, and the
-                    // gate's per-instance reads stay on the
-                    // instance the alias names.
+                    // One OBS client per alias: the enumeration
+                    // rejects an alias naming two OBS URLs, so at
+                    // most one entry per alias carries an OBS
+                    // client — the two defaults share the alias
+                    // but only one carries OBS credentials. The
+                    // first entry in scan order wins as the
+                    // backstop, matching how `filing_alias` above
+                    // takes the first URL match, and the gate's
+                    // per-instance reads stay on the instance the
+                    // alias names.
                     delta_obs.entry(instance.alias.clone()).or_insert(obs_arm);
                 }
             }
