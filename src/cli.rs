@@ -13,7 +13,7 @@ use clap::{CommandFactory, Parser};
     version,
     args_override_self = true,
     about = "Automatic updater and validator for openSUSE Tumbleweed/Factory",
-    long_about = "Report-only by default: prints the queue (packages behind on Factory) \
+    long_about = "Report-only by default: prints the versioned feed envelope (candidates plus coverage) \
         and files nothing. Dry-run mode (default true) is global: the watcher polls the \
         collectors and prints what it WOULD queue, the queue evaluates the dedup rules \
         and prints the decision for each candidate, and the dispatcher logs the would-do \
@@ -32,6 +32,23 @@ pub struct Cli {
     /// Global: available after a subcommand too (`status --packages foo`).
     #[arg(long, value_name = "pkg", action = clap::ArgAction::Append, global = true)]
     pub packages: Option<Vec<String>>,
+
+    /// check only the packages listed in the file (one per line, `#` comments, blank lines skipped).
+    /// Combines with --packages; conflicts with --maintainer.
+    /// Global: available after a subcommand too.
+    #[arg(
+        long,
+        value_name = "path",
+        global = true,
+        conflicts_with = "maintainer"
+    )]
+    pub packages_file: Option<String>,
+
+    /// check only the packages LOGIN maintains on OBS (membership search, role maintainer).
+    /// Conflicts with --packages and --packages-file.
+    /// Global: available after a subcommand too.
+    #[arg(long, value_name = "login", global = true, conflicts_with_all = ["packages", "packages_file"])]
+    pub maintainer: Option<String>,
 
     /// path to the queue state file
     #[arg(long, value_name = "path", default_value = "queue.json")]
@@ -272,6 +289,8 @@ mod tests {
         let cli = Cli::try_parse_from(["freshcrab"]).unwrap();
         assert_eq!(cli.config, "config.yaml");
         assert_eq!(cli.packages, None);
+        assert_eq!(cli.packages_file, None);
+        assert_eq!(cli.maintainer, None);
         assert_eq!(cli.queue, "queue.json");
         assert_eq!(cli.review_ruleset, "review_ruleset.json");
         assert_eq!(cli.review_decide, None);
@@ -529,6 +548,60 @@ mod tests {
     fn repeated_packages_accumulates() {
         let cli = Cli::try_parse_from(["freshcrab", "--packages", "a", "--packages", "b"]).unwrap();
         assert_eq!(cli.packages, Some(vec!["a".to_string(), "b".to_string()]));
+    }
+
+    #[test]
+    fn packages_file_parsed() {
+        let cli = Cli::try_parse_from(["freshcrab", "--packages-file", "pkgs.txt"]).unwrap();
+        assert_eq!(cli.packages_file, Some("pkgs.txt".to_string()));
+        assert_eq!(cli.maintainer, None);
+    }
+
+    #[test]
+    fn maintainer_parsed() {
+        let cli = Cli::try_parse_from(["freshcrab", "--maintainer", "alice"]).unwrap();
+        assert_eq!(cli.maintainer, Some("alice".to_string()));
+        assert_eq!(cli.packages, None);
+        assert_eq!(cli.packages_file, None);
+    }
+
+    #[test]
+    fn maintainer_conflicts_with_packages() {
+        let err = Cli::try_parse_from(["freshcrab", "--maintainer", "alice", "--packages", "foo"])
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn packages_conflicts_with_maintainer() {
+        let err = Cli::try_parse_from(["freshcrab", "--packages", "foo", "--maintainer", "alice"])
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn maintainer_conflicts_with_packages_file() {
+        let err = Cli::try_parse_from([
+            "freshcrab",
+            "--maintainer",
+            "alice",
+            "--packages-file",
+            "pkgs.txt",
+        ])
+        .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            clap::error::ErrorKind::ArgumentConflict,
+            "{err}"
+        );
     }
 
     #[test]

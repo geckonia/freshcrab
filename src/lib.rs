@@ -25,6 +25,7 @@ pub mod dispatcher;
 pub mod dry_run;
 pub mod error;
 pub mod factory;
+pub mod feed;
 pub mod forward;
 pub mod gates;
 pub mod handover;

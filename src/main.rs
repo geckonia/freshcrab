@@ -1,6 +1,6 @@
 //! Command-line entry point for the freshcrab watcher and dispatcher.
 //!
-//! Report-only by default: prints the queue (packages behind on Factory)
+//! Report-only by default: prints the versioned feed envelope (candidates plus coverage)
 //! and files nothing. The config file controls the package set, the
 //! exclusions, and the kill switch.
 //!
@@ -256,10 +256,11 @@ fn main() -> ExitCode {
     // The daemon subcommand is detected before the hygiene branch
     // (which moves `cli.command`): the daemon shares the one-shot
     // setup below (config load, dry-run resolve, clients), so only
-    // its --config is kept here. `--packages` scopes the one-shot
+    // its --config is kept here. The scope flags (`--packages`,
+    // `--packages-file`, `--maintainer`) scope the one-shot
     // watcher only — the daemon polls the broad default from the
     // config — and `--review-decide` records a decision with the
-    // one-shot path, never inside the loop; both are refused, like
+    // one-shot path, never inside the loop; all are refused, like
     // hygiene's unused flags. `--queue` and `--review-ruleset` are
     // consumed (the queue store and the pipeline's ruleset), and
     // `--live` / `--dry-run` set the mode like the one-shot path.
@@ -271,6 +272,14 @@ fn main() -> ExitCode {
             &[
                 (
                     "packages",
+                    "the daemon polls the broad default from the config",
+                ),
+                (
+                    "packages_file",
+                    "the daemon polls the broad default from the config",
+                ),
+                (
+                    "maintainer",
                     "the daemon polls the broad default from the config",
                 ),
                 ("review_decide", "record decisions with the one-shot path"),
@@ -305,6 +314,8 @@ fn main() -> ExitCode {
             "decide",
             &[
                 ("packages", "the decision answers one package"),
+                ("packages_file", "the decision answers one package"),
+                ("maintainer", "the decision answers one package"),
                 ("review_ruleset", "the decision lands in the queue store"),
                 ("testing", "the decision files nothing"),
                 ("no_testing", "the decision files nothing"),
@@ -348,6 +359,8 @@ fn main() -> ExitCode {
                 ("review_decide", "record decisions with the one-shot path"),
                 ("testing", "the view is read-only"),
                 ("no_testing", "the view is read-only"),
+                ("packages_file", "the view scopes with --packages"),
+                ("maintainer", "the view scopes with --packages"),
             ],
         ) {
             return code;
@@ -366,6 +379,8 @@ fn main() -> ExitCode {
             "clear-backoff",
             &[
                 ("packages", "name the package with --package"),
+                ("packages_file", "name the package with --package"),
+                ("maintainer", "name the package with --package"),
                 ("review_ruleset", "the command reads no ruleset"),
                 ("review_decide", "the command records no decision"),
                 ("testing", "the command files nothing"),
@@ -401,6 +416,8 @@ fn main() -> ExitCode {
             "record-verdict",
             &[
                 ("packages", "the grade answers one record"),
+                ("packages_file", "the grade answers one record"),
+                ("maintainer", "the grade answers one record"),
                 ("review_ruleset", "the grade stages on the queue store"),
                 ("review_decide", "record one verdict per run"),
                 ("testing", "the grade files nothing"),
@@ -443,6 +460,8 @@ fn main() -> ExitCode {
             "heartbeat",
             &[
                 ("packages", "the report answers one target"),
+                ("packages_file", "the report answers one target"),
+                ("maintainer", "the report answers one target"),
                 ("review_ruleset", "the report lands in the queue store"),
                 ("review_decide", "record one report per run"),
                 ("testing", "the report files nothing"),
@@ -495,7 +514,7 @@ fn main() -> ExitCode {
         // the first refused flag wins: the checks run from one
         // ordered list, not three statements that can drift
         // apart.
-        let refusals: [(&str, &str, bool); 7] = [
+        let refusals: [(&str, &str, bool); 9] = [
             (
                 "live",
                 "the sweeps are report-only without --enforce",
@@ -505,6 +524,16 @@ fn main() -> ExitCode {
                 "packages",
                 "the sweeps read their projects from the config",
                 matches.value_source("packages") == Some(ValueSource::CommandLine),
+            ),
+            (
+                "packages-file",
+                "the sweeps read their projects from the config",
+                matches.value_source("packages_file") == Some(ValueSource::CommandLine),
+            ),
+            (
+                "maintainer",
+                "the sweeps read their projects from the config",
+                matches.value_source("maintainer") == Some(ValueSource::CommandLine),
             ),
             (
                 "queue",
@@ -562,7 +591,9 @@ fn main() -> ExitCode {
         .as_ref()
         .and_then(|c| c.clone())
         .unwrap_or(cli.config);
-    let packages = cli.packages;
+    let mut packages = cli.packages;
+    let packages_file = cli.packages_file;
+    let maintainer = cli.maintainer;
     let queue_path = cli.queue;
     let review_ruleset_path = cli.review_ruleset;
     let cli_dry_run = if cli.dry_run {
@@ -1118,12 +1149,21 @@ fn main() -> ExitCode {
     // belt-and-braces for that exemption, not a live branch.
     if config.kill_switch && daemon_config.is_none() && status_config.is_none() {
         // The human message goes to stderr; stdout stays valid JSON
-        // (an empty report) so `freshcrab | jq` keeps working when the
-        // pipeline is paused. The daemon does not exit here: its
+        // (the paused envelope) so `freshcrab | jq` keeps working when
+        // the pipeline is paused. The daemon does not exit here: its
         // cycle checks the kill switch each round and runs paused
         // (logging, sleeping, re-checking) until it is lifted.
         eprintln!("kill switch is on: pipeline paused, nothing queued.");
-        println!("[]");
+        // The paused feed: the envelope with `paused` true, so the
+        // paused run never reads as a checked-empty feed (see
+        // `freshcrab::feed::FeedReport::paused`).
+        match serde_json::to_string_pretty(&freshcrab::feed::FeedReport::paused()) {
+            Ok(json) => println!("{json}"),
+            Err(e) => {
+                eprintln!("cannot serialize paused feed: {e}");
+                return ExitCode::from(1);
+            }
+        }
         return ExitCode::from(0);
     }
 
@@ -1133,6 +1173,29 @@ fn main() -> ExitCode {
     // decision (`--review-decide`) or a paused pipeline (the kill
     // switch above). Status validates its own copy before its
     // return, above.
+    // `--packages-file` is read here, with `--packages`: both
+    // scope only the watcher run below, so an unreadable file or
+    // an invalid entry must not block the paths that return before
+    // this point. Status validates its own copy before its
+    // return, above; the file is refused on status, so it is
+    // never read for the view.
+    if let Some(path) = &packages_file {
+        match freshcrab::feed::read_packages_file(path) {
+            Ok(list) => {
+                let mut merged = packages.unwrap_or_default();
+                for package in list {
+                    if !merged.contains(&package) {
+                        merged.push(package);
+                    }
+                }
+                packages = Some(merged);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     if let Err(e) = check_packages(&packages) {
         eprintln!("{e}");
         return ExitCode::from(1);
@@ -1175,6 +1238,23 @@ fn main() -> ExitCode {
     };
     let http = UreqClient::new();
     let factory = FactoryClient::new(&obs);
+    // `--maintainer` resolves here, after the OBS and Factory
+    // clients exist and before the watcher is built: the scope is
+    // the login's maintained packages, intersected with Factory,
+    // so the sweep checks only what it can check (see
+    // `freshcrab::feed::resolve_maintainer_scope`). A failed
+    // resolution fails the run loudly — never an empty or broad
+    // scope by accident. Like `--packages` and `--packages-file`,
+    // the scope takes no final save and records no last-cycle dispatch.
+    if let Some(login) = &maintainer {
+        match freshcrab::feed::resolve_maintainer_scope(&factory, &obs, login) {
+            Ok(list) => packages = Some(list),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        }
+    }
     let watcher = Watcher::new(&http, factory, None, &dry_run);
 
     if let Some(_daemon_config) = daemon_config {
@@ -1230,7 +1310,7 @@ fn main() -> ExitCode {
             // The last-cycle dispatch record is what the status
             // view shows: record it for a full one-shot pass too,
             // so the view never reads the cycle before. A scoped
-            // pass (--packages) does not overwrite it — its counts
+            // pass (--packages, --packages-file, --maintainer) does not overwrite it — its counts
             // cover only the scoped packages, and the view would
             // read a partial pass as the last cycle. The save
             // persists the record; in dry-run the save is a no-op,
@@ -1272,7 +1352,7 @@ fn main() -> ExitCode {
 /// at the two use sites (the status view, the pipeline) instead of
 /// at startup: a construction failure must not break the paths that
 /// return before any OBS read — a human decision (`--review-decide`)
-/// or a paused pipeline (the kill switch prints an empty report).
+/// or a paused pipeline (the kill switch prints the paused envelope).
 /// Status needs only this client; the pipeline builds it after the
 /// kill-switch check.
 /// Print the heartbeat report line: the target, which store
@@ -1282,8 +1362,8 @@ fn main() -> ExitCode {
 /// Whether a mid-run save failure still fails a one-shot run:
 /// the final save persisted the queue, including the mutation
 /// the file lacked, so the diagnostic is stale and the run
-/// succeeds. A scoped pass (`--packages`) takes no final save,
-/// so its failure still fails the run.
+/// succeeds. A scoped pass (`--packages`, `--packages-file`,
+/// `--maintainer`) takes no final save, so its failure still fails the run.
 fn save_failure_fails_run(final_save_succeeded: bool, save_failed: bool) -> bool {
     save_failed && !final_save_succeeded
 }

@@ -17,6 +17,8 @@ _freshcrab() {
     _arguments "${_arguments_options[@]}" : \
 '--config=[path to config.yaml]:path:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
 '--queue=[path to the queue state file]:path:_default' \
 '--review-ruleset=[path to the review ruleset file]:path:_default' \
 '--review-decide=[record a human decision (approved | declined | dismissed) on a review item and exit]:INSTANCE:_default:REF:_default:DECISION:_default' \
@@ -42,6 +44,8 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[path to config.yaml (default\: config.yaml, or the top-level --config when given before hygiene)]:path:_default' \
 '*--project=[sweep this OBS project (repeatable; overrides the auto-populated project list)]:project:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
 '--enforce[run the enforcement sweep instead of the report-only sweeps\: delete/remove due entries after grace, with the same guards as the daemon path (open-requests guard, grace, delivery-gated notifications). Dry-run by default; pass --live before hygiene for live enforcement (--live is a top-level flag, not a hygiene flag)]' \
 '-h[Print help]' \
 '--help[Print help]' \
@@ -51,6 +55,8 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--config=[path to config.yaml (default\: config.yaml, or the top-level --config when given before daemon)]:path:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -60,6 +66,8 @@ _arguments "${_arguments_options[@]}" : \
 '--config=[path to config.yaml (default\: config.yaml, or the top-level --config when given before status)]:path:_default' \
 '--limit=[rows shown per instance (default 40; 0 = uncapped). Declines take at most half the rows so open rows always get a share; when open rows are short, the leftover slots backfill from declines. The cut is announced]:n:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -68,6 +76,8 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 '--package=[the package whose unreadable waits to clear]:pkg:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -80,6 +90,8 @@ _arguments "${_arguments_options[@]}" : \
 '--review-event-id=[the server-side review-event id (review items\: part of the approval-evidence triple with --snapshot-hash)]:id:_default' \
 '--snapshot-hash=[the snapshot hash of the exact reviewed revision (review items\: part of the approval-evidence triple with --review-event-id)]:hash:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
 '-h[Print help]' \
 '--help[Print help]' \
 ':package -- the package whose escalated entry the decision answers:_default' \
@@ -90,6 +102,8 @@ _arguments "${_arguments_options[@]}" : \
 '--grade=[the grade of the finding the verdict grades\: low | nit (FIXABLE only)]:grade:_default' \
 '--stamp-key=[the stamp key derived from fresh forge reads contemporaneous with the grade]:key:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
 '--touches-secrets[the finding touches secrets (FIXABLE only)]' \
 '--touches-auth[the finding touches authentication (FIXABLE only)]' \
 '--touches-secrecy[the finding touches secrecy (FIXABLE only)]' \
@@ -110,6 +124,8 @@ _arguments "${_arguments_options[@]}" : \
 '--gate-stamp-tree=[the gate-stamp tree key for the tree under work]:tree:_default' \
 '--instance=[the instance the item lives on\: the reference carries no host and the entry identity is (package, instance), so the same ref or package on two instances is two items — without this, an ambiguous target is refused]:instance:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
 '--pending-filing[a filing is pending for this item]' \
 '-h[Print help]' \
 '--help[Print help]' \

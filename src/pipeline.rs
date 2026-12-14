@@ -3047,8 +3047,14 @@ pub fn run_pipeline_once(
     // the watcher's staging state, not a filing). `dry_run` is the
     // flag that prevents all writes.
     if config.report_only {
-        let json = serde_json::to_string_pretty(&entries)
-            .map_err(|e| format!("cannot serialize queue: {e}"))?;
+        // The stdout JSON is the versioned feed envelope, not the
+        // bare entries array: the coverage verdict rides the feed
+        // so a partial sweep is visible in the output, not only on
+        // stderr (see `crate::feed::FeedReport` and
+        // `docs/report-only-feed.md`).
+        let feed = crate::feed::FeedReport::report_only(entries, &coverage, save_failed);
+        let json = serde_json::to_string_pretty(&feed)
+            .map_err(|e| format!("cannot serialize report-only feed: {e}"))?;
         return Ok(PipelineReport {
             dispatched: 0,
             filed: 0,

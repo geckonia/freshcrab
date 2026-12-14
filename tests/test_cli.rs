@@ -1008,7 +1008,7 @@ fn review_decide_ignores_invalid_packages() {
 fn paused_pipeline_ignores_invalid_packages() {
     // The kill switch pauses the pipeline before --packages is
     // ever read: an invalid entry must not block the paused
-    // empty-report exit.
+    // envelope exit.
     let dir = std::env::temp_dir().join(format!(
         "freshcrab-test-cli-paused-packages-{}.d",
         std::process::id()
@@ -1029,7 +1029,15 @@ fn paused_pipeline_ignores_invalid_packages() {
         out.status.success(),
         "stdout was: {stdout}\nstderr was: {stderr}"
     );
-    assert_eq!(stdout.trim(), "[]");
+    // The paused run prints the feed envelope with `paused`
+    // true and empty entries — never a checked-empty feed (see
+    // `docs/report-only-feed.md`).
+    let feed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(feed["schema_version"], 1);
+    assert_eq!(feed["paused"], true);
+    assert_eq!(feed["entries"], serde_json::json!([]));
+    assert_eq!(feed["coverage"]["verdict"], "complete");
+    assert_eq!(feed["coverage"]["checked"], 0);
     assert!(
         !stderr.contains("invalid --packages entry"),
         "stderr was: {stderr}"

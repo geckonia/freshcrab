@@ -461,8 +461,9 @@ FRESHCRAB_DRY_RUN=false podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro
 
 ## The dispatcher (report_only: false)
 
-With `report_only: true` (the default) the watcher prints the queue
-and stops. Report-only gates the dispatcher and the acting review
+With `report_only: true` (the default) the watcher prints the
+versioned feed envelope and stops (see
+`docs/report-only-feed.md`). Report-only gates the dispatcher and the acting review
 stages (no comments posted, no changes requested): the watcher still
 enqueues, and in live mode `queue.json` is written (use `dry_run` to
 prevent all writes). With `report_only: false` the dispatcher runs after the
@@ -608,19 +609,34 @@ reporting an unchecked result.
 
 ## Read the queue
 
-The watcher prints the queue as JSON (one entry per work item behind):
+The watcher prints the feed as JSON — the versioned envelope
+documented in `docs/report-only-feed.md`:
 
 ```json
-[
-  {
-    "package": "foo",
-    "factory_version": "1.9",
-    "upstream_version": "2.0",
-    "status": "pending",
-    "target": "factory",
-    "kind": "routine"
-  }
-]
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "package": "foo",
+      "factory_version": "1.9",
+      "upstream_version": "2.0",
+      "source": "repology",
+      "status": "pending",
+      "target": "factory",
+      "kind": "routine"
+    }
+  ],
+  "coverage": {
+    "verdict": "complete",
+    "checked": 1,
+    "failed": [],
+    "lost_sources": [],
+    "undetermined": [],
+    "warnings": []
+  },
+  "save_failed": false,
+  "paused": false
+}
 ```
 
 `target` is the distribution (`factory`; Leap targets are planned —

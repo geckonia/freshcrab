@@ -817,6 +817,56 @@ fn skipped_maintained_project_line(skipped: &SkippedMembership) -> String {
     )
 }
 
+/// One stderr line for a maintained package skipped on a failed
+/// meta read-back: the reference the search carried and the error
+/// that skipped it. Newlines are stripped, so a server-supplied
+/// reference or error cannot break the log line.
+fn skipped_maintained_package_line(skipped: &SkippedMembership) -> String {
+    format!(
+        "maintainer scope: skipped maintained package {}: {}",
+        crate::notify::strip_newlines(&skipped.reference),
+        crate::notify::strip_newlines(&skipped.error)
+    )
+}
+
+/// The packages `login` maintains on OBS (role `maintainer`,
+/// including roles held through a group): the maintainer scope
+/// for the report-only feed (`--maintainer`, see
+/// `docs/report-only-feed.md`). The membership search is the OBS
+/// side of maintainership — the same maintainer roles the git
+/// `_maintainership.json` index mirrors. A meta read that 404s
+/// skips the package instead of failing the list: the skip is
+/// reported, one stderr line each, like the project lookup — a
+/// vanished package must be visible, never silently missing from
+/// the scope. Any other failure fails the whole lookup: an
+/// unexpected response is an error, never a silently partial
+/// scope — a failed scope read must not scope the feed to
+/// nothing or to everything.
+pub fn lookup_maintained_packages(
+    obs: &ObsClient,
+    login: &str,
+) -> Result<Vec<String>, GeectlError> {
+    let client = MembershipClient::new(Some(obs), None);
+    let list = client.list(&MembershipsByPerson {
+        login: login.to_string(),
+        roles: vec!["maintainer".to_string()],
+        kind: Some(MembershipKind::Package),
+        backend: Some(PersonBackend::Obs),
+    })?;
+    for skipped in &list.skipped_items {
+        eprintln!("{}", skipped_maintained_package_line(skipped));
+    }
+    Ok(list
+        .rows
+        .into_iter()
+        // The query already filters to packages; the retain
+        // re-checks the invariant at this seam, so a package
+        // list can never carry a project row.
+        .filter(|row| row.kind == MembershipKind::Package)
+        .map(|row| row.name)
+        .collect())
+}
+
 /// Resolve the projects a hygiene run sweeps: the
 /// `--project` flags first, then the authenticated user's
 /// project-level maintainerships from OBS, minus the
@@ -1342,6 +1392,61 @@ mod tests {
         assert_eq!(
             lookup_maintained_projects(&obs, "bob").unwrap(),
             vec!["home:bob".to_string()]
+        );
+    }
+
+    #[test]
+    fn skipped_maintained_package_line_names_the_reference_and_reason() {
+        let line = skipped_maintained_package_line(&SkippedMembership {
+            reference: "devel:gone/gone\n".to_string(),
+            kind: ErrorKind::NotFound,
+            error: "http status: 404 for https://api.opensuse.org/source/devel:gone/gone/_meta\n"
+                .to_string(),
+        });
+        assert_eq!(
+            line,
+            "maintainer scope: skipped maintained package devel:gone/gone: http status: 404 for https://api.opensuse.org/source/devel:gone/gone/_meta"
+        );
+    }
+
+    #[test]
+    fn lookup_maintained_packages_skips_a_404_package_and_keeps_the_live_one() {
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
+                "<collection matches=\"2\"><package name=\"foo\" project=\"devel:foo\"><title>Foo</title></package><package name=\"gone\" project=\"devel:gone\"><title>Gone</title></package></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:foo/foo/_meta",
+                "<package name=\"foo\" project=\"devel:foo\"><person userid=\"bob\" role=\"maintainer\"/></package>",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/devel:gone/gone/_meta",
+                404,
+                "",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        // The 404 package is skipped, not failed: the lookup
+        // succeeds with the live package only. The skip itself is
+        // reported on stderr by the lookup (one line per skipped
+        // package); stderr is not captured here, so the line's
+        // shape is pinned by
+        // `skipped_maintained_package_line_names_the_reference_and_reason`
+        // above.
+        assert_eq!(
+            lookup_maintained_packages(&obs, "bob").unwrap(),
+            vec!["foo".to_string()]
         );
     }
 
