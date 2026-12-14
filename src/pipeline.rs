@@ -1505,7 +1505,7 @@ fn collect_muse_entry(
             Ok(MarkCollectedOutcome::Marked) | Ok(MarkCollectedOutcome::Gone) => {}
             Ok(MarkCollectedOutcome::NotCompleted) => {
                 eprintln!(
-                    "collect: {}: handover state moved out of completed before the collect mark; leaving the file in place",
+                    "collect: {}: handover no longer completed before the collect mark; leaving the file in place",
                     entry.package
                 );
             }

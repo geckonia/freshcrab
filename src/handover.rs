@@ -1520,7 +1520,7 @@ fn remove_unclaimed_handover(fresh: RecheckedFile) -> Result<RevokeAttempt, Revo
             // re-check read refuses: permanent, not a transient
             // open failure.
             return Err(RevokeError::Permanent(format!(
-                "cannot open handover file {} for removal: {e}",
+                "cannot open handover file {} for removal: not a regular file",
                 fresh.live.display()
             )));
         }
