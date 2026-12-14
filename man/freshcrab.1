@@ -4,9 +4,9 @@
 .SH NAME
 freshcrab \- Automatic updater and validator for openSUSE Tumbleweed/Factory
 .SH SYNOPSIS
-\fBfreshcrab\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-queue\fR] [\fB\-\-review\-ruleset\fR] [\fB\-\-review\-decide\fR] [\fB\-\-dry\-run\fR] [\fB\-\-live\fR] [\fB\-\-testing\fR] [\fB\-\-no\-testing\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
+\fBfreshcrab\fR [\fB\-\-config\fR] [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-maintainer\fR] [\fB\-\-queue\fR] [\fB\-\-review\-ruleset\fR] [\fB\-\-review\-decide\fR] [\fB\-\-dry\-run\fR] [\fB\-\-live\fR] [\fB\-\-testing\fR] [\fB\-\-no\-testing\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fB\-V\fR|\fB\-\-version\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
-Report\-only by default: prints the queue (packages behind on Factory) and files nothing. Dry\-run mode (default true) is global: the watcher polls the collectors and prints what it WOULD queue, the queue evaluates the dedup rules and prints the decision for each candidate, and the dispatcher logs the would\-do plan and the exact SR payload and files nothing. All plan output goes to stderr, so stdout stays machine\-readable JSON. Report\-only mode gates only the dispatcher: the watcher still runs and produces its entries; in live mode it enqueues and the queue state file is still written.
+Report\-only by default: prints the versioned feed envelope (candidates plus coverage) and files nothing. Dry\-run mode (default true) is global: the watcher polls the collectors and prints what it WOULD queue, the queue evaluates the dedup rules and prints the decision for each candidate, and the dispatcher logs the would\-do plan and the exact SR payload and files nothing. All plan output goes to stderr, so stdout stays machine\-readable JSON. Report\-only mode gates only the dispatcher: the watcher still runs and produces its entries; in live mode it enqueues and the queue state file is still written.
 .SH OPTIONS
 .TP
 \fB\-\-config\fR \fI<path>\fR [default: config.yaml]
@@ -14,6 +14,12 @@ path to config.yaml
 .TP
 \fB\-\-packages\fR \fI<pkg>\fR
 check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-\-packages\-file\fR \fI<path>\fR
+check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
+\fB\-\-maintainer\fR \fI<login>\fR
+check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
 .TP
 \fB\-\-queue\fR \fI<path>\fR [default: queue.json]
 path to the queue state file

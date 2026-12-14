@@ -4,7 +4,7 @@
 .SH NAME
 freshcrab\-record\-verdict \- stage a verdict grade for a review record: the daemon reviewer stage records it on the next cycle; dry\-run by default, pass \-\-live before record\-verdict to write (\-\-live is a top\-level flag, not a record\-verdict flag)
 .SH SYNOPSIS
-\fBfreshcrab record\-verdict\fR [\fB\-\-grade\fR] [\fB\-\-packages\fR] [\fB\-\-touches\-secrets\fR] [\fB\-\-touches\-auth\fR] [\fB\-\-touches\-secrecy\fR] [\fB\-\-borderline\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-stamp\-key\fR> <\fIinstance\fR> <\fIref\fR> <\fIrole\fR> <\fIverdict\fR> <\fIgrader\fR> 
+\fBfreshcrab record\-verdict\fR [\fB\-\-grade\fR] [\fB\-\-packages\fR] [\fB\-\-touches\-secrets\fR] [\fB\-\-packages\-file\fR] [\fB\-\-touches\-auth\fR] [\fB\-\-maintainer\fR] [\fB\-\-touches\-secrecy\fR] [\fB\-\-borderline\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fB\-\-stamp\-key\fR> <\fIinstance\fR> <\fIref\fR> <\fIrole\fR> <\fIverdict\fR> <\fIgrader\fR> 
 .SH DESCRIPTION
 stage a verdict grade for a review record: the daemon reviewer stage records it on the next cycle; dry\-run by default, pass \-\-live before record\-verdict to write (\-\-live is a top\-level flag, not a record\-verdict flag)
 .SH OPTIONS
@@ -18,8 +18,14 @@ check only these packages (overrides the config list). Repeatable; each use take
 \fB\-\-touches\-secrets\fR
 the finding touches secrets (FIXABLE only)
 .TP
+\fB\-\-packages\-file\fR \fI<path>\fR
+check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
 \fB\-\-touches\-auth\fR
 the finding touches authentication (FIXABLE only)
+.TP
+\fB\-\-maintainer\fR \fI<login>\fR
+check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
 .TP
 \fB\-\-touches\-secrecy\fR
 the finding touches secrecy (FIXABLE only)

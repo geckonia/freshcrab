@@ -4,7 +4,7 @@
 .SH NAME
 freshcrab\-heartbeat \- report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry\-run by default, pass \-\-live before heartbeat to write (\-\-live is a top\-level flag, not a heartbeat flag)
 .SH SYNOPSIS
-\fBfreshcrab heartbeat\fR [\fB\-\-step\fR] [\fB\-\-branch\-project\fR] [\fB\-\-packages\fR] [\fB\-\-gate\-stamp\-tree\fR] [\fB\-\-pending\-filing\fR] [\fB\-\-instance\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fItarget\fR> 
+\fBfreshcrab heartbeat\fR [\fB\-\-step\fR] [\fB\-\-branch\-project\fR] [\fB\-\-packages\fR] [\fB\-\-gate\-stamp\-tree\fR] [\fB\-\-packages\-file\fR] [\fB\-\-maintainer\fR] [\fB\-\-pending\-filing\fR] [\fB\-\-instance\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fItarget\fR> 
 .SH DESCRIPTION
 report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry\-run by default, pass \-\-live before heartbeat to write (\-\-live is a top\-level flag, not a heartbeat flag)
 .SH OPTIONS
@@ -20,6 +20,12 @@ check only these packages (overrides the config list). Repeatable; each use take
 .TP
 \fB\-\-gate\-stamp\-tree\fR \fI<tree>\fR
 the gate\-stamp tree key for the tree under work
+.TP
+\fB\-\-packages\-file\fR \fI<path>\fR
+check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
+\fB\-\-maintainer\fR \fI<login>\fR
+check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
 .TP
 \fB\-\-pending\-filing\fR
 a filing is pending for this item
