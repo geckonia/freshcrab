@@ -58,12 +58,13 @@ step in that record, with its decision applied, instead of starting cold.
    conditioned block instead: an unconditioned stanza breaks the older
    releases. Otherwise append the block and write the prjconf back
    (`PUT /source/<branch project>/_config`): authenticate the request
-   with the OBS credentials from the environment — the same pair
-   geectl reads — sent as an `Authorization: Basic` header read from
+   with the OBS credentials from the environment
+   (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`, the same pair
+   geectl reads) sent as an `Authorization: Basic` header, read from
    the environment inside the requesting process. Never print the
    credentials, never pass the password on a command line, never put
-   it in a URL. There is no geectl write leaf for prjconf, so the PUT
-   is a raw HTTPS request:
+   it in a URL. No geectl leaf writes back an edited prjconf, so the
+   PUT is a raw HTTPS request:
    ```
    # Prefer rpmcrab-rpmlint-compat over rpmlint/rpmlint-mini from the base distros,
    # but only where the compat package resolves (the Factory/Tumbleweed
