@@ -460,12 +460,18 @@ pub enum NotifyEvent {
     /// An item became blocked or escalated. `reason` is the
     /// escalation reason; `fingerprint` discriminates a
     /// re-escalation from a repeat — the classification fingerprint
-    /// for review records, `None` for updater entries, where the
-    /// reason discriminates instead.
+    /// for review records, the handoff fingerprint for updater
+    /// entries with a handoff, `None` for updater entries without
+    /// one, where the reason discriminates instead. `ask` is the
+    /// question the human answers and `options` the choices
+    /// offered (#632): both ride on the message, both are
+    /// `None`/empty for escalations that carry no question.
     BlockedEscalated {
         item: NotifyItem,
         reason: String,
         fingerprint: Option<String>,
+        ask: Option<String>,
+        options: Vec<String>,
     },
     /// A hygiene entry qualified for removal. `fingerprint` is the
     /// first-qualified time, so a re-qualification after the record
@@ -534,17 +540,56 @@ impl NotifyEvent {
             item: NotifyItem::from_record(record),
             reason: reason.to_string(),
             fingerprint: Some(fingerprint.to_string()),
+            ask: None,
+            options: Vec::new(),
         }
     }
 
-    /// The blocked/escalated event for an updater entry: the
-    /// escalation reason, with no fingerprint (the reason
-    /// discriminates).
+    /// The blocked/escalated event for an updater entry (#632):
+    /// the escalation reason, the ask and options from the
+    /// entry's handoff when it has one, and the handoff
+    /// fingerprint — a re-escalation of the same unknown keys
+    /// the same, so it notifies once per decision. An entry
+    /// without a handoff carries no ask, no options, and no
+    /// fingerprint: the reason discriminates, as before.
     pub fn blocked_package(entry: &QueueEntry, reason: &str) -> Self {
         NotifyEvent::BlockedEscalated {
             item: NotifyItem::for_package(entry),
             reason: reason.to_string(),
-            fingerprint: None,
+            fingerprint: entry
+                .handoff
+                .as_ref()
+                .map(|handoff| handoff.fingerprint.clone()),
+            ask: entry
+                .handoff
+                .as_ref()
+                .map(|handoff| handoff.unknown.clone()),
+            options: entry
+                .handoff
+                .as_ref()
+                .map(|handoff| handoff.options.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The durable one-per-decision marker (#632):
+    /// `reason|fingerprint` for a blocked/escalated event,
+    /// `None` for every other kind. The queue stores it on the
+    /// entry (`escalation_notified`) so a re-escalation of the
+    /// same unknown notifies nothing across daemon restarts,
+    /// while a new unknown (a new fingerprint) notifies again.
+    pub fn escalation_marker(&self) -> Option<String> {
+        match self {
+            NotifyEvent::BlockedEscalated {
+                reason,
+                fingerprint,
+                ..
+            } => Some(format!(
+                "{}|{}",
+                reason,
+                fingerprint.clone().unwrap_or_default()
+            )),
+            _ => None,
         }
     }
 
@@ -570,6 +615,8 @@ impl NotifyEvent {
                 "LLM backend outage: {packages} distinct packages accumulated across runs; LLM dispatch paused, parked items keep their handoff records"
             ),
             fingerprint: Some(declared_at.to_string()),
+            ask: None,
+            options: Vec::new(),
         }
     }
 
@@ -592,6 +639,8 @@ impl NotifyEvent {
             },
             reason: "LLM backend back: probe completed cleanly; resuming LLM dispatch".to_string(),
             fingerprint: Some(cleared_at.to_string()),
+            ask: None,
+            options: Vec::new(),
         }
     }
 
@@ -707,16 +756,21 @@ impl NotifyEvent {
     /// changed is a new telling, so it is held until the new
     /// evidence is delivered.
     fn dedup_key(&self) -> NotifyKey {
-        let (reason, fingerprint) = match self {
+        let (reason, fingerprint, ask) = match self {
             NotifyEvent::BlockedEscalated {
                 reason,
                 fingerprint,
+                ask,
                 ..
-            } => (reason.clone(), fingerprint.clone().unwrap_or_default()),
+            } => (
+                reason.clone(),
+                fingerprint.clone().unwrap_or_default(),
+                ask.clone().unwrap_or_default(),
+            ),
             NotifyEvent::ReviewQueueItem { fingerprint, .. }
             | NotifyEvent::CooldownExpired { fingerprint, .. }
             | NotifyEvent::HotfixArrived { fingerprint, .. } => {
-                (String::new(), fingerprint.clone())
+                (String::new(), fingerprint.clone(), String::new())
             }
             NotifyEvent::HygieneCandidate { fingerprint, .. } => {
                 // The reason is the notified evidence (the title):
@@ -726,7 +780,11 @@ impl NotifyEvent {
                 // repository, or changed failure evidence — is held
                 // until the new evidence is delivered, not enforced
                 // on the old telling.
-                (self.item().title.clone(), fingerprint.clone())
+                (
+                    self.item().title.clone(),
+                    fingerprint.clone(),
+                    String::new(),
+                )
             }
         };
         let item = self.item();
@@ -737,6 +795,7 @@ impl NotifyEvent {
             reference: item.reference.clone(),
             reason,
             fingerprint,
+            ask,
             url: item.url.as_deref().map_or_else(String::new, canonical_url),
         }
     }
@@ -845,10 +904,33 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
     if item.instance != "default" {
         head.push_str(&format!(" ({})", esc(&item.instance)));
     }
+    // The ask and its options ride on the escalation message
+    // (#632): the question the human answers, with the choices,
+    // on their own lines after the head. They count against the
+    // head cap like the link lines, so a long ask truncates the
+    // head before the ask or the links.
+    let ask_lines = match event {
+        NotifyEvent::BlockedEscalated { ask, options, .. } => {
+            let mut lines = String::new();
+            if let Some(ask) = ask {
+                lines.push_str(&format!("\nAsk: {}", esc(ask)));
+            }
+            if !options.is_empty() {
+                let joined = options
+                    .iter()
+                    .map(|option| esc(option))
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                lines.push_str(&format!("\nOptions: {joined}"));
+            }
+            lines
+        }
+        _ => String::new(),
+    };
     // Truncate the head first, so the link line always survives:
     // a long title must not push the URL past the cut.
-    // Both link lines count against the head cap, so a long title
-    // truncates before either link line.
+    // Both link lines and the ask lines count against the head
+    // cap, so a long title truncates before any of them.
     let url_len = item
         .url
         .as_ref()
@@ -858,12 +940,14 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
             .ui_url
             .as_ref()
             .map(|u| u.chars().count() + 1)
-            .unwrap_or(0);
+            .unwrap_or(0)
+        + ask_lines.chars().count();
     let head_cap = MAX_MESSAGE_CHARS.saturating_sub(url_len);
     if head.chars().count() > head_cap {
         let truncated: String = head.chars().take(head_cap.saturating_sub(3)).collect();
         head = format!("{truncated}...");
     }
+    head.push_str(&ask_lines);
     if let Some(url) = &item.url {
         head.push_str(&format!("\n{url}"));
     }
@@ -883,6 +967,7 @@ struct NotifyKey {
     reference: String,
     reason: String,
     fingerprint: String,
+    ask: String,
     url: String,
 }
 
@@ -1600,6 +1685,8 @@ mod tests {
             item,
             reason: "build failed".to_string(),
             fingerprint: Some("fp".to_string()),
+            ask: None,
+            options: Vec::new(),
         });
         assert_eq!(
             message,
