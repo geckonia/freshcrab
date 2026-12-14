@@ -25,6 +25,7 @@ use freshcrab::dry_run::{parse_env_bool, resolve as resolve_dry_run};
 use freshcrab::factory::FactoryClient;
 use freshcrab::http::UreqClient;
 use freshcrab::notify::Notifier;
+use freshcrab::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use freshcrab::queue::{
     now_unix, testing_graduation_fingerprint_for, GuardedSave, HandoffDecision, HandoffProgress,
     Queue, HEARTBEAT_SAVE_ATTEMPTS, HEARTBEAT_SAVE_RETRY_DELAY,
@@ -1369,14 +1370,6 @@ fn check_packages(packages: &Option<Vec<String>>) -> Result<(), String> {
     }
     Ok(())
 }
-
-/// The credential sources `obs_credentials_for_default` reads,
-/// named in its error: the geectl config file's `[instances]`
-/// table and the environment — the plain pair, the per-instance
-/// alias variables, the `_FILE` variants, and the API key.
-/// A failure can come from any of them, so the error names all
-/// of them instead of only the plain pair.
-const OBS_CREDENTIAL_SOURCES: &str = "geectl config file, GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD, GEECTL_OBS_*_<ALIAS>, _FILE variants, or GEECTL_OBS_APIKEY";
 
 /// The default instance's OBS credentials, resolved the way the
 /// review queue resolves them: geectl's per-URL resolver over the

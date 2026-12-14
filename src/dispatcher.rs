@@ -92,6 +92,7 @@ use crate::discovery::{dispatch_gate, GateError, GateInput, GateKind};
 use crate::dry_run::DryRun;
 use crate::handover::remove_orphan_handover_file;
 use crate::notify::{strip_newlines, NotifyEvent};
+use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{
     now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, PendingFiling, Queue,
@@ -894,7 +895,7 @@ impl<'a> CollectRouter<'a> {
                 // credentials are fixed.
                 return Err(QueueError(match forge {
                     AuthForge::Obs => format!(
-                        "OBS authentication rejected ({reason}); stopping collect — check GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD"
+                        "OBS authentication rejected ({reason}); stopping collect — check {OBS_CREDENTIAL_SOURCES}"
                     ),
                     AuthForge::Gitea => format!(
                         "Gitea authentication rejected ({reason}); stopping collect — check GEECTL_GITEA_TOKEN"
@@ -1660,7 +1661,7 @@ impl<'a> Dispatcher<'a> {
                     queue.set_scan_cursor(prev_cursor.clone());
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
-                        "OBS authentication rejected ({}); stopping dispatch — check GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD",
+                        "OBS authentication rejected ({}); stopping dispatch — check {OBS_CREDENTIAL_SOURCES}",
                         strip_newlines(&e.to_string())
                     )));
                 }
@@ -1800,7 +1801,7 @@ impl<'a> Dispatcher<'a> {
                     queue.set_scan_cursor(prev_cursor.clone());
                     self.flush_on_abort(queue);
                     return Err(QueueError(format!(
-                        "OBS authentication rejected ({}); stopping dispatch — check GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD",
+                        "OBS authentication rejected ({}); stopping dispatch — check {OBS_CREDENTIAL_SOURCES}",
                         strip_newlines(&e.to_string())
                     )));
                 }
@@ -2329,7 +2330,7 @@ impl<'a> Dispatcher<'a> {
                         self.flush_on_abort(queue);
                         return Err(QueueError(match forge {
                             AuthForge::Obs => format!(
-                                "OBS authentication rejected ({reason}); stopping dispatch — check GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD"
+                                "OBS authentication rejected ({reason}); stopping dispatch — check {OBS_CREDENTIAL_SOURCES}"
                             ),
                             AuthForge::Gitea => format!(
                                 "Gitea authentication rejected ({reason}); stopping dispatch — check GEECTL_GITEA_TOKEN"
@@ -6380,7 +6381,14 @@ mod tests {
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
         let err = dispatcher.dispatch(&mut queue, None).unwrap_err();
-        assert!(format!("{err}").contains("authentication rejected"));
+        let err = format!("{err}");
+        assert!(err.contains("OBS authentication rejected"), "{err}");
+        // The hint names every credential source, not only the
+        // plain pair: the rejection can come from an alias's
+        // variables, a `_FILE` variant, or the API key, and the
+        // operator must check the right ones.
+        assert!(err.contains("GEECTL_OBS_*_<ALIAS>"), "{err}");
+        assert!(err.contains("GEECTL_OBS_APIKEY"), "{err}");
         // bar was never reached: the batch stopped at foo — the
         // open-SR check ran only for foo, never for bar — so both
         // entries are still pending.

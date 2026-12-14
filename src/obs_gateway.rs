@@ -99,6 +99,16 @@ pub struct ResolvedInstance {
     pub url: String,
 }
 
+/// The OBS credential sources, named in credential errors: the
+/// geectl config file's `[instances]` table and the environment —
+/// the plain pair, the per-instance alias variables, the `_FILE`
+/// variants, and the API key. A failure can come from any of them,
+/// so every credential error names all of them instead of only the
+/// plain pair. One wording, shared by the invalid-credentials
+/// error and the auth-rejected hints, so the two paths can never
+/// drift on what the operator should check.
+pub const OBS_CREDENTIAL_SOURCES: &str = "geectl config file, GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD, GEECTL_OBS_*_<ALIAS>, _FILE variants, or GEECTL_OBS_APIKEY";
+
 /// The refusal for a label with no OBS client: the instance is
 /// not scannable from the configured instances, so the work
 /// escalates instead of filing through another instance's
