@@ -286,7 +286,8 @@ use geectl::obs::{
 };
 use geectl::pull_request::{
     OpinionState, PullRequest, PullRequestBackend, PullRequestClient, PullRequestRef,
-    PullRequestSearch, PullRequestStatus, PullRequestSummary, ReviewComment, ReviewOpinion,
+    PullRequestSearch, PullRequestSearchResult, PullRequestStatus, PullRequestSummary,
+    ReviewComment, ReviewOpinion,
 };
 use geectl::validators::{target_kind_for, EffectivePackage, ValidationCtx, ValidatorRegistry};
 use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
@@ -6136,7 +6137,22 @@ pub fn enumerate_instances_with(
 /// a trait so tests inject a fake. Production passes
 /// `PullRequestClient`.
 pub trait PullRequestSource {
+    /// The open pull requests the search lists, through geectl's
+    /// `PullRequestClient::search`. A search that skipped any item
+    /// on a failed read-back is an error, never a partial list: a
+    /// skipped read-back proves nothing about closure, so a poll
+    /// over a partial answer must not retire an absent item.
     fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError>;
+    /// Search with a reviewer-group filter on top of `query`, through
+    /// geectl's `PullRequestClient::search_with_reviewer_groups`.
+    /// OBS only: the Gitea arm has no group filter. An empty group
+    /// list is the plain `search`. The same fail-closed rule as
+    /// `search`: a skipped read-back errors the search.
+    fn search_with_reviewer_groups(
+        &self,
+        query: &PullRequestSearch,
+        reviewer_groups: &[String],
+    ) -> Result<Vec<PullRequestSummary>, GeectlError>;
     fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError>;
     /// The unified diff of the pull request (plain text, not XML).
     fn diff(&self, reference: &PullRequestRef) -> Result<String, GeectlError>;
@@ -6256,12 +6272,58 @@ pub trait PullRequestSource {
     fn group_list(&self) -> Result<Vec<String>, GeectlError>;
 }
 
+/// Map a geectl search answer to its summaries, failing closed on
+/// a skipped read-back: the global Gitea search reports an item
+/// whose detail read failed as not-found in `skipped_items` instead
+/// of failing the search, and a failed read-back does not prove the
+/// item closed — a listed unknown whose read-back 404s would
+/// otherwise retire as closed on a poll that never observed it (the
+/// leg reports Known on the empty summaries and the merge retires
+/// every stored record the poll did not see). A skipped item errors
+/// the search, so the leg reads UNKNOWN and the poll retires
+/// nothing; the next complete empty search retires it. A genuinely
+/// deleted pull request is terminalized by the pipeline's record
+/// re-check, never by this search's absence.
+fn search_summaries(
+    result: PullRequestSearchResult,
+) -> Result<Vec<PullRequestSummary>, GeectlError> {
+    if result.skipped_items.is_empty() {
+        return Ok(result.summaries);
+    }
+    let shown: Vec<String> = result
+        .skipped_items
+        .iter()
+        .take(3)
+        .map(|item| format!("{}: {}", item.reference, item.error))
+        .collect();
+    let mut detail = shown.join(", ");
+    if result.skipped_items.len() > 3 {
+        detail.push_str(&format!(" (and {} more)", result.skipped_items.len() - 3));
+    }
+    Err(GeectlError::new(
+        ErrorKind::ServerError,
+        format!(
+            "pull-request search skipped {} item(s) on a failed read-back ({detail}): the answer is incomplete, so a poll over it cannot prove an absent item closed",
+            result.skipped_items.len()
+        ),
+    ))
+}
+
 impl<'a> PullRequestSource for PullRequestClient<'a> {
     fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
-        // Skipped read-back items are dropped: a pull request
-        // deleted mid-search is marked terminal by the record
-        // re-check, and a skipped arm errors inside the search.
-        PullRequestClient::search(self, query).map(|result| result.summaries)
+        search_summaries(PullRequestClient::search(self, query)?)
+    }
+
+    fn search_with_reviewer_groups(
+        &self,
+        query: &PullRequestSearch,
+        reviewer_groups: &[String],
+    ) -> Result<Vec<PullRequestSummary>, GeectlError> {
+        search_summaries(PullRequestClient::search_with_reviewer_groups(
+            self,
+            query,
+            reviewer_groups,
+        )?)
     }
 
     fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
@@ -6470,6 +6532,12 @@ pub struct DiscoveryReport {
     pub updated_records: usize,
     pub terminal_marked: usize,
     pub unresolved: usize,
+    /// Queued package names whose devel name could not be resolved
+    /// against the filing instance this run: the review queue's
+    /// admission set may have omitted their devel repository, so
+    /// the caller merges these into the discovery record the gate
+    /// reads, failing those packages closed.
+    pub unresolved_devel_packages: Vec<String>,
 }
 
 /// Warn about an unreadable wait: names the location, the field,
@@ -6546,28 +6614,64 @@ fn is_pool_target(branch: &Option<String>) -> bool {
     branch.as_deref().is_some_and(|b| b.starts_with("pool/"))
 }
 
+/// The OBS instance filings go to: the credentials-bearing instance
+/// whose URL matches the filing URL, else the credentials-bearing
+/// instance aliased `default`. The reviewer-discovery scope
+/// (`queued_package_set` in pipeline.rs) resolves its devel names
+/// against this same instance: resolving here against any other
+/// instance — the default when the filing URL names a staging
+/// instance, or the first credentialed instance when the default
+/// carries none — would admit submissions from the wrong server
+/// into the review queue while the pipeline scopes against the
+/// filing one. No wider fallback: any credentials-bearing instance
+/// could be a different OBS, and resolving devel names against the
+/// wrong one scopes the run against the wrong instance.
+pub(crate) fn filing_obs_instance<'a>(
+    scan: &'a InstanceScan,
+    filing_url: &str,
+) -> Option<&'a Instance> {
+    scan.instances
+        .iter()
+        .find(|instance| {
+            instance.obs_credentials.is_some()
+                && same_api_url(&instance.url, filing_url).unwrap_or(false)
+        })
+        .or_else(|| {
+            scan.instances
+                .iter()
+                .find(|instance| instance.alias == "default" && instance.obs_credentials.is_some())
+        })
+}
+
 /// The qualified repositories every queued package's submissions
 /// target: `openSUSE:Factory/<package>` for each pending or
 /// in-progress entry, plus the devel repository
-/// `<devel project>/<devel package>` resolved against the default
-/// OBS instance (the first OBS instance when no default is
-/// configured). The review queue admits these alongside
+/// `<devel project>/<devel package>` resolved against the filing
+/// instance (see `filing_obs_instance`) — the same instance the
+/// reviewer-discovery scope resolves against, so both paths admit
+/// the same submissions. The review queue admits these alongside
 /// `config.watched_repository` (see `in_scope`), so a contributor
 /// submission to a queued package's target or devel repository is
 /// recorded even when the configured packages list does not name
 /// it — the reviewer-filtered legs never list those shapes, so
-/// without this the gate could file over them. A package whose
-/// devel name cannot be resolved contributes only its Factory
-/// repository: the gate already fails that package closed on its
-/// unresolved devel name, so the review queue need not cover a
-/// repository it cannot name. A failed client build or a failed
-/// resolution warns and skips that package's devel repository,
-/// never the whole set.
+/// without this the gate could file over them. Returns the set
+/// plus the queued names whose devel name could not be resolved:
+/// a failed read leaves the package's devel repository unnamed,
+/// so the gate must fail that package closed (see
+/// `ReviewerDiscoveryRecord::unresolved_devel_packages`) instead
+/// of running with a set that silently omits it. A package with
+/// no devel project contributes only its Factory repository and
+/// is not unresolved (there is no devel name to miss), and a
+/// package with no filing OBS client contributes only its Factory
+/// repository and is listed as unresolved. A failed client build
+/// likewise lists every package unresolved. An empty queue
+/// returns an empty set and no unresolved names.
 fn queued_repositories(
     http: &dyn geectl::http::HttpClient,
     scan: &InstanceScan,
     queue: &Queue,
-) -> BTreeSet<String> {
+    filing_url: &str,
+) -> (BTreeSet<String>, Vec<String>) {
     let mut repositories: BTreeSet<String> = BTreeSet::new();
     let packages: Vec<String> = queue
         .entries()
@@ -6579,23 +6683,17 @@ fn queued_repositories(
         repositories.insert(format!("{FACTORY_PROJECT}/{package}"));
     }
     if packages.is_empty() {
-        return repositories;
+        return (repositories, Vec::new());
     }
-    let Some(instance) = scan
-        .instances
-        .iter()
-        .find(|instance| instance.alias == "default" && instance.obs_credentials.is_some())
-        .or_else(|| {
-            scan.instances
-                .iter()
-                .find(|instance| instance.obs_credentials.is_some())
-        })
-    else {
-        return repositories;
+    let mut unresolved: Vec<String> = Vec::new();
+    let Some(instance) = filing_obs_instance(scan, filing_url) else {
+        unresolved.extend(packages.iter().cloned());
+        return (repositories, unresolved);
     };
     let clients = instance_clients(http, instance);
     let Some(obs) = clients.obs else {
-        return repositories;
+        unresolved.extend(packages.iter().cloned());
+        return (repositories, unresolved);
     };
     for package in &packages {
         match retry_transient(|| obs.devel_project(FACTORY_PROJECT, package)) {
@@ -6608,10 +6706,11 @@ fn queued_repositories(
                     "review queue: devel name for {} could not be resolved: {error}; the gate fails that package closed",
                     strip_newlines(package)
                 );
+                unresolved.push(package.clone());
             }
         }
     }
-    repositories
+    (repositories, unresolved)
 }
 
 /// True when a submission is in the watch scope: its target
@@ -7099,6 +7198,7 @@ pub fn discover(
     forge_http: &dyn crate::http::HttpClient,
     queue: &mut Queue,
     dry_run: &DryRun,
+    filing_url: &str,
 ) -> Result<DiscoveryReport, ReviewQueueError> {
     // A bare package name scopes nothing in the review queue:
     // scope needs a qualified `project/package` (OBS) or
@@ -7113,9 +7213,9 @@ pub fn discover(
     }
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    let queued = queued_repositories(http, &scan, queue);
+    let (queued, unresolved_devel_packages) = queued_repositories(http, &scan, queue, filing_url);
     let mut queue = ReviewQueue::new(queue);
-    discover_with_scan(
+    let mut report = discover_with_scan(
         config,
         own_filings,
         http,
@@ -7125,7 +7225,9 @@ pub fn discover(
         scan,
         &queued,
         crate::sources::env_token("BUGZILLA_API_KEY"),
-    )
+    )?;
+    report.unresolved_devel_packages = unresolved_devel_packages;
+    Ok(report)
 }
 
 /// Run discovery over an already-enumerated scan, so tests drive
@@ -7533,6 +7635,13 @@ pub struct SignalReport {
     /// Records whose fresh snapshot is out of scope (a retargeted
     /// submission): not stored.
     pub skipped_out_of_scope: usize,
+    /// Queued package names whose devel name could not be resolved
+    /// against the filing instance this run: the refresh scope may
+    /// have skipped their records, so their snapshots stay stale
+    /// and classification treats them as unproven. The discovery
+    /// record of the same run already fails these packages closed
+    /// on the same resolution, so this is surfaced, not re-gated.
+    pub unresolved_devel_packages: Vec<String>,
 }
 
 /// The outcome of refreshing one instance on one backend.
@@ -8662,6 +8771,7 @@ pub fn freshness_token() -> String {
     format!("run-{}-{nanos}", std::process::id())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn refresh_signals(
     config: &Config,
     own_filings: &[OwnFiling],
@@ -8670,12 +8780,13 @@ pub fn refresh_signals(
     dry_run: &DryRun,
     freshness: &str,
     now: u64,
+    filing_url: &str,
 ) -> Result<SignalReport, ReviewQueueError> {
     let scan = enumerate_instances()
         .map_err(|e| ReviewQueueError(format!("cannot enumerate geectl instances: {e}")))?;
-    let queued = queued_repositories(http, &scan, queue);
+    let (queued, unresolved_devel_packages) = queued_repositories(http, &scan, queue, filing_url);
     let mut queue = ReviewQueue::new(queue);
-    refresh_with_scan(
+    let mut report = refresh_with_scan(
         config,
         own_filings,
         http,
@@ -8685,7 +8796,9 @@ pub fn refresh_signals(
         &queued,
         freshness,
         now,
-    )
+    )?;
+    report.unresolved_devel_packages = unresolved_devel_packages;
+    Ok(report)
 }
 
 /// Run the refresh over an already-enumerated scan, so tests drive
@@ -22447,6 +22560,71 @@ mod tests {
     }
 
     #[test]
+    fn search_summaries_passes_a_complete_answer_through() {
+        let wanted = summary(PullRequestRef::Obs(1), "bump foo", "devel:foo/foo");
+        let result = PullRequestSearchResult {
+            summaries: vec![wanted.clone()],
+            searched: vec![PullRequestBackend::Obs],
+            skipped: vec![],
+            skipped_items: vec![],
+        };
+        assert_eq!(search_summaries(result).unwrap(), vec![wanted]);
+    }
+
+    #[test]
+    fn search_summaries_errors_on_a_skipped_read_back() {
+        // A listed item whose detail read-back failed is not a
+        // partial list: the error names the skipped reference, so
+        // the leg reads UNKNOWN instead of Known on the empty
+        // summaries and the poll retires nothing.
+        let result = PullRequestSearchResult {
+            summaries: vec![],
+            searched: vec![PullRequestBackend::Gitea],
+            skipped: vec![],
+            skipped_items: vec![geectl::pull_request::SkippedSearchItem {
+                reference: PullRequestRef::Gitea {
+                    owner: "alice".to_string(),
+                    repo: "foo".to_string(),
+                    number: 1,
+                },
+                kind: ErrorKind::NotFound,
+                error: "pull request not found".to_string(),
+            }],
+        };
+        let error = search_summaries(result).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ServerError);
+        let message = error.to_string();
+        assert!(message.contains("skipped 1 item(s)"), "{message}");
+        assert!(message.contains("gitea:alice/foo#1"), "{message}");
+        assert!(message.contains("incomplete"), "{message}");
+    }
+
+    #[test]
+    fn search_summaries_counts_many_skipped_items() {
+        let items = (1..=5)
+            .map(|number| geectl::pull_request::SkippedSearchItem {
+                reference: PullRequestRef::Gitea {
+                    owner: "alice".to_string(),
+                    repo: "foo".to_string(),
+                    number,
+                },
+                kind: ErrorKind::NotFound,
+                error: "gone".to_string(),
+            })
+            .collect();
+        let result = PullRequestSearchResult {
+            summaries: vec![],
+            searched: vec![PullRequestBackend::Gitea],
+            skipped: vec![],
+            skipped_items: items,
+        };
+        let error = search_summaries(result).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("skipped 5 item(s)"), "{message}");
+        assert!(message.contains("(and 2 more)"), "{message}");
+    }
+
+    #[test]
     fn discover_on_with_vars_refills_credential_ref_on_recheck() {
         let path = tmp_path("cred-recheck");
         let mut store = Queue::open(&path).unwrap();
@@ -22996,7 +23174,7 @@ mod tests {
             instances: vec![test_instance()],
             unscannable: Vec::new(),
         };
-        let repos = queued_repositories(&http, &scan, &store);
+        let (repos, unresolved) = queued_repositories(&http, &scan, &store, OBS_FILING_URL);
         assert_eq!(
             repos,
             BTreeSet::from([
@@ -23005,6 +23183,7 @@ mod tests {
                 "openSUSE:Factory/bar".to_string(),
             ])
         );
+        assert!(unresolved.is_empty());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -23037,8 +23216,124 @@ mod tests {
             }],
             unscannable: Vec::new(),
         };
-        let repos = queued_repositories(&http, &scan, &store);
+        let (repos, unresolved) = queued_repositories(&http, &scan, &store, OBS_FILING_URL);
         assert_eq!(repos, BTreeSet::from(["openSUSE:Factory/foo".to_string()]));
+        assert_eq!(unresolved, vec!["foo".to_string()]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A scan with the default alias on production and a named
+    /// `filing` alias on a staging OBS: the filing URL decides
+    /// which instance resolves devel names.
+    fn filing_url_scan() -> InstanceScan {
+        InstanceScan {
+            instances: vec![
+                Instance {
+                    alias: "default".to_string(),
+                    alias_configured: false,
+                    url: OBS_FILING_URL.to_string(),
+                    obs_credentials: Some(Credentials::Basic {
+                        username: "freshcrab".to_string(),
+                        password: "test".to_string(),
+                    }),
+                    gitea_credentials: None,
+                    obs_error: None,
+                    gitea_error: None,
+                },
+                Instance {
+                    alias: "filing".to_string(),
+                    alias_configured: false,
+                    url: "https://staging.obs.example".to_string(),
+                    obs_credentials: Some(Credentials::Basic {
+                        username: "freshcrab".to_string(),
+                        password: "test".to_string(),
+                    }),
+                    gitea_credentials: None,
+                    obs_error: None,
+                    gitea_error: None,
+                },
+            ],
+            unscannable: Vec::new(),
+        }
+    }
+
+    fn queued_foo_store(path: &str) -> Queue {
+        let mut store = Queue::open(path).unwrap();
+        store
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn queued_repositories_resolves_against_the_filing_url_not_the_default() {
+        // The filing URL names the staging instance while the
+        // default alias points at production: the devel names
+        // resolve against the filing instance, so the set carries
+        // the staging devel repository and not production's.
+        let path = tmp_path("queued-repos-filing-url");
+        let store = queued_foo_store(&path);
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:foo\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://staging.obs.example/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:staging\" package=\"foo\"/></package>",
+            );
+        let scan = filing_url_scan();
+        let (repos, unresolved) =
+            queued_repositories(&http, &scan, &store, "https://staging.obs.example");
+        assert_eq!(
+            repos,
+            BTreeSet::from([
+                "openSUSE:Factory/foo".to_string(),
+                "devel:staging/foo".to_string(),
+            ])
+        );
+        assert!(unresolved.is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn queued_repositories_divergent_lookup_failure_is_unresolved() {
+        // The filing instance's devel read fails while the
+        // default instance's would succeed: the failure surfaces
+        // as unresolved — the set never carries the other
+        // instance's devel repository, and the gate fails the
+        // package closed instead of running with a set that
+        // silently omits it.
+        let path = tmp_path("queued-repos-divergent");
+        let store = queued_foo_store(&path);
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:foo\" package=\"foo\"/></package>",
+            )
+            .with_status(
+                "https://staging.obs.example/public/source/openSUSE:Factory/foo/_meta",
+                500,
+                "boom",
+            );
+        let scan = filing_url_scan();
+        let (repos, unresolved) =
+            queued_repositories(&http, &scan, &store, "https://staging.obs.example");
+        assert_eq!(repos, BTreeSet::from(["openSUSE:Factory/foo".to_string()]));
+        assert_eq!(unresolved, vec!["foo".to_string()]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

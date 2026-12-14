@@ -56,11 +56,12 @@ use crate::queue::{
 };
 use crate::review_queue::{
     act_accept_trivial, act_follow_up, acting_login, classify_records, discover,
-    effective_obs_url_and_instances, enumerate_instances, format_cap, freshness_token,
-    human_handoff_report, instance_clients, is_maintenance_target, notify_expired_cooldowns,
-    notify_hotfix_arrivals, own_filings, post_comments, reconcile_parked, record_pending_verdicts,
-    refresh_signals, request_changes, review_stage_ready, route_hotfix_fix_work, ActionBudget,
-    Instance, InstanceScan, PullRequestSource, ReviewActionKind, ReviewQueue, ReviewStage,
+    effective_obs_url_and_instances, enumerate_instances, filing_obs_instance, format_cap,
+    freshness_token, human_handoff_report, instance_clients, is_maintenance_target,
+    notify_expired_cooldowns, notify_hotfix_arrivals, own_filings, post_comments, reconcile_parked,
+    record_pending_verdicts, refresh_signals, request_changes, review_stage_ready,
+    route_hotfix_fix_work, ActionBudget, Instance, InstanceScan, PullRequestSource,
+    ReviewActionKind, ReviewQueue, ReviewStage,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
@@ -2446,6 +2447,10 @@ pub fn run_pipeline_once(
     // both stages together, with pacing between posts. The caps
     // come from config, not constants.
     let action_budget = ActionBudget::from_config(config);
+    // The review queue's unresolved devel names, for the gate
+    // record: discovery runs before reviewer discovery, so its
+    // report hands them over here.
+    let mut queue_unresolved_devel_packages: Vec<String> = Vec::new();
     match discover(
         config,
         &own_filings,
@@ -2453,8 +2458,10 @@ pub fn run_pipeline_once(
         http,
         &mut *queue,
         dry_run,
+        &filing_url,
     ) {
         Ok(report) => {
+            queue_unresolved_devel_packages = report.unresolved_devel_packages.clone();
             let scanned = report.instances.iter().filter(|i| !i.skipped).count();
             eprintln!(
                 "review queue: {scanned} instance arm(s) scanned, {} discovered, {} new, {} updated, {} terminal, {} unresolved",
@@ -2524,6 +2531,7 @@ pub fn run_pipeline_once(
             dry_run,
             scan.clone(),
             &filing_url,
+            &queue_unresolved_devel_packages,
         ),
         Err(e) => {
             eprintln!("reviewer discovery: cannot enumerate instances: {e}");
@@ -2555,12 +2563,24 @@ pub fn run_pipeline_once(
         dry_run,
         &freshness,
         now,
+        &filing_url,
     ) {
         Ok(report) => {
             eprintln!(
                 "review queue: signals refreshed for {} records, {} with failed reads, {} skipped (out of scope)",
                 report.refreshed, report.failed, report.skipped_out_of_scope
             );
+            if !report.unresolved_devel_packages.is_empty() {
+                eprintln!(
+                    "review queue: devel name unresolved for {}; the refresh scope may have skipped their records",
+                    report
+                        .unresolved_devel_packages
+                        .iter()
+                        .map(|name| strip_newlines(name))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
             for instance in &report.instances {
                 if instance.error.is_some() && !instance.skipped {
                     match instance.backend.as_str() {
@@ -3601,6 +3621,7 @@ impl ReviewerDiscoveryRun {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_reviewer_discovery(
     geectl_http: &dyn geectl::http::HttpClient,
     github: &[GitHubSource<'_>],
@@ -3609,6 +3630,7 @@ fn run_reviewer_discovery(
     dry_run: &DryRun,
     scan: crate::review_queue::InstanceScan,
     filing_url: &str,
+    queue_unresolved_devel_packages: &[String],
 ) -> ReviewerDiscoveryRun {
     run_reviewer_discovery_with(
         geectl_http,
@@ -3618,6 +3640,7 @@ fn run_reviewer_discovery(
         dry_run,
         scan,
         filing_url,
+        queue_unresolved_devel_packages,
     )
 }
 
@@ -3705,35 +3728,14 @@ fn queued_package_set(
             devel,
         };
     }
-    // The filing instance is where devel projects are resolved:
-    // match it by the filing URL, not by the literal "default"
-    // alias: enumeration dedups by URL keeping the named alias,
-    // so a named alias shadowing the filing URL leaves no entry
-    // with alias "default" carrying OBS credentials, and an
-    // alias-only lookup would miss the instance that actually
-    // files there. The alias is the fallback for configs whose
-    // default OBS is not the filing URL: there the URL match
-    // finds nothing and the alias still resolves. No wider
-    // fallback: any credentials-bearing instance could be a
-    // different OBS, and resolving devel names against the wrong
-    // one would scope the run against the wrong instance.
-    // Without either, every package is unresolved: the set keeps
-    // only the Factory names, and the gate fails each package
-    // closed on its own name instead of running unscoped.
+    // The filing instance is where devel projects are resolved
+    // (see `filing_obs_instance`, shared with the review queue's
+    // admission set): the URL match first, the default alias as
+    // fallback. Without either, every package is unresolved: the
+    // set keeps only the Factory names, and the gate fails each
+    // package closed on its own name instead of running unscoped.
     let mut unresolved: Vec<String> = Vec::new();
-    let Some(default) = scan
-        .instances
-        .iter()
-        .find(|instance| {
-            instance.obs_credentials.is_some()
-                && geectl::auth::same_api_url(&instance.url, filing_url).unwrap_or(false)
-        })
-        .or_else(|| {
-            scan.instances
-                .iter()
-                .find(|instance| instance.alias == "default" && instance.obs_credentials.is_some())
-        })
-    else {
+    let Some(default) = filing_obs_instance(scan, filing_url) else {
         unresolved.extend(packages.iter().cloned());
         return QueuedPackageScope {
             names: packages,
@@ -4114,6 +4116,7 @@ fn run_direct_forge_legs<S, H, I, C>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_reviewer_discovery_with(
     geectl_http: &dyn geectl::http::HttpClient,
     github: &[GitHubSource<'_>],
@@ -4122,6 +4125,7 @@ fn run_reviewer_discovery_with(
     dry_run: &DryRun,
     scan: crate::review_queue::InstanceScan,
     filing_url: &str,
+    queue_unresolved_devel_packages: &[String],
 ) -> ReviewerDiscoveryRun {
     // The listed-unknown keys as of BEFORE this run's discovery:
     // the run merges its fresh unknowns into the queue below, so a
@@ -4162,9 +4166,24 @@ fn run_reviewer_discovery_with(
     // budgets apply as before.
     let QueuedPackageScope {
         names: packages,
-        unresolved: unresolved_devel_packages,
+        unresolved: mut unresolved_devel_packages,
         devel,
     } = queued_package_set(geectl_http, queue, &scan, filing_url);
+    // The review queue resolves the same devel names against the
+    // same filing instance for admission (see
+    // `queued_repositories`): a package unresolved there is
+    // unresolved for the gate even when this path's own read
+    // succeeded — the two resolutions retry differently, so a
+    // flaky read can fail on one and succeed on the other, and a
+    // success here does not prove the queue admitted the
+    // submission. The record carries the union, so the gate
+    // fails each affected package closed.
+    for name in queue_unresolved_devel_packages {
+        if !unresolved_devel_packages.contains(name) {
+            unresolved_devel_packages.push(name.clone());
+        }
+    }
+    unresolved_devel_packages.sort();
     if !unresolved_devel_packages.is_empty() {
         eprintln!(
             "reviewer discovery: devel name unresolved for {}; the gate fails those packages closed",
@@ -7075,6 +7094,7 @@ mod discovery_tests {
             &dry_run,
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         // No acting identity on any arm: the map still names
@@ -7172,6 +7192,7 @@ mod discovery_tests {
             &dry_run,
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -7231,6 +7252,7 @@ mod discovery_tests {
             &dry_run,
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -7273,6 +7295,7 @@ mod discovery_tests {
             &dry_run,
             scan,
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -7336,6 +7359,7 @@ mod discovery_tests {
             &dry_run,
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "dry-run discovery save succeeds");
         assert!(queue.reviewer_discovery().is_none());
@@ -7568,6 +7592,7 @@ mod discovery_tests {
             &dry_run,
             scan,
             "https://staging.opensuse.org",
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         // The staging OBS identity and the Gitea identity merge
@@ -7678,6 +7703,7 @@ mod discovery_tests {
             &dry_run,
             scan,
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         // The OBS identity survives the merge: without it the
@@ -8150,6 +8176,7 @@ mod discovery_tests {
             &dry_run,
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -8261,6 +8288,7 @@ mod discovery_tests {
             &dry_run,
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -8346,6 +8374,7 @@ mod discovery_tests {
             &dry_run,
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -8447,6 +8476,7 @@ mod discovery_tests {
             &dry_run,
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -8527,6 +8557,7 @@ mod discovery_tests {
             &dry_run,
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -8572,6 +8603,7 @@ mod discovery_tests {
             &dry_run,
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         assert!(
@@ -8644,6 +8676,7 @@ mod discovery_tests {
             &dry_run,
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -8725,6 +8758,7 @@ mod discovery_tests {
             &dry_run,
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         assert_eq!(
@@ -8831,6 +8865,7 @@ mod discovery_tests {
             &dry_run,
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         assert_eq!(
@@ -8898,6 +8933,7 @@ mod discovery_tests {
             &dry_run,
             default_dual_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -9015,6 +9051,7 @@ mod discovery_tests {
             &dry_run,
             scan,
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healthy-path discovery save succeeds");
         let fresh = fresh.expect("fresh discovery record returned");
@@ -9456,6 +9493,7 @@ mod discovery_tests {
             &dry_run,
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(save_failed, "failed discovery save is reported");
         assert!(
@@ -9483,12 +9521,73 @@ mod discovery_tests {
             &dry_run,
             unscannable_scan(),
             geectl::obs::OBS_API_BASE,
+            &[],
         );
         assert!(!save_failed, "healed-path discovery save succeeds");
         queue.load().unwrap();
         assert!(
             queue.reviewer_discovery().is_some(),
             "rescue save lands the record for the next cycle"
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reviewer_discovery_record_carries_the_review_queues_unresolved_devel_names() {
+        // The review queue resolves the same devel names against
+        // the same filing instance for admission: a package it
+        // could not resolve is unresolved for the gate even when
+        // this path's own read succeeded, so the record carries
+        // the union of both paths' unresolved names. The scan
+        // here carries no OBS credentials, so this path leaves
+        // `foo` unresolved too — the union is both names, sorted.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue.save(&dry_run).unwrap();
+        let http = FakeHttpClient::new();
+        let ReviewerDiscoveryRun {
+            identities: _identities,
+            fresh,
+            save_failed: _save_failed,
+            listed_before: _listed_before,
+            ..
+        } = run_reviewer_discovery_with(
+            &http,
+            &[],
+            &[],
+            &mut queue,
+            &dry_run,
+            unscannable_scan(),
+            geectl::obs::OBS_API_BASE,
+            &["bar".to_string()],
+        );
+        let record = fresh.expect("a fresh record is returned");
+        assert_eq!(
+            record.unresolved_devel_packages,
+            vec!["bar".to_string(), "foo".to_string()]
+        );
+        assert_eq!(
+            queue
+                .reviewer_discovery()
+                .expect("the record is stored")
+                .unresolved_devel_packages,
+            vec!["bar".to_string(), "foo".to_string()]
         );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
