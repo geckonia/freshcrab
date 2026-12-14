@@ -8402,6 +8402,7 @@ mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(format!("{path}.guard.lock"));
         fs::remove_dir(&dir).unwrap();
         let worker = ReadyWorker {
             verdict: go_verdict("tree"),
@@ -8474,6 +8475,7 @@ mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(format!("{path}.guard.lock"));
         fs::remove_dir(&dir).unwrap();
         let worker = StartedWorker {
             handover_path: handover_path.clone(),
@@ -8545,6 +8547,7 @@ mod tests {
         let mut queue = Queue::open(&path).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(format!("{path}.guard.lock"));
         fs::remove_dir(&dir).unwrap();
         let killed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let worker = RecordingOpencodeStartedWorker {
