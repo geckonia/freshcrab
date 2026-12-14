@@ -237,7 +237,7 @@ fn validator_live_proof() {
             .validator
             .rules
             .iter()
-            .any(|r| r == "EntryNeedsDetail"),
+            .any(|r| r == "entry-needs-detail"),
         "the bad SR carries the changelog entry-without-detail error: {:?}",
         snapshot.validator.rules
     );

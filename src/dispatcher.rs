@@ -2805,7 +2805,7 @@ mod tests {
 
     /// A `.changes` file with one new entry for 2.0 on top of the
     /// target's entry. The new entry carries a detail line:
-    /// geectl's `EntryNeedsDetail` fails a bare `Update to
+    /// geectl's `entry-needs-detail` fails a bare `Update to
     /// <version>` line, so a plain bump states the nested `* No
     /// user-visible changes` marker and a security bump names the
     /// fix.

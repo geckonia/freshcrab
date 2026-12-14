@@ -3047,7 +3047,7 @@ impl<'a> Worker<'a> {
     /// The spec version the plan says the branch tree carries: the
     /// upstream version for a Factory bump, the shipped version for
     /// a Leap backport (a Release bump, no version change). The
-    /// UpstreamReleases whitelist (see
+    /// upstream-releases whitelist (see
     /// [`validate_changelog_snapshots`]) holds only for a tree at
     /// this version.
     fn planned_spec_version(plan: &UpdatePlan) -> &str {
@@ -3244,11 +3244,11 @@ impl<'a> Worker<'a> {
 
     /// The validate options for the daemon's changelog checks: the
     /// submitter identity the daemon files under, so the
-    /// EntryAuthorMatchesSubmitter rule judges the branch entry's
+    /// entry-author-matches-submitter rule judges the branch entry's
     /// author instead of skipping. The rule needs a resolved
     /// identity to judge; without one it skips and the check reads
     /// Note, never Pass. Releases stay unfetched: the
-    /// UpstreamReleases skip is whitelisted by version match in
+    /// upstream-releases skip is whitelisted by version match in
     /// `validate_changelog_snapshots`. The branch entry is the
     /// plan's entry by the attestation in `changes_proof` — no
     /// second attestation.
@@ -4047,7 +4047,7 @@ fn gate_verdict_reason(verdict: &GateVerdict) -> String {
 /// now (UTC) and authored with the packager identity. A security entry
 /// names each CVE it fixes; a routine Factory entry is a version bump
 /// that also states the version move (the replaced version): geectl's
-/// `EntryNeedsDetail` fails a bare `Update to <version>` line with no
+/// `entry-needs-detail` fails a bare `Update to <version>` line with no
 /// substantive line, and the move is the detail the plan can state
 /// faithfully - no upstream summary exists in plan data to state.
 /// A Leap entry is a backport, not a version bump: it says so
@@ -4241,7 +4241,7 @@ mod tests {
         ) {
             CheckOutcome::Fail { reason } => {
                 assert!(
-                    reason.contains("EntryAuthorMatchesSubmitter"),
+                    reason.contains("entry-author-matches-submitter"),
                     "fail names the author rule: {reason}"
                 );
             }
@@ -4295,7 +4295,7 @@ mod tests {
         ) {
             Ok((CheckOutcome::Fail { reason }, _)) => {
                 assert!(
-                    reason.contains("EntryAuthorMatchesSubmitter"),
+                    reason.contains("entry-author-matches-submitter"),
                     "fail names the author rule: {reason}"
                 );
             }
@@ -4339,7 +4339,7 @@ mod tests {
         assert_eq!(plan.branch_project.as_deref(), Some("home:scarabeus_iv"));
         assert!(plan.changes_entry.contains("Update to version 2.0."));
         // The Factory entry carries the version move as its detail
-        // line: a bare update line trips EntryNeedsDetail, and the
+        // line: a bare update line trips entry-needs-detail, and the
         // move is the detail the plan states faithfully.
         assert!(plan.changes_entry.contains("Update foo from 1.9 to 2.0."));
         assert!(plan.changes_entry.contains(CHANGELOG_AUTHOR));
@@ -4887,7 +4887,7 @@ mod tests {
         let outcomes = Worker::completed_gate_outcomes(
             &CompletedSteps::default(),
             CheckOutcome::Note {
-                detail: "skipped EntryAuthorMatchesSubmitter".to_string(),
+                detail: "skipped entry-author-matches-submitter".to_string(),
             },
             false,
         );
@@ -5140,14 +5140,14 @@ mod tests {
     /// target's entry: the branch snapshot a changelog check reads.
     /// A security entry names its CVE, like the plan's generated
     /// entry does. The new entry carries a detail line: geectl's
-    /// `EntryNeedsDetail` fails a bare `Update to <version>` line,
+    /// `entry-needs-detail` fails a bare `Update to <version>` line,
     /// so a plain bump states `* No user-visible changes` and a
     /// security bump names the fix.
     fn changelog_branch_changes(cve: Option<&str>) -> String {
         let (detail, cve_suffix) = match cve {
             Some(cve) => (format!("  * Fix {cve}."), format!(" ({cve})")),
             // The marker is a nested bullet: a top-level `*` fails
-            // `ChangesFileFormat` — use `-` at the first level and
+            // `changes-file-format` — use `-` at the first level and
             // `*` only nested under it.
             None => ("  * No user-visible changes.".to_string(), String::new()),
         };
@@ -5159,7 +5159,7 @@ mod tests {
     /// of the target entry: the branch snapshot a Leap changelog
     /// check reads. The entry body is the generated backport line
     /// from the plan verbatim, so the branch-entry check matches; a
-    /// backport line names no version update, so the EntryNeedsDetail
+    /// backport line names no version update, so the entry-needs-detail
     /// rule does not fire on it the way it would on a bare
     /// `Update to <version>` line. The entry is authored by the
     /// submitter identity.
@@ -5173,7 +5173,7 @@ mod tests {
     /// target's entry: the branch snapshot a Factory changelog check
     /// reads. The entry body is the plan's generated entry verbatim,
     /// so the branch-entry check matches; the plan entry carries the
-    /// version move as its detail line, so EntryNeedsDetail does not
+    /// version move as its detail line, so entry-needs-detail does not
     /// fire on it the way it would on a bare `Update to <version>`
     /// line. The entry is authored by the submitter identity.
     fn changelog_branch_changes_from_plan() -> String {
@@ -5212,7 +5212,7 @@ mod tests {
         // A completed executor in live mode escalates: the
         // changelog check passes (the worker threads the
         // submitter identity, so the author rule judges; the
-        // UpstreamReleases skip is whitelisted by version
+        // upstream-releases skip is whitelisted by version
         // match), but the branch entry carries the detail line
         // the plan entry lacks, so the semantic match fails and
         // changes-guard and changes-entry stay unproven. The
@@ -5445,7 +5445,7 @@ mod tests {
         // devel name, so the target resolves — no target-less
         // skip. Without the fix the target read 404s under the
         // Factory name and the leaf skips every target-relative
-        // rule, `SubmissionCarriesEntry` among them. The run
+        // rule, `submission-carries-entry` among them. The run
         // still escalates: the target files carry the renamed
         // stem, so the target-relative rules have no pair to
         // judge and skip, and the branch entry does not match
@@ -5516,7 +5516,7 @@ mod tests {
                     "escalation names the unproven changelog check: {reason}"
                 );
                 assert!(
-                    !reason.contains("SubmissionCarriesEntry"),
+                    !reason.contains("submission-carries-entry"),
                     "the target resolved under the devel name, so no target-less skip: {reason}"
                 );
             }
@@ -7538,7 +7538,7 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         // A Factory entry: the plan entry carries the version move
         // as its detail line, so the branch entry (the plan entry
-        // verbatim) passes EntryNeedsDetail AND matches the plan
+        // verbatim) passes entry-needs-detail AND matches the plan
         // entry exactly - the gate stamps, and collect routes the
         // attested run to ReadyToFile.
         let entry = entry("foo");
