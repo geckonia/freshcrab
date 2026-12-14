@@ -20,11 +20,13 @@ Every stage of the pipeline is per-package today:
   one OCR verdict and one pending filing.
 - The worker plan is one package: one devel project, one devel package,
   one branch project, one `.changes` entry (`src/worker.rs:91`). The
-  branch project is the per-submission subproject
-  `home:<login>:branches:<package>-<upstream version>`, holding only that
-  one package, with a deterministic hash-suffixed fallback when the name
-  is occupied by another package and a refusal when it is occupied by a
-  shared subproject.
+  branch project is resolved as `home:{login}` today
+  (`src/worker.rs:2958`); section 3 designs against the per-submission
+  subproject shape `home:<login>:branches:<package>-<upstream version>`
+  — holding only that one package, with a deterministic hash-suffixed
+  fallback when the name is occupied by another package and a refusal
+  when it is occupied by a shared subproject — and generalises it to one
+  subproject per batch.
 - The dispatcher takes pending entries up to the concurrency limit per
   run (`src/dispatcher.rs:1237`); that per-run set is the only "batch"
   in the code, and it is a concurrency bound, not a coordinated release.
@@ -141,8 +143,8 @@ occupancy rules generalise from the solo shape:
   identity, as the solo route derives its suffix from the entry's
   stable identity;
 - both names foreign is a refusal, never a share: sibling packages in a
-  shared subproject can poison the build, which is the reason the
-  per-submission subproject exists. Inside a batch the siblings are
+  shared subproject can poison the build, which is the reason for the
+  per-submission subproject shape. Inside a batch the siblings are
   the release itself and are meant to build against each other.
 
 Occupancy is keyed on branch package names (the devel names), so a
