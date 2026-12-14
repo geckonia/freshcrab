@@ -987,6 +987,11 @@ pub struct FakeSource {
     group_members_answers: Vec<(String, Result<Vec<String>, GeectlError>)>,
     /// The OBS group names `group_list` returns.
     group_list_answer: Vec<String>,
+    /// Queued `group_list` answers, consumed in order before
+    /// `group_list_answer`: a test that needs the directory to
+    /// change between reads (a group vanishing mid-run) cans
+    /// one answer per read here.
+    group_list_sequence: std::cell::RefCell<std::collections::VecDeque<Vec<String>>>,
     /// A canned `group_list` error: a group-directory failure
     /// the tier resolution must survive when the tier resolves
     /// without it.
@@ -1020,8 +1025,9 @@ pub struct FakeSource {
     /// that proves the detail reads happen (the discovery fake
     /// recorded the same list).
     shown: std::cell::RefCell<Vec<String>>,
-    /// The searches this fake served, in order.
-    searches: std::cell::RefCell<Vec<PullRequestSearch>>,
+    /// The searches this fake served, in order, each with the
+    /// reviewer groups carried alongside the query.
+    searches: std::cell::RefCell<Vec<(PullRequestSearch, Vec<String>)>>,
     show_on_call_answers: Vec<(usize, String, Result<PullRequest, GeectlError>)>,
     fail_show_on_call: std::cell::Cell<Option<usize>>,
     /// Whether `comment` fails: the failed-post path is
@@ -1058,6 +1064,7 @@ impl FakeSource {
             team_member_calls: std::cell::Cell::new(0),
             group_members_answers: Vec::new(),
             group_list_answer: Vec::new(),
+            group_list_sequence: std::cell::RefCell::new(std::collections::VecDeque::new()),
             group_list_error: None,
             group_list_calls: std::cell::Cell::new(0),
             group_members_calls: std::cell::Cell::new(0),
@@ -1208,6 +1215,11 @@ impl FakeSource {
         self
     }
 
+    pub fn with_group_list_sequence(mut self, answers: Vec<Vec<String>>) -> Self {
+        self.group_list_sequence = std::cell::RefCell::new(answers.into_iter().collect());
+        self
+    }
+
     pub fn with_group_list_error(mut self, error: GeectlError) -> Self {
         self.group_list_error = Some(error);
         self
@@ -1338,15 +1350,20 @@ impl FakeSource {
     }
 
     /// The searches this fake served, in order, so a test pins
-    /// the query a leg lists with (the reviewer filter).
-    pub fn searches(&self) -> Vec<PullRequestSearch> {
+    /// the query a leg lists with (the reviewer filter) and the
+    /// groups carried alongside it.
+    pub fn searches(&self) -> Vec<(PullRequestSearch, Vec<String>)> {
         self.searches.borrow().clone()
     }
-}
 
-impl PullRequestSource for FakeSource {
-    fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
-        self.searches.borrow_mut().push(query.clone());
+    /// The answer a recorded search serves: the per-backend
+    /// answer wins for its backend, else the fake error or the
+    /// default results. Shared by `search` and
+    /// `search_with_reviewer_groups` so both record the same way.
+    fn serve_search(
+        &self,
+        query: &PullRequestSearch,
+    ) -> Result<Vec<PullRequestSummary>, GeectlError> {
         // Every production search scopes to one backend (the
         // discovery legs and the registry sources all pass
         // `backend: Some(...)`), so an unscoped search is a test
@@ -1374,6 +1391,24 @@ impl PullRequestSource for FakeSource {
             Some(e) => Err(GeectlError::new(e.kind(), e.to_string())),
             None => Ok(self.search_results.clone()),
         }
+    }
+}
+
+impl PullRequestSource for FakeSource {
+    fn search(&self, query: &PullRequestSearch) -> Result<Vec<PullRequestSummary>, GeectlError> {
+        self.searches.borrow_mut().push((query.clone(), Vec::new()));
+        self.serve_search(query)
+    }
+
+    fn search_with_reviewer_groups(
+        &self,
+        query: &PullRequestSearch,
+        reviewer_groups: &[String],
+    ) -> Result<Vec<PullRequestSummary>, GeectlError> {
+        self.searches
+            .borrow_mut()
+            .push((query.clone(), reviewer_groups.to_vec()));
+        self.serve_search(query)
     }
 
     fn show(&self, reference: &PullRequestRef) -> Result<PullRequest, GeectlError> {
@@ -1770,6 +1805,9 @@ impl PullRequestSource for FakeSource {
         self.group_list_calls.set(self.group_list_calls.get() + 1);
         if let Some(error) = &self.group_list_error {
             return Err(GeectlError::new(error.kind(), error.to_string()));
+        }
+        if let Some(next) = self.group_list_sequence.borrow_mut().pop_front() {
+            return Ok(next);
         }
         Ok(self.group_list_answer.clone())
     }

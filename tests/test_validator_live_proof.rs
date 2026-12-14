@@ -377,6 +377,7 @@ fn validator_live_proof() {
         &DryRun::new(false),
         &freshness,
         now_unix(),
+        OBS_URL,
     )
     .unwrap();
     eprintln!("refresh report: refreshed={}", report.refreshed);

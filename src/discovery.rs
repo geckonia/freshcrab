@@ -761,13 +761,15 @@ pub fn reviewer_discovery_split(
                 Err(reason) => return Err(reason.clone()),
             };
             obs_source
-                .search(&PullRequestSearch {
-                    backend: Some(PullRequestBackend::Obs),
-                    states: vec![PullRequestStatus::Open],
-                    reviewer: obs_user.map(str::to_string),
-                    reviewer_groups: groups.clone(),
-                    ..PullRequestSearch::default()
-                })
+                .search_with_reviewer_groups(
+                    &PullRequestSearch {
+                        backend: Some(PullRequestBackend::Obs),
+                        states: vec![PullRequestStatus::Open],
+                        reviewer: obs_user.map(str::to_string),
+                        ..PullRequestSearch::default()
+                    },
+                    groups,
+                )
                 .map_err(|error| error.to_string())
         },
         "obs",
@@ -790,7 +792,13 @@ pub fn reviewer_discovery_split(
                 leg_discovery,
                 &mut directory,
                 &memberships,
-                obs_groups.as_deref().unwrap_or(&[]),
+                // The search closure above returns Err while the
+                // group resolution failed, so this closure only
+                // runs with the groups resolved — there is no
+                // empty fallback to take.
+                obs_groups
+                    .as_deref()
+                    .expect("OBS groups resolved: the search errors otherwise"),
             );
         },
     );
@@ -1143,13 +1151,13 @@ impl<'a> GroupDirectory<'a> {
 /// the set before any row is classified, the same way the
 /// maintainer checks share the directory read. The resolution
 /// fans out to one member read per group in the directory,
-/// bounded by the directory size, not by the row cap. A group
-/// that vanished between the directory read and its member
-/// read (404) — or is hidden from this caller — contributes
-/// nothing, mirroring geectl's membership resolution; any
-/// other member-read failure fails the
-/// resolution — the leg reads UNKNOWN, never a user-only filter
-/// that would silently re-create the gap being closed.
+/// bounded by the directory size, not by the row cap. A listed
+/// group whose member read fails (404) contributes nothing only
+/// when a fresh directory read no longer lists it — the group
+/// vanished between the reads; a group still listed, or a
+/// directory re-read that itself fails, fails the resolution —
+/// the leg reads UNKNOWN, never a user-only filter that would
+/// silently re-create the gap being closed.
 fn groups_of_user(
     source: &dyn PullRequestSource,
     user: &str,
@@ -1167,7 +1175,21 @@ fn groups_of_user(
                     member.push(group.clone());
                 }
             }
-            Err(error) if error.kind() == geectl::error::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == geectl::error::ErrorKind::NotFound => {
+                // A listed group whose member read 404s may have
+                // vanished between the directory read and this
+                // read — or it may be hidden from this caller, or
+                // the read may have failed another way that
+                // surfaces as 404. Disappearance is established
+                // only by a fresh directory read that no longer
+                // lists the group; anything else propagates as
+                // UNKNOWN rather than declaring the group set
+                // complete without it.
+                match source.group_list() {
+                    Ok(names) if !names.iter().any(|name| name == group) => {}
+                    _ => return Err(format!("group member read failed: {error}")),
+                }
+            }
             Err(error) => {
                 return Err(format!("group member read failed: {error}"));
             }
@@ -3169,8 +3191,10 @@ pub fn dispatch_gate(input: GateInput) -> Result<GateVerdict, GateError> {
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
-    use crate::test_support::FakeSource;
+    use crate::queue::Queue;
+    use crate::test_support::{live, tmp_path, FakeSource};
     use geectl::auth::Credentials;
+    use geectl::error::ErrorKind;
     use geectl::pull_request::{PullRequest, PullRequestEndpoint, ReviewOpinion};
 
     // -- Fakes -------------------------------------------------------
@@ -3847,6 +3871,108 @@ mod tests {
     // -- Reviewer discovery ------------------------------------------
 
     #[test]
+    fn listed_gitea_unknown_survives_a_skipped_read_back() {
+        // plusky CR on freshcrab #626: a listed Gitea unknown whose
+        // detail read-back 404s survives the poll that never observed
+        // it — the search adapter errors on a nonempty skipped_items,
+        // so the leg reads UNKNOWN and the poll is incomplete — and
+        // retires only on a subsequent complete empty search.
+        let path = tmp_path("skipped-read-back");
+        let mut store = Queue::open(&path).unwrap();
+        let handle = "gitea:alice/foo#1".to_string();
+        let (added, _) = store.merge_unknown_items(
+            "default",
+            &[UnknownItem {
+                handle: handle.clone(),
+                target: "devel:foo/foo".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &BTreeSet::new(),
+            true,
+            "2026-12-15T09:00:00Z",
+            &live(),
+        );
+        assert_eq!(added, 1);
+        assert_eq!(store.unknown_items().len(), 1);
+
+        // Poll 1: the Gitea search fails the way the adapter fails
+        // a skipped read-back; the OBS leg lists nothing.
+        let source = FakeSource::new(vec![])
+            .with_search(PullRequestBackend::Obs, Ok(vec![]))
+            .with_search_error(GeectlError::new(
+                ErrorKind::ServerError,
+                "pull-request search skipped 1 item(s) on a failed read-back (gitea:alice/foo#1: pull request not found)",
+            ));
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            10,
+            10,
+            &mut lookups,
+            None,
+        );
+        assert!(matches!(discovery.obs_leg, LegOutcome::Known));
+        assert!(matches!(discovery.gitea_leg, LegOutcome::Unknown(_)));
+        assert!(!discovery.seen_handles.contains(&handle));
+        // The pipeline's completeness read: every leg Known.
+        let poll_complete = discovery.obs_leg.is_known()
+            && discovery.gitea_leg.is_known()
+            && discovery.github_leg.is_known()
+            && discovery.gitlab_leg.is_known();
+        assert!(!poll_complete);
+        let (_, removed) = store.merge_unknown_items(
+            "default",
+            &discovery.unknown_items,
+            &discovery.seen_handles,
+            poll_complete,
+            "2026-12-15T09:30:00Z",
+            &live(),
+        );
+        assert_eq!(removed, 0);
+        assert_eq!(store.unknown_items().len(), 1);
+
+        // Poll 2: a subsequent complete empty search retires it.
+        let source = FakeSource::new(vec![])
+            .with_search(PullRequestBackend::Obs, Ok(vec![]))
+            .with_search(PullRequestBackend::Gitea, Ok(vec![]));
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            10,
+            10,
+            &mut lookups,
+            None,
+        );
+        assert!(matches!(discovery.obs_leg, LegOutcome::Known));
+        assert!(matches!(discovery.gitea_leg, LegOutcome::Known));
+        let poll_complete = discovery.obs_leg.is_known()
+            && discovery.gitea_leg.is_known()
+            && discovery.github_leg.is_known()
+            && discovery.gitlab_leg.is_known();
+        assert!(poll_complete);
+        let (_, removed) = store.merge_unknown_items(
+            "default",
+            &discovery.unknown_items,
+            &discovery.seen_handles,
+            poll_complete,
+            "2026-12-15T10:00:00Z",
+            &live(),
+        );
+        assert_eq!(removed, 1);
+        assert!(store.unknown_items().is_empty());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn reviewer_buckets_and_own_drop() {
         let mut source = FakeSource::new(vec![]);
         let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
@@ -4275,6 +4401,69 @@ mod tests {
     }
 
     #[test]
+    fn groups_of_user_not_found_still_listed_is_unknown() {
+        // A listed group whose member read 404s while the group
+        // is still listed fails the resolution: the leg reads
+        // UNKNOWN rather than declaring the group set complete
+        // without the group's members.
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_group_list(vec!["team".to_string()]);
+        source = source.with_group_members(
+            "team",
+            Err(geectl::error::GeectlError::new(
+                geectl::error::ErrorKind::NotFound,
+                "gone",
+            )),
+        );
+        let mut directory = GroupDirectory::new(&source);
+        assert!(groups_of_user(&source, "carol", &mut directory).is_err());
+    }
+
+    #[test]
+    fn groups_of_user_not_found_vanished_group_is_skipped() {
+        // The same 404, but a fresh directory read no longer
+        // lists the group: disappearance is established, so the
+        // group contributes nothing and the resolution succeeds.
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_group_list_sequence(vec![vec!["team".to_string()], vec![]]);
+        source = source.with_group_members(
+            "team",
+            Err(geectl::error::GeectlError::new(
+                geectl::error::ErrorKind::NotFound,
+                "gone",
+            )),
+        );
+        let mut directory = GroupDirectory::new(&source);
+        assert_eq!(
+            groups_of_user(&source, "carol", &mut directory).unwrap(),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn reviewer_discovery_group_member_not_found_reads_the_obs_leg_unknown() {
+        // The acting user's group member read 404s while the
+        // group is still listed: the OBS leg reads UNKNOWN,
+        // never a user-only filter over an incomplete group set.
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_group_list(vec!["team".to_string()]);
+        source = source.with_group_members(
+            "team",
+            Err(geectl::error::GeectlError::new(
+                geectl::error::ErrorKind::NotFound,
+                "gone",
+            )),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(!discovery.is_complete());
+        assert!(matches!(discovery.obs_leg, LegOutcome::Unknown(_)));
+        assert!(discovery
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("group member read failed")));
+    }
+
+    #[test]
     fn scoped_discovery_drops_non_queued_rows_after_the_detail_fetch() {
         // A busy instance: three open requests, two for the queued
         // package `foo` and one for `bar`. Scoped to `foo`, both
@@ -4372,10 +4561,10 @@ mod tests {
         );
         let searches = source.searches();
         assert_eq!(searches.len(), 2);
-        assert_eq!(searches[0].backend, Some(PullRequestBackend::Obs));
-        assert_eq!(searches[0].reviewer.as_deref(), Some("carol"));
-        assert_eq!(searches[1].backend, Some(PullRequestBackend::Gitea));
-        assert_eq!(searches[1].reviewer.as_deref(), Some("carol"));
+        assert_eq!(searches[0].0.backend, Some(PullRequestBackend::Obs));
+        assert_eq!(searches[0].0.reviewer.as_deref(), Some("carol"));
+        assert_eq!(searches[1].0.backend, Some(PullRequestBackend::Gitea));
+        assert_eq!(searches[1].0.reviewer.as_deref(), Some("carol"));
     }
 
     #[test]
@@ -4405,12 +4594,12 @@ mod tests {
         );
         let searches = source.searches();
         assert_eq!(searches.len(), 2);
-        assert_eq!(searches[0].backend, Some(PullRequestBackend::Obs));
-        assert_eq!(searches[0].reviewer.as_deref(), Some("carol"));
-        assert_eq!(searches[0].reviewer_groups, vec!["reviewers".to_string()]);
-        assert_eq!(searches[1].backend, Some(PullRequestBackend::Gitea));
-        assert_eq!(searches[1].reviewer.as_deref(), Some("carol"));
-        assert!(searches[1].reviewer_groups.is_empty());
+        assert_eq!(searches[0].0.backend, Some(PullRequestBackend::Obs));
+        assert_eq!(searches[0].0.reviewer.as_deref(), Some("carol"));
+        assert_eq!(searches[0].1, vec!["reviewers".to_string()]);
+        assert_eq!(searches[1].0.backend, Some(PullRequestBackend::Gitea));
+        assert_eq!(searches[1].0.reviewer.as_deref(), Some("carol"));
+        assert!(searches[1].1.is_empty());
     }
 
     #[test]
@@ -4433,9 +4622,9 @@ mod tests {
         );
         let searches = source.searches();
         assert_eq!(searches.len(), 2);
-        assert!(searches[0].reviewer.is_none());
+        assert!(searches[0].0.reviewer.is_none());
         assert!(matches!(discovery.obs_leg, LegOutcome::Unknown(_)));
-        assert_eq!(searches[1].reviewer.as_deref(), Some("carol"));
+        assert_eq!(searches[1].0.reviewer.as_deref(), Some("carol"));
         assert_eq!(discovery.gitea_leg, LegOutcome::Known);
     }
 
