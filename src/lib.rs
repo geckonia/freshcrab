@@ -58,7 +58,9 @@ pub mod worker;
 /// through unchanged; a relative one resolves against the
 /// current directory at call time. A `current_dir()` failure
 /// leaves the path as given, and the caller must refuse it —
-/// the handover executor checks the result is absolute.
+/// the handover executor checks the result is absolute. An
+/// empty input stays empty: it is not resolved against the
+/// working directory.
 /// The handover file carries the daemon's config and
 /// queue paths for a watcher in another container, whose cwd
 /// is not the daemon's, so those stored paths must be absolute:
@@ -67,6 +69,13 @@ pub mod worker;
 /// unresolvable where the watcher runs.
 pub(crate) fn absolute_path(path: &str) -> std::path::PathBuf {
     let path = std::path::Path::new(path);
+    if path.as_os_str().is_empty() {
+        // An empty input is not a relative path to resolve: it
+        // must not become the working directory (`cwd.join("")`
+        // is the cwd), so it passes through empty and the
+        // caller's absolute check refuses it.
+        return path.to_path_buf();
+    }
     if path.is_absolute() {
         return path.to_path_buf();
     }
