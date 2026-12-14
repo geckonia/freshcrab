@@ -16120,4 +16120,491 @@ mod tests {
             "unknown field must fail the read: {parsed:?}"
         );
     }
+    /// One board event for the #632 tests: a transition by
+    /// worker-1 unless the test overrides a field.
+    fn board_event(to: &str) -> ExternalEvent {
+        ExternalEvent {
+            to: to.to_string(),
+            agent: "worker-1".to_string(),
+            event: "transition".to_string(),
+            blocker: None,
+            ask: None,
+            options: Vec::new(),
+            factory_version: None,
+            upstream_version: None,
+        }
+    }
+
+    #[test]
+    fn board_phase_maps_store_states_to_board_phases() {
+        // The board phase is a projection of the store state:
+        // pending without a filing is queued, with one it is
+        // ready-to-file; in-progress reads the lock step (a step
+        // outside gating/reviewing/fixing is updating); done
+        // with an SR id is filed, without one it is queued.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert_eq!(Queue::board_phase(&entry), "queued");
+        entry.pending_filing = Some(pending_filing());
+        assert_eq!(Queue::board_phase(&entry), "ready-to-file");
+        entry.pending_filing = None;
+        entry.status = "in_progress".to_string();
+        entry.lock = Some(ItemLock::new("worker-1", now_unix()));
+        assert_eq!(Queue::board_phase(&entry), "updating");
+        entry.lock.as_mut().unwrap().step = Some("gating".to_string());
+        assert_eq!(Queue::board_phase(&entry), "gating");
+        entry.lock.as_mut().unwrap().step = Some("reviewing".to_string());
+        assert_eq!(Queue::board_phase(&entry), "reviewing");
+        entry.lock.as_mut().unwrap().step = Some("fixing".to_string());
+        assert_eq!(Queue::board_phase(&entry), "fixing");
+        entry.status = "blocked".to_string();
+        assert_eq!(Queue::board_phase(&entry), "blocked");
+        entry.status = "escalated".to_string();
+        assert_eq!(Queue::board_phase(&entry), "waiting-user");
+        entry.status = "done".to_string();
+        assert_eq!(Queue::board_phase(&entry), "queued");
+        entry.sr_id = Some("1401757".to_string());
+        assert_eq!(Queue::board_phase(&entry), "filed");
+    }
+
+    #[test]
+    fn board_stale_only_counts_in_progress() {
+        // Stale is a lock-progress question, never a status
+        // question: only in-progress entries can be stale, an
+        // in-progress entry with no lock is stale, a fresh lock
+        // is not, a lock with no progress for the worker limit
+        // is, and an escalated entry waiting on a human is not.
+        let now = now_unix();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        assert!(!Queue::board_stale(&entry, now));
+        entry.status = "in_progress".to_string();
+        assert!(Queue::board_stale(&entry, now));
+        entry.lock = Some(ItemLock::new("worker-1", now));
+        assert!(!Queue::board_stale(&entry, now));
+        // Alive but not advancing outside the build step: the
+        // content went silent while heartbeats continued.
+        entry.lock.as_mut().unwrap().progress_at = (now - 3600).to_string();
+        entry.lock.as_mut().unwrap().step = Some("gating".to_string());
+        assert!(Queue::board_stale(&entry, now));
+        // The build wait is exempt: a build longer than the
+        // window is working, not stuck.
+        entry.lock.as_mut().unwrap().step = Some("build".to_string());
+        assert!(!Queue::board_stale(&entry, now));
+        // No progress at all for the worker limit is stale
+        // whatever the step.
+        entry.lock.as_mut().unwrap().last_progress_at = (now - 3600).to_string();
+        assert!(Queue::board_stale(&entry, now));
+        entry.status = "escalated".to_string();
+        assert!(!Queue::board_stale(&entry, now));
+    }
+
+    #[test]
+    fn external_event_validation_rejects_bad_input() {
+        // The board's validation rules, before any state or
+        // dry-run gate: an unknown phase, a bad package name,
+        // control characters, text over the cap, an ask outside
+        // waiting-user, options without an ask, versions outside
+        // queued, and a queued event without versions.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert!(q
+            .record_external_event("foo", "", &board_event("nope"), &dry())
+            .is_err());
+        assert!(q
+            .record_external_event("Bad Name!", "", &board_event("queued"), &dry())
+            .is_err());
+        let mut event = board_event("updating");
+        event.event = "bad\u{1}event".to_string();
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        let mut event = board_event("waiting-user");
+        event.ask = Some("x".repeat(301));
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        let mut event = board_event("updating");
+        event.ask = Some("which path?".to_string());
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        let mut event = board_event("updating");
+        event.ask = Some("which path?".to_string());
+        event.options = vec!["a".to_string()];
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        let mut event = board_event("waiting-user");
+        event.options = vec!["a".to_string()];
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        let mut event = board_event("updating");
+        event.factory_version = Some("1".to_string());
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        assert!(q
+            .record_external_event("foo", "", &board_event("queued"), &dry())
+            .is_err());
+        assert!(q
+            .record_external_event("foo", "", &board_event("updating"), &dry())
+            .is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_queued_creates_entry_with_journal() {
+        // A queued event for an unknown package creates the
+        // entry (versions required) and journals the creation;
+        // the journal survives a store reload.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut event = board_event("queued");
+        event.factory_version = Some("1".to_string());
+        event.upstream_version = Some("2".to_string());
+        let line = q.record_external_event("foo", "", &event, &live()).unwrap();
+        assert_eq!(line, "foo new→queued: transition");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.events.len(), 1);
+        assert_eq!(entry.events[0].from, "new");
+        assert_eq!(entry.events[0].to, "queued");
+        // The backend mutates in memory; the caller saves
+        // (the CLI's run_queue_action, the daemon's cycle).
+        // The reload is read-only: the open queue holds the
+        // flock, so a second open would refuse.
+        q.save(&live()).unwrap();
+        let reloaded = Queue::open_read(&path).unwrap();
+        let entry = reloaded.find("foo").unwrap();
+        assert_eq!(entry.events.len(), 1);
+        assert_eq!(entry.events[0].event, "transition");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn external_event_drives_working_phases_and_refuses_other_holder() {
+        // Working phases take the lock, set the step and the
+        // status, and journal; a live holder blocks another
+        // worker, the same worker heartbeats through.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        assert!(q
+            .record_external_event("foo", "", &board_event("queued"), &live())
+            .is_err());
+        let line = q
+            .record_external_event("foo", "", &board_event("updating"), &live())
+            .unwrap();
+        assert_eq!(line, "foo queued→updating: transition");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert_eq!(
+            entry.lock.as_ref().unwrap().step.as_deref(),
+            Some("updating")
+        );
+        assert_eq!(entry.events.len(), 1);
+        let mut other = board_event("gating");
+        other.agent = "worker-2".to_string();
+        assert!(q.record_external_event("foo", "", &other, &live()).is_err());
+        let line = q
+            .record_external_event("foo", "", &board_event("gating"), &live())
+            .unwrap();
+        assert_eq!(line, "foo updating→gating: transition");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().step.as_deref(), Some("gating"));
+        assert_eq!(entry.events.len(), 2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_ready_to_file_needs_a_filing() {
+        // ready-to-file is a pending filing, not a status word:
+        // without one the transition is refused, with one it
+        // lands and keeps the filing; filed is the submitter's
+        // state, never an external event.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        assert!(q
+            .record_external_event("foo", "", &board_event("ready-to-file"), &live())
+            .is_err());
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        let line = q
+            .record_external_event("foo", "", &board_event("ready-to-file"), &live())
+            .unwrap();
+        // The filing already projects to ready-to-file, so
+        // the event confirms the phase it finds.
+        assert_eq!(line, "foo ready-to-file→ready-to-file: transition");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_some());
+        assert!(q
+            .record_external_event("foo", "", &board_event("filed"), &live())
+            .is_err());
+        assert!(q
+            .record_external_event("foo", "", &board_event("landed"), &live())
+            .is_err());
+        assert!(q
+            .record_external_event("foo", "", &board_event("forwarded"), &live())
+            .is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_waiting_user_escalates_with_ask_and_options() {
+        // waiting-user opens a decision: the ask and options
+        // land on the handoff, the journal carries the
+        // escalation, and the lock is released. Without an ask
+        // the transition is refused.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        assert!(q
+            .record_external_event("foo", "", &board_event("waiting-user"), &live())
+            .is_err());
+        q.record_external_event("foo", "", &board_event("updating"), &live())
+            .unwrap();
+        let mut event = board_event("waiting-user");
+        event.ask = Some("which path?".to_string());
+        event.options = vec!["drop it".to_string(), "ship it".to_string()];
+        event.blocker = Some("no devel project".to_string());
+        let line = q.record_external_event("foo", "", &event, &live()).unwrap();
+        assert_eq!(line, "foo updating→waiting-user: transition");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.lock.is_none());
+        let handoff = entry.handoff.as_ref().unwrap();
+        assert_eq!(handoff.unknown, "which path?");
+        assert_eq!(handoff.options, vec!["drop it", "ship it"]);
+        let journal = entry.events.last().unwrap();
+        assert_eq!(journal.to, "waiting-user");
+        assert_eq!(journal.event, "escalated");
+        assert_eq!(journal.ask.as_deref(), Some("which path?"));
+        assert_eq!(journal.options, vec!["drop it", "ship it"]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_dry_run_writes_nothing() {
+        // A dry-run event returns the board line for a valid
+        // transition and leaves the store untouched.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let line = q
+            .record_external_event("foo", "", &board_event("updating"), &dry())
+            .unwrap();
+        assert_eq!(line, "foo queued→updating: transition");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.lock.is_none());
+        assert!(entry.events.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_journal_caps_at_200() {
+        // The per-entry journal is append-only with a cap: past
+        // 200 events the oldest drop first.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        for i in 0..205 {
+            q.push_event(
+                0,
+                QueueEvent::now(
+                    "foo",
+                    "",
+                    "updating",
+                    "gating",
+                    &format!("step-{i}"),
+                    "worker-1",
+                ),
+            );
+        }
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.events.len(), 200);
+        assert_eq!(entry.events[0].event, "step-5");
+        assert_eq!(entry.events[199].event, "step-204");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn claim_entry_for_takes_heartbeat_and_reclaims() {
+        // claim takes the queue lock for an external worker:
+        // unknown entries and wrong states refuse, the same
+        // worker heartbeats, another live holder is refused,
+        // and a stale lock is reclaimed with an attempts bump.
+        // A dry-run claim writes nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        assert!(q
+            .claim_entry_for("bar", "", "worker-1", Some("run-9"), &live())
+            .is_err());
+        q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &dry())
+            .unwrap();
+        assert_eq!(q.find("foo").unwrap().status, "pending");
+        q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert_eq!(entry.attempts, 1);
+        let journal = entry.events.last().unwrap();
+        assert_eq!(journal.event, "claimed");
+        assert_eq!(journal.next.as_deref(), Some("run-9"));
+        q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
+            .unwrap();
+        assert_eq!(q.find("foo").unwrap().attempts, 1);
+        assert!(q
+            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
+            .is_err());
+        let now = now_unix();
+        q.entries[0].lock = Some(ItemLock::new("worker-1", now - 7200));
+        q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-2");
+        assert_eq!(entry.attempts, 2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalation_marker_survives_repeat_and_clears_on_decide() {
+        // One notification per decision, durably: the marker
+        // records the reason and fingerprint, a repeat
+        // escalation with the same unknown keeps it, a new
+        // unknown moves it, and the decision clears it so a
+        // later re-escalation notifies again.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        // The marker only persists when the notification was
+        // recorded: attach a channel, or the marker stays unset
+        // and the repeat/clear assertions below never engage.
+        q.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            Arc::new(
+                FakeHttpClient::new()
+                    .with_post("https://discord.example/hook", "")
+                    .with_post("https://slack.example/hook", ""),
+            ),
+        ));
+        let record = handoff_record();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        let marker = q.find("foo").unwrap().escalation_notified.clone();
+        assert!(marker.is_some());
+        q.escalate_with_handoff(
+            "foo",
+            "build failure needs judgment",
+            Some(handoff_record()),
+            &live(),
+        )
+        .unwrap();
+        assert_eq!(q.find("foo").unwrap().escalation_notified, marker);
+        let mut other = handoff_record();
+        other.unknown = "is the failure flaky?".to_string();
+        other.fingerprint = "build:is the failure flaky?".to_string();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(other), &live())
+            .unwrap();
+        let moved = q.find("foo").unwrap().escalation_notified.clone();
+        assert!(moved.is_some());
+        assert_ne!(moved, marker);
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(
+                "build:is the failure flaky?",
+                "mechanical: retry the build",
+                "tom",
+                None,
+                None,
+            ),
+            &live(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.escalation_notified.is_none());
+        // The decision is journaled, so the worker picks it up.
+        let journal = entry.events.last().unwrap();
+        assert_eq!(journal.event, "resolved");
+        assert_eq!(journal.next.as_deref(), Some("mechanical: retry the build"));
+        assert_eq!(journal.from, "waiting-user");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalation_marker_stays_unset_without_a_notification_channel() {
+        // A disabled notifier records nothing, so no marker
+        // persists for an escalation nobody was told about: a
+        // later re-escalation, once a channel exists, notifies
+        // again instead of assuming the human already knows.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let record = handoff_record();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        assert!(q.find("foo").unwrap().escalation_notified.is_none());
+        let client = Arc::new(
+            FakeHttpClient::new()
+                .with_post("https://discord.example/hook", "")
+                .with_post("https://slack.example/hook", ""),
+        );
+        q.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        ));
+        q.escalate_with_handoff(
+            "foo",
+            "build failure needs judgment",
+            Some(handoff_record()),
+            &live(),
+        )
+        .unwrap();
+        assert!(q.find("foo").unwrap().escalation_notified.is_some());
+        q.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn handoff_decision_dry_run_journals_nothing() {
+        // A dry-run decision validates and returns without
+        // recording: the journal stays empty and the entry
+        // stays escalated.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let record = handoff_record();
+        let fingerprint = record.fingerprint.clone();
+        q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        assert_eq!(q.find("foo").unwrap().events.len(), 1);
+        q.record_handoff_decision(
+            "foo",
+            HandoffDecision::new(
+                &fingerprint,
+                "mechanical: retry the build",
+                "tom",
+                None,
+                None,
+            ),
+            &dry(),
+        )
+        .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.events.len(), 1);
+        let _ = fs::remove_file(&path);
+    }
 }

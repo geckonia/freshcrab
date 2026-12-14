@@ -1716,6 +1716,13 @@ impl Observer {
         split: TokenSplit,
         today: (u32, u32, u32),
     ) -> Result<(), BudgetError> {
+        // A zero split meters nothing, so there is no row to
+        // merge: the breakdown stays free of zero rows. (A
+        // zero-overshoot collect is different — its split is
+        // nonzero and still lands a row below.)
+        if split.total() == 0 {
+            return Ok(());
+        }
         self.maybe_rollover_at(today)?;
         let (year, month, day) = today;
         let key = day_key_from_civil(year, month, day);
@@ -4323,6 +4330,229 @@ mod tests {
             format!("{err:?}").contains("no price"),
             "unexpected error: {err:?}"
         );
+    }
+
+    #[test]
+    fn record_attributed_records_full_split_and_overshoot_only_spend() {
+        // The collect path (#632): the attribution row carries
+        // the full metered split, while the ledger spend is only
+        // the overshoot over the action-unit estimate — the two
+        // deliberately do not agree.
+        let (dir, mut observer) = observer_with_estimate(1000, 500);
+        let _dir = dir;
+        let cost = observer
+            .record_attributed(
+                "foo",
+                "build",
+                "opencode",
+                "test-model",
+                TokenSplit {
+                    input: 1500,
+                    output: 600,
+                    cache_read: 0,
+                    cache_write: 0,
+                },
+                &DryRun::new(false),
+            )
+            .unwrap();
+        // Overshoot: 500 input @ $1.00 + 100 output @ $2.00.
+        assert_eq!(cost, 700);
+        assert_eq!(observer.spent_today(), (600, 700));
+        let rows = observer.snapshot().attribution_today;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].package, "foo");
+        assert_eq!(rows[0].step, "build");
+        assert_eq!(rows[0].input, 1500);
+        assert_eq!(rows[0].output, 600);
+        // Full split priced: 1500 @ $1.00 + 600 @ $2.00.
+        assert_eq!(rows[0].cost_micros, 2700);
+    }
+
+    #[test]
+    fn record_attributed_under_estimate_still_records_the_row() {
+        // Zero overshoot still lands the row in the current
+        // month: the collect path must not lose the metered use
+        // just because it cost nothing extra.
+        let (dir, mut observer) = observer_with_estimate(1000, 500);
+        let _dir = dir;
+        let cost = observer
+            .record_attributed(
+                "foo",
+                "build",
+                "opencode",
+                "test-model",
+                TokenSplit {
+                    input: 800,
+                    output: 100,
+                    cache_read: 20,
+                    cache_write: 5,
+                },
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(cost, 0);
+        assert_eq!(observer.spent_today(), (0, 0));
+        let rows = observer.snapshot().attribution_today;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cache_read, 20);
+        assert_eq!(rows[0].cache_write, 5);
+        // Cache tokens price at the input price: 800 + 20 + 5
+        // @ $1.00, 100 @ $2.00.
+        assert_eq!(rows[0].cost_micros, 1025);
+    }
+
+    #[test]
+    fn attribution_rows_merge_on_the_key() {
+        // Same (package, step, model, backend) sums into one
+        // row; a different step is a different row.
+        let (dir, mut observer) = observer_with_estimate(1000, 500);
+        let _dir = dir;
+        let live = DryRun::new(false);
+        let split = TokenSplit {
+            input: 100,
+            output: 50,
+            cache_read: 0,
+            cache_write: 0,
+        };
+        observer
+            .record_attributed("foo", "build", "opencode", "test-model", split, &live)
+            .unwrap();
+        observer
+            .record_attributed("foo", "build", "opencode", "test-model", split, &live)
+            .unwrap();
+        observer
+            .record_attributed("foo", "gate", "opencode", "test-model", split, &live)
+            .unwrap();
+        let rows = observer.snapshot().attribution_today;
+        assert_eq!(rows.len(), 2);
+        let build = rows.iter().find(|row| row.step == "build").unwrap();
+        assert_eq!(build.input, 200);
+        assert_eq!(build.output, 100);
+        let gate = rows.iter().find(|row| row.step == "gate").unwrap();
+        assert_eq!(gate.input, 100);
+    }
+
+    #[test]
+    fn record_external_metered_records_the_full_split() {
+        // The external watcher (#632) has no dispatch estimate,
+        // so the full split is the ledger spend — and the row.
+        let dir = tmpdir();
+        let mut observer = observer_in(dir.path(), settings(u64::MAX / 2, u64::MAX / 2));
+        let cost = observer
+            .record_external_metered(
+                "foo",
+                "build",
+                "opencode",
+                "test-model",
+                TokenSplit {
+                    input: 100,
+                    output: 50,
+                    cache_read: 20,
+                    cache_write: 5,
+                },
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(cost, 225);
+        assert_eq!(observer.spent_today(), (175, 225));
+        let rows = observer.snapshot().attribution_today;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cost_micros, 225);
+    }
+
+    #[test]
+    fn attribution_needs_a_price_for_a_nonzero_split() {
+        // An unpriced model errors instead of recording at
+        // zero; a zero split costs zero and needs no price.
+        let (dir, mut observer) = observer_with_estimate(1000, 500);
+        let _dir = dir;
+        let live = DryRun::new(false);
+        let err = observer
+            .record_attributed(
+                "foo",
+                "build",
+                "opencode",
+                "unpriced-model",
+                TokenSplit {
+                    input: 10,
+                    output: 0,
+                    cache_read: 0,
+                    cache_write: 0,
+                },
+                &live,
+            )
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("no price"),
+            "unexpected error: {err:?}"
+        );
+        assert_eq!(
+            observer
+                .record_attributed(
+                    "foo",
+                    "build",
+                    "opencode",
+                    "unpriced-model",
+                    TokenSplit::default(),
+                    &live,
+                )
+                .unwrap(),
+            0
+        );
+        assert!(observer.snapshot().attribution_today.is_empty());
+    }
+
+    #[test]
+    fn attribution_month_is_empty_for_a_stale_ledger_month() {
+        // Month rows merge the current month only: a ledger
+        // whose month is stale reads empty for the month, like
+        // the month spend, while today's rows still read.
+        let (dir, mut observer) = observer_with_estimate(1000, 500);
+        let _dir = dir;
+        let clock = PinnedToday::pin();
+        observer
+            .record_attributed(
+                "foo",
+                "build",
+                "opencode",
+                "test-model",
+                TokenSplit {
+                    input: 100,
+                    output: 50,
+                    cache_read: 0,
+                    cache_write: 0,
+                },
+                &DryRun::new(false),
+            )
+            .unwrap();
+        observer.ledger.month = "2020-01".to_string();
+        let snapshot = observer.snapshot_at(clock.today());
+        assert_eq!(snapshot.attribution_today.len(), 1);
+        assert!(snapshot.attribution_month.is_empty());
+    }
+
+    #[test]
+    fn old_ledger_without_attribution_loads() {
+        // Ledgers written before attribution landed carry no
+        // `attribution` field: they load with empty rows, not an
+        // error — a failed read must never be treated as zero,
+        // but an absent field is an old ledger, not a failure.
+        let dir = tmpdir();
+        let clock = PinnedToday::pin();
+        let queue = dir.path().join("queue.json");
+        let settings = settings(100, 1_000_000_000);
+        let (year, month, _) = clock.today();
+        let ledger = serde_json::json!({
+            "version": BUDGET_LEDGER_VERSION,
+            "month": month_key(year, month),
+            "days": { "2000-01-01": { "clients": { "obs": { "input_tokens": 10, "output_tokens": 0, "cost_micros": 10 } } } },
+            "carries": {},
+        });
+        let path = Observer::ledger_path(&settings, queue.to_str().unwrap());
+        fs::write(&path, serde_json::to_string_pretty(&ledger).unwrap()).unwrap();
+        let observer = Observer::load_readonly(&settings, queue.to_str().unwrap()).unwrap();
+        assert!(observer.snapshot().attribution_today.is_empty());
+        assert!(observer.snapshot().attribution_month.is_empty());
     }
 
     fn observer_with_estimate(input: u64, output: u64) -> (tempfile::TempDir, Observer) {
