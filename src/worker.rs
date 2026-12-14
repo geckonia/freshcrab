@@ -1613,7 +1613,7 @@ impl<'a> Worker<'a> {
         // A failed resolution escalates, like a failed devel lookup
         // above: the branch project must be known-good before the
         // plan is built.
-        let branch_project = match self.resolve_branch_project(gateway, entry) {
+        let branch_project = match self.resolve_branch_project(gateway, entry, &devel_package) {
             Ok(project) => project,
             Err(e) => {
                 return Err(self.escalate_failure(
@@ -2983,17 +2983,22 @@ impl<'a> Worker<'a> {
     /// package other than this entry's, the name collides with
     /// another submission's subproject: fall back to the same
     /// segment with the entry-identity suffix
-    /// (`branch_subproject_fallback_suffix`). A subproject holding
-    /// only this package — or nothing yet — is this submission's
-    /// own (a re-dispatch resumes into it). A failed occupancy
-    /// read is an error: sharing a subproject with a foreign
-    /// package would silently reintroduce the poisoning this
-    /// naming exists to prevent, so the plan escalates instead of
-    /// guessing.
+    /// (`branch_subproject_fallback_suffix`). The fallback segment
+    /// keeps the same 64-char cap as the plain segment. A
+    /// subproject holding only this package — or nothing yet — is
+    /// this submission's own (a re-dispatch resumes into it). A
+    /// failed occupancy read is an error: sharing a subproject with
+    /// a foreign package would silently reintroduce the poisoning
+    /// this naming exists to prevent, so the plan escalates instead
+    /// of guessing. The occupancy check keys on the branch package
+    /// — the devel package name, resolved before this runs —
+    /// because a renamed package lands in the subproject under its
+    /// devel name, not the Factory name.
     pub fn resolve_branch_project(
         &self,
         gateway: &dyn ObsGateway,
         entry: &QueueEntry,
+        branch_package: &str,
     ) -> Result<Option<String>, GeectlError> {
         let base = if !self.home_project.trim().is_empty() {
             self.home_project.trim().to_string()
@@ -3005,14 +3010,26 @@ impl<'a> Worker<'a> {
         };
         let segment = branch_subproject_name(&entry.package, &entry.upstream_version);
         let candidate = format!("{base}:branches:{segment}");
-        match self.subproject_occupancy(gateway, &candidate, &entry.package)? {
+        match self.subproject_occupancy(gateway, &candidate, branch_package)? {
             SubprojectOccupancy::Ours => Ok(Some(candidate)),
             SubprojectOccupancy::Foreign => {
-                let fallback = format!(
-                    "{base}:branches:{segment}-{}",
-                    branch_subproject_fallback_suffix(entry)
-                );
-                match self.subproject_occupancy(gateway, &fallback, &entry.package)? {
+                // The fallback segment keeps the same 64-char cap as
+                // the plain segment: cut the base so the suffix
+                // still fits.
+                let suffix = branch_subproject_fallback_suffix(entry);
+                let mut fallback_segment = segment.clone();
+                const FALLBACK_SUFFIX_LEN: usize = 9; // "-" + 8 hex
+                if fallback_segment.len() + FALLBACK_SUFFIX_LEN > 64 {
+                    fallback_segment = fallback_segment
+                        .chars()
+                        .take(64 - FALLBACK_SUFFIX_LEN)
+                        .collect();
+                    fallback_segment = fallback_segment
+                        .trim_end_matches(['-', '.', '_', '+'])
+                        .to_string();
+                }
+                let fallback = format!("{base}:branches:{fallback_segment}-{suffix}");
+                match self.subproject_occupancy(gateway, &fallback, branch_package)? {
                     SubprojectOccupancy::Ours => Ok(Some(fallback)),
                     SubprojectOccupancy::Foreign => Err(GeectlError::new(
                         ErrorKind::AlreadyExists,
@@ -3026,7 +3043,7 @@ impl<'a> Worker<'a> {
     }
 
     /// The occupancy of a candidate branch subproject: whether
-    /// the worker may branch this entry's package into it.
+    /// the worker may branch this entry's branch package into it.
     /// `branch_subproject_packages` answers None when the project
     /// does not exist (a 404 reads as unoccupied, never an error)
     /// — a fresh subproject — and Some(packages) when it does. A
@@ -3035,16 +3052,16 @@ impl<'a> Worker<'a> {
         &self,
         gateway: &dyn ObsGateway,
         project: &str,
-        package: &str,
+        branch_package: &str,
     ) -> Result<SubprojectOccupancy, GeectlError> {
         let packages = gateway.branch_subproject_packages(project)?;
         Ok(match packages {
             None => SubprojectOccupancy::Ours,
             Some(packages)
                 if packages.is_empty()
-                    || packages
-                        .iter()
-                        .all(|p| p == package || p.starts_with(&format!("{package}:"))) =>
+                    || packages.iter().all(|p| {
+                        p == branch_package || p.starts_with(&format!("{branch_package}:"))
+                    }) =>
             {
                 SubprojectOccupancy::Ours
             }
@@ -3896,7 +3913,7 @@ mod tests {
         // project itself.
         assert_eq!(
             worker
-                .resolve_branch_project(&gateway, &entry("foo"))
+                .resolve_branch_project(&gateway, &entry("foo"), "foo")
                 .unwrap()
                 .as_deref(),
             Some("home:scarabeus_iv:branches:foo-2.0")
@@ -3908,7 +3925,7 @@ mod tests {
         let worker2 = Worker::new(&gateway, &executor, "", &dry);
         assert_eq!(
             worker2
-                .resolve_branch_project(&gateway, &entry("foo"))
+                .resolve_branch_project(&gateway, &entry("foo"), "foo")
                 .unwrap()
                 .as_deref(),
             Some("home:someone:branches:foo-2.0")
@@ -3916,7 +3933,7 @@ mod tests {
         gateway.acting_login = None;
         let worker3 = Worker::new(&gateway, &executor, "", &dry);
         assert!(worker3
-            .resolve_branch_project(&gateway, &entry("foo"))
+            .resolve_branch_project(&gateway, &entry("foo"), "foo")
             .unwrap()
             .is_none());
     }
@@ -3955,10 +3972,90 @@ mod tests {
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         assert_eq!(
             worker
-                .resolve_branch_project(&gateway, &entry("foo"))
+                .resolve_branch_project(&gateway, &entry("foo"), "foo")
                 .unwrap()
                 .as_deref(),
             Some("home:scarabeus_iv:branches:foo-2.0")
+        );
+    }
+
+    #[test]
+    fn resolve_branch_project_reuses_renamed_subproject() {
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        // A renamed package lands in the subproject under its devel
+        // name: the occupancy check keys on the branch package, so a
+        // re-dispatch resumes into the subproject holding it.
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:scarabeus_iv:branches:foo-2.0".to_string(),
+            Some(vec!["foo-renamed".to_string()]),
+        );
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        assert_eq!(
+            worker
+                .resolve_branch_project(&gateway, &entry("foo"), "foo-renamed")
+                .unwrap()
+                .as_deref(),
+            Some("home:scarabeus_iv:branches:foo-2.0")
+        );
+    }
+
+    #[test]
+    fn resolve_branch_project_refuses_factory_named_package_for_renamed() {
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        // The subproject holds a package under the Factory name, but
+        // the branch package is the devel name: that is a foreign
+        // subproject, not this submission's own.
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:scarabeus_iv:branches:foo-2.0".to_string(),
+            Some(vec!["foo".to_string()]),
+        );
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:scarabeus_iv:branches:foo-2.0-5d2a49da".to_string(),
+            None,
+        );
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        assert_eq!(
+            worker
+                .resolve_branch_project(&gateway, &entry("foo"), "foo-renamed")
+                .unwrap()
+                .as_deref(),
+            Some("home:scarabeus_iv:branches:foo-2.0-5d2a49da")
+        );
+    }
+
+    #[test]
+    fn resolve_branch_project_fallback_segment_stays_capped() {
+        let dry = DryRun::new(true);
+        let mut gateway = FakeObsGateway::new();
+        // A 60-char package name makes the plain segment exactly 64
+        // chars; the fallback still fits the cap instead of growing
+        // past it.
+        let package = "a".repeat(60);
+        let entry = entry(&package);
+        gateway.branch_subproject_packages_by_key.insert(
+            format!("home:scarabeus_iv:branches:{package}-2.0"),
+            Some(vec!["other".to_string()]),
+        );
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let resolved = worker
+            .resolve_branch_project(&gateway, &entry, &package)
+            .unwrap()
+            .expect("fallback resolves");
+        let segment = resolved.rsplit(':').next().expect("segment");
+        assert!(segment.len() <= 64, "fallback segment capped: {segment}");
+        assert!(segment.len() > 55, "suffix kept, base cut: {segment}");
+        assert_eq!(
+            worker
+                .resolve_branch_project(&gateway, &entry, &package)
+                .unwrap()
+                .as_deref(),
+            Some(resolved.as_str()),
+            "the capped fallback is stable across resolutions"
         );
     }
 
@@ -3980,14 +4077,14 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let first = worker
-            .resolve_branch_project(&gateway, &entry("foo"))
+            .resolve_branch_project(&gateway, &entry("foo"), "foo")
             .unwrap();
         assert_eq!(
             first.as_deref(),
             Some("home:scarabeus_iv:branches:foo-2.0-5d2a49da")
         );
         let second = worker
-            .resolve_branch_project(&gateway, &entry("foo"))
+            .resolve_branch_project(&gateway, &entry("foo"), "foo")
             .unwrap();
         assert_eq!(first, second, "the fallback is stable across resolutions");
     }
@@ -4003,7 +4100,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let err = worker
-            .resolve_branch_project(&gateway, &entry("foo"))
+            .resolve_branch_project(&gateway, &entry("foo"), "foo")
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::AlreadyExists);
         assert!(err.to_string().contains("foo-2.0"), "{err}");
@@ -4020,7 +4117,7 @@ mod tests {
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let err = worker
-            .resolve_branch_project(&gateway, &entry("foo"))
+            .resolve_branch_project(&gateway, &entry("foo"), "foo")
             .unwrap_err();
         assert_eq!(err.kind(), ErrorKind::NetworkError);
     }
@@ -4912,6 +5009,13 @@ mod tests {
             "foo-renamed".to_string(),
         )));
         gateway.source_files = Ok(gate_tree_files());
+        // The subproject already holds the renamed branch package:
+        // the resolution must see it as this submission's own, not
+        // fall back on a foreign occupancy.
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:scarabeus_iv:branches:foo-2.0".to_string(),
+            Some(vec!["foo-renamed".to_string()]),
+        );
         gateway.source_file_by_key.insert(
             (
                 "home:scarabeus_iv:branches:foo-2.0".to_string(),
