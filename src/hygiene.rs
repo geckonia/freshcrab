@@ -856,12 +856,14 @@ pub fn resolve_hygiene_projects(
         return Err("missing OBS credentials".to_string());
     };
     let login = login.trim();
-    // The login is a credential: validate it like the credential
-    // path did, so a value that breaks the project
-    // name fails here instead of reaching a URL. The value never
-    // goes into the error: it is a credential, and the error is
-    // logged — a static message keeps the login out of every log.
-    if login.contains(':') || !geectl::obs_name::valid_obs_name(login) {
+    // The login is a credential: validate it against the
+    // server login shape (`valid_obs_login`), not the project
+    // shape — a login is not a project name, and a server-valid
+    // login is never refused by a narrower local shape. The value
+    // never goes into the error: it is a credential, and the
+    // error is logged — a static message keeps the login out of
+    // every log.
+    if !geectl::obs_name::valid_obs_login(login) {
         return Err("invalid GEECTL_OBS_USERNAME: expected a valid OBS username".to_string());
     }
     let maintained = maintained_projects(login)?;
@@ -1363,6 +1365,33 @@ mod tests {
             );
             assert!(!err.contains(bad), "error leaks the invalid login");
         }
+    }
+
+    #[test]
+    fn resolve_projects_uses_the_login_shape_not_the_project_shape() {
+        use crate::config::load_config_text;
+        let cfg = load_config_text("").unwrap();
+        // `valid_obs_login` is the server login shape, not the
+        // project shape: a space is server-valid, so "bad login"
+        // must resolve, while a single-character login is not
+        // server-valid and must fail — the project shape would
+        // have decided both the other way round.
+        let lookup = |login: &str| {
+            assert_eq!(login, "bad login");
+            Ok(vec!["home:bad".to_string()])
+        };
+        assert_eq!(
+            resolve_hygiene_projects(&cfg, &[], Some("bad login"), &lookup).unwrap(),
+            vec!["home:bad".to_string()]
+        );
+        let never_called = |_: &str| -> Result<Vec<String>, String> {
+            Err("lookup must not run for a rejected login".to_string())
+        };
+        let err = resolve_hygiene_projects(&cfg, &[], Some("a"), &never_called).unwrap_err();
+        assert_eq!(
+            err,
+            "invalid GEECTL_OBS_USERNAME: expected a valid OBS username"
+        );
     }
 
     #[test]
