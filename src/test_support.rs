@@ -208,7 +208,7 @@ pub struct FakeObsGateway {
     pub by_instance: BTreeMap<String, FakeObsGateway>,
     /// The alias an empty instance label resolves to, mirroring
     /// the real gateway's `default_alias`: None in most tests,
-    /// where an empty label takes the literal "default" view.
+    /// where an empty label takes the gateway itself.
     pub default_alias: Option<String>,
     /// The instance this fake resolves to, when it IS a
     /// per-instance view: mirrors `GeectlObsGateway::resolved`.
@@ -360,6 +360,19 @@ impl Default for FakeObsGateway {
     }
 }
 
+impl FakeObsGateway {
+    /// The URL a resolution for this fake reports: the stamped
+    /// resolution's URL when this fake is a view, else the URL
+    /// the fake stands in for — mirroring the real gateway,
+    /// whose views answer from the URL stamped at construction.
+    fn resolved_url(&self) -> String {
+        self.resolved
+            .as_ref()
+            .map(|resolved| resolved.url.clone())
+            .unwrap_or_else(|| self.obs_url.clone())
+    }
+}
+
 impl ObsGateway for FakeObsGateway {
     fn for_instance(&self, instance: &str) -> Result<&dyn ObsGateway, GeectlError> {
         // A view answers for the instance it was resolved for,
@@ -377,8 +390,7 @@ impl ObsGateway for FakeObsGateway {
         // Mirrors the real gateway: one fake only routes an empty
         // label to itself; a populated map routes an empty label
         // through the configured default alias when one is set,
-        // else to the "default" view when one exists, else to
-        // itself; a named alias without a view is an error.
+        // else to itself; a named alias without a view is an error.
         if self.by_instance.is_empty() {
             // One fake only: the default label names it, like an
             // empty label; any other named alias has no client
@@ -397,9 +409,6 @@ impl ObsGateway for FakeObsGateway {
                 if let Some(view) = self.by_instance.get(alias) {
                     return Ok(view);
                 }
-            }
-            if let Some(view) = self.by_instance.get("default") {
-                return Ok(view);
             }
             return Ok(self);
         }
@@ -442,19 +451,9 @@ impl ObsGateway for FakeObsGateway {
                     return Ok(ResolvedInstance {
                         alias: alias.clone(),
                         is_default: true,
-                        url: view.obs_url.clone(),
+                        url: view.resolved_url(),
                     });
                 }
-            }
-            if let Some(view) = self.by_instance.get("default") {
-                return Ok(ResolvedInstance {
-                    alias: "default".to_string(),
-                    is_default: self
-                        .default_alias
-                        .as_deref()
-                        .is_none_or(|alias| alias == "default"),
-                    url: view.obs_url.clone(),
-                });
             }
             return Ok(ResolvedInstance {
                 alias: default_alias,
@@ -466,7 +465,7 @@ impl ObsGateway for FakeObsGateway {
             return Ok(ResolvedInstance {
                 alias: instance.to_string(),
                 is_default: Some(instance) == self.default_alias.as_deref(),
-                url: view.obs_url.clone(),
+                url: view.resolved_url(),
             });
         }
         if Some(instance) == self.default_alias.as_deref() {
@@ -1973,5 +1972,55 @@ mod tests {
             }
         );
         assert!(gateway.resolve_instance("suse").is_err());
+    }
+
+    #[test]
+    fn fake_empty_label_does_not_fall_back_to_a_literal_default_view() {
+        // The fake mirrors the real gateway: with no default
+        // alias configured, an empty label takes the gateway
+        // itself, not a view literally named `default`.
+        use crate::obs_gateway::ResolvedInstance;
+        let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("root-user".to_string());
+        let mut default = FakeObsGateway::new();
+        default.acting_login = Some("default-user".to_string());
+        gateway.by_instance.insert("default".to_string(), default);
+        assert_eq!(
+            gateway.for_instance("").unwrap().acting_login().as_deref(),
+            Some("root-user")
+        );
+        assert_eq!(
+            gateway.resolve_instance("").unwrap(),
+            ResolvedInstance {
+                alias: "default".to_string(),
+                is_default: true,
+                url: geectl::obs::OBS_API_BASE.to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn fake_resolve_instance_reports_the_view_stamped_url() {
+        // A view's stamped resolution carries its URL: the root
+        // reports that URL for the alias, not the view's own
+        // `obs_url` field.
+        use crate::obs_gateway::ResolvedInstance;
+        let mut gateway = FakeObsGateway::new();
+        let mut suse = FakeObsGateway::new();
+        suse.obs_url = "https://api.other.example".to_string();
+        suse.resolved = Some(ResolvedInstance {
+            alias: "suse".to_string(),
+            is_default: false,
+            url: "https://api.suse.example".to_string(),
+        });
+        gateway.by_instance.insert("suse".to_string(), suse);
+        assert_eq!(
+            gateway.resolve_instance("suse").unwrap(),
+            ResolvedInstance {
+                alias: "suse".to_string(),
+                is_default: false,
+                url: "https://api.suse.example".to_string(),
+            }
+        );
     }
 }
