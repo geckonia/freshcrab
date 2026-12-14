@@ -67,7 +67,11 @@ const WORKER_BRIEF_MD: &str = include_str!("../worker/brief.md");
 
 /// The heartbeat identity the worker reports with (Muse design
 /// §3): the package and instance the handover belongs to, so
-/// the heartbeat lands on the right entry.
+/// the heartbeat lands on the right entry. The instance is the
+/// entry identity — the raw entry label, never the resolved
+/// alias: the heartbeat CLI matches --instance exactly against
+/// the entry's label, so an alias here would report against an
+/// entry that does not exist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HandoverHeartbeat {
     pub package: String,
@@ -315,11 +319,15 @@ pub fn strip_muse_variant_appendix(brief_md: &str) -> String {
 /// brief changes nothing but the assignment block. A brief with
 /// no appendix and no Muse sections fails closed instead of
 /// handing the worker a brief that tells it to file or to run a
-/// grader it cannot run.
+/// grader it cannot run. `resolved_alias` is the gateway
+/// resolution for the entry (see `ObsGateway::resolve_instance`),
+/// never the raw entry label: the brief names the same instance
+/// the handover file carries.
 pub fn render_muse_brief(
     brief_md: &str,
     plan: &UpdatePlan,
     run_id: &str,
+    resolved_alias: &str,
     data_dir: &Path,
 ) -> Result<String, String> {
     let mut brief = brief_md.to_string();
@@ -397,7 +405,7 @@ pub fn render_muse_brief(
     let assignment = format!(
         "## Assignment\n\n- Package: {} (instance {})\n- Factory version: {} → upstream {}\n- Devel project: {}\n- Branch project: {}\n- Target: {}\n- Run id: {}\n\n",
         plan.package,
-        plan.instance,
+        resolved_alias,
         plan.factory_version,
         plan.upstream_version,
         plan.devel_project.as_deref().unwrap_or("<unresolved>"),
@@ -721,9 +729,6 @@ impl UpdateExecutor for MuseExecutor {
         handoff: Option<&HandoffRecord>,
         handoff_decision: Option<&HandoffDecision>,
     ) -> Result<Execution, String> {
-        // The Muse handover needs no OBS reads: the plan already
-        // carries the versions, the target, and the branch project.
-        let _ = gateway;
         if !dry_run.live() {
             dry_run.note(&format!(
                 "would hand {} {} -> {} to the Muse backend (handover file under {})",
@@ -748,8 +753,31 @@ impl UpdateExecutor for MuseExecutor {
                     .to_string(),
             );
         };
+        // Resolve the entry's instance through the gateway
+        // before reporting or writing anything: the brief and the
+        // handover file name the resolved alias, never the raw
+        // entry label — an unlabeled entry files through the
+        // filing alias, and the worker must see that alias. A
+        // label with no client fails the handover here, so the
+        // entry escalates instead of running on another
+        // instance's credentials — and nothing is written for a
+        // run that never spawns. Resolution is config routing
+        // only, not an OBS read: the plan already carries the
+        // versions, the target, and the branch project.
+        let resolved = gateway.resolve_instance(&plan.instance).map_err(|e| {
+            format!(
+                "cannot resolve the handover instance for {}: {e}",
+                plan.package
+            )
+        })?;
         let run_id = new_run_id();
-        let brief_text = render_muse_brief(WORKER_BRIEF_MD, plan, &run_id, &self.data_dir)?;
+        let brief_text = render_muse_brief(
+            WORKER_BRIEF_MD,
+            plan,
+            &run_id,
+            &resolved.alias,
+            &self.data_dir,
+        )?;
         // Report before writing: a failed report fails the
         // execution, and no handover file must outlive an entry
         // the daemon no longer believes is held — a file written
@@ -771,7 +799,7 @@ impl UpdateExecutor for MuseExecutor {
             run_id: run_id.clone(),
             backend: AgentBackend::Muse,
             package: plan.package.clone(),
-            instance: plan.instance.clone(),
+            instance: resolved.alias.clone(),
             factory_version: plan.factory_version.clone(),
             upstream_version: plan.upstream_version.clone(),
             target: plan.target.clone(),
@@ -1865,7 +1893,7 @@ pub fn handover_completion_present(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::queue::UpdateKind;
+    use crate::queue::{Queue, UpdateKind};
     use crate::target::Target;
     use crate::test_support::FakeObsGateway;
 
@@ -1963,6 +1991,7 @@ mod tests {
             WORKER_BRIEF_MD,
             &factory_plan(),
             "run-1",
+            "default",
             Path::new("/srv/freshcrab"),
         )
         .unwrap();
@@ -1985,11 +2014,32 @@ mod tests {
         assert!(brief.contains("always `null`"));
     }
 
+    #[test]
+    fn render_muse_brief_uses_the_resolved_instance_alias() {
+        // The brief names the resolved alias, never the raw entry
+        // label: an unlabeled entry files through the filing alias,
+        // and the worker must see that alias in its assignment —
+        // the same alias the handover file carries.
+        let mut plan = factory_plan();
+        plan.instance = String::new();
+        let brief = render_muse_brief(
+            WORKER_BRIEF_MD,
+            &plan,
+            "run-1",
+            "suse",
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        assert!(brief.contains("- Package: foo (instance suse)"));
+        assert!(!brief.contains("(instance )"));
+    }
+
     fn spawn_fixture() -> HandoverFile {
         let brief = render_muse_brief(
             WORKER_BRIEF_MD,
             &factory_plan(),
             "run-1",
+            "default",
             Path::new("/srv/freshcrab"),
         )
         .unwrap();
@@ -2277,8 +2327,14 @@ mod tests {
     #[test]
     fn render_handles_post_489_step_7() {
         let post_489 = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **Grade the final diff and hand the filing over — you never\n   file in this run.** A separate submitter agent run files the SR.\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
-        let brief =
-            render_muse_brief(post_489, &factory_plan(), "run-1", Path::new("/srv")).unwrap();
+        let brief = render_muse_brief(
+            post_489,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv"),
+        )
+        .unwrap();
         assert!(brief.contains("Hand the filing over — you never file in this run"));
         assert!(!brief.contains("Grade the final diff and hand the filing over"));
         assert!(brief.contains("## Tools via SSH"));
@@ -2293,8 +2349,14 @@ mod tests {
         // the appendix instead of failing closed when the base
         // step 7 is absent.
         let no_base_step_7 = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
-        let err = render_muse_brief(no_base_step_7, &factory_plan(), "run-1", Path::new("/srv"))
-            .unwrap_err();
+        let err = render_muse_brief(
+            no_base_step_7,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv"),
+        )
+        .unwrap_err();
         assert!(err.contains("step 7"), "{err}");
     }
 
@@ -2303,13 +2365,25 @@ mod tests {
         // An empty Step 7 (Muse) subsection splices as Ok today;
         // it must fail closed like a missing one.
         let empty_step_7 = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\nMuse tools.\n\n### Step 7 (Muse)\n\n### Completion file (Muse)\n\nMuse completion.\n";
-        let err = render_muse_brief(empty_step_7, &factory_plan(), "run-1", Path::new("/srv"))
-            .unwrap_err();
+        let err = render_muse_brief(
+            empty_step_7,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv"),
+        )
+        .unwrap_err();
         assert!(err.contains("no Step 7 subsection"), "{err}");
         // Same for an empty Tools subsection.
         let empty_tools = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n\n## Muse variant\n\n### Tools via SSH\n\n### Step 7 (Muse)\n\n7. **Hand the filing over — you never file in this run.** Muse step 7.\n\n### Completion file (Muse)\n\nMuse completion.\n";
-        let err = render_muse_brief(empty_tools, &factory_plan(), "run-1", Path::new("/srv"))
-            .unwrap_err();
+        let err = render_muse_brief(
+            empty_tools,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv"),
+        )
+        .unwrap_err();
         assert!(err.contains("no Tools via SSH subsection"), "{err}");
     }
 
@@ -2324,6 +2398,7 @@ mod tests {
             no_base_completion,
             &factory_plan(),
             "run-1",
+            "default",
             Path::new("/srv"),
         )
         .unwrap_err();
@@ -2333,8 +2408,14 @@ mod tests {
     #[test]
     fn render_refuses_a_brief_without_the_variant_appendix() {
         let no_appendix = "## Tools in the container\n\n- `geectl` — the OBS client.\n\n## Steps (in order)\n\n1. **Branch.**\n7. **File the SR.**\n\n## Completion file\n\nWrite `completion.json`.\n";
-        let err = render_muse_brief(no_appendix, &factory_plan(), "run-1", Path::new("/srv"))
-            .unwrap_err();
+        let err = render_muse_brief(
+            no_appendix,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv"),
+        )
+        .unwrap_err();
         assert!(err.contains("Muse variant appendix"), "{err}");
     }
 
@@ -2356,11 +2437,18 @@ mod tests {
             WORKER_BRIEF_MD,
             &factory_plan(),
             "run-1",
+            "default",
             Path::new("/srv/freshcrab"),
         )
         .unwrap();
-        let twice = render_muse_brief(&once, &factory_plan(), "run-1", Path::new("/srv/freshcrab"))
-            .unwrap();
+        let twice = render_muse_brief(
+            &once,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
         assert_eq!(twice.matches("## Tools via SSH").count(), 1);
         assert!(!twice.contains("## Muse variant"));
         assert!(!twice.contains("## Tools in the container"));
@@ -2369,7 +2457,14 @@ mod tests {
     #[test]
     fn render_refuses_an_unknown_brief_shape() {
         let weird = "# Brief\n\nNo tools section, no step 7.\n";
-        assert!(render_muse_brief(weird, &factory_plan(), "run-1", Path::new("/srv")).is_err());
+        assert!(render_muse_brief(
+            weird,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv")
+        )
+        .is_err());
     }
 
     #[test]
@@ -2417,6 +2512,86 @@ mod tests {
         );
         // The workdir exists for the worker's completion + verdict.
         assert!(Path::new(&back.workdir).is_dir());
+    }
+
+    #[test]
+    fn execute_writes_the_resolved_alias_for_an_unlabeled_entry() {
+        // The handover file and its brief name the resolved alias
+        // for an unlabeled entry, not the empty label: the worker
+        // files through the filing alias, so the file must say so.
+        let dir = tempfile::TempDir::new().unwrap();
+        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let mut plan = factory_plan();
+        plan.instance = String::new();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        let handover_path = spawn.handover_path.clone().unwrap();
+        let back = HandoverFile::read_from(Path::new(&handover_path)).unwrap();
+        assert_eq!(back.instance, "default");
+        // The heartbeat keeps the entry identity, not the alias:
+        // the queue entry for this run is labeled with the empty
+        // string, so the heartbeat must carry that.
+        assert_eq!(back.heartbeat.instance, "");
+        assert!(back
+            .brief_text
+            .contains("- Package: foo (instance default)"));
+    }
+
+    #[test]
+    fn heartbeat_uses_the_handover_identity_for_an_unlabeled_run() {
+        // The regression (plusky CR round 1 on #625): the handover
+        // wrote the resolved alias into heartbeat.instance, so the
+        // worker reported `default` while the queue entry is
+        // labeled with the empty string, and the heartbeat CLI
+        // refused with "no queue entry for foo on default" — the
+        // lock then went stale and the worker was told to stop.
+        // Heartbeat the unlabeled entry using the handover's own
+        // heartbeat identity: it must land on the entry.
+        let dir = tempfile::TempDir::new().unwrap();
+        let executor = MuseExecutor::new(dir.path().to_path_buf(), Some(muse_agent()));
+        let mut plan = factory_plan();
+        plan.instance = String::new();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        let handover_path = spawn.handover_path.clone().unwrap();
+        let back = HandoverFile::read_from(Path::new(&handover_path)).unwrap();
+        assert_eq!(back.heartbeat.package, "foo");
+        assert_eq!(back.heartbeat.instance, "");
+        // The unlabeled queue entry, locked as the daemon leaves
+        // it for a running worker.
+        let queue_path = dir.path().join("queue.json");
+        let entry = r#"{"package": "foo", "instance": "", "factory_version": "1.9", "upstream_version": "2.0", "status": "pending", "created_at": "1000", "updated_at": "1000", "lock": {"locked_by": "worker-1", "locked_at": "1000", "last_progress_at": "1000"}}"#;
+        std::fs::write(
+            &queue_path,
+            format!("{{\"entries\": [{entry}], \"reviews\": []}}"),
+        )
+        .unwrap();
+        let mut q = Queue::open(queue_path.to_str().unwrap()).unwrap();
+        q.heartbeat_entry_for(
+            &back.heartbeat.package,
+            &back.heartbeat.instance,
+            Some("build".to_string()),
+            HandoffProgress::default(),
+            2000,
+            &dry,
+        )
+        .unwrap();
+        let lock = q.find_for("foo", "").unwrap().lock.clone().unwrap();
+        assert_eq!(lock.step.as_deref(), Some("build"));
     }
 
     #[test]
