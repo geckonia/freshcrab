@@ -633,12 +633,16 @@ pub(crate) struct InFlightEntry {
     pub since: u64,
 }
 
-/// The in-flight entries (#632): an `in_progress` entry with a
-/// live (non-reclaimable) lock, or an `in_progress` entry with a
-/// spawn record. A stale or reclaimable lock is dead work and
-/// must not block a restart. Store-read only, so the answer
-/// survives a container restart (it reads the store, not session
-/// flags).
+/// The in-flight entries (#632): an entry with a live
+/// (non-reclaimable) lock, whatever its phase, or an `in_progress`
+/// entry with a spawn record. A live lock is work in progress even
+/// on a pending entry — a filing the submitter holds the lock for
+/// is being filed, not idle — so the lock leg never reads the
+/// phase. The spawn leg stays `in_progress`-only: a pending entry
+/// with a spawn record but no lock is stranded work, not work in
+/// flight. A stale or reclaimable lock is dead work and must not
+/// block a restart. Store-read only, so the answer survives a
+/// container restart (it reads the store, not session flags).
 pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntry> {
     let Some(queue) = &data.queue else {
         return Vec::new();
@@ -646,7 +650,6 @@ pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntr
     queue
         .entries()
         .iter()
-        .filter(|entry| entry.status == "in_progress")
         .filter_map(|entry| {
             if let Some(lock) = &entry.lock {
                 if lock.reclaimable(now) {
@@ -659,7 +662,7 @@ pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntr
                     locked_by: lock.locked_by.clone(),
                     since: lock.locked_at.parse::<u64>().unwrap_or(0),
                 })
-            } else {
+            } else if entry.status == "in_progress" {
                 entry.spawn_record.as_ref().map(|spawn| InFlightEntry {
                     package: entry.package.clone(),
                     instance: entry.instance.clone(),
@@ -667,6 +670,8 @@ pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntr
                     locked_by: spawn.run_id.clone(),
                     since: spawn.started_at.parse::<u64>().unwrap_or(0),
                 })
+            } else {
+                None
             }
         })
         .collect()
@@ -709,7 +714,10 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
 /// `in_flight` is the same answer `--in-flight` gates on.
 /// `packages` narrows the open items (and the counts) to the
 /// named packages; the budget and in-flight answers are global
-/// and ignore it.
+/// and ignore it. `queue_error` names the queue load failure, or
+/// is `null` when the store read — an unreadable store reads as
+/// empty open items and no work in flight, so the failure must
+/// be visible in the document, not silent.
 pub fn run_status_json(
     packages: Option<&[String]>,
     queue_path: &str,
@@ -754,6 +762,7 @@ pub fn run_status_json(
             "in_flight": !in_flight.is_empty(),
             "entries": in_flight,
         },
+        "queue_error": data.queue_error,
     });
     serde_json::to_string_pretty(&doc).map_err(|e| format!("cannot serialize status JSON: {e}"))
 }
@@ -762,13 +771,36 @@ pub fn run_status_json(
 /// `{"in_flight": bool, "entries": [...]}` document; without it,
 /// a short human line. Returns the text and whether work is in
 /// flight — the caller exits 1 when busy, 0 when idle, so a
-/// restart timer waits while work is live. Store-read only.
+/// restart timer waits while work is live. Store-read only. A
+/// queue that cannot be loaded fails closed, never idle: without
+/// JSON the load error is returned, so the caller exits 1; with
+/// JSON the document carries the error and reports busy, so a
+/// JSON consumer sees the failure and the restart timer waits.
 pub fn run_status_in_flight(
     queue_path: &str,
     config_path: &str,
     json: bool,
 ) -> Result<(String, bool), String> {
     let data = StatusData::load(queue_path, config_path);
+    if let Some(error) = &data.queue_error {
+        if json {
+            let doc = serde_json::json!({
+                "in_flight": true,
+                "entries": [],
+                "error": error,
+            });
+            let text = serde_json::to_string_pretty(&doc)
+                .map_err(|e| format!("cannot serialize in-flight JSON: {e}"))?;
+            return Ok((
+                format!(
+                    "{text}
+"
+                ),
+                true,
+            ));
+        }
+        return Err(error.clone());
+    }
     let entries = in_flight_entries(&data, crate::queue::now_unix());
     let busy = !entries.is_empty();
     if json {
@@ -4906,6 +4938,99 @@ mod tests {
         let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
         assert!(!busy, "text was: {text}");
         assert!(text.contains("idle"), "text was: {text}");
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn in_flight_counts_a_pending_entry_with_a_live_lock() {
+        // A live lock is work in progress whatever the phase: a
+        // pending entry whose filing a worker holds is being
+        // filed, not idle, so the restart check waits for it.
+        let (queue_path, config_path) = budget_paths();
+        {
+            let mut queue = Queue::open(&queue_path).unwrap();
+            let entry = QueueEntry::new(
+                "alpha",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            queue
+                .record_pending_filing(
+                    "alpha",
+                    crate::queue::PendingFiling {
+                        kind: "submit".to_string(),
+                        source_project: "home:alice:branches:devel:languages:python".to_string(),
+                        source_packages: vec!["alpha".to_string()],
+                        target_project: "devel:languages:python".to_string(),
+                        target_releaseproject: None,
+                        description: "Update alpha to 2.0".to_string(),
+                        changes_entry: String::new(),
+                        cves: Vec::new(),
+                        tree: "a".repeat(64),
+                        gitea_owner: None,
+                        gitea_repo: None,
+                        gitea_head: None,
+                        gitea_base: None,
+                        gitea_title: None,
+                        retry_after: None,
+                        validator_refusal_rule: None,
+                        validator_refusal_count: 0,
+                    },
+                    &live(),
+                )
+                .unwrap();
+            queue
+                .lock_entry_for("alpha", "", "worker-1", crate::queue::now_unix(), &live())
+                .unwrap();
+            queue.save(&live()).unwrap();
+        }
+        std::fs::write(&config_path, "").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(busy, "text was: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["in_flight"], true);
+        assert_eq!(doc["entries"][0]["package"], "alpha");
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn in_flight_fails_closed_on_an_unreadable_queue() {
+        // A corrupt store is not idle: the text answer errors,
+        // and the JSON answer reports busy with the load error
+        // in the document, so the restart timer waits.
+        let (queue_path, config_path) = budget_paths();
+        std::fs::write(&queue_path, "not json").unwrap();
+        std::fs::write(&config_path, "").unwrap();
+        assert!(run_status_in_flight(&queue_path, &config_path, false).is_err());
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(busy, "text was: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["in_flight"], true);
+        assert!(doc["error"].is_string(), "doc was: {text}");
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn status_json_surfaces_a_queue_load_error() {
+        // The `status --json` document reads an unreadable store
+        // as empty open items — so the load failure must be
+        // visible in the document, not silent.
+        let (queue_path, config_path) = budget_paths();
+        std::fs::write(&queue_path, "not json").unwrap();
+        std::fs::write(&config_path, "").unwrap();
+        let text = run_status_json(None, &queue_path, &config_path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(doc["queue_error"].is_string(), "doc was: {text}");
+        assert_eq!(doc["open"], serde_json::json!([]));
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
     }
