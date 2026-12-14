@@ -4450,6 +4450,8 @@ mod tests {
                 daily_allowances: (Some(5_000), Some(2_500_000)),
                 reserved: (0, 0),
                 pacing: (Some(99_000), Some(48_000_000), 20),
+                attribution_today: Vec::new(),
+                attribution_month: Vec::new(),
             },
             degraded: None,
             at: 1_700_000_000,

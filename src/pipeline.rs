@@ -1737,11 +1737,15 @@ fn route_collected_outcome(
     // Metered spend, from the completion file, recorded only
     // once the routing save landed the routed + cleared entry:
     // the dispatch estimate already stands, so only the
-    // overshoot over it is recorded (see
-    // `record_metered_actual`), and a re-collection must never
-    // record the same overshoot twice. The ledger input folds
-    // cache reads and writes into the input count at the input
-    // price. A failed record logs loudly and the estimate
+    // overshoot over it is recorded as ledger spend (see
+    // `record_attributed`), and a re-collection must never
+    // record the same overshoot twice. The attribution row
+    // carries the run's full metered split, with the
+    // cache/fresh split kept, under the package, the step the
+    // run last reported (its final step — the completion spans
+    // the whole run), and the spawn's backend. The ledger input
+    // folds cache reads and writes into the input count at the
+    // input price. A failed record logs loudly and the estimate
     // stands — accounting never blocks a filing. No observer
     // or no tokens: nothing to commit. The overshoot is priced
     // at the model the estimate was committed at, never the
@@ -1749,8 +1753,20 @@ fn route_collected_outcome(
     if completion.has_tokens() {
         if let Some(observer) = observer.as_deref_mut() {
             let model = observer.action_unit_model().to_string();
-            let actual = completion.to_token_usage();
-            if let Err(e) = observer.record_metered_actual(&model, actual, dry_run) {
+            let step = entry
+                .lock
+                .as_ref()
+                .and_then(|lock| lock.step.clone())
+                .unwrap_or_else(|| "worker".to_string());
+            let backend = entry
+                .spawn_record
+                .as_ref()
+                .map(|spawn| spawn.backend.as_str())
+                .unwrap_or("opencode");
+            let split = completion.to_token_split();
+            if let Err(e) =
+                observer.record_attributed(&entry.package, &step, backend, &model, split, dry_run)
+            {
                 eprintln!(
                     "collect: {}: metered spend not recorded: {e}; the estimate stands",
                     entry.package

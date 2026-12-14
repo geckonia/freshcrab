@@ -22,7 +22,7 @@ use crate::config::{AgentBackend, AgentSettings};
 use crate::dry_run::DryRun;
 use crate::handover::{new_run_id_with_prefix, strip_handover_variant_appendices};
 use crate::obs_gateway::{ObsGateway, ResolvedInstance};
-use crate::observer::TokenUsage;
+use crate::observer::{TokenSplit, TokenUsage};
 use crate::queue::{
     HandoffDecision, HandoffProgress, HandoffRecord, PendingFiling, QueueEntry, SpawnRecord,
 };
@@ -442,6 +442,18 @@ impl CompletionFile {
                 .saturating_add(self.tokens_cache_read.unwrap_or(0))
                 .saturating_add(self.tokens_cache_write.unwrap_or(0)),
             output: self.tokens_out.unwrap_or(0),
+        }
+    }
+
+    /// The metered split, keeping cache reads and writes apart
+    /// from uncached input (#632): the attribution view, where
+    /// `to_token_usage` folds the cache into the input count.
+    pub fn to_token_split(&self) -> TokenSplit {
+        TokenSplit {
+            input: self.tokens_input.unwrap_or(0),
+            output: self.tokens_out.unwrap_or(0),
+            cache_read: self.tokens_cache_read.unwrap_or(0),
+            cache_write: self.tokens_cache_write.unwrap_or(0),
         }
     }
 
