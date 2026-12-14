@@ -63,6 +63,12 @@ percent-encoding = "2"
 # swapped-in FIFO. Already in the lock via geectl, so this adds
 # no new transitive dependency.
 libc = "0.2"
+# Safe openat for the component-wise completion-path confinement
+# (src/handover.rs): the crate forbids `unsafe` code, so the raw
+# libc calls are out and rustix is what buys `openat`/`O_NOFOLLOW`
+# without them. Already in the lock via tempfile, so this adds no
+# new transitive dependency; only the `fs` feature is enabled.
+rustix = { version = "1", features = ["fs"] }
 # RFC 3339 timestamps (GitHub `published_at`): time's parser replaces
 # the hand-rolled parser in src/version.rs, and the status view
 # formats cycle times with it. Default features are off; only

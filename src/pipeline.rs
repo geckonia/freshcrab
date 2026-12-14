@@ -13415,10 +13415,14 @@ mod tests {
         OcrVerdict,
     ) {
         let dir = test_dir(tag);
-        let workdir = dir.join("run-1");
-        std::fs::create_dir_all(&workdir).unwrap();
         let handover_dir = dir.join("handover");
         std::fs::create_dir_all(&handover_dir).unwrap();
+        // Mirror the production writer (MuseExecutor::execute):
+        // the run workdir lives under the handover dir, so the
+        // completion file sits inside the handover dir the
+        // completion check confines to.
+        let workdir = handover_dir.join("work").join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
         let mut queue = tmp_queue(&dir);
         let dry = DryRun::new(false);
         let gateway = leap_gateway();
