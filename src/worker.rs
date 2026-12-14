@@ -400,6 +400,396 @@ impl OcrVerdict {
     }
 }
 
+/// The skill's review verdict kinds: the changes-review agent
+/// (the adversarial review of the daemon's own change) is binary
+/// PASS/BLOCK; the incoming-review agent (the text-only review
+/// of one contributor's submission) is ternary
+/// PASS/FIXABLE/BLOCK. Both write a verdict file whose first
+/// line names the kind and the tree key it judged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillVerdictKind {
+    Pass,
+    Fixable,
+    Block,
+}
+
+impl SkillVerdictKind {
+    /// The skill's spelling of this kind: the first token of a
+    /// verdict file's first line.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SkillVerdictKind::Pass => "PASS",
+            SkillVerdictKind::Fixable => "FIXABLE",
+            SkillVerdictKind::Block => "BLOCK",
+        }
+    }
+}
+
+/// Which skill agent wrote the verdict: it names the grader the
+/// mapped sidecar carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkillVerdictSource {
+    /// `agents/changes-review.md`: the adversarial review of the
+    /// daemon's own change. First line
+    /// `PASS — tree <key12> — <reason>` or `BLOCK — tree <key12>`.
+    ChangesReview,
+    /// `agents/incoming-review.md`: the text-only review of one
+    /// contributor's submission. First line
+    /// `PASS|FIXABLE|BLOCK <id> key <sha256>`.
+    IncomingReview,
+}
+
+impl SkillVerdictSource {
+    /// The grader identity a verdict mapped from this source
+    /// carries: the skill agent, not a person or a model run, so
+    /// the mapped sidecar can never pass a Muse run's grader
+    /// binding (`merge_muse_verdict` requires
+    /// `muse-ocr-delegate:<run_id>`) — the mapping feeds the
+    /// queue's verdict leg (`record_ocr_verdict`), never a Muse
+    /// run's sidecar.
+    pub fn grader(&self) -> &'static str {
+        match self {
+            SkillVerdictSource::ChangesReview => "skill-changes-review",
+            SkillVerdictSource::IncomingReview => "skill-incoming-review",
+        }
+    }
+}
+
+/// The longest evidence one carried finding keeps: a skill
+/// verdict's comment can run long, and a finding's evidence
+/// rides into handoff reasons — overlong evidence is cut with
+/// a marker, never silently dropped.
+const SKILL_FINDING_EVIDENCE_CAP: usize = 2000;
+
+/// A parsed skill review verdict file: the kind, the tree key it
+/// names, and the findings it carries, already in sidecar form.
+/// The formats are read from the pinned skill version
+/// (Dockerfile `PACKAGING_SKILL_TAG`; a pin bump, see #627,
+/// must re-check the first-line shapes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillVerdict {
+    kind: SkillVerdictKind,
+    /// The tree key the verdict names: the full 64-hex key
+    /// (incoming-review `key <sha256>`) or the 12-or-more-hex
+    /// prefix (changes-review `tree <key12>`).
+    named_key: String,
+    source: SkillVerdictSource,
+    /// The blockers, one finding each: a blocker naming a
+    /// `file:line` is located there; any other blocker is
+    /// located in the verdict file itself, at its 1-based item
+    /// number, so the fix loop can find it without inventing a
+    /// code location. Every finding is a Low: a blocker is what
+    /// blocks filing.
+    findings: Vec<OcrFinding>,
+}
+
+impl SkillVerdict {
+    /// The verdict kind: PASS, FIXABLE or BLOCK.
+    pub fn kind(&self) -> SkillVerdictKind {
+        self.kind
+    }
+
+    /// The tree key the verdict names (full key or prefix).
+    pub fn named_key(&self) -> &str {
+        &self.named_key
+    }
+
+    /// Which skill agent wrote the verdict.
+    pub fn source(&self) -> SkillVerdictSource {
+        self.source
+    }
+
+    /// The findings the verdict carries.
+    pub fn findings(&self) -> &[OcrFinding] {
+        &self.findings
+    }
+
+    /// Map this skill verdict onto the verdict sidecar
+    /// (`OcrVerdict`) for `tree` — the full 64-hex gate key the
+    /// verdict must bind: PASS→Go, FIXABLE→NoGo, BLOCK→NoGo,
+    /// findings carried. FIXABLE is a NoGo, not a Go: it is not
+    /// a PASS, and the skill's accept-with-holds flow is a human
+    /// accept path, not a file path — the findings say what to
+    /// fix, and the run files only on a Go. The verdict's named
+    /// key must be `tree` itself or a prefix of it (12 or more
+    /// hex chars), else the mapping refuses: a verdict for
+    /// another tree never binds this filing. A PASS carrying
+    /// findings, or a FIXABLE/BLOCK carrying none, is
+    /// contradictory and refused — a NO-GO with nothing to act
+    /// on, or a PASS that lists blockers, fails the mapping
+    /// instead of filing on it. `at` is the grading time
+    /// (RFC 3339); the mapped verdict carries no model.
+    pub fn to_ocr_verdict(&self, tree: &str, at: &str) -> Result<OcrVerdict, String> {
+        if !valid_gate_stamp_tree(tree) {
+            return Err(format!("gate tree {tree:?} is not a 64-hex gate key"));
+        }
+        if self.named_key.len() < 12
+            || !self.named_key.chars().all(|c| c.is_ascii_hexdigit())
+            || !tree.starts_with(&self.named_key)
+        {
+            return Err(format!(
+                "skill verdict names tree {} but the gate tree is {}",
+                self.named_key, tree
+            ));
+        }
+        match self.kind {
+            SkillVerdictKind::Pass => {
+                if !self.findings.is_empty() {
+                    return Err(
+                        "skill PASS verdict carries findings: a PASS lists no blockers".to_string(),
+                    );
+                }
+                OcrVerdict::go(
+                    tree.to_string(),
+                    self.source.grader().to_string(),
+                    None,
+                    at.to_string(),
+                )
+            }
+            SkillVerdictKind::Fixable | SkillVerdictKind::Block => {
+                if self.findings.is_empty() {
+                    return Err(format!(
+                        "skill {} verdict carries no findings: a NO-GO needs at least one low",
+                        self.kind.as_str()
+                    ));
+                }
+                OcrVerdict::no_go(
+                    tree.to_string(),
+                    self.source.grader().to_string(),
+                    None,
+                    at.to_string(),
+                    self.findings.clone(),
+                )
+            }
+        }
+    }
+}
+
+/// Parse a skill review verdict file (`text`) into its kind, the
+/// tree key it names, and its findings. `source_file` names the
+/// file the verdict was read from: findings the verdict does not
+/// locate at a `file:line` are located there, at their 1-based
+/// item number. The first non-empty line is the verdict line, in
+/// either skill format (changes-review
+/// `PASS — tree <key12> — <reason>` / `BLOCK — tree <key12>`,
+/// or incoming-review `PASS|FIXABLE|BLOCK <id> key <sha256>`);
+/// any other first line is refused, never guessed.
+pub fn parse_skill_verdict(text: &str, source_file: &str) -> Result<SkillVerdict, String> {
+    let mut lines = text.lines();
+    let first = lines
+        .by_ref()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .ok_or_else(|| "skill verdict file is empty".to_string())?;
+    let kind = parse_skill_verdict_kind(first)?;
+    let (named_key, source) = parse_skill_verdict_key(first)?;
+    let body: Vec<&str> = lines.collect();
+    let findings = skill_verdict_findings(&body, source_file);
+    Ok(SkillVerdict {
+        kind,
+        named_key,
+        source,
+        findings,
+    })
+}
+
+/// The kind a skill verdict file's first line names: the first
+/// token, `PASS`, `FIXABLE` or `BLOCK`. Anything else is refused.
+fn parse_skill_verdict_kind(first: &str) -> Result<SkillVerdictKind, String> {
+    let first_token = first.split_whitespace().next().unwrap_or("");
+    match first_token {
+        "PASS" => Ok(SkillVerdictKind::Pass),
+        "FIXABLE" => Ok(SkillVerdictKind::Fixable),
+        "BLOCK" => Ok(SkillVerdictKind::Block),
+        _ => Err(format!(
+            "skill verdict first line names no verdict: {first:?}"
+        )),
+    }
+}
+
+/// The tree key a skill verdict file's first line names, and
+/// which skill agent wrote it: incoming-review names the full
+/// key (`key <sha256>`); changes-review names the gate's GREEN
+/// prefix (`tree <key12>`). A line naming neither is refused.
+fn parse_skill_verdict_key(first: &str) -> Result<(String, SkillVerdictSource), String> {
+    let tokens: Vec<&str> = first.split_whitespace().collect();
+    for window in tokens.windows(2) {
+        if window[0] == "key"
+            && window[1].len() == 64
+            && window[1].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Ok((window[1].to_string(), SkillVerdictSource::IncomingReview));
+        }
+        if window[0] == "tree"
+            && window[1].len() >= 12
+            && window[1].chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Ok((window[1].to_string(), SkillVerdictSource::ChangesReview));
+        }
+    }
+    Err(format!(
+        "skill verdict first line names no tree key: {first:?}"
+    ))
+}
+
+/// The findings a skill verdict's body carries, one per item:
+/// numbered blockers (`1. ...`, `2. ...`) are the items; when
+/// the body has no numbered items, its blank-line-separated
+/// paragraphs are. A blocker naming a `file:line` is located
+/// there; any other item is located in the verdict file itself,
+/// at its 1-based item number, so the fix loop can find it
+/// without inventing a code location. Every finding is a Low:
+/// a blocker is what blocks filing.
+fn skill_verdict_findings(body: &[&str], source_file: &str) -> Vec<OcrFinding> {
+    let items = split_skill_verdict_items(body);
+    items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            let (file, line) = locate_skill_finding(item)
+                .unwrap_or_else(|| (source_file.to_string(), (index + 1) as u32));
+            OcrFinding {
+                file,
+                line,
+                evidence: cap_skill_finding_evidence(item),
+                grade: OcrGrade::Low,
+            }
+        })
+        .collect()
+}
+
+/// Split a skill verdict body into items: when the body has
+/// numbered blockers, a line starting with a number and `.` or
+/// `)` starts a new item, other lines continue the current item,
+/// and prose before the first numbered item is its own item;
+/// when it has none, its blank-line-separated paragraphs are
+/// the items. An empty body has no items.
+fn split_skill_verdict_items(body: &[&str]) -> Vec<String> {
+    if body.iter().any(|line| is_numbered_item_start(line.trim())) {
+        return split_numbered_skill_verdict_items(body);
+    }
+    split_skill_verdict_paragraphs(body)
+}
+
+/// Split a skill verdict body with numbered blockers into
+/// items: a line starting with a number and `.` or `)` starts a
+/// new item; other lines continue the current item, and prose
+/// before the first numbered item is its own item.
+fn split_numbered_skill_verdict_items(body: &[&str]) -> Vec<String> {
+    let mut items: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for &line in body {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if is_numbered_item_start(line) {
+            if !current.trim().is_empty() {
+                items.push(std::mem::take(&mut current));
+            }
+            current.push_str(line);
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(line);
+        }
+    }
+    if !current.trim().is_empty() {
+        items.push(current);
+    }
+    items
+}
+
+/// Split a skill verdict body with no numbered blockers into
+/// its blank-line-separated paragraphs.
+fn split_skill_verdict_paragraphs(body: &[&str]) -> Vec<String> {
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for &line in body {
+        let line = line.trim();
+        if line.is_empty() {
+            if !current.trim().is_empty() {
+                paragraphs.push(std::mem::take(&mut current));
+            }
+        } else {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(line);
+        }
+    }
+    if !current.trim().is_empty() {
+        paragraphs.push(current);
+    }
+    paragraphs
+}
+
+/// Whether a line starts a numbered item: `<digits>. ` or
+/// `<digits>) `.
+fn is_numbered_item_start(line: &str) -> bool {
+    let mut digits = 0;
+    for c in line.chars() {
+        if c.is_ascii_digit() {
+            digits += 1;
+        } else {
+            break;
+        }
+    }
+    digits > 0
+        && line
+            .chars()
+            .nth(digits)
+            .is_some_and(|c| c == '.' || c == ')')
+        && line.chars().nth(digits + 1).is_some_and(|c| c == ' ')
+}
+
+/// The `file:line` a skill verdict item names, when it names
+/// one: a token `<path>:<digits>` where the path holds a `/` or
+/// ends in a package-file suffix. Anything else — a bare path,
+/// a diff hunk, prose — names no location: the caller locates
+/// the finding in the verdict file instead, and the evidence
+/// still carries the full item text.
+fn locate_skill_finding(item: &str) -> Option<(String, u32)> {
+    const SUFFIXES: [&str; 13] = [
+        ".spec", ".changes", ".patch", ".diff", ".service", ".sh", ".py", ".rs", ".md", ".yaml",
+        ".yml", ".toml", ".txt",
+    ];
+    for token in item.split_whitespace() {
+        let token = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                ',' | ';' | '(' | ')' | '[' | ']' | '"' | '\'' | '.' | '!' | '?' | '`'
+            )
+        });
+        let Some((path, line)) = token.rsplit_once(':') else {
+            continue;
+        };
+        let Ok(line_no): Result<u32, _> = line.parse() else {
+            continue;
+        };
+        if line_no == 0 || line_no > 999_999 {
+            continue;
+        }
+        if path.contains('/') || SUFFIXES.iter().any(|suffix| path.ends_with(suffix)) {
+            return Some((path.to_string(), line_no));
+        }
+    }
+    None
+}
+
+/// Cap one carried finding's evidence: overlong evidence is cut
+/// with a marker, never silently dropped.
+fn cap_skill_finding_evidence(item: &str) -> String {
+    let item = item.split_whitespace().collect::<Vec<_>>().join(" ");
+    if item.chars().count() <= SKILL_FINDING_EVIDENCE_CAP {
+        item
+    } else {
+        let kept: String = item.chars().take(SKILL_FINDING_EVIDENCE_CAP).collect();
+        format!("{kept}…[truncated]")
+    }
+}
+
 /// The completion file a Muse worker writes (`completion.json`,
 /// Muse design §3): the same contract as the opencode
 /// completion — [`CompletionFile`] is the one completion shape,
@@ -7100,6 +7490,141 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    fn skill_tree() -> String {
+        format!("abcdef012345{}", "ab".repeat(26))
+    }
+
+    #[test]
+    fn skill_verdict_changes_pass_parses_and_maps_to_go() {
+        let parsed = parse_skill_verdict(
+            "PASS — tree abcdef012345 — clean: no blockers found\n",
+            "verdict.txt",
+        )
+        .expect("changes-review PASS parses");
+        assert_eq!(parsed.kind(), SkillVerdictKind::Pass);
+        assert_eq!(parsed.source(), SkillVerdictSource::ChangesReview);
+        assert_eq!(parsed.named_key(), "abcdef012345");
+        assert!(parsed.findings().is_empty());
+        let verdict = parsed
+            .to_ocr_verdict(&skill_tree(), "2026-12-14T18:00:00Z")
+            .expect("PASS maps to Go");
+        assert_eq!(verdict.kind(), OcrVerdictKind::Go);
+        assert!(verdict.findings().is_empty());
+        assert_eq!(verdict.grader(), "skill-changes-review");
+        assert_eq!(verdict.tree(), skill_tree().as_str());
+    }
+
+    #[test]
+    fn skill_verdict_changes_block_carries_findings_to_nogo() {
+        let parsed = parse_skill_verdict(
+            "BLOCK — tree abcdef012345\n1. foo.spec:42 Version does not match the tarball; fix the Version line.\n2. The .changes entry claims a fix the diff does not make; rewrite the entry.\n3. The diff hunk in +++ b/foo.spec shows the rename; keep the old name.\n",
+            "verdict.txt",
+        )
+        .expect("changes-review BLOCK parses");
+        assert_eq!(parsed.kind(), SkillVerdictKind::Block);
+        assert_eq!(parsed.findings().len(), 3);
+        assert_eq!(parsed.findings()[0].file, "foo.spec");
+        assert_eq!(parsed.findings()[0].line, 42);
+        assert_eq!(parsed.findings()[0].grade, OcrGrade::Low);
+        assert_eq!(parsed.findings()[1].file, "verdict.txt");
+        assert_eq!(parsed.findings()[1].line, 2);
+        assert_eq!(parsed.findings()[2].file, "verdict.txt");
+        assert_eq!(parsed.findings()[2].line, 3);
+        let verdict = parsed
+            .to_ocr_verdict(&skill_tree(), "2026-12-14T18:00:00Z")
+            .expect("BLOCK maps to NoGo");
+        assert_eq!(verdict.kind(), OcrVerdictKind::NoGo);
+        assert_eq!(verdict.findings().len(), 3);
+        assert_eq!(verdict.grader(), "skill-changes-review");
+    }
+
+    #[test]
+    fn skill_verdict_incoming_fixable_maps_to_nogo() {
+        let tree = skill_tree();
+        let text = format!(
+            "FIXABLE sr#123 key {tree}\nThe patch lacks its PATCH-FIX-UPSTREAM tag; add it and resubmit.\n\nThe .changes entry is fine.\n"
+        );
+        let parsed = parse_skill_verdict(&text, "verdict.txt").expect("incoming FIXABLE parses");
+        assert_eq!(parsed.kind(), SkillVerdictKind::Fixable);
+        assert_eq!(parsed.source(), SkillVerdictSource::IncomingReview);
+        assert_eq!(parsed.named_key(), tree.as_str());
+        assert_eq!(parsed.findings().len(), 2);
+        assert_eq!(parsed.findings()[0].file, "verdict.txt");
+        assert_eq!(parsed.findings()[0].line, 1);
+        let verdict = parsed
+            .to_ocr_verdict(&tree, "2026-12-14T18:00:00Z")
+            .expect("FIXABLE maps to NoGo");
+        assert_eq!(verdict.kind(), OcrVerdictKind::NoGo);
+        assert_eq!(verdict.grader(), "skill-incoming-review");
+    }
+
+    #[test]
+    fn skill_verdict_incoming_pass_maps_to_go() {
+        let tree = skill_tree();
+        let text = format!("PASS sr#123 key {tree}\n");
+        let parsed = parse_skill_verdict(&text, "verdict.txt").expect("incoming PASS parses");
+        assert_eq!(parsed.kind(), SkillVerdictKind::Pass);
+        assert_eq!(parsed.source(), SkillVerdictSource::IncomingReview);
+        assert!(parsed.findings().is_empty());
+        let verdict = parsed
+            .to_ocr_verdict(&tree, "2026-12-14T18:00:00Z")
+            .expect("PASS maps to Go");
+        assert_eq!(verdict.kind(), OcrVerdictKind::Go);
+        assert_eq!(verdict.grader(), "skill-incoming-review");
+    }
+
+    #[test]
+    fn skill_verdict_wrong_tree_refused() {
+        let parsed = parse_skill_verdict(
+            "BLOCK — tree abcdef012345\n1. foo.spec:42 Fix the Version line.\n",
+            "verdict.txt",
+        )
+        .expect("BLOCK parses");
+        let other = "ff".repeat(32);
+        let err = parsed
+            .to_ocr_verdict(&other, "2026-12-14T18:00:00Z")
+            .expect_err("another tree refused");
+        assert!(err.contains("names tree"), "{err}");
+    }
+
+    #[test]
+    fn skill_verdict_pass_with_findings_refused() {
+        let parsed = parse_skill_verdict(
+            "PASS — tree abcdef012345 — clean\n1. foo.spec:42 Something is wrong.\n",
+            "verdict.txt",
+        )
+        .expect("PASS with a blocker parses");
+        let err = parsed
+            .to_ocr_verdict(&skill_tree(), "2026-12-14T18:00:00Z")
+            .expect_err("PASS with findings refused");
+        assert!(err.contains("PASS"), "{err}");
+    }
+
+    #[test]
+    fn skill_verdict_block_without_findings_refused() {
+        let parsed = parse_skill_verdict("BLOCK — tree abcdef012345\n", "verdict.txt")
+            .expect("BLOCK without findings parses");
+        assert!(parsed.findings().is_empty());
+        let err = parsed
+            .to_ocr_verdict(&skill_tree(), "2026-12-14T18:00:00Z")
+            .expect_err("BLOCK without findings refused");
+        assert!(err.contains("no findings"), "{err}");
+    }
+
+    #[test]
+    fn skill_verdict_no_key_refused() {
+        let err = parse_skill_verdict("BLOCK something without a key\n", "verdict.txt")
+            .expect_err("no key refused");
+        assert!(err.contains("no tree key"), "{err}");
+    }
+
+    #[test]
+    fn skill_verdict_unknown_kind_refused() {
+        let err = parse_skill_verdict("MAYBE — tree abcdef012345\n", "verdict.txt")
+            .expect_err("unknown kind refused");
+        assert!(err.contains("no verdict"), "{err}");
     }
 
     fn muse_go_verdict_json() -> &'static str {
