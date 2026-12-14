@@ -5941,6 +5941,45 @@ pub fn enumerate_instances_with(
             });
         }
     }
+    // An alias naming two different OBS URLs is ambiguous: the
+    // filing alias is picked by URL while the client maps are
+    // keyed by alias, so untagged work could resolve to the
+    // wrong server and credentials. Both colliding entries are
+    // unscannable — keeping either would silently file to the
+    // other URL. The two synthesized defaults share the alias
+    // `default` by design, but they carry different backends'
+    // credentials, so only an alias with two OBS-carrying URLs
+    // collides.
+    let mut ambiguous: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for instance in &scan.instances {
+        if instance.obs_credentials.is_some() {
+            let urls = ambiguous.entry(instance.alias.clone()).or_default();
+            if !urls.contains(&instance.url) {
+                urls.push(instance.url.clone());
+            }
+        }
+    }
+    ambiguous.retain(|_, urls| urls.len() > 1);
+    if !ambiguous.is_empty() {
+        let mut kept: Vec<Instance> = Vec::with_capacity(scan.instances.len());
+        for instance in scan.instances.drain(..) {
+            match ambiguous.get(&instance.alias) {
+                Some(urls) if instance.obs_credentials.is_some() => {
+                    scan.unscannable.push((
+                        instance.alias.clone(),
+                        format!(
+                            "instance alias {:?} names two different OBS URLs ({}): resolve the alias to one URL",
+                            instance.alias,
+                            urls.join(", ")
+                        ),
+                    ));
+                }
+                _ => kept.push(instance),
+            }
+        }
+        scan.instances = kept;
+    }
     scan
 }
 
@@ -21156,6 +21195,67 @@ mod tests {
             .find(|(alias, _)| alias == "foo::bar")
             .unwrap();
         assert!(entry.1.contains("'::'"));
+    }
+
+    #[test]
+    fn enumerate_rejects_an_alias_naming_two_obs_urls() {
+        // A configured `default` on its own URL plus the
+        // synthesized OBS default: the alias names two different
+        // OBS URLs, so the filing alias (picked by URL) and the
+        // client maps (keyed by alias) would disagree and
+        // untagged work could resolve to the wrong server and
+        // credentials. Both colliding entries are unscannable;
+        // the Gitea default shares the alias but carries no OBS
+        // credentials, so it still scans.
+        let file_config = geectl_config::Config {
+            instances: vec![(
+                "default".to_string(),
+                "https://api.other.example.org".to_string(),
+            )],
+            ..geectl_config::Config::default()
+        };
+        let scan = enumerate_instances_with(
+            &file_config,
+            "https://api.opensuse.org",
+            "https://src.opensuse.org",
+            &|url| {
+                if url == "https://api.other.example.org"
+                    || url == "https://api.opensuse.org"
+                {
+                    Ok(Credentials::Basic {
+                        username: "u".to_string(),
+                        password: "p".to_string(),
+                    })
+                } else {
+                    Ok(Credentials::None)
+                }
+            },
+            &|url| {
+                if url == "https://src.opensuse.org" {
+                    Ok(Credentials::Bearer {
+                        token: "t".to_string(),
+                    })
+                } else {
+                    Ok(Credentials::None)
+                }
+            },
+        );
+        assert_eq!(scan.instances.len(), 1);
+        let gitea = &scan.instances[0];
+        assert_eq!(gitea.url, "https://src.opensuse.org");
+        assert!(gitea.obs_credentials.is_none());
+        assert!(scan.instances.iter().all(|i| i.obs_credentials.is_none()));
+        let collisions: Vec<&(String, String)> = scan
+            .unscannable
+            .iter()
+            .filter(|(alias, _)| alias == "default")
+            .collect();
+        assert_eq!(collisions.len(), 2);
+        for (_, reason) in &collisions {
+            assert!(reason.contains("names two different OBS URLs"), "{reason}");
+            assert!(reason.contains("https://api.other.example.org"), "{reason}");
+            assert!(reason.contains("https://api.opensuse.org"), "{reason}");
+        }
     }
 
     #[test]
