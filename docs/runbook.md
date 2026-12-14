@@ -558,7 +558,8 @@ the entry and needs `--factory-version` and `--upstream-version`.
 `--ask` opens a human decision and only goes with `--to
 waiting-user`; `--options` needs `--ask`. `filed`, `landed` and
 `forwarded` are recorded by the submitter/forward path, never by
-an event. A decision resolves through `decide`, never through
+an event. A `blocked` event on a `done` or `escalated` entry is
+refused. A decision resolves through `decide`, never through
 `event` — there is no `--resolve` flag. The command prints
 `<package> <old>→<new>: <event>` on success. Every accepted
 transition appends to the entry's event journal, visible in
@@ -582,6 +583,7 @@ Record metered tokens from an external watcher:
 freshcrab --live record-tokens --package <pkg> --step <step> --model <model> --backend <backend> --input <n> --output <n> [--cache-read <n>] [--cache-write <n>]
 ```
 
+The backend is `opencode` or `muse`; anything else exits 2.
 The model must be priced in the config's `observer:` section;
 an unpriced model errors. The numbers are metered, never
 estimated, and land in the ledger and in the per-package/per-step
