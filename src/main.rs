@@ -226,45 +226,87 @@ where
     }
 }
 
-/// Run an update-queue operator action: open the queue store, run
-/// the act, save when the act changed the store, and hand the
-/// act's value back for the caller to report. The update-queue
-/// mirror of `run_review_record_action`: the `decide` and
-/// `clear-backoff` bodies inline this open/act/save skeleton, so
-/// it lives once, here. The act returns its value and whether it
-/// changed the store, so a read-only act never writes. Any store
+/// Run an update-queue operator action through the coordinated write
+/// path: load the queue without the exclusive lock, run the act, and
+/// save only when the file has not moved under the load — reloading
+/// and re-applying the act when it has. The daemon holds the
+/// exclusive queue lock across cycles, so the exclusive open this
+/// used to take always failed while the daemon ran; the coordinated
+/// save is the write path these actions share with the heartbeat
+/// (see `guarded_save_retry`), with the same attempt bound and
+/// backoff. The act runs once per attempt, so it must be re-runnable:
+/// a decision value is cloned per attempt, never moved in. The
+/// notifier is attached before the act runs, so an escalation records
+/// its notification; a successful save flushes what the act recorded,
+/// and a refused save discards the pending notifications, so a retry
+/// never re-records state that never landed — the same rule
+/// `save_and_flush` applies. The act returns its value and whether
+/// it changed the store, so a read-only act never writes. Any store
 /// failure (open, act, save) exits 1 — the operator-action
 /// contract: exit 2 is reserved for usage errors, so a store
 /// error never exits 2.
 fn run_queue_action<F, T>(
     queue_path: &str,
     dry_run: &freshcrab::dry_run::DryRun,
-    act: F,
+    notifier: Notifier,
+    mut act: F,
 ) -> Result<T, ExitCode>
 where
-    F: FnOnce(&mut Queue) -> Result<(T, bool), freshcrab::queue::QueueError>,
+    F: FnMut(&mut Queue) -> Result<(T, bool), freshcrab::queue::QueueError>,
 {
-    match Queue::open(queue_path) {
-        Ok(mut queue) => match act(&mut queue) {
+    let mut queue = match Queue::open_read(queue_path) {
+        Ok(queue) => queue,
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(ExitCode::from(1));
+        }
+    };
+    queue.set_notifier(notifier.clone());
+    for attempt in 1..=HEARTBEAT_SAVE_ATTEMPTS {
+        match act(&mut queue) {
             Ok((value, changed)) => {
-                if changed {
-                    if let Err(e) = queue.save(dry_run) {
+                if !changed {
+                    return Ok(value);
+                }
+                match queue.save_if_unmodified(dry_run) {
+                    Ok(GuardedSave::Written) => {
+                        notifier.flush(dry_run);
+                        return Ok(value);
+                    }
+                    Ok(GuardedSave::Changed) => {
+                        notifier.discard_pending();
+                        if attempt == HEARTBEAT_SAVE_ATTEMPTS {
+                            break;
+                        }
+                        std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+                        match Queue::open_read(queue_path) {
+                            Ok(reloaded) => {
+                                queue = reloaded;
+                                queue.set_notifier(notifier.clone());
+                            }
+                            Err(e) => {
+                                eprintln!("{e}");
+                                return Err(ExitCode::from(1));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        notifier.discard_pending();
                         eprintln!("{e}");
                         return Err(ExitCode::from(1));
                     }
                 }
-                Ok(value)
             }
             Err(e) => {
+                notifier.discard_pending();
                 eprintln!("{e}");
-                Err(ExitCode::from(1))
+                return Err(ExitCode::from(1));
             }
-        },
-        Err(e) => {
-            eprintln!("{e}");
-            Err(ExitCode::from(1))
         }
     }
+    notifier.discard_pending();
+    eprintln!("queue {queue_path}: changed concurrently, retries exhausted");
+    Err(ExitCode::from(1))
 }
 
 fn main() -> ExitCode {
@@ -1029,11 +1071,16 @@ fn main() -> ExitCode {
     // waits are cleared — a live wait is never shortened. Dry-run
     // by default: pass --live before clear-backoff to write.
     if let Some(package) = &clear_backoff_package {
-        let outcome = match run_queue_action(&queue_path, &dry_run, |store| {
-            let outcome = store.clear_unreadable_waits(package, &dry_run);
-            let changed = !outcome.cleared.is_empty();
-            Ok((outcome, changed))
-        }) {
+        let outcome = match run_queue_action(
+            &queue_path,
+            &dry_run,
+            Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+            |store| {
+                let outcome = store.clear_unreadable_waits(package, &dry_run);
+                let changed = !outcome.cleared.is_empty();
+                Ok((outcome, changed))
+            },
+        ) {
             Ok(outcome) => outcome,
             Err(code) => return code,
         };
@@ -1200,16 +1247,21 @@ fn main() -> ExitCode {
         // `testing-graduation:<package>`): it graduates an
         // eligible package, never an unreviewed filing.
         if fingerprint == testing_graduation_fingerprint_for(&package) {
-            let graduated = match run_queue_action(&queue_path, &dry_run, |queue| {
-                queue
-                    .record_graduation_decision(
-                        &package,
-                        record,
-                        config.testing_graduate_after,
-                        &dry_run,
-                    )
-                    .map(|graduated| (graduated, true))
-            }) {
+            let graduated = match run_queue_action(
+                &queue_path,
+                &dry_run,
+                Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+                |queue| {
+                    queue
+                        .record_graduation_decision(
+                            &package,
+                            record.clone(),
+                            config.testing_graduate_after,
+                            &dry_run,
+                        )
+                        .map(|graduated| (graduated, true))
+                },
+            ) {
                 Ok(graduated) => graduated,
                 Err(code) => return code,
             };
@@ -1231,9 +1283,12 @@ fn main() -> ExitCode {
         // filing, an approved forward files the held forward — the
         // two branches report different filings, so they stay
         // separate flags.
-        let (unparked, entry_approved, forward_approved) =
-            match run_queue_action(&queue_path, &dry_run, |queue| {
-                let unparked = queue.record_handoff_decision(&package, record, &dry_run)?;
+        let (unparked, entry_approved, forward_approved) = match run_queue_action(
+            &queue_path,
+            &dry_run,
+            Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+            |queue| {
+                let unparked = queue.record_handoff_decision(&package, record.clone(), &dry_run)?;
                 let entry_approved = queue
                     .find(&package)
                     .is_some_and(|entry| entry.testing_review_approved());
@@ -1251,10 +1306,11 @@ fn main() -> ExitCode {
                         && record.answers_forward_decision(&package, &fingerprint)
                 });
                 Ok(((unparked, entry_approved, forward_approved), true))
-            }) {
-                Ok(value) => value,
-                Err(code) => return code,
-            };
+            },
+        ) {
+            Ok(value) => value,
+            Err(code) => return code,
+        };
         if dry_run.enabled() {
             eprintln!("would record handoff decision for {package} (fingerprint {fingerprint})");
         } else if unparked {
@@ -1305,10 +1361,15 @@ fn main() -> ExitCode {
             upstream_version,
         };
         let instance = instance.unwrap_or_default();
-        match run_queue_action(&queue_path, &dry_run, |queue| {
-            let line = queue.record_external_event(&package, &instance, &event, &dry_run)?;
-            Ok((line, true))
-        }) {
+        match run_queue_action(
+            &queue_path,
+            &dry_run,
+            Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+            |queue| {
+                let line = queue.record_external_event(&package, &instance, &event, &dry_run)?;
+                Ok((line, true))
+            },
+        ) {
             Ok(line) => {
                 println!("{line}");
                 return ExitCode::from(0);
@@ -1323,10 +1384,15 @@ fn main() -> ExitCode {
     // stale reclaim and content-silence escalation.
     if let Some((package, worker, run, instance)) = claim_args {
         let instance = instance.unwrap_or_default();
-        match run_queue_action(&queue_path, &dry_run, |queue| {
-            queue.claim_entry_for(&package, &instance, &worker, run.as_deref(), &dry_run)?;
-            Ok(((), true))
-        }) {
+        match run_queue_action(
+            &queue_path,
+            &dry_run,
+            Notifier::from_env_with_ui_base(config.ui_base_url.clone()),
+            |queue| {
+                queue.claim_entry_for(&package, &instance, &worker, run.as_deref(), &dry_run)?;
+                Ok(((), true))
+            },
+        ) {
             Ok(()) => {
                 if dry_run.enabled() {
                     eprintln!("would claim {package} for {worker}");
@@ -1416,32 +1482,45 @@ fn main() -> ExitCode {
                     .filter(|e| e.package == target)
                     .map(|e| e.instance.as_str())
                     .collect();
-                let updater_instance: Option<String> = match updater_instances.as_slice() {
-                    [] => None,
-                    [one] => match &instance {
-                        // The sole entry does not make the pin
-                        // optional: an explicit --instance naming
-                        // no entry is refused, like the
-                        // multi-match arm, never silently reported
-                        // against the one entry that exists.
-                        Some(pinned) if pinned.as_str() == *one => Some((*one).to_string()),
-                        Some(pinned) => {
-                            eprintln!("no queue entry for {target} on {pinned}");
-                            return ExitCode::from(1);
+                let updater_instance: Option<String> = match &instance {
+                    // An explicit --instance pins the lookup: it
+                    // names one entry, or the lookup is refused —
+                    // it never silently reports against another
+                    // entry. A pin naming no updater entry falls
+                    // through to the review-record path below,
+                    // like no updater entry at all.
+                    Some(pinned) => match updater_instances.as_slice() {
+                        [] => None,
+                        [one] => {
+                            // The sole entry does not make the pin
+                            // optional: an explicit --instance naming
+                            // no entry is refused, like the
+                            // multi-match arm, never silently reported
+                            // against the one entry that exists.
+                            if pinned.as_str() == *one {
+                                Some((*one).to_string())
+                            } else {
+                                eprintln!("no queue entry for {target} on {pinned}");
+                                return ExitCode::from(1);
+                            }
                         }
-                        None => Some((*one).to_string()),
+                        several => {
+                            if several.contains(&pinned.as_str()) {
+                                Some(pinned.clone())
+                            } else {
+                                eprintln!("no queue entry for {target} on {pinned}");
+                                return ExitCode::from(1);
+                            }
+                        }
                     },
-                    several => match &instance {
-                        Some(pinned) if several.contains(&pinned.as_str()) => Some(pinned.clone()),
-                        Some(pinned) => {
-                            eprintln!("no queue entry for {target} on {pinned}");
-                            return ExitCode::from(1);
-                        }
-                        None => {
-                            eprintln!(
-                                "cannot heartbeat {target}: the package exists on several instances ({}); name the instance",
-                                several.join(", ")
-                            );
+                    // No pin: the shared omitted-instance rule —
+                    // the sole entry pins it, several refuse as
+                    // ambiguous, none falls through to the
+                    // review-record path below.
+                    None => match store.resolve_instance(&target, "", "heartbeat") {
+                        Ok(resolved) => resolved,
+                        Err(e) => {
+                            eprintln!("{e}");
                             return ExitCode::from(1);
                         }
                     },
@@ -2459,5 +2538,65 @@ mod tests {
         assert!(!save_failure_fails_run(false, false));
         // A scoped pass takes no final save: the failure stands.
         assert!(save_failure_fails_run(false, true));
+    }
+
+    #[test]
+    fn run_queue_action_succeeds_with_the_queue_held_open() {
+        // The daemon holds the exclusive queue lock across cycles;
+        // an operator action must still land through the coordinated
+        // write path — the event and the claim both run while the
+        // lock is held, and both land.
+        let path = freshcrab::test_support::tmp_path("run-queue-action-held");
+        let dry = freshcrab::dry_run::DryRun::new(false);
+        let queued = ExternalEvent {
+            to: "queued".to_string(),
+            agent: "worker-1".to_string(),
+            event: "transition".to_string(),
+            blocker: None,
+            ask: None,
+            options: Vec::new(),
+            factory_version: Some("1".to_string()),
+            upstream_version: Some("2".to_string()),
+        };
+        run_queue_action(&path, &dry, Notifier::disabled(), |queue| {
+            let line = queue.record_external_event("foo", "", &queued, &dry)?;
+            Ok((line, true))
+        })
+        .unwrap();
+        // Hold the queue open, like the daemon holding it across
+        // cycles: the flock is held for the whole scope.
+        let held = Queue::open(&path).unwrap();
+        let line = run_queue_action(&path, &dry, Notifier::disabled(), |queue| {
+            let line = queue.record_external_event(
+                "foo",
+                "",
+                &ExternalEvent {
+                    to: "updating".to_string(),
+                    agent: "worker-1".to_string(),
+                    event: "transition".to_string(),
+                    blocker: None,
+                    ask: None,
+                    options: Vec::new(),
+                    factory_version: None,
+                    upstream_version: None,
+                },
+                &dry,
+            )?;
+            Ok((line, true))
+        })
+        .unwrap();
+        assert_eq!(line, "foo queued→updating: transition");
+        run_queue_action(&path, &dry, Notifier::disabled(), |queue| {
+            queue.claim_entry_for("foo", "", "worker-1", None, &dry)?;
+            Ok(((), true))
+        })
+        .unwrap();
+        drop(held);
+        let reloaded = Queue::open_read(&path).unwrap();
+        let entry = reloaded.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
     }
 }
