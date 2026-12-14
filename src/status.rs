@@ -618,6 +618,199 @@ pub fn run_status_on_with_search_deadline(
 /// targets `owner/repo`, so the live filter reads the repo name.
 /// None when the filing names no target package: the row drops
 /// under a packages filter, like its live row would.
+/// One in-flight entry (#632): the package, its instance, the
+/// step it last reported, who holds it, and since when (epoch
+/// seconds). For a lock the holder is the lock's holder and the
+/// time is the lock's `locked_at`; for a spawn without a lock
+/// the holder is the spawn's run id and the time is the spawn's
+/// `started_at`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct InFlightEntry {
+    pub package: String,
+    pub instance: String,
+    pub step: Option<String>,
+    pub locked_by: String,
+    pub since: u64,
+}
+
+/// The in-flight entries (#632): an `in_progress` entry with a
+/// live (non-reclaimable) lock, or an `in_progress` entry with a
+/// spawn record. A stale or reclaimable lock is dead work and
+/// must not block a restart. Store-read only, so the answer
+/// survives a container restart (it reads the store, not session
+/// flags).
+pub fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntry> {
+    let Some(queue) = &data.queue else {
+        return Vec::new();
+    };
+    queue
+        .entries()
+        .iter()
+        .filter(|entry| entry.status == "in_progress")
+        .filter_map(|entry| {
+            if let Some(lock) = &entry.lock {
+                if lock.reclaimable(now) {
+                    return None;
+                }
+                Some(InFlightEntry {
+                    package: entry.package.clone(),
+                    instance: entry.instance.clone(),
+                    step: lock.step.clone(),
+                    locked_by: lock.locked_by.clone(),
+                    since: lock.locked_at.parse::<u64>().unwrap_or(0),
+                })
+            } else if let Some(spawn) = &entry.spawn_record {
+                Some(InFlightEntry {
+                    package: entry.package.clone(),
+                    instance: entry.instance.clone(),
+                    step: None,
+                    locked_by: spawn.run_id.clone(),
+                    since: spawn.started_at.parse::<u64>().unwrap_or(0),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// One open item in the `status --json` document, in the board's
+/// `open --json` shape (#632): the entry's freshcrab status, its
+/// board phase, the lock's step and holder, the escalation
+/// reason / ask / options when it waits on a human, whether it
+/// is stale, and the per-entry event journal.
+fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
+    serde_json::json!({
+        "package": entry.package,
+        "instance": entry.instance,
+        "status": entry.status,
+        "phase": Queue::board_phase(entry),
+        "step": entry.lock.as_ref().and_then(|lock| lock.step.clone()),
+        "agent": entry.lock.as_ref().map(|lock| lock.locked_by.clone()),
+        "blocker": entry.escalation_reason,
+        "ask": entry.handoff.as_ref().map(|handoff| handoff.unknown.clone()),
+        "options": entry
+            .handoff
+            .as_ref()
+            .map(|handoff| handoff.options.clone())
+            .unwrap_or_default(),
+        "stale": Queue::board_stale(entry, now),
+        "updated_at": entry.updated_at,
+        "events": entry.events,
+    })
+}
+
+/// The `status --json` document (#632): the store-read view the
+/// orchestrator reads where it read the board's `open --json`.
+/// No live forge scan — the store, the config, and the ledger are
+/// read once, like the text view's store sections. `open` lists
+/// the open items (every entry whose status is not `done`) in the
+/// board's open shape; `counts` tallies the open items by status;
+/// `budget` is the month/today spend with the attribution
+/// breakdown, or `null` when the ledger cannot be read;
+/// `in_flight` is the same answer `--in-flight` gates on.
+/// `packages` narrows the open items (and the counts) to the
+/// named packages; the budget and in-flight answers are global
+/// and ignore it.
+pub fn run_status_json(
+    packages: Option<&[String]>,
+    queue_path: &str,
+    config_path: &str,
+) -> Result<String, String> {
+    let data = StatusData::load(queue_path, config_path);
+    let now = crate::queue::now_unix();
+    let open: Vec<&QueueEntry> = match &data.queue {
+        Some(queue) => queue
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.status != "done"
+                    && packages.map_or(true, |names| {
+                        names.iter().any(|name| name == &entry.package)
+                    })
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let counts = serde_json::json!({
+        "open": open.len(),
+        "pending": open.iter().filter(|entry| entry.status == "pending").count(),
+        "in_progress": open.iter().filter(|entry| entry.status == "in_progress").count(),
+        "blocked": open.iter().filter(|entry| entry.status == "blocked").count(),
+        "escalated": open.iter().filter(|entry| entry.status == "escalated").count(),
+    });
+    let budget = data.observer.as_ref().map(|observer| {
+        let snapshot = observer.snapshot();
+        serde_json::json!({
+            "month": snapshot.month,
+            "spent_month": snapshot.spent_month,
+            "spent_today": snapshot.spent_today,
+            "attribution_today": snapshot.attribution_today,
+            "attribution_month": snapshot.attribution_month,
+        })
+    });
+    let in_flight = in_flight_entries(&data, now);
+    let doc = serde_json::json!({
+        "open": open.iter().map(|entry| open_item_json(entry, now)).collect::<Vec<_>>(),
+        "counts": counts,
+        "budget": budget,
+        "in_flight": {
+            "in_flight": !in_flight.is_empty(),
+            "entries": in_flight,
+        },
+    });
+    serde_json::to_string_pretty(&doc).map_err(|e| format!("cannot serialize status JSON: {e}"))
+}
+
+/// Render the `--in-flight` answer (#632): with `json`, the
+/// `{"in_flight": bool, "entries": [...]}` document; without it,
+/// a short human line. Returns the text and whether work is in
+/// flight — the caller exits 1 when busy, 0 when idle, so a
+/// restart timer waits while work is live. Store-read only.
+pub fn run_status_in_flight(
+    queue_path: &str,
+    config_path: &str,
+    json: bool,
+) -> Result<(String, bool), String> {
+    let data = StatusData::load(queue_path, config_path);
+    let entries = in_flight_entries(&data, crate::queue::now_unix());
+    let busy = !entries.is_empty();
+    if json {
+        let doc = serde_json::json!({
+            "in_flight": busy,
+            "entries": entries,
+        });
+        let text = serde_json::to_string_pretty(&doc)
+            .map_err(|e| format!("cannot serialize in-flight JSON: {e}"))?;
+        Ok((
+            format!(
+                "{text}
+"
+            ),
+            busy,
+        ))
+    } else if busy {
+        let mut out = String::new();
+        for entry in &entries {
+            out.push_str(&format!(
+                "in flight: {} ({}), held by {} since {}\n",
+                entry.package,
+                entry.step.as_deref().unwrap_or("no step"),
+                entry.locked_by,
+                entry.since
+            ));
+        }
+        Ok((out, true))
+    } else {
+        Ok((
+            "idle: no work in flight
+"
+            .to_string(),
+            false,
+        ))
+    }
+}
+
 fn held_target_package(filing: &PendingFiling) -> Option<&str> {
     match filing.kind.as_str() {
         "submit" => filing.source_packages.first().map(String::as_str),
@@ -991,6 +1184,25 @@ fn render_budget_section(snapshot: &BudgetSnapshot, ledger_path: &str) -> String
             "live reservations: {reserved_tokens} tokens ({})\n",
             format_micros(reserved_micros)
         ));
+    }
+    // The metered-use breakdown by package and phase (#632):
+    // the month's attribution rows, fresh and cached tokens
+    // apart. Metered use, not ledger spend — see
+    // `TokenAttribution`.
+    if !snapshot.attribution_month.is_empty() {
+        out.push_str("by package and phase (metered use):\n");
+        for row in &snapshot.attribution_month {
+            out.push_str(&format!(
+                "  {} {} {}/{}: {} fresh + {} cached tokens ({})\n",
+                strip_newlines(&row.package),
+                strip_newlines(&row.step),
+                strip_newlines(&row.model),
+                strip_newlines(&row.backend),
+                row.input.saturating_add(row.output),
+                row.cache_read.saturating_add(row.cache_write),
+                format_micros(row.cost_micros)
+            ));
+        }
     }
     out
 }
@@ -4465,6 +4677,241 @@ mod tests {
             .parent()
             .unwrap()
             .to_path_buf()
+    }
+
+    /// A budget ledger beside `queue_path` for `month`, with one
+    /// day carrying an attribution row: the stored shape
+    /// `record_attributed` / `record_external_metered` write.
+    fn write_attribution_ledger(queue_path: &str, month: &str, day: &str) {
+        let ledger = serde_json::json!({
+            "version": crate::observer::BUDGET_LEDGER_VERSION,
+            "month": month,
+            "days": {
+                day: {
+                    "clients": { "obs": {
+                        "input_tokens": 100,
+                        "output_tokens": 50,
+                        "cost_micros": 1000,
+                    } },
+                    "attribution": [ {
+                        "package": "alpha",
+                        "step": "updating",
+                        "model": "test-model",
+                        "backend": "opencode",
+                        "input": 100,
+                        "output": 50,
+                        "cache_read": 20,
+                        "cache_write": 5,
+                        "cost_micros": 1000,
+                    } ],
+                },
+            },
+            "carries": {},
+        });
+        let dir = budget_dir(queue_path);
+        std::fs::write(
+            dir.join("budget.json"),
+            serde_json::to_string_pretty(&ledger).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn status_json_lists_open_items_in_the_board_shape() {
+        let (queue_path, config_path) = budget_paths();
+        let now = crate::queue::now_unix();
+        {
+            let mut queue = Queue::open(&queue_path).unwrap();
+            let entry = QueueEntry::new(
+                "alpha",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            let entry = QueueEntry::new(
+                "beta",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            let entry = QueueEntry::new(
+                "gamma",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            // alpha works the updating phase; beta waits on a
+            // human with an ask and options; gamma is done.
+            queue
+                .record_external_event(
+                    "alpha",
+                    "",
+                    &crate::queue::ExternalEvent {
+                        to: "updating".to_string(),
+                        agent: "worker-1".to_string(),
+                        event: "transition".to_string(),
+                        blocker: None,
+                        ask: None,
+                        options: Vec::new(),
+                        factory_version: None,
+                        upstream_version: None,
+                    },
+                    &live(),
+                )
+                .unwrap();
+            queue
+                .record_external_event(
+                    "beta",
+                    "",
+                    &crate::queue::ExternalEvent {
+                        to: "waiting-user".to_string(),
+                        agent: "worker-2".to_string(),
+                        event: "ask".to_string(),
+                        blocker: Some("no devel project".to_string()),
+                        ask: Some("which unblock path?".to_string()),
+                        options: vec!["drop it".to_string(), "ship it".to_string()],
+                        factory_version: None,
+                        upstream_version: None,
+                    },
+                    &live(),
+                )
+                .unwrap();
+            queue.set_status_for("gamma", "", "done", &live()).unwrap();
+            queue.save(&live()).unwrap();
+        }
+        std::fs::write(&config_path, "").unwrap();
+        let (year, month, day) = crate::observer::today_utc();
+        let month_key = format!("{year:04}-{month:02}");
+        let day_key = format!("{month_key}-{day:02}");
+        write_attribution_ledger(&queue_path, &month_key, &day_key);
+        let text = run_status_json(None, &queue_path, &config_path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let open = doc["open"].as_array().unwrap();
+        assert_eq!(open.len(), 2, "doc was: {text}");
+        let alpha = open.iter().find(|item| item["package"] == "alpha").unwrap();
+        assert_eq!(alpha["phase"], "updating");
+        assert_eq!(alpha["step"], "updating");
+        assert_eq!(alpha["agent"], "worker-1");
+        assert_eq!(alpha["stale"], false);
+        assert!(
+            !alpha["events"].as_array().unwrap().is_empty(),
+            "doc was: {text}"
+        );
+        let beta = open.iter().find(|item| item["package"] == "beta").unwrap();
+        assert_eq!(beta["phase"], "waiting-user");
+        assert_eq!(beta["ask"], "which unblock path?");
+        assert_eq!(beta["options"], serde_json::json!(["drop it", "ship it"]));
+        assert_eq!(doc["counts"]["open"], 2);
+        assert_eq!(doc["counts"]["in_progress"], 1);
+        assert_eq!(doc["counts"]["escalated"], 1);
+        let rows = doc["budget"]["attribution_month"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "doc was: {text}");
+        assert_eq!(rows[0]["package"], "alpha");
+        assert_eq!(rows[0]["cache_read"], 20);
+        assert_eq!(doc["in_flight"]["in_flight"], true);
+        let flight = doc["in_flight"]["entries"].as_array().unwrap();
+        assert_eq!(flight.len(), 1, "doc was: {text}");
+        assert_eq!(flight[0]["package"], "alpha");
+        assert_eq!(flight[0]["locked_by"], "worker-1");
+        assert!(
+            flight[0]["since"].as_u64().unwrap() <= now + 5,
+            "doc was: {text}"
+        );
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
+    fn in_flight_reports_busy_and_idle_with_the_gate_exit() {
+        let (queue_path, config_path) = budget_paths();
+        {
+            let mut queue = Queue::open(&queue_path).unwrap();
+            let entry = QueueEntry::new(
+                "alpha",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            queue
+                .record_external_event(
+                    "alpha",
+                    "",
+                    &crate::queue::ExternalEvent {
+                        to: "updating".to_string(),
+                        agent: "worker-1".to_string(),
+                        event: "transition".to_string(),
+                        blocker: None,
+                        ask: None,
+                        options: Vec::new(),
+                        factory_version: None,
+                        upstream_version: None,
+                    },
+                    &live(),
+                )
+                .unwrap();
+            queue.save(&live()).unwrap();
+        }
+        std::fs::write(&config_path, "").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(busy, "text was: {text}");
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(doc["in_flight"], true);
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        assert!(busy, "text was: {text}");
+        assert!(text.contains("in flight: alpha"), "text was: {text}");
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+        // A stale lock is dead work: it must not block a restart.
+        // The lock is taken at epoch 1000, so it is reclaimable
+        // at any real now.
+        let (queue_path, config_path) = budget_paths();
+        {
+            let mut queue = Queue::open(&queue_path).unwrap();
+            let entry = QueueEntry::new(
+                "alpha",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            queue
+                .lock_entry_for("alpha", "", "worker-1", 1000, &live())
+                .unwrap();
+            queue
+                .set_status_for("alpha", "", "in_progress", &live())
+                .unwrap();
+            queue.save(&live()).unwrap();
+        }
+        std::fs::write(&config_path, "").unwrap();
+        let (text, busy) = run_status_in_flight(&queue_path, &config_path, false).unwrap();
+        assert!(!busy, "text was: {text}");
+        assert!(text.contains("idle"), "text was: {text}");
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
     }
 
     #[test]
