@@ -1465,8 +1465,8 @@ pub struct QueueEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<QueueEvent>,
     /// The durable "one notification per decision" marker (#632):
-    /// the escalation the notifier already told the human about,
-    /// as `reason|fingerprint`. The in-memory dedup covers one
+    /// the escalation the notifier confirmed delivered, as
+    /// `reason|fingerprint`. The in-memory dedup covers one
     /// run; this marker covers daemon restarts — a re-escalation
     /// with the same marker notifies nothing, a new unknown
     /// re-notifies. Cleared when a decision unparks the entry.
@@ -1474,6 +1474,18 @@ pub struct QueueEntry {
     /// omitted from the serialized store while none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub escalation_notified: Option<String>,
+    /// The outstanding escalation notification: the escalation
+    /// the notifier recorded but has not confirmed delivered,
+    /// as `reason|fingerprint` — the same marker as
+    /// `escalation_notified`. The marker moves from here to
+    /// `escalation_notified` only when a flush confirms
+    /// delivery (see `promote_delivered_notifications`): a
+    /// failed send leaves it here, so the next run re-sends
+    /// it instead of suppressing the retry. None when nothing
+    /// is outstanding; omitted from the serialized store
+    /// while none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub escalation_pending: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -1727,6 +1739,7 @@ impl QueueEntry {
             spawn_record: None,
             events: Vec::new(),
             escalation_notified: None,
+            escalation_pending: None,
             created_at: now.clone(),
             updated_at: now,
         }
@@ -2575,6 +2588,17 @@ pub struct Queue {
     /// one tick), so the hash is what catches a same-tick change. `None` when
     /// the file did not exist at load. Kept in step with `loaded_mtime`.
     loaded_hash: Option<u64>,
+    /// The entries as loaded (or as last successfully saved): the
+    /// "did the daemon touch this field?" oracle for the disk merge
+    /// in `save` (see `merge_disk_changes`). Keyed by the entry
+    /// identity (package, instance). Populated by `load_from_text`
+    /// and refreshed after a successful save; never touched by a
+    /// failed save or a `Changed` guarded save.
+    loaded_entries: std::collections::HashMap<(String, String), QueueEntry>,
+    /// The review records as loaded (or as last successfully saved):
+    /// the same oracle for review records, keyed by (instance,
+    /// reference).
+    loaded_reviews: std::collections::HashMap<(String, String), ReviewRecord>,
     entries: Vec<QueueEntry>,
     reviews: Vec<ReviewRecord>,
     pool_stamps: Vec<PoolStamp>,
@@ -2782,6 +2806,8 @@ impl Queue {
             path: path.to_string(),
             loaded_mtime: None,
             loaded_hash: None,
+            loaded_entries: std::collections::HashMap::new(),
+            loaded_reviews: std::collections::HashMap::new(),
             entries: Vec::new(),
             reviews: Vec::new(),
             pool_stamps: Vec::new(),
@@ -2807,8 +2833,12 @@ impl Queue {
 
     /// Attach the notification sink: the webhooks this store's
     /// escalations notify. Replaces any sink attached before.
+    /// The file may carry notifications a failed send left
+    /// outstanding: record them again, so the next flush sends
+    /// them without a new escalation or sweep trigger.
     pub fn set_notifier(&mut self, notifier: Notifier) {
         self.notifier = notifier;
+        self.requeue_pending_notifications();
     }
 
     /// Load the queue state file: the store object (`entries` plus
@@ -2897,33 +2927,70 @@ impl Queue {
         self.llm_backend_outage = store.llm_backend_outage;
         self.llm_outage_packages = store.llm_outage_packages;
         self.last_cycle_dispatch = store.last_cycle_dispatch;
+        self.refresh_loaded_snapshots();
+        // A reload (a restart, or the daemon's cycle-start
+        // reload) re-records the outstanding notifications
+        // into the notifier, so the next flush sends them. A
+        // disabled notifier records nothing.
+        self.requeue_pending_notifications();
         Ok(())
     }
 
-    /// Merge the heartbeat fields a lock-bypassing writer (the
-    /// heartbeat CLI) landed on disk since this store was loaded,
-    /// into the in-memory store, so the next save does not silently
-    /// discard them. The daemon reloads once at cycle start and its
-    /// saves are blind renames, so without this a heartbeat landing
-    /// mid-cycle returns Written and is then overwritten with the
-    /// daemon's stale copy — a silent loss that makes a live lock
-    /// look stale early (reclaim drops live locks). The merge covers
-    /// entry locks and review-record locks alike (the heartbeat
-    /// reports to both); only heartbeat-owned fields move, per lock,
-    /// and only when the disk lock is the same lock with newer
-    /// fields (see `ItemLock::merge_heartbeat`). The entry's
-    /// `updated_at` keeps the newer of the in-memory and disk
-    /// stamps — adopting the disk stamp unconditionally would rewind
-    /// an entry the daemon moved on after the disk copy was written.
-    /// A missing file
-    /// merges nothing; a file that cannot be read fails the merge,
-    /// so the save never overwrites bytes it could not see; a file
-    /// whose bytes do not parse carries no heartbeat (a heartbeat
-    /// always writes a well-formed store), so the save proceeds and
-    /// heals it, loudly. On a merge the load-time stamps are
-    /// refreshed to the merged-from file. Returns true when any
-    /// heartbeat field was adopted.
-    pub fn merge_heartbeat_fields(&mut self) -> Result<bool, QueueError> {
+    /// Refresh the load-time snapshots to the in-memory state: the
+    /// store now matches the file just written. Called at the end of
+    /// `load_from_text` and after a successful `save` or a `Written`
+    /// guarded save, never after a failed or refused write.
+    fn refresh_loaded_snapshots(&mut self) {
+        self.loaded_entries = self
+            .entries
+            .iter()
+            .map(|e| ((e.package.clone(), e.instance.clone()), e.clone()))
+            .collect();
+        self.loaded_reviews = self
+            .reviews
+            .iter()
+            .map(|r| ((r.instance.clone(), r.reference.clone()), r.clone()))
+            .collect();
+    }
+
+    /// Merge what a lock-bypassing writer (the heartbeat CLI) landed
+    /// on disk since this store was loaded, into the in-memory store,
+    /// so the next save does not silently discard it. The daemon
+    /// reloads once at cycle start and its saves are blind renames,
+    /// so without this a CLI mutation landing mid-cycle returns
+    /// Written and is then overwritten with the daemon's stale copy
+    /// — a silent loss that erases a queued entry, a claim, and its
+    /// journal. The merge covers entries and review records alike:
+    /// a disk-only entry or record is adopted wholesale; a shared
+    /// one merges field by field, with the load-time snapshot as the
+    /// oracle — a field the daemon did not touch since the load
+    /// adopts the disk value, a field the daemon touched keeps the
+    /// in-memory value. The journal always unions (it is append-only,
+    /// so both actors' events survive), and a lock the daemon holds
+    /// keeps its heartbeat fields merged from the disk lock of the
+    /// same identity (see `ItemLock::merge_heartbeat`). Queue-level
+    /// fields stay in-memory: no CLI act mutates them (the CLI acts
+    /// are entry and record mutations), so there is nothing to adopt.
+    /// The entry's `updated_at` keeps the newer of the in-memory and
+    /// disk stamps when anything was adopted — adopting the disk
+    /// stamp unconditionally would rewind an entry the daemon moved
+    /// on after the disk copy was written. A missing file merges
+    /// nothing; a file that cannot be read fails the merge, so the
+    /// save never overwrites bytes it could not see; a file whose
+    /// bytes do not parse carries no CLI mutation (a CLI write is
+    /// always a well-formed store), so the save proceeds and heals
+    /// it, loudly. On a merge the load-time stamps are refreshed to
+    /// the merged-from file. Returns true when anything was adopted.
+    ///
+    /// Two concurrent writes to the same work cannot both win: when
+    /// the daemon and the CLI both claim the same entry, or both
+    /// create the same (package, instance), the daemon's in-memory
+    /// copy wins — the CLI cannot see the daemon's unpersisted
+    /// mutation, and the daemon cannot see the CLI's until it saves.
+    /// Field-wise merging can leave different fields reflecting
+    /// different actors (a daemon-owned status with an adopted CLI
+    /// lock); the journal union preserves both actors' history.
+    pub fn merge_disk_changes(&mut self) -> Result<bool, QueueError> {
         // One read: this text is both the existence check and the
         // parse input, so the merge can never approve one version of
         // the file and parse another that landed in between.
@@ -2932,7 +2999,7 @@ impl Queue {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(e) => {
                 return Err(QueueError(format!(
-                    "cannot read queue file {} for the heartbeat merge: {e}",
+                    "cannot read queue file {} for the disk merge: {e}",
                     self.path
                 )));
             }
@@ -2940,48 +3007,73 @@ impl Queue {
         let mut disk = Self::empty(&self.path, None);
         if let Err(e) = disk.load_from_text(text) {
             eprintln!(
-                "cannot parse queue file {} for the heartbeat merge ({e}): no heartbeat is recorded in unparsable bytes, saving the in-memory queue over it",
+                "cannot parse queue file {} for the disk merge ({e}): no CLI mutation is recorded in unparsable bytes, saving the in-memory queue over it",
                 self.path
             );
             return Ok(false);
         }
         let mut merged = false;
-        // `updated_at` holds epoch seconds as a string (see
-        // `now_iso`): compare numerically, never lexicographically
-        // — "9" sorts after "10" as text but is the older instant.
-        let secs = |s: &str| s.parse::<u64>().unwrap_or(0);
-        for entry in self.entries.iter_mut() {
-            let Some(other) = disk
+        // Disk-only entries and records are adopted wholesale: the
+        // daemon never saw them, so nothing in memory conflicts.
+        for disk_entry in &disk.entries {
+            // Work-item identity, not strict identity: an
+            // empty instance is a wildcard (see
+            // `matches_work_item`), so a daemon refresh that
+            // stamps the instance ("" -> "default") must
+            // not make the disk's pre-refresh entry look
+            // disk-only — adopting it would duplicate the
+            // work item, and the next load's compact would
+            // drop the refreshed entry on an updated_at tie.
+            if !self
                 .entries
                 .iter()
-                .find(|e| e.matches_identity(&entry.package, &entry.instance))
+                .any(|e| e.matches_work_item(&disk_entry.package, &disk_entry.instance))
+            {
+                self.entries.push(disk_entry.clone());
+                merged = true;
+            }
+        }
+        for disk_record in &disk.reviews {
+            if !self
+                .reviews
+                .iter()
+                .any(|r| r.matches_review(&disk_record.instance, &disk_record.reference))
+            {
+                self.reviews.push(disk_record.clone());
+                merged = true;
+            }
+        }
+        // Shared entries and records merge field by field against
+        // the load-time snapshot (see `merge_entry_fields` /
+        // `merge_record_fields`).
+        for entry in self.entries.iter_mut() {
+            let Some(disk_entry) = disk
+                .entries
+                .iter()
+                .find(|e| e.matches_work_item(&entry.package, &entry.instance))
             else {
                 continue;
             };
-            if let (Some(lock), Some(other_lock)) = (&mut entry.lock, &other.lock) {
-                if lock.merge_heartbeat(other_lock) {
-                    if secs(&other.updated_at) > secs(&entry.updated_at) {
-                        entry.updated_at = other.updated_at.clone();
-                    }
-                    merged = true;
-                }
+            let snapshot = self
+                .loaded_entries
+                .get(&(entry.package.clone(), entry.instance.clone()));
+            if Self::merge_entry_fields(entry, snapshot, disk_entry)? {
+                merged = true;
             }
         }
         for record in self.reviews.iter_mut() {
-            let Some(other) = disk
+            let Some(disk_record) = disk
                 .reviews
                 .iter()
                 .find(|r| r.matches_review(&record.instance, &record.reference))
             else {
                 continue;
             };
-            if let (Some(lock), Some(other_lock)) = (&mut record.lock, &other.lock) {
-                if lock.merge_heartbeat(other_lock) {
-                    if secs(&other.updated_at) > secs(&record.updated_at) {
-                        record.updated_at = other.updated_at.clone();
-                    }
-                    merged = true;
-                }
+            let snapshot = self
+                .loaded_reviews
+                .get(&(record.instance.clone(), record.reference.clone()));
+            if Self::merge_record_fields(record, snapshot, disk_record)? {
+                merged = true;
             }
         }
         if merged {
@@ -2991,11 +3083,252 @@ impl Queue {
         Ok(merged)
     }
 
+    /// Merge one shared entry's disk copy into the in-memory entry,
+    /// field by field, with the load-time snapshot as the oracle: a
+    /// field the daemon did not touch since the load (memory equals
+    /// snapshot) adopts the disk value; a field the daemon touched
+    /// (memory differs from snapshot) keeps the in-memory value. The
+    /// journal always unions — it is append-only, so both actors'
+    /// events survive — and a lock the daemon holds keeps its
+    /// heartbeat fields merged from the disk lock of the same
+    /// identity. Returns true when the entry changed. The merge runs
+    /// over the serialized JSON values, so a field added to the
+    /// struct later is covered without a new merge arm: the field
+    /// lists are the structs themselves. An entry created in memory
+    /// after the load has no snapshot: the in-memory copy stands
+    /// whole (see `merge_disk_changes`).
+    fn merge_entry_fields(
+        entry: &mut QueueEntry,
+        snapshot: Option<&QueueEntry>,
+        disk: &QueueEntry,
+    ) -> Result<bool, QueueError> {
+        let Some(snapshot) = snapshot else {
+            return Ok(false);
+        };
+        let mem_v = serde_json::to_value(&*entry)
+            .map_err(|e| QueueError(format!("cannot serialize queue entry: {e}")))?;
+        let snap_v = serde_json::to_value(snapshot)
+            .map_err(|e| QueueError(format!("cannot serialize queue entry: {e}")))?;
+        let disk_v = serde_json::to_value(disk)
+            .map_err(|e| QueueError(format!("cannot serialize queue entry: {e}")))?;
+        let mut merged_v = mem_v.clone();
+        let mut adopted = false;
+        let mut keys: Vec<&str> = Vec::new();
+        for v in [&mem_v, &snap_v, &disk_v] {
+            if let serde_json::Value::Object(map) = v {
+                for k in map.keys() {
+                    if !keys.contains(&k.as_str()) {
+                        keys.push(k.as_str());
+                    }
+                }
+            }
+        }
+        for key in keys {
+            // The journal unions below, the lock merges by identity,
+            // and `updated_at` takes the numeric max when anything
+            // was adopted — none of the three follows the plain
+            // adopt-when-untouched rule.
+            if key == "events" || key == "lock" || key == "updated_at" {
+                continue;
+            }
+            if mem_v.get(key) == snap_v.get(key) {
+                if disk_v.get(key) != mem_v.get(key) {
+                    adopted = true;
+                }
+                let Some(merged) = merged_v.as_object_mut() else {
+                    return Err(QueueError(
+                        "queue entry did not serialize as an object".to_string(),
+                    ));
+                };
+                match disk_v.get(key) {
+                    Some(value) => {
+                        merged.insert(key.to_string(), value.clone());
+                    }
+                    None => {
+                        merged.remove(key);
+                    }
+                }
+            }
+        }
+        // Journal union: append disk events not already present, in
+        // disk order, then cap like `push_event`.
+        let mut journal = entry.events.clone();
+        for event in &disk.events {
+            if !journal.contains(event) {
+                journal.push(event.clone());
+                adopted = true;
+            }
+        }
+        if journal.len() > QUEUE_EVENT_JOURNAL_CAP {
+            let overflow = journal.len() - QUEUE_EVENT_JOURNAL_CAP;
+            journal.drain(..overflow);
+        }
+        // Lock: adopt the disk lock whole only when the entry
+        // was unlocked at load (the snapshot lock is None)
+        // and the daemon still holds no lock — a CLI claim
+        // on an unlocked entry lands this way. A disk lock
+        // of a different identity on an entry the daemon
+        // locked never displaces the daemon's lock (see
+        // `daemon_save_does_not_merge_a_different_lock`);
+        // the daemon's claim wins. When the daemon holds
+        // the same lock identity as the disk lock, merge the
+        // disk lock's newer heartbeat fields into it.
+        let mut merged_lock = entry.lock.clone();
+        if snapshot.lock.is_none() && entry.lock.is_none() {
+            if disk.lock.is_some() {
+                adopted = true;
+            }
+            merged_lock = disk.lock.clone();
+        } else if let (Some(memory), Some(disk_lock)) = (&entry.lock, &disk.lock) {
+            if memory.locked_by == disk_lock.locked_by && memory.locked_at == disk_lock.locked_at {
+                let mut lock = memory.clone();
+                if lock.merge_heartbeat(disk_lock) {
+                    adopted = true;
+                }
+                merged_lock = Some(lock);
+            }
+        }
+        let mut merged_entry: QueueEntry = serde_json::from_value(merged_v)
+            .map_err(|e| QueueError(format!("cannot deserialize merged queue entry: {e}")))?;
+        merged_entry.events = journal;
+        merged_entry.lock = merged_lock;
+        if adopted {
+            // `updated_at` holds epoch seconds as a string (see
+            // `now_iso`): compare numerically, never lexicographically
+            // — "9" sorts after "10" as text but is the older instant.
+            let secs = |s: &str| s.parse::<u64>().unwrap_or(0);
+            if secs(&disk.updated_at) > secs(&merged_entry.updated_at) {
+                merged_entry.updated_at = disk.updated_at.clone();
+            }
+        }
+        let changed = *entry != merged_entry;
+        *entry = merged_entry;
+        Ok(changed)
+    }
+
+    /// Fields the load repair (`repair_review_records`) clears
+    /// for records whose action is not accept-trivial (or that
+    /// are terminal): the disk copy the merge reads has already
+    /// been repaired, so a disk null here is the repair, not
+    /// another writer clearing the field — and only the daemon
+    /// writes these fields, so a live in-memory value is never
+    /// a stale one the disk should overwrite.
+    const REPAIR_CLEARED_RECORD_KEYS: [&str; 10] = [
+        "grace_until",
+        "grace_tier",
+        "grace_fingerprint",
+        "grace_started",
+        "pending_action_intent",
+        "approval_approver",
+        "approval_review_id",
+        "approval_snapshot",
+        "approval_head",
+        "approval_at",
+    ];
+
+    /// Merge one shared review record's disk copy into the in-memory
+    /// record, field by field, with the load-time snapshot as the
+    /// oracle — the record half of `merge_entry_fields`. Review
+    /// records carry no journal, so only the lock and `updated_at`
+    /// take the special path.
+    fn merge_record_fields(
+        record: &mut ReviewRecord,
+        snapshot: Option<&ReviewRecord>,
+        disk: &ReviewRecord,
+    ) -> Result<bool, QueueError> {
+        let Some(snapshot) = snapshot else {
+            return Ok(false);
+        };
+        let mem_v = serde_json::to_value(&*record)
+            .map_err(|e| QueueError(format!("cannot serialize review record: {e}")))?;
+        let snap_v = serde_json::to_value(snapshot)
+            .map_err(|e| QueueError(format!("cannot serialize review record: {e}")))?;
+        let disk_v = serde_json::to_value(disk)
+            .map_err(|e| QueueError(format!("cannot serialize review record: {e}")))?;
+        let mut merged_v = mem_v.clone();
+        let mut adopted = false;
+        let mut keys: Vec<&str> = Vec::new();
+        for v in [&mem_v, &snap_v, &disk_v] {
+            if let serde_json::Value::Object(map) = v {
+                for k in map.keys() {
+                    if !keys.contains(&k.as_str()) {
+                        keys.push(k.as_str());
+                    }
+                }
+            }
+        }
+        for key in keys {
+            if key == "lock" || key == "updated_at" {
+                continue;
+            }
+            // Never let a repaired-away null clobber a live
+            // in-memory value (see `REPAIR_CLEARED_RECORD_KEYS`):
+            // the disk copy was repaired on load, so its null
+            // is the repair, not a writer clearing the field.
+            let disk_is_null = disk_v.get(key).is_none_or(|v| v.is_null());
+            let mem_is_set = mem_v.get(key).is_some_and(|v| !v.is_null());
+            if Self::REPAIR_CLEARED_RECORD_KEYS.contains(&key) && disk_is_null && mem_is_set {
+                continue;
+            }
+            if mem_v.get(key) == snap_v.get(key) {
+                if disk_v.get(key) != mem_v.get(key) {
+                    adopted = true;
+                }
+                let Some(merged) = merged_v.as_object_mut() else {
+                    return Err(QueueError(
+                        "review record did not serialize as an object".to_string(),
+                    ));
+                };
+                match disk_v.get(key) {
+                    Some(value) => {
+                        merged.insert(key.to_string(), value.clone());
+                    }
+                    None => {
+                        merged.remove(key);
+                    }
+                }
+            }
+        }
+        // Lock: the same rule as entries — adopt the disk lock
+        // whole only when the record was unlocked at load and
+        // the daemon still holds no lock; otherwise merge
+        // heartbeat fields when the daemon holds the same lock
+        // identity, and keep the daemon's lock against a
+        // different identity.
+        let mut merged_lock = record.lock.clone();
+        if snapshot.lock.is_none() && record.lock.is_none() {
+            if disk.lock.is_some() {
+                adopted = true;
+            }
+            merged_lock = disk.lock.clone();
+        } else if let (Some(memory), Some(disk_lock)) = (&record.lock, &disk.lock) {
+            if memory.locked_by == disk_lock.locked_by && memory.locked_at == disk_lock.locked_at {
+                let mut lock = memory.clone();
+                if lock.merge_heartbeat(disk_lock) {
+                    adopted = true;
+                }
+                merged_lock = Some(lock);
+            }
+        }
+        let mut merged_record: ReviewRecord = serde_json::from_value(merged_v)
+            .map_err(|e| QueueError(format!("cannot deserialize merged review record: {e}")))?;
+        merged_record.lock = merged_lock;
+        if adopted {
+            let secs = |s: &str| s.parse::<u64>().unwrap_or(0);
+            if secs(&disk.updated_at) > secs(&merged_record.updated_at) {
+                merged_record.updated_at = disk.updated_at.clone();
+            }
+        }
+        let changed = *record != merged_record;
+        *record = merged_record;
+        Ok(changed)
+    }
+
     /// Write the queue state file atomically. In dry-run, prints what it
-    /// WOULD write and writes nothing. Before writing, the heartbeat
-    /// fields a lock-bypassing writer landed on disk since the load
-    /// are merged in (see `merge_heartbeat_fields`), so a daemon save
-    /// never silently discards a mid-cycle heartbeat. Terminal review
+    /// WOULD write and writes nothing. Before writing, the changes a
+    /// lock-bypassing writer landed on disk since the load are merged
+    /// in (see `merge_disk_changes`), so a daemon save never silently
+    /// discards a mid-cycle CLI mutation. Terminal review
     /// records older than `TERMINAL_RETENTION_DAYS` are pruned from
     /// the file (not from memory) — except records whose FIXABLE
     /// verdict still holds the Factory forward
@@ -3015,10 +3348,25 @@ impl Queue {
         if !dry_run.allow(&format!("write queue state file {}", self.path)) {
             return Ok(());
         }
-        // Merge first: a heartbeat that landed on disk since this
-        // store was loaded would otherwise be overwritten by the
-        // blind rename below (see `merge_heartbeat_fields`).
-        self.merge_heartbeat_fields()?;
+        // Serialize the merge-plus-write against guarded saves: the
+        // CLI's guarded save takes the same guard lock inside
+        // `atomic_write_if_unchanged`, so no CLI write can land
+        // between the merge's disk read and the rename below — the
+        // merge always reads the current disk state, and the file it
+        // writes is the merged one. The lock is held until the
+        // function returns.
+        let _guard = crate::atomic::guard_lock(Path::new(&self.path)).map_err(QueueError)?;
+        // Persist deliveries from earlier flushes first: a pending
+        // notification the notifier confirms delivered moves onto
+        // its delivered marker here, so this save writes the
+        // delivered state instead of re-saving the pending one.
+        // A promotion that finds nothing delivered changes nothing.
+        self.promote_delivered_notifications();
+        // Merge first: a change a lock-bypassing writer landed on
+        // disk since this store was loaded would otherwise be
+        // overwritten by the blind rename below (see
+        // `merge_disk_changes`).
+        self.merge_disk_changes()?;
         let text = self.serialize_for_save()?;
 
         // One atomic write (see `crate::atomic::atomic_write`): the
@@ -3026,6 +3374,14 @@ impl Queue {
         // now, so the queue, budget-ledger, and config saves share
         // the sequence instead of each spelling it.
         crate::atomic::atomic_write(Path::new(&self.path), &text).map_err(QueueError)?;
+
+        // The store now matches the file just written: refresh the
+        // guarded-save stamps and the merge snapshots to it.
+        self.loaded_mtime = std::fs::metadata(&self.path)
+            .and_then(|m| m.modified())
+            .ok();
+        self.loaded_hash = Some(crate::atomic::hash_bytes(text.as_bytes()));
+        self.refresh_loaded_snapshots();
 
         Ok(())
     }
@@ -3095,6 +3451,10 @@ impl Queue {
         if !dry_run.allow(&format!("write queue state file {}", self.path)) {
             return Ok(GuardedSave::Written);
         }
+        // Persist deliveries from earlier flushes first (see
+        // `save`): the guarded save writes the delivered
+        // markers, not the pending ones.
+        self.promote_delivered_notifications();
         let text = self.serialize_for_save()?;
         let written = crate::atomic::atomic_write_if_unchanged(
             Path::new(&self.path),
@@ -3109,6 +3469,7 @@ impl Queue {
                 .and_then(|m| m.modified())
                 .ok();
             self.loaded_hash = Some(crate::atomic::hash_bytes(text.as_bytes()));
+            self.refresh_loaded_snapshots();
             Ok(GuardedSave::Written)
         } else {
             Ok(GuardedSave::Changed)
@@ -3131,6 +3492,7 @@ impl Queue {
         match self.save(dry_run) {
             Ok(()) => {
                 self.notifier().flush(dry_run);
+                self.save_promoted_markers(dry_run);
                 Ok(())
             }
             Err(e) => {
@@ -3150,12 +3512,121 @@ impl Queue {
         match self.save(dry_run) {
             Ok(()) => {
                 self.notifier().flush(dry_run);
+                self.save_promoted_markers(dry_run);
                 Ok(())
             }
             Err(e) => {
                 self.notifier().discard_pending();
                 self.notifier().flush(dry_run);
                 Err(e)
+            }
+        }
+    }
+
+    /// Move pending notifications the notifier confirms delivered
+    /// onto their delivered markers: an escalation, cooldown-expiry,
+    /// or hotfix-arrival the flush sent is marked notified, so a
+    /// later sweep or re-escalation does not send it again. A
+    /// pending notification the flush did not deliver stays
+    /// pending — the next run re-sends it. Returns true when any
+    /// marker moved. Delivery is read from the notifier's sent set
+    /// (`was_told`, without counting dry-run notes: a preview is
+    /// not a send). Callers save again when this returns true, so
+    /// the moved markers reach the file promptly; a crash between
+    /// the flush and that save re-sends once (the pending marker
+    /// is still in the file), never loses the notification.
+    pub fn promote_delivered_notifications(&mut self) -> bool {
+        let mut promoted = false;
+        for entry in self.entries.iter_mut() {
+            let Some(marker) = entry.escalation_pending.clone() else {
+                continue;
+            };
+            // The marker is `reason|fingerprint`: the reason
+            // rebuilds the event from the entry's current handoff,
+            // so the rebuilt event matches the recorded one when
+            // the handoff is unchanged — the normal case. A handoff
+            // that moved since the marker was set leaves the
+            // pending marker for the next escalation to supersede.
+            let reason = match marker.rsplit_once('|') {
+                Some((reason, _)) => reason,
+                None => marker.as_str(),
+            };
+            let event = NotifyEvent::blocked_package(entry, reason);
+            if self.notifier.was_told(&event, false) {
+                entry.escalation_notified = Some(marker);
+                entry.escalation_pending = None;
+                promoted = true;
+            }
+        }
+        for record in self.reviews.iter_mut() {
+            if record.cooldown_expired_pending {
+                if let Some(event) = NotifyEvent::cooldown_expired(record) {
+                    if self.notifier.was_told(&event, false) {
+                        record.cooldown_expired_notified = true;
+                        record.cooldown_expired_pending = false;
+                        promoted = true;
+                    }
+                }
+            }
+            if let Some(fingerprint) = record.hotfix_arrival_pending.clone() {
+                let event = NotifyEvent::hotfix_arrived_with_fingerprint(record, &fingerprint);
+                if self.notifier.was_told(&event, false) {
+                    record.hotfix_arrival_notified = true;
+                    record.hotfix_arrival_pending = None;
+                    promoted = true;
+                }
+            }
+        }
+        promoted
+    }
+
+    /// Re-record the outstanding notifications into the notifier:
+    /// after a load (a restart, or the daemon's cycle-start reload)
+    /// or a notifier attach, the pending markers in the file are
+    /// the only record of notifications a failed send left
+    /// undelivered — recording them again lets the next flush send
+    /// them without a new escalation or sweep trigger. A disabled
+    /// notifier records nothing, so the markers stay durable. The
+    /// notifier dedups against sent, pending, and retries, so a
+    /// requeue never double-records an event already queued.
+    pub fn requeue_pending_notifications(&mut self) {
+        for entry in &self.entries {
+            let Some(marker) = &entry.escalation_pending else {
+                continue;
+            };
+            let reason = match marker.rsplit_once('|') {
+                Some((reason, _)) => reason,
+                None => marker.as_str(),
+            };
+            let event = NotifyEvent::blocked_package(entry, reason);
+            self.notifier.notify(&event);
+        }
+        for record in &self.reviews {
+            if record.cooldown_expired_pending {
+                if let Some(event) = NotifyEvent::cooldown_expired(record) {
+                    self.notifier.notify(&event);
+                }
+            }
+            if let Some(fingerprint) = &record.hotfix_arrival_pending {
+                let event = NotifyEvent::hotfix_arrived_with_fingerprint(record, fingerprint);
+                self.notifier.notify(&event);
+            }
+        }
+    }
+
+    /// Persist markers a flush just promoted: after a successful
+    /// save-and-flush, the delivered notifications' markers moved
+    /// from pending to notified in memory — a second save writes
+    /// them, so a crash before the next cycle does not re-send
+    /// them. A failed promotion save is logged, not fatal: the
+    /// delivery already landed, so the worst case is one duplicate
+    /// send on the next run.
+    fn save_promoted_markers(&mut self, dry_run: &DryRun) {
+        if self.promote_delivered_notifications() {
+            if let Err(e) = self.save(dry_run) {
+                eprintln!(
+                    "could not persist delivered-notification markers ({e}): the next run may re-send once"
+                );
             }
         }
     }
@@ -4586,18 +5057,24 @@ impl Queue {
         entry.action_intent = None;
         entry.updated_at = now_iso();
         let event = NotifyEvent::blocked_package(entry, reason);
-        // One notification per decision, durably: the marker
-        // names the (reason, fingerprint) already told. A
-        // re-escalation of the same unknown notifies nothing —
-        // the human already has the question — while a new
-        // unknown (a new fingerprint) notifies again. The
-        // in-memory dedup covers one run; this marker covers
-        // daemon restarts. The journal records the escalation
-        // either way. The marker is set only when notify()
-        // records the event: a disabled notifier (no webhook)
-        // records nothing, so no marker persists for an event
-        // nobody was told about, and a later re-escalation
-        // notifies again once a channel exists.
+        // One notification per decision, durably: the pending
+        // marker names the (reason, fingerprint) recorded but
+        // not yet confirmed delivered. A re-escalation of the
+        // same unknown notifies nothing once the marker is
+        // delivered — the human already has the question —
+        // while a new unknown (a new fingerprint) notifies
+        // again. The in-memory dedup covers one run; the
+        // pending marker covers daemon restarts. The journal
+        // records the escalation either way. The marker is set
+        // only when notify() records the event: a disabled
+        // notifier (no webhook) records nothing, so no marker
+        // persists for an event nobody was told about, and a
+        // later re-escalation notifies again once a channel
+        // exists. Delivery moves the marker onto
+        // `escalation_notified` (see
+        // `promote_delivered_notifications`): a failed send
+        // leaves it pending, so the next run re-sends it
+        // instead of suppressing the retry.
         let marker = event.escalation_marker();
         let already_notified = entry.escalation_notified.as_ref() == marker.as_ref();
         let worker = entry
@@ -4615,7 +5092,7 @@ impl Queue {
             .map(|handoff| handoff.options.clone())
             .unwrap_or_default();
         if !already_notified && self.notifier.notify(&event) {
-            entry.escalation_notified = marker;
+            entry.escalation_pending = marker;
         }
         let mut journal = QueueEvent::now(
             package,
@@ -4955,9 +5432,10 @@ impl Queue {
             entry.escalated_at = None;
             entry.lock = None;
             // A decision unparks the entry: the one-per-decision
-            // marker clears, so a later re-escalation notifies
+            // markers clear, so a later re-escalation notifies
             // again.
             entry.escalation_notified = None;
+            entry.escalation_pending = None;
             let to = Self::board_phase(&self.entries[at]);
             let mut journal =
                 QueueEvent::now(package, &instance, from, to, "resolved", &decided_by);
@@ -12233,6 +12711,71 @@ mod tests {
     }
 
     #[test]
+    fn escalation_failed_send_retries_after_restart() {
+        // Finding 3: the escalation marker was set when notify
+        // enqueued the event and saved before flush, so a failed
+        // send was never retried — the marker suppressed the next
+        // attempt. The marker must only record delivery; an
+        // undelivered notification stays outstanding across restart.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            // No canned posts: every post fails.
+            Arc::new(FakeHttpClient::new()),
+        ));
+        q.escalate("foo", "no devel project for this package", &live())
+            .unwrap();
+        q.save_and_flush(&live()).unwrap();
+        // The send failed, so the marker must not claim delivery.
+        assert!(q.find("foo").unwrap().escalation_notified.is_none());
+        drop(q);
+        // Restart with a working client: the outstanding
+        // notification is delivered without a new escalation.
+        let mut q = Queue::open(&path).unwrap();
+        let client = Arc::new(
+            FakeHttpClient::new()
+                .with_post("https://discord.example/hook", "")
+                .with_post("https://slack.example/hook", ""),
+        );
+        q.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        ));
+        q.notifier().flush(&live());
+        assert_eq!(client.posted().len(), 2);
+        assert!(client
+            .posted()
+            .iter()
+            .any(|(_, body)| body.contains("foo escalated")));
+        q.save_and_flush(&live()).unwrap();
+        drop(q);
+        // Delivered now: a repeat escalation of the same reason
+        // notifies nothing new.
+        let mut q = Queue::open(&path).unwrap();
+        let client = Arc::new(
+            FakeHttpClient::new()
+                .with_post("https://discord.example/hook", "")
+                .with_post("https://slack.example/hook", ""),
+        );
+        q.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        ));
+        q.escalate("foo", "no devel project for this package", &live())
+            .unwrap();
+        q.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn escalate_in_dry_run_notes_would_notify() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -14465,28 +15008,28 @@ mod tests {
     }
 
     #[test]
-    fn merge_heartbeat_fields_returns_false_when_the_file_is_missing() {
+    fn merge_disk_changes_returns_false_when_the_file_is_missing() {
         // A missing file means no heartbeat landed: the merge is a
         // no-op, not an error — the daemon's first save creates it.
         let path = tmp_path();
         let mut q = Queue::empty(&path, None);
-        assert!(!q.merge_heartbeat_fields().unwrap());
+        assert!(!q.merge_disk_changes().unwrap());
     }
 
     #[test]
-    fn merge_heartbeat_fields_returns_false_for_an_unparsable_file() {
+    fn merge_disk_changes_returns_false_for_an_unparsable_file() {
         // Unparsable bytes carry no heartbeat to adopt: the merge
         // heals loudly (the save proceeds over them) instead of
         // erroring the daemon's save.
         let path = tmp_path();
         fs::write(&path, "not json at all").unwrap();
         let mut q = Queue::empty(&path, None);
-        assert!(!q.merge_heartbeat_fields().unwrap());
+        assert!(!q.merge_disk_changes().unwrap());
         let _ = fs::remove_file(&path);
     }
 
     #[test]
-    fn merge_heartbeat_fields_adopts_a_same_second_report() {
+    fn merge_disk_changes_adopts_a_same_second_report() {
         // The fields-level half of the same-second fix: a heartbeat
         // landing in the same second as the daemon's recorded content,
         // with a different step, survives the daemon's save.
@@ -14553,7 +15096,122 @@ mod tests {
     }
 
     #[test]
-    fn merge_heartbeat_fields_adopts_record_heartbeat_by_instance_and_reference() {
+    fn merge_disk_changes_adopts_a_cli_queued_entry() {
+        // Finding 1: the daemon's save merged only heartbeat fields,
+        // so a CLI-queued entry (absent from the daemon's snapshot)
+        // was erased by the next daemon save. A full merge adopts it.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        // The CLI queues a new entry while the daemon holds the queue.
+        let mut cli = Queue::open_read(&path).unwrap();
+        add_entry(&mut cli, "bar", UpdateKind::Routine);
+        assert!(matches!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(cli);
+        // The daemon's own change is a lock on its entry; its save
+        // must keep that and adopt the CLI's entry.
+        daemon
+            .lock_entry("foo", "dispatcher", 1000, &live())
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        assert!(q.find("bar").is_some());
+        assert_eq!(
+            q.find("foo").unwrap().lock.as_ref().unwrap().locked_by,
+            "dispatcher"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_disk_changes_adopts_a_cli_claim() {
+        // Finding 1: a CLI claim on an unlocked entry was erased by
+        // the daemon's save, because the daemon's snapshot had no
+        // lock to merge. The full merge adopts the disk lock when
+        // the daemon holds none.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.claim_entry_for("foo", "", "worker-1", None, &live())
+            .unwrap();
+        assert!(matches!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(cli);
+        // The daemon's own change is a new entry; its save must keep
+        // that and adopt the CLI's claim.
+        add_entry(&mut daemon, "bar", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        assert!(q.find("bar").is_some());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.events.iter().any(|e| e.event == "claimed"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_disk_changes_unions_journals() {
+        // Finding 1: the journal is per-entry and append-only, so a
+        // daemon save must union the disk journal with its own —
+        // the CLI's claim event and the daemon's event both survive.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.claim_entry_for("foo", "", "worker-1", None, &live())
+            .unwrap();
+        assert!(matches!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(cli);
+        // The daemon's own change is an external event on the same
+        // entry: its status wins (the daemon touched it), but the
+        // CLI's claim event and lock survive the union.
+        daemon
+            .record_external_event(
+                "foo",
+                "",
+                &ExternalEvent {
+                    to: "updating".to_string(),
+                    agent: "worker-1".to_string(),
+                    event: "transition".to_string(),
+                    blocker: None,
+                    ask: None,
+                    options: Vec::new(),
+                    factory_version: None,
+                    upstream_version: None,
+                },
+                &live(),
+            )
+            .unwrap();
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.events.iter().any(|e| e.event == "claimed"));
+        assert!(entry.events.iter().any(|e| e.to == "updating"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_disk_changes_adopts_record_heartbeat_by_instance_and_reference() {
         // The records loop reads the shared (instance, reference)
         // match: a heartbeat on ("default", "obs:123") merges into
         // that record only — the same reference on another instance
@@ -14585,7 +15243,7 @@ mod tests {
             GuardedSave::Written
         ));
         drop(disk);
-        assert!(daemon.merge_heartbeat_fields().unwrap());
+        assert!(daemon.merge_disk_changes().unwrap());
         let matched = daemon
             .reviews()
             .iter()
@@ -14691,7 +15349,7 @@ mod tests {
             .find(|e| e.package == "foo")
             .unwrap()
             .updated_at = "9999999999".to_string();
-        assert!(daemon.merge_heartbeat_fields().unwrap());
+        assert!(daemon.merge_disk_changes().unwrap());
         let entry = daemon.find("foo").unwrap();
         let lock = entry.lock.clone().unwrap();
         assert_eq!(lock.progress_at, "2000");
@@ -14742,7 +15400,7 @@ mod tests {
             .find(|e| e.package == "foo")
             .unwrap()
             .updated_at = "999".to_string();
-        assert!(daemon.merge_heartbeat_fields().unwrap());
+        assert!(daemon.merge_disk_changes().unwrap());
         let entry = daemon.find("foo").unwrap();
         assert_eq!(entry.lock.clone().unwrap().progress_at, "2000");
         assert_eq!(entry.updated_at, disk_updated_at);
@@ -16975,11 +17633,12 @@ mod tests {
 
     #[test]
     fn escalation_marker_survives_repeat_and_clears_on_decide() {
-        // One notification per decision, durably: the marker
-        // records the reason and fingerprint, a repeat
-        // escalation with the same unknown keeps it, a new
-        // unknown moves it, and the decision clears it so a
-        // later re-escalation notifies again.
+        // One notification per decision, durably: the pending
+        // marker records the reason and fingerprint, delivery
+        // moves it onto the notified marker, a repeat escalation
+        // with the same unknown keeps it, a new unknown moves it,
+        // and the decision clears both so a later re-escalation
+        // notifies again.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
@@ -16998,8 +17657,15 @@ mod tests {
         let record = handoff_record();
         q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
             .unwrap();
-        let marker = q.find("foo").unwrap().escalation_notified.clone();
+        // Recorded but not yet delivered: the pending marker is
+        // set, the notified marker is not.
+        let marker = q.find("foo").unwrap().escalation_pending.clone();
         assert!(marker.is_some());
+        assert!(q.find("foo").unwrap().escalation_notified.is_none());
+        // The save-and-flush delivers it and promotes the marker.
+        q.save_and_flush(&live()).unwrap();
+        assert_eq!(q.find("foo").unwrap().escalation_notified, marker);
+        assert!(q.find("foo").unwrap().escalation_pending.is_none());
         q.escalate_with_handoff(
             "foo",
             "build failure needs judgment",
@@ -17013,9 +17679,13 @@ mod tests {
         other.fingerprint = "build:is the failure flaky?".to_string();
         q.escalate_with_handoff("foo", "build failure needs judgment", Some(other), &live())
             .unwrap();
-        let moved = q.find("foo").unwrap().escalation_notified.clone();
+        let moved = q.find("foo").unwrap().escalation_pending.clone();
         assert!(moved.is_some());
         assert_ne!(moved, marker);
+        assert_eq!(q.find("foo").unwrap().escalation_notified, marker);
+        q.save_and_flush(&live()).unwrap();
+        assert_eq!(q.find("foo").unwrap().escalation_notified, moved);
+        assert!(q.find("foo").unwrap().escalation_pending.is_none());
         q.record_handoff_decision(
             "foo",
             HandoffDecision::new(
@@ -17031,6 +17701,7 @@ mod tests {
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "pending");
         assert!(entry.escalation_notified.is_none());
+        assert!(entry.escalation_pending.is_none());
         // The decision is journaled, so the worker picks it up.
         let journal = entry.events.last().unwrap();
         assert_eq!(journal.event, "resolved");
@@ -17052,6 +17723,7 @@ mod tests {
         q.escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
             .unwrap();
         assert!(q.find("foo").unwrap().escalation_notified.is_none());
+        assert!(q.find("foo").unwrap().escalation_pending.is_none());
         let client = Arc::new(
             FakeHttpClient::new()
                 .with_post("https://discord.example/hook", "")
@@ -17069,8 +17741,13 @@ mod tests {
             &live(),
         )
         .unwrap();
+        // Recorded but not yet delivered: pending is set, the
+        // notified marker is not.
+        assert!(q.find("foo").unwrap().escalation_pending.is_some());
+        assert!(q.find("foo").unwrap().escalation_notified.is_none());
+        q.save_and_flush(&live()).unwrap();
         assert!(q.find("foo").unwrap().escalation_notified.is_some());
-        q.notifier().flush(&live());
+        assert!(q.find("foo").unwrap().escalation_pending.is_none());
         assert_eq!(client.posted().len(), 2);
         let _ = fs::remove_file(&path);
     }

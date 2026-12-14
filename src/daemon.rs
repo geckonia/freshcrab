@@ -1617,7 +1617,24 @@ fn finish_cycle(
         && !last_cycle_changed
     {
         queue.notifier().flush(dry_run);
-        queue_clean
+        // A flush that delivered a pending notification
+        // must persist the delivery marker, or the next
+        // cycle re-sends it. The promotion save is
+        // best-effort: the delivery already landed, so a
+        // failed save only risks one duplicate.
+        if queue.promote_delivered_notifications() {
+            match queue.save(dry_run) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!(
+                        "cycle-end promotion save failed ({e}): the delivery stands, the marker retry will re-notify once"
+                    );
+                    false
+                }
+            }
+        } else {
+            queue_clean
+        }
     } else {
         save_after_cleanup(queue, dry_run, &run.newly_recorded, run.prev_last_run)
     }

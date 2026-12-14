@@ -2359,6 +2359,56 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_record_spend_loses_no_spend() {
+        // Finding 2: the ledger's guarded save checked the old bytes
+        // and renamed separately, so two overlapping saves could both
+        // return Written and lose one spend. The guard lock serializes
+        // check-plus-rename: the loser observes the change, reloads,
+        // and re-applies, so both spends land.
+        for _round in 0..30u32 {
+            let dir = tmpdir();
+            let clock = PinnedToday::pin();
+            let today = clock.today();
+            let observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+            let allowance = observer.daily_allowance_tokens_at(today).unwrap();
+            let queue_path = dir.path().join("queue.json").to_str().unwrap().to_string();
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let mut handles = Vec::new();
+            for (tokens, barrier) in [(5_000u64, barrier.clone()), (7_000u64, barrier.clone())] {
+                let settings = settings(300_000, 3_000_000_000);
+                let queue_path = queue_path.clone();
+                handles.push(std::thread::spawn(move || {
+                    let dry = DryRun::new(false);
+                    let mut observer = Observer::load(&settings, &queue_path, &dry).unwrap();
+                    barrier.wait();
+                    observer
+                        .record_spend(
+                            BudgetClient::Obs,
+                            "test-model",
+                            TokenUsage {
+                                input: tokens,
+                                output: 0,
+                            },
+                            &dry,
+                        )
+                        .unwrap();
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+            let dry = DryRun::new(false);
+            let reloaded =
+                Observer::load(&settings(300_000, 3_000_000_000), &queue_path, &dry).unwrap();
+            assert_eq!(
+                reloaded.remaining_daily_tokens_at(today),
+                Some(allowance - 12_000),
+                "round {_round}: both overlapping spends must land"
+            );
+        }
+    }
+
+    #[test]
     fn daily_allowance_ignores_a_stale_ledger_month() {
         // A UTC month boundary crossed mid-run leaves the ledger
         // month stale until a live path rolls it over: the

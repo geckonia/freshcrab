@@ -10,6 +10,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use fs2::FileExt;
+
 /// Allocate a unique tmp file next to `path`, write `text` into it and fsync it,
 /// and return the tmp path: the caller renames it (or removes it when the write
 /// is refused). The tmp name is built from the target as a `PathBuf`, never
@@ -218,12 +220,13 @@ fn read_guarded_bytes(
 /// check-then-write window is one read plus one rename, not the whole tmp
 /// write: a concurrent save landing during the tmp write is still caught.
 ///
-/// The check and the rename are still two separate operations: POSIX has no
-/// compare-and-swap rename, so a concurrent save landing after the guard
-/// check but before the rename is not caught and still overwrites. The
-/// guard only narrows the window to one read plus one rename; it does not
-/// close it. If a true guard is ever required, serialize the check plus
-/// the rename under the queue lock file.
+/// POSIX has no compare-and-swap rename, so the check and the rename are
+/// still two separate operations — but they run while the
+/// compare-and-replace guard lock (`{path}.guard.lock`) is held, so no
+/// second writer can land between them: a concurrent save either runs
+/// entirely before the guard read (and is caught by the mtime/hash
+/// comparison) or entirely after the rename (and the next guard read
+/// sees it).
 /// The mtime must still equal `expected_mtime`, and the target's bytes must
 /// still hash to `expected_hash`. The hash is the gate that makes the check
 /// reliable: the mtime alone is not, two back-to-back writes can share one
@@ -246,6 +249,66 @@ fn read_guarded_bytes(
 /// whose load enforces no cap passes `None`, and the guard read then
 /// carries no size cap either — a cap the load does not enforce would
 /// refuse a file the caller itself wrote.
+/// How long a guarded writer waits for the compare-and-replace lock:
+/// the queue lock's own retry policy (50 attempts, 10 ms apart).
+const GUARD_LOCK_RETRY_ATTEMPTS: usize = 50;
+const GUARD_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// The sidecar lock serializing compare-and-replace across writers of
+/// `path`: `{path}.guard.lock`. Built as a `PathBuf`, never through
+/// `display()`, so a non-UTF8 target keeps its exact bytes in the lock
+/// name instead of a lossy replacement. It is a sidecar, not the queue
+/// `{path}.lock`: the daemon holds the queue lock while it owns the
+/// queue, and a CLI guarded save must serialize against the daemon's
+/// merge-plus-write without taking the queue lock itself.
+fn guard_lock_path(path: &Path) -> PathBuf {
+    let mut lock = path.to_path_buf();
+    let mut name = lock
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".guard.lock");
+    lock.set_file_name(name);
+    lock
+}
+
+/// Take the exclusive compare-and-replace lock for `path`, holding it
+/// until the returned `File` is dropped. A lock that cannot be taken
+/// within the retry window is a real error, not a change: the caller
+/// must not treat it as "the file changed" and retry silently.
+pub(crate) fn guard_lock(path: &Path) -> Result<std::fs::File, String> {
+    let lock_path = guard_lock_path(path);
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            format!(
+                "cannot write {}: cannot open guard lock {lock_path:?}: {e}",
+                path.display()
+            )
+        })?;
+    for _ in 0..GUARD_LOCK_RETRY_ATTEMPTS {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(file),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(GUARD_LOCK_RETRY_DELAY);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "cannot write {}: cannot lock guard lock {lock_path:?}: {e}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "cannot write {}: guard lock {lock_path:?} still held after {GUARD_LOCK_RETRY_ATTEMPTS} attempts",
+        path.display()
+    ))
+}
+
 pub(crate) fn atomic_write_if_unchanged(
     path: &Path,
     text: &str,
@@ -254,6 +317,16 @@ pub(crate) fn atomic_write_if_unchanged(
     max_bytes: Option<u64>,
 ) -> Result<bool, String> {
     let tmp = write_tmp_file(path, text)?;
+    // The guard lock serializes check-plus-rename across writers: the
+    // tmp write happens first (outside the lock, so a slow fsync does
+    // not block other writers), then the guard read, the mtime/hash
+    // comparison, and the rename all run while the lock is held. Two
+    // writers can no longer both observe the same starting version and
+    // both return Written. The lock is dropped at the end of the
+    // function, after the rename.
+    let _guard = guard_lock(path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
     // One open for both gates: the bytes and the mtime come from the
     // same descriptor, so a concurrent rename cannot pair old bytes
     // with new metadata. Two separate path lookups could: the read
@@ -312,6 +385,48 @@ mod tests {
         );
         // No orphan tmp files left behind.
         assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn atomic_write_if_unchanged_serializes_overlapping_writers() {
+        // Finding 2: the guard check and the rename were separate,
+        // so two overlapping writers could both observe the same
+        // starting version, both return Written, and lose one
+        // write. The guard lock serializes check-plus-rename, so
+        // exactly one writer wins each round and the loser sees
+        // the change.
+        let dir = std::env::temp_dir().join("freshcrab-atomic-overlap");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("ledger.json");
+        std::fs::write(&path, "v0").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        for round in 0..50u32 {
+            let (current_bytes, mtime) = read_guarded_bytes(&path, None).unwrap().unwrap();
+            let hash = hash_bytes(&current_bytes);
+            let mut handles = Vec::new();
+            for (text, barrier) in [
+                (format!("round{round}-a"), barrier.clone()),
+                (format!("round{round}-b"), barrier.clone()),
+            ] {
+                let path = path.clone();
+                handles.push(std::thread::spawn(move || {
+                    barrier.wait();
+                    atomic_write_if_unchanged(&path, &text, Some(mtime), Some(hash), None)
+                }));
+            }
+            let mut written = 0;
+            for handle in handles {
+                if handle.join().unwrap().unwrap() {
+                    written += 1;
+                }
+            }
+            assert_eq!(
+                written, 1,
+                "round {round}: exactly one overlapping writer must win"
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     // Non-UTF8 filenames cannot exist on macOS: APFS rejects

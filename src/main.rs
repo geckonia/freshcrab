@@ -271,6 +271,21 @@ where
                 match queue.save_if_unmodified(dry_run) {
                     Ok(GuardedSave::Written) => {
                         notifier.flush(dry_run);
+                        // A flush that delivered a pending
+                        // notification must persist the delivery
+                        // marker before the CLI exits, or the
+                        // marker stays pending and the next run
+                        // re-sends it. The promotion save is
+                        // best-effort: the delivery already
+                        // landed, so a failed save only risks
+                        // one duplicate, never a loss.
+                        if queue.promote_delivered_notifications() {
+                            if let Err(e) = queue.save_if_unmodified(dry_run) {
+                                eprintln!(
+                                    "could not persist delivered-notification markers ({e}): the next run may re-send once"
+                                );
+                            }
+                        }
                         return Ok(value);
                     }
                     Ok(GuardedSave::Changed) => {
@@ -2596,6 +2611,75 @@ mod tests {
         let entry = reloaded.find("foo").unwrap();
         assert_eq!(entry.status, "in_progress");
         assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn run_queue_action_survives_a_daemon_save_after_the_cli_action() {
+        // The held-open test only proved the CLI action lands
+        // while the daemon holds the queue — it never saved the
+        // daemon copy afterwards. A daemon save that merges only
+        // heartbeat fields into its older snapshot and then replaces
+        // the file erases the CLI's entry, lock and journal. The
+        // daemon save after the CLI action must keep both changes.
+        let path = freshcrab::test_support::tmp_path("run-queue-action-daemon-save");
+        let dry = freshcrab::dry_run::DryRun::new(false);
+        let queued = ExternalEvent {
+            to: "queued".to_string(),
+            agent: "worker-1".to_string(),
+            event: "transition".to_string(),
+            blocker: None,
+            ask: None,
+            options: Vec::new(),
+            factory_version: Some("1".to_string()),
+            upstream_version: Some("2".to_string()),
+        };
+        run_queue_action(&path, &dry, Notifier::disabled(), |queue| {
+            let line = queue.record_external_event("foo", "", &queued, &dry)?;
+            Ok((line, true))
+        })
+        .unwrap();
+        // Hold the queue open, like the daemon holding it across
+        // cycles: the flock is held for the whole scope.
+        let mut held = Queue::open(&path).unwrap();
+        run_queue_action(&path, &dry, Notifier::disabled(), |queue| {
+            let line = queue.record_external_event(
+                "foo",
+                "",
+                &ExternalEvent {
+                    to: "updating".to_string(),
+                    agent: "worker-1".to_string(),
+                    event: "transition".to_string(),
+                    blocker: None,
+                    ask: None,
+                    options: Vec::new(),
+                    factory_version: None,
+                    upstream_version: None,
+                },
+                &dry,
+            )?;
+            Ok((line, true))
+        })
+        .unwrap();
+        run_queue_action(&path, &dry, Notifier::disabled(), |queue| {
+            queue.claim_entry_for("foo", "", "worker-1", None, &dry)?;
+            Ok(((), true))
+        })
+        .unwrap();
+        // The daemon's own change is a queue-level field the CLI
+        // never touches; its save must keep that and adopt the
+        // CLI's entry, lock and journal.
+        held.set_cleanup_last_run(Some(12345));
+        held.save(&dry).unwrap();
+        drop(held);
+        let reloaded = Queue::open_read(&path).unwrap();
+        assert_eq!(reloaded.cleanup_last_run(), Some(12345));
+        let entry = reloaded.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.events.iter().any(|e| e.to == "updating"));
+        assert!(entry.events.iter().any(|e| e.event == "claimed"));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{path}.lock"));
     }

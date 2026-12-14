@@ -755,6 +755,15 @@ pub struct ReviewRecord {
     /// re-arms it (see `record_self_filed`).
     #[serde(default)]
     pub cooldown_expired_notified: bool,
+    /// Whether a cooldown-expiry notification is outstanding:
+    /// recorded but not confirmed delivered. The marker moves
+    /// from here to `cooldown_expired_notified` only when a
+    /// flush confirms delivery (see
+    /// `promote_delivered_notifications`): a failed send
+    /// leaves it here, so the next sweep re-sends it instead
+    /// of suppressing the retry.
+    #[serde(default)]
+    pub cooldown_expired_pending: bool,
     /// The trivial-fix grace deadline for this record (epoch
     /// seconds, like `updated_at`): the owner has until then to
     /// fix the trivial finding. Nothing consumes the deadline yet
@@ -840,6 +849,19 @@ pub struct ReviewRecord {
     /// when the membership was transient.
     #[serde(default)]
     pub hotfix_arrival_notified: bool,
+    /// The outstanding hotfix-arrival notification: the
+    /// fingerprint of the arrival the notifier recorded but
+    /// has not confirmed delivered. The marker moves from
+    /// here to `hotfix_arrival_notified` only when a flush
+    /// confirms delivery (see `promote_delivered_notifications`).
+    /// The fingerprint is stored, not re-derived: the
+    /// record's `updated_at` can move after the notify, and
+    /// rebuilding the event from the current record would
+    /// name a different occurrence. None when nothing is
+    /// outstanding; omitted from the serialized store while
+    /// none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotfix_arrival_pending: Option<String>,
     #[serde(default)]
     pub action_history: Vec<ReviewAction>,
     pub created_at: String,
@@ -1195,6 +1217,7 @@ impl ReviewRecord {
             testing_hold_refused: false,
             testing_review_decision: None,
             cooldown_expired_notified: false,
+            cooldown_expired_pending: false,
             grace_until: None,
             grace_tier: None,
             grace_fingerprint: None,
@@ -1203,6 +1226,7 @@ impl ReviewRecord {
             hotfix: false,
             hotfix_arrivals: 0,
             hotfix_arrival_notified: false,
+            hotfix_arrival_pending: None,
             action_history: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
@@ -3459,6 +3483,19 @@ impl<'a> ReviewQueue<'a> {
         match self.save(dry_run) {
             Ok(()) => {
                 self.notifier().flush(dry_run);
+                // A flush that delivered a pending
+                // notification must persist the delivery
+                // marker, or the next run re-sends it. The
+                // promotion save is best-effort: the delivery
+                // already landed, so a failed save only risks
+                // one duplicate, never a loss.
+                if self.promote_delivered_notifications() {
+                    if let Err(e) = self.save(dry_run) {
+                        eprintln!(
+                            "could not persist delivered-notification markers ({e}): the next run may re-send once"
+                        );
+                    }
+                }
                 Ok(())
             }
             Err(e) => {
@@ -3466,6 +3503,48 @@ impl<'a> ReviewQueue<'a> {
                 Err(e)
             }
         }
+    }
+
+    /// Move pending notifications the notifier confirms delivered
+    /// onto their delivered markers, in this view and in the store
+    /// behind it (the store also carries the updater entries, whose
+    /// escalations the view never sees). Returns true when any
+    /// marker moved. See `Queue::promote_delivered_notifications`.
+    pub fn promote_delivered_notifications(&mut self) -> bool {
+        // The notifier is Arc-shared, so cloning it is cheap
+        // and the clone reads the live sent set. An owned
+        // handle is required here: `self.notifier()` borrows
+        // the whole view, which conflicts with the mutable
+        // borrow of the records below. The view's notifier,
+        // not the store's: `with_notifier` replaces the
+        // view's sink, and the sweeps recorded into it —
+        // promoting against the store's sink would check a
+        // notifier that never saw the events.
+        let notifier = self.notifier().clone();
+        let mut promoted = false;
+        for record in self.records.iter_mut() {
+            if record.cooldown_expired_pending {
+                if let Some(event) = NotifyEvent::cooldown_expired(record) {
+                    if notifier.was_told(&event, false) {
+                        record.cooldown_expired_notified = true;
+                        record.cooldown_expired_pending = false;
+                        promoted = true;
+                    }
+                }
+            }
+            if let Some(fingerprint) = record.hotfix_arrival_pending.clone() {
+                let event = NotifyEvent::hotfix_arrived_with_fingerprint(record, &fingerprint);
+                if notifier.was_told(&event, false) {
+                    record.hotfix_arrival_notified = true;
+                    record.hotfix_arrival_pending = None;
+                    promoted = true;
+                }
+            }
+        }
+        if self.store.promote_delivered_notifications() {
+            promoted = true;
+        }
+        promoted
     }
 
     /// Clear the cooldown-expiry marker on the given records, in
@@ -3479,6 +3558,7 @@ impl<'a> ReviewQueue<'a> {
         for (instance, reference) in keys {
             if let Some(i) = self.position(instance, reference) {
                 self.records[i].cooldown_expired_notified = false;
+                self.records[i].cooldown_expired_pending = false;
             }
         }
         for record in self.store.reviews_mut() {
@@ -3486,6 +3566,7 @@ impl<'a> ReviewQueue<'a> {
                 *instance == record.instance && *reference == record.reference
             }) {
                 record.cooldown_expired_notified = false;
+                record.cooldown_expired_pending = false;
             }
         }
     }
@@ -3503,6 +3584,7 @@ impl<'a> ReviewQueue<'a> {
         for (instance, reference) in keys {
             if let Some(i) = self.position(instance, reference) {
                 self.records[i].hotfix_arrival_notified = false;
+                self.records[i].hotfix_arrival_pending = None;
             }
         }
         for record in self.store.reviews_mut() {
@@ -3510,6 +3592,7 @@ impl<'a> ReviewQueue<'a> {
                 *instance == record.instance && *reference == record.reference
             }) {
                 record.hotfix_arrival_notified = false;
+                record.hotfix_arrival_pending = None;
             }
         }
     }
@@ -3604,13 +3687,18 @@ impl<'a> ReviewQueue<'a> {
                 // notifying when the dropped record was hotfix
                 // past its deadline: the period was never waited
                 // out, so the fresh record must not emit for it.
-                let notified = self.records[i].cooldown_expired_notified
-                    || (self.records[i].hotfix
-                        && Self::cooldown_deadline_passed(
-                            &self.records[i],
-                            now.parse::<u64>().unwrap_or(0),
-                            false,
-                        ));
+                let consumed = self.records[i].hotfix
+                    && Self::cooldown_deadline_passed(
+                        &self.records[i],
+                        now.parse::<u64>().unwrap_or(0),
+                        false,
+                    );
+                let notified = self.records[i].cooldown_expired_notified || consumed;
+                // The outstanding notification carries across
+                // with the marker — unless the period is
+                // consumed without notifying, in which case
+                // the outstanding event is withdrawn with it.
+                let pending = self.records[i].cooldown_expired_pending && !consumed;
                 self.records.remove(i);
                 let mut record = record;
                 record.self_filed = self_filed;
@@ -3621,6 +3709,7 @@ impl<'a> ReviewQueue<'a> {
                 record.testing_hold_refused = testing_hold_refused;
                 record.testing_review_decision = testing_review_decision;
                 record.cooldown_expired_notified = notified;
+                record.cooldown_expired_pending = pending;
                 record.audit_log.push(format!(
                     "{now}: instance alias rebound from {stored_url} to {}; record reset",
                     record.instance_url
@@ -3751,6 +3840,11 @@ impl<'a> ReviewQueue<'a> {
                         )
                     {
                         existing.cooldown_expired_notified = true;
+                        // The period is consumed without
+                        // notifying: withdraw any outstanding
+                        // notification for it, or a restart
+                        // would resurrect it.
+                        existing.cooldown_expired_pending = false;
                     }
                     existing.hotfix = false;
                     existing.status = "open".to_string();
@@ -3861,6 +3955,11 @@ impl<'a> ReviewQueue<'a> {
                             )
                         {
                             existing.cooldown_expired_notified = true;
+                            // The period is consumed without
+                            // notifying: withdraw any outstanding
+                            // notification for it, or a restart
+                            // would resurrect it.
+                            existing.cooldown_expired_pending = false;
                         }
                         existing.hotfix = false;
                     }
@@ -4287,8 +4386,12 @@ impl<'a> ReviewQueue<'a> {
         record.cooldown_until = Some((now.saturating_add(COOLDOWN_SECS)).to_string());
         // A new cooldown period re-arms the expiry
         // notification: the marker only ever covers the period
-        // it was set for.
+        // it was set for. An outstanding notification for the
+        // old period is superseded with it: the re-arm must
+        // not let a stale pending promote the new period as
+        // notified.
         record.cooldown_expired_notified = false;
+        record.cooldown_expired_pending = false;
         record.updated_at = now_iso();
         true
     }
@@ -4444,12 +4547,15 @@ impl<'a> ReviewQueue<'a> {
         let Some(event) = NotifyEvent::cooldown_expired(existing) else {
             return false;
         };
-        // The marker is set only when the sink records the
-        // event: a dedup hit leaves it unset, so the sweep
+        // The pending marker is set only when the sink records
+        // the event: a dedup hit leaves it unset, so the sweep
         // retries instead of persisting a marker for an event
-        // that was never recorded.
+        // that was never recorded. Delivery moves it onto the
+        // notified marker (see `promote_delivered_notifications`);
+        // a failed send leaves it pending, so the next sweep
+        // re-sends it instead of suppressing the retry.
         if self.notifier.notify(&event) {
-            existing.cooldown_expired_notified = true;
+            existing.cooldown_expired_pending = true;
             true
         } else {
             false
@@ -4483,12 +4589,18 @@ impl<'a> ReviewQueue<'a> {
         }
         let existing = &mut self.records[i];
         let event = NotifyEvent::hotfix_arrived(existing);
-        // The marker is set only when the sink records the
-        // event: a dedup hit leaves it unset, so the sweep
+        // The pending marker is set only when the sink records
+        // the event: a dedup hit leaves it unset, so the sweep
         // retries instead of persisting a marker for an event
-        // that was never recorded.
+        // that was never recorded. The fingerprint is stored,
+        // not re-derived (see `hotfix_arrival_pending`).
+        // Delivery moves it onto the notified marker (see
+        // `promote_delivered_notifications`).
         if self.notifier.notify(&event) {
-            existing.hotfix_arrival_notified = true;
+            existing.hotfix_arrival_pending = Some(format!(
+                "{}:{}",
+                existing.updated_at, existing.hotfix_arrivals
+            ));
             true
         } else {
             false
@@ -5138,6 +5250,11 @@ impl<'a> ReviewQueue<'a> {
                     let now_secs = now.parse::<u64>().unwrap_or(0);
                     if Self::cooldown_deadline_passed(existing, now_secs, false) {
                         existing.cooldown_expired_notified = true;
+                        // The period is consumed without
+                        // notifying: withdraw any outstanding
+                        // notification for it, or a restart
+                        // would resurrect it.
+                        existing.cooldown_expired_pending = false;
                     }
                 }
                 existing.last_checked = now.clone();
@@ -5160,6 +5277,7 @@ impl<'a> ReviewQueue<'a> {
                 if !was_hotfix && existing.hotfix && existing.status != "terminal" {
                     existing.hotfix_arrivals += 1;
                     existing.hotfix_arrival_notified = false;
+                    existing.hotfix_arrival_pending = None;
                 }
                 Ok(true)
             }
@@ -9783,8 +9901,17 @@ pub fn notify_expired_cooldowns(
         // Nothing new expired, but a retry from an earlier
         // failed send may still be queued: flush it instead of
         // leaving it a full poll interval, like the dispatcher
-        // failure-path flush.
+        // failure-path flush. A flush that delivered a pending
+        // notification (requeued after a restart) must persist
+        // the delivery marker, or the next run re-sends it.
         queue.notifier().flush(dry_run);
+        if queue.promote_delivered_notifications() {
+            if let Err(e) = queue.save(dry_run) {
+                eprintln!(
+                    "could not persist delivered-notification markers ({e}): the next run may re-send once"
+                );
+            }
+        }
         return Ok(0);
     }
     if let Err(e) = queue.save_and_flush(dry_run) {
@@ -9833,8 +9960,17 @@ pub fn notify_hotfix_arrivals(
         // Nothing new arrived, but a retry from an earlier
         // failed send may still be queued: flush it instead of
         // leaving it a full poll interval, like the dispatcher
-        // failure-path flush.
+        // failure-path flush. A flush that delivered a pending
+        // notification (requeued after a restart) must persist
+        // the delivery marker, or the next run re-sends it.
         queue.notifier().flush(dry_run);
+        if queue.promote_delivered_notifications() {
+            if let Err(e) = queue.save(dry_run) {
+                eprintln!(
+                    "could not persist delivered-notification markers ({e}): the next run may re-send once"
+                );
+            }
+        }
         return Ok(0);
     }
     if let Err(e) = queue.save_and_flush(dry_run) {
@@ -19960,6 +20096,142 @@ mod tests {
         assert!(queue.notify_cooldown_expired_for("default", "obs:123", 200_000 + 86_400));
         queue.notifier().flush(&live());
         assert_eq!(client.posted().len(), 4);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn cooldown_expired_failed_send_retries_after_restart() {
+        // Finding 3: the cooldown-expired marker was set when notify
+        // enqueued the event and saved before flush, so a failed
+        // send was never retried. The marker must only record
+        // delivery; an undelivered notification stays outstanding
+        // across restart.
+        let path = tmp_path("cooldown-expired-retry-restart");
+        let mut store = Queue::open(&path).unwrap();
+        store.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            // No canned posts: every post fails.
+            Arc::new(FakeHttpClient::new()),
+        ));
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        queue.record_self_filed("default", "obs:123", "123", 1000, &live());
+        queue.save(&live()).unwrap();
+        drop(queue);
+        assert_eq!(
+            notify_expired_cooldowns(&mut store, &live(), 1000 + 86_400).unwrap(),
+            1
+        );
+        // The send failed, so the marker must not claim delivery.
+        assert!(
+            !store
+                .reviews()
+                .iter()
+                .find(|r| r.instance == "default" && r.reference == "obs:123")
+                .unwrap()
+                .cooldown_expired_notified
+        );
+        drop(store);
+        // Restart with a working client: attaching the notifier
+        // requeues the outstanding notification, and the
+        // sweep's flush delivers it — the sweep itself records
+        // nothing new (the event is already queued), so it
+        // returns 0.
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        assert_eq!(
+            notify_expired_cooldowns(&mut store, &live(), 1000 + 86_400).unwrap(),
+            0
+        );
+        assert_eq!(client.posted().len(), 2);
+        // The delivery was promoted and persisted: reopening
+        // shows the marker notified, and a further sweep sends
+        // nothing new.
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        let record = store
+            .reviews()
+            .iter()
+            .find(|r| r.instance == "default" && r.reference == "obs:123")
+            .unwrap();
+        assert!(record.cooldown_expired_notified);
+        assert!(!record.cooldown_expired_pending);
+        assert_eq!(
+            notify_expired_cooldowns(&mut store, &live(), 1000 + 86_400).unwrap(),
+            0
+        );
+        assert_eq!(client.posted().len(), 0);
+        drop(store);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn hotfix_arrival_failed_send_retries_after_restart() {
+        // Finding 3, hotfix sibling: the hotfix-arrival marker was
+        // set when notify enqueued the event and saved before flush,
+        // so a failed send was never retried. Same fix: the marker
+        // only records delivery.
+        let path = tmp_path("hotfix-arrival-retry-restart");
+        let mut store = Queue::open(&path).unwrap();
+        store.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            // No canned posts: every post fails.
+            Arc::new(FakeHttpClient::new()),
+        ));
+        let mut queue = ReviewQueue::new(&mut store);
+        queue.upsert(review_record("obs:123"));
+        queue.record_self_filed("default", "obs:123", "123", 1000, &live());
+        let key = &"a".repeat(64);
+        assert!(queue
+            .record_verdict("default", "obs:123", "contributor", "FIXABLE", "ocr", key)
+            .unwrap());
+        queue.save(&live()).unwrap();
+        drop(queue);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 1);
+        // The send failed, so the marker must not claim delivery.
+        assert!(
+            !store
+                .reviews()
+                .iter()
+                .find(|r| r.instance == "default" && r.reference == "obs:123")
+                .unwrap()
+                .hotfix_arrival_notified
+        );
+        drop(store);
+        // Restart with a working client: attaching the notifier
+        // requeues the outstanding notification, and the
+        // sweep's flush delivers it — the sweep itself records
+        // nothing new (the event is already queued), so it
+        // returns 0.
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 0);
+        assert_eq!(client.posted().len(), 2);
+        // The delivery was promoted and persisted: reopening
+        // shows the marker notified, and a further sweep sends
+        // nothing new.
+        drop(store);
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, client) = test_notifier();
+        store.set_notifier(notifier);
+        let record = store
+            .reviews()
+            .iter()
+            .find(|r| r.instance == "default" && r.reference == "obs:123")
+            .unwrap();
+        assert!(record.hotfix_arrival_notified);
+        assert!(record.hotfix_arrival_pending.is_none());
+        assert_eq!(notify_hotfix_arrivals(&mut store, &live()).unwrap(), 0);
+        assert_eq!(client.posted().len(), 0);
+        drop(store);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -43674,6 +43946,10 @@ mod tests {
         // marker must carry across the rebind with the cooldown,
         // or the next sweep would emit a duplicate.
         assert!(q.notify_cooldown_expired_for("default", "obs:123", 1000 + 86_400));
+        // The expiry was delivered: flush and promote, so the
+        // marker the rebind carries is the delivered one.
+        q.notifier().flush(&live());
+        assert!(q.promote_delivered_notifications());
         // A human decision is on the record too: the rebind drops
         // it with the record — only the cooldown (and its notified
         // marker) carries across.

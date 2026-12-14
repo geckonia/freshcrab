@@ -532,6 +532,19 @@ impl NotifyEvent {
         }
     }
 
+    /// The hotfix-arrived event for a record with an explicit
+    /// fingerprint: the promotion and requeue path rebuilds the
+    /// event a pending marker recorded, and the record's current
+    /// `updated_at`/`hotfix_arrivals` may already name a newer
+    /// arrival — the stored fingerprint is the event that is
+    /// outstanding, not the latest arrival.
+    pub fn hotfix_arrived_with_fingerprint(record: &ReviewRecord, fingerprint: &str) -> Self {
+        NotifyEvent::HotfixArrived {
+            item: NotifyItem::from_record(record),
+            fingerprint: fingerprint.to_string(),
+        }
+    }
+
     /// The blocked/escalated event for a review record: the
     /// escalation reason and the fingerprint of the snapshot the
     /// escalation was raised on.
@@ -2448,6 +2461,7 @@ mod tests {
             spawn_record: None,
             events: Vec::new(),
             escalation_notified: None,
+            escalation_pending: None,
             created_at: "0".to_string(),
             updated_at: "0".to_string(),
         };
