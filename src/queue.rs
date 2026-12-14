@@ -4423,7 +4423,7 @@ impl Queue {
         let mut journal = QueueEvent::now(
             package,
             instance,
-            &from,
+            from,
             "waiting-user",
             "escalated",
             &worker,
@@ -4702,7 +4702,7 @@ impl Queue {
             }
             let to = Self::board_phase(&self.entries[at]);
             let mut journal =
-                QueueEvent::now(package, &instance, &from, to, "resolved", &decided_by);
+                QueueEvent::now(package, &instance, from, to, "resolved", &decided_by);
             journal.next = Some(decision_text);
             self.push_event(at, journal);
             return Ok(false);
@@ -4763,7 +4763,7 @@ impl Queue {
             entry.escalation_notified = None;
             let to = Self::board_phase(&self.entries[at]);
             let mut journal =
-                QueueEvent::now(package, &instance, &from, to, "resolved", &decided_by);
+                QueueEvent::now(package, &instance, from, to, "resolved", &decided_by);
             journal.next = Some(decision_text);
             self.push_event(at, journal);
             return Ok(true);
@@ -4802,7 +4802,7 @@ impl Queue {
                 if recorded {
                     let to = Self::board_phase(&self.entries[at]);
                     let mut journal =
-                        QueueEvent::now(package, &instance, &from, to, "resolved", &decided_by);
+                        QueueEvent::now(package, &instance, from, to, "resolved", &decided_by);
                     journal.next = Some(decision_text);
                     self.push_event(at, journal);
                 }

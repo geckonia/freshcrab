@@ -68,6 +68,8 @@ _arguments "${_arguments_options[@]}" : \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
 '(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
 '(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
+'--json[print the store-read JSON document instead of the live view\: open items in the board'\''s open shape, counts, the budget with its attribution breakdown, and the in-flight answer; no live forge scan]' \
+'--in-flight[answer only whether work is in flight, for a restart gate\: exit 0 when idle, 1 while work is live; store-read only, so the answer survives a container restart]' \
 '-h[Print help]' \
 '--help[Print help]' \
 && ret=0
@@ -132,6 +134,55 @@ _arguments "${_arguments_options[@]}" : \
 ':target -- the package (updater entry) or reference (review record) whose lock reports progress:_default' \
 && ret=0
 ;;
+(event)
+_arguments "${_arguments_options[@]}" : \
+'--to=[the board phase the item moves to\: queued, updating, gating, reviewing, fixing, ready-to-file, filed, landed, forwarded, blocked, waiting-user]:phase:_default' \
+'--agent=[the worker recording the event (default "external")]:id:_default' \
+'--event=[the event name printed in the board'\''s line (default "transition")]:name:_default' \
+'--blocker=[the blocker the event reports, if any]:text:_default' \
+'--ask=[the question the human answers (waiting-user only)\: opens a decision]:text:_default' \
+'*--options=[the decision options, comma-separated (needs --ask)]:a,b,c:_default' \
+'--instance=[the instance the item lives on (the entry identity is (package, instance))]:instance:_default' \
+'--factory-version=[the Factory version, for a queued event creating the entry]:version:_default' \
+'--upstream-version=[the upstream version, for a queued event creating the entry]:version:_default' \
+'*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+':package -- the package whose entry the event records:_default' \
+&& ret=0
+;;
+(claim)
+_arguments "${_arguments_options[@]}" : \
+'--worker=[the worker taking the lock]:id:_default' \
+'--run=[the run the claim belongs to, recorded in the journal]:id:_default' \
+'--instance=[the instance the item lives on (the entry identity is (package, instance))]:instance:_default' \
+'*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+':package -- the package whose entry to claim:_default' \
+&& ret=0
+;;
+(record-tokens)
+_arguments "${_arguments_options[@]}" : \
+'--package=[the package the tokens belong to]:pkg:_default' \
+'--step=[the step or phase the tokens were spent in]:step:_default' \
+'--model=[the model that spent the tokens (must be priced in the config)]:model:_default' \
+'--backend=[the backend that spent the tokens (opencode | muse)]:backend:_default' \
+'--input=[uncached input tokens]:n:_default' \
+'--output=[output tokens]:n:_default' \
+'--cache-read=[input tokens served from cache]:n:_default' \
+'--cache-write=[input tokens written to cache]:n:_default' \
+'*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 ":: :_freshcrab__subcmd__help_commands" \
@@ -172,6 +223,18 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(event)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(claim)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(record-tokens)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (help)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -195,9 +258,17 @@ _freshcrab_commands() {
 'decide:record a human decision on an escalated update-queue item and unpark it\: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step' \
 'record-verdict:stage a verdict grade for a review record\: the daemon reviewer stage records it on the next cycle; dry-run by default, pass --live before record-verdict to write (--live is a top-level flag, not a record-verdict flag)' \
 'heartbeat:report progress on a locked queue item\: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag)' \
+'event:record one board event for a queue entry, from an external orchestrator\: the phase transition lands in the per-entry event journal; dry-run by default, pass --live before event to write (--live is a top-level flag, not an event flag). A queued event for an unknown item creates the entry (needs --factory-version and --upstream-version); --ask opens a decision (waiting-user only) and the notification carries the ask and its options; resolution goes through decide, not --resolve' \
+'claim:take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content-silence escalation work for it; dry-run by default, pass --live before claim to write (--live is a top-level flag, not a claim flag)' \
+'record-tokens:record metered tokens for one package and step, from an external watcher\: the full split lands in the ledger and the attribution rows; dry-run by default, pass --live before record-tokens to write (--live is a top-level flag, not a record-tokens flag)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'freshcrab commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__claim_commands] )) ||
+_freshcrab__subcmd__claim_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab claim commands' commands "$@"
 }
 (( $+functions[_freshcrab__subcmd__clear-backoff_commands] )) ||
 _freshcrab__subcmd__clear-backoff_commands() {
@@ -214,6 +285,11 @@ _freshcrab__subcmd__decide_commands() {
     local commands; commands=()
     _describe -t commands 'freshcrab decide commands' commands "$@"
 }
+(( $+functions[_freshcrab__subcmd__event_commands] )) ||
+_freshcrab__subcmd__event_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab event commands' commands "$@"
+}
 (( $+functions[_freshcrab__subcmd__heartbeat_commands] )) ||
 _freshcrab__subcmd__heartbeat_commands() {
     local commands; commands=()
@@ -229,9 +305,17 @@ _freshcrab__subcmd__help_commands() {
 'decide:record a human decision on an escalated update-queue item and unpark it\: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step' \
 'record-verdict:stage a verdict grade for a review record\: the daemon reviewer stage records it on the next cycle; dry-run by default, pass --live before record-verdict to write (--live is a top-level flag, not a record-verdict flag)' \
 'heartbeat:report progress on a locked queue item\: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag)' \
+'event:record one board event for a queue entry, from an external orchestrator\: the phase transition lands in the per-entry event journal; dry-run by default, pass --live before event to write (--live is a top-level flag, not an event flag). A queued event for an unknown item creates the entry (needs --factory-version and --upstream-version); --ask opens a decision (waiting-user only) and the notification carries the ask and its options; resolution goes through decide, not --resolve' \
+'claim:take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content-silence escalation work for it; dry-run by default, pass --live before claim to write (--live is a top-level flag, not a claim flag)' \
+'record-tokens:record metered tokens for one package and step, from an external watcher\: the full split lands in the ledger and the attribution rows; dry-run by default, pass --live before record-tokens to write (--live is a top-level flag, not a record-tokens flag)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
     _describe -t commands 'freshcrab help commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__help__subcmd__claim_commands] )) ||
+_freshcrab__subcmd__help__subcmd__claim_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab help claim commands' commands "$@"
 }
 (( $+functions[_freshcrab__subcmd__help__subcmd__clear-backoff_commands] )) ||
 _freshcrab__subcmd__help__subcmd__clear-backoff_commands() {
@@ -248,6 +332,11 @@ _freshcrab__subcmd__help__subcmd__decide_commands() {
     local commands; commands=()
     _describe -t commands 'freshcrab help decide commands' commands "$@"
 }
+(( $+functions[_freshcrab__subcmd__help__subcmd__event_commands] )) ||
+_freshcrab__subcmd__help__subcmd__event_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab help event commands' commands "$@"
+}
 (( $+functions[_freshcrab__subcmd__help__subcmd__heartbeat_commands] )) ||
 _freshcrab__subcmd__help__subcmd__heartbeat_commands() {
     local commands; commands=()
@@ -263,6 +352,11 @@ _freshcrab__subcmd__help__subcmd__hygiene_commands() {
     local commands; commands=()
     _describe -t commands 'freshcrab help hygiene commands' commands "$@"
 }
+(( $+functions[_freshcrab__subcmd__help__subcmd__record-tokens_commands] )) ||
+_freshcrab__subcmd__help__subcmd__record-tokens_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab help record-tokens commands' commands "$@"
+}
 (( $+functions[_freshcrab__subcmd__help__subcmd__record-verdict_commands] )) ||
 _freshcrab__subcmd__help__subcmd__record-verdict_commands() {
     local commands; commands=()
@@ -277,6 +371,11 @@ _freshcrab__subcmd__help__subcmd__status_commands() {
 _freshcrab__subcmd__hygiene_commands() {
     local commands; commands=()
     _describe -t commands 'freshcrab hygiene commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__record-tokens_commands] )) ||
+_freshcrab__subcmd__record-tokens_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab record-tokens commands' commands "$@"
 }
 (( $+functions[_freshcrab__subcmd__record-verdict_commands] )) ||
 _freshcrab__subcmd__record-verdict_commands() {

@@ -625,7 +625,7 @@ pub fn run_status_on_with_search_deadline(
 /// the holder is the spawn's run id and the time is the spawn's
 /// `started_at`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-pub struct InFlightEntry {
+pub(crate) struct InFlightEntry {
     pub package: String,
     pub instance: String,
     pub step: Option<String>,
@@ -639,7 +639,7 @@ pub struct InFlightEntry {
 /// must not block a restart. Store-read only, so the answer
 /// survives a container restart (it reads the store, not session
 /// flags).
-pub fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntry> {
+pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntry> {
     let Some(queue) = &data.queue else {
         return Vec::new();
     };
@@ -659,16 +659,14 @@ pub fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntry> {
                     locked_by: lock.locked_by.clone(),
                     since: lock.locked_at.parse::<u64>().unwrap_or(0),
                 })
-            } else if let Some(spawn) = &entry.spawn_record {
-                Some(InFlightEntry {
+            } else {
+                entry.spawn_record.as_ref().map(|spawn| InFlightEntry {
                     package: entry.package.clone(),
                     instance: entry.instance.clone(),
                     step: None,
                     locked_by: spawn.run_id.clone(),
                     since: spawn.started_at.parse::<u64>().unwrap_or(0),
                 })
-            } else {
-                None
             }
         })
         .collect()
@@ -725,9 +723,7 @@ pub fn run_status_json(
             .iter()
             .filter(|entry| {
                 entry.status != "done"
-                    && packages.map_or(true, |names| {
-                        names.iter().any(|name| name == &entry.package)
-                    })
+                    && packages.is_none_or(|names| names.iter().any(|name| name == &entry.package))
             })
             .collect(),
         None => Vec::new(),
