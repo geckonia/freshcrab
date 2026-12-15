@@ -1596,11 +1596,13 @@ mod post_error {
 /// the three filing arms read. It takes a `PostError`, which only
 /// `post_once` can produce by running the POST, so the retryable it
 /// returns always reached the POST. An auth error stops the whole run;
-/// a duplicate (per the arm's own matcher) is a duplicate;
-/// anything else is retryable, carrying the validator refusal rule
-/// the filing error named, if any. The per-arm duplicate matchers
-/// stay per-arm: the submit 409, the incident AlreadyExists, and
-/// the Gitea 409 key on different signals.
+/// a filed-foreign-duplicate (the filing landed next to a foreign
+/// open duplicate) is a duplicate, never a retry; a duplicate (per
+/// the arm's own matcher) is a duplicate; anything else is
+/// retryable, carrying the validator refusal rule the filing error
+/// named, if any. The per-arm duplicate matchers stay per-arm: the
+/// submit 409, the incident AlreadyExists, and the Gitea 409 key on
+/// different signals.
 fn map_filing_error(
     err: post_error::PostError<FilingError>,
     package: &str,
@@ -1612,6 +1614,14 @@ fn map_filing_error(
     let err = err.error();
     if is_auth_error(&err.error) {
         return FileOutcome::AuthFailed { forge };
+    }
+    if is_filed_foreign_duplicate(&err.error) {
+        return FileOutcome::Duplicate {
+            reason: format!(
+                "{duplicate_what} filed for {package} but a foreign duplicate stands next to it: {}",
+                err.error
+            ),
+        };
     }
     if duplicate_matcher(&err.error) {
         return FileOutcome::Duplicate {
@@ -1645,6 +1655,14 @@ fn restore_attempt_on_pre_failure(
 /// filing would fail the same way, and the token needs a human.
 fn is_auth_error(err: &GeectlError) -> bool {
     err.kind() == ErrorKind::AuthFailed
+}
+
+/// geectl's filed-foreign-duplicate: the filing landed, but a
+/// foreign open duplicate stands next to it for the same hop.
+/// The kind alone is the signal — the filing already happened,
+/// so this never retries and never reads as a failure.
+fn is_filed_foreign_duplicate(err: &GeectlError) -> bool {
+    err.kind() == ErrorKind::FiledForeignDuplicate
 }
 
 /// A 409 from the submit create is the open-SR dedup refusal: the
@@ -3156,6 +3174,21 @@ fn file_forward(
             if is_auth_error(geectl_err) {
                 return Err(auth_error("OBS"));
             }
+            if is_filed_foreign_duplicate(geectl_err) {
+                // The forward filed, but a foreign open duplicate
+                // stands next to it: the filing already landed, so
+                // there is nothing to retry — a human declines the
+                // new request or coordinates with the other filer.
+                return escalate_forward(
+                    queue,
+                    candidate,
+                    format!(
+                        "forward for {} filed but a foreign duplicate stands next to it: {geectl_err}",
+                        candidate.package
+                    ),
+                    dry_run,
+                );
+            }
             if is_foreign_open_forward(geectl_err) {
                 // The filing-time guard refused: a foreign forward
                 // opened between the evaluation and the POST. The
@@ -4366,6 +4399,30 @@ mod tests {
                 )
             }
             _ => panic!("expected Retryable"),
+        }
+        // A filed-foreign-duplicate is a duplicate, never a
+        // retry: the filing landed, and the reason names the
+        // filed request id the geectl error carries.
+        let filed_foreign = GeectlError::new(
+            ErrorKind::FiledForeignDuplicate,
+            "filed submit request 1005: duplicates foreign open submit request 1003 for the same hop; the duplicate stands, do not retry",
+        );
+        match map_filing_error(
+            post_error::post_once(|| Err::<(), _>(FilingError::from_error(filed_foreign)))
+                .unwrap_err(),
+            "foo",
+            "OBS",
+            "filing the submit",
+            "submit request",
+            is_open_submit_duplicate,
+        ) {
+            FileOutcome::Duplicate { reason } => {
+                assert_eq!(
+                    reason,
+                    "submit request filed for foo but a foreign duplicate stands next to it: filed_foreign_duplicate: the request filed but a foreign duplicate stands next to it (filed submit request 1005: duplicates foreign open submit request 1003 for the same hop; the duplicate stands, do not retry)"
+                )
+            }
+            _ => panic!("expected Duplicate"),
         }
         // The incident matcher keys on the kind AND the guard
         // wording in the context: a generic AlreadyExists with
@@ -9377,6 +9434,149 @@ mod tests {
         assert!(!record.self_filed);
         // The escalation is not a skip: the skipped total stays 0
         // and the one outcome row reads "escalated".
+        assert_eq!(report.forwards_skipped, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(report.outcomes[0].forward);
+    }
+
+    #[test]
+    fn forward_filed_foreign_duplicate_escalates_without_retry() {
+        // The forward filed, but a foreign open duplicate stands
+        // next to it: the filing already landed, so there is
+        // nothing to retry — the escalation names the filed
+        // request, and a human declines it or coordinates with
+        // the other filer.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_forward = Err(GeectlError::new(
+            ErrorKind::FiledForeignDuplicate,
+            "filed submit request 1005: duplicates foreign open submit request 1003 for the same hop; the duplicate stands, do not retry",
+        ));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 0);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
+        let reason = record.escalation_reason.as_deref().expect("escalated");
+        assert!(
+            reason.starts_with("forward for foo filed but a foreign duplicate stands next to it"),
+            "the filed-foreign duplicate escalates as filed, not failed: {reason}"
+        );
+        assert!(
+            reason.contains("1005"),
+            "the escalation names the filed request: {reason}"
+        );
+        assert_eq!(record.submitter_retry_after, None);
+        assert!(!record.self_filed);
+        assert_eq!(report.forwards_skipped, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "escalated");
+        assert!(report.outcomes[0].forward);
+    }
+
+    #[test]
+    fn forward_generic_already_exists_escalates_as_submit_duplicate() {
+        // A generic AlreadyExists — no guard wording — routes to
+        // the submit-duplicate branch, not the foreign-guard
+        // branch: the open request is a submit for this package,
+        // so the forward escalates as a submit duplicate instead
+        // of a refused forward, and never retries.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_forward = Err(GeectlError::new(ErrorKind::AlreadyExists, "already exists"));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 0);
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
+        let reason = record.escalation_reason.as_deref().expect("escalated");
+        assert!(
+            reason.starts_with("submit request already open for foo"),
+            "the generic duplicate escalates as a submit duplicate, not a refused forward: {reason}"
+        );
+        assert_eq!(record.submitter_retry_after, None);
+        assert!(!record.self_filed);
         assert_eq!(report.forwards_skipped, 0);
         assert_eq!(report.escalated, 1);
         assert_eq!(report.outcomes.len(), 1);
