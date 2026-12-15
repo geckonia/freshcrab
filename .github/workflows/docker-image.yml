@@ -1,26 +1,32 @@
-# Build the container image.
+# Build the container image, and publish it on release tags.
 #
 # The Dockerfile is the only place the lockfile is compiled, so a
 # lockfile change that breaks the build (e.g. a new vendored-C
 # dependency needing a tool the builder stage lacks) is invisible to
-# the test suite. Build-only, no push — pushing the image stays a
-# release step.
+# the test suite. Main pushes and pull requests build only.
+#
+# Publishing policy: the image is published to
+# `ghcr.io/geckonia/freshcrab` only when a version tag is pushed
+# (bare `vX.Y.Z`, the same filter as release.yml), tagged with the
+# version tag. No publishing on main pushes, no `:main` tag.
+# Pull-request builds stay push-free.
 name: Build container image
 
 on:
+  # No paths filter on push: a release tag points at a commit already
+  # on main, so the tag push carries no changed files and a paths
+  # filter would match nothing — the workflow would never run for a
+  # release tag. Main pushes run unfiltered too; only tag pushes
+  # publish, so the extra builds cost minutes, not images.
   push:
     branches:
       - main
-    paths:
-      - Dockerfile
-      - Cargo.toml
-      - Cargo.lock
-      - 'src/**'
-      - 'config.yaml'
-      - 'worker/brief.md'
-      - 'worker/muse-spawn-template.md'
-      - 'worker/external-spawn-template.md'
-      - 'worker/external-delegate-template.md'
+    tags:
+      # Bare vX.Y.Z only, the same filter as release.yml: each segment
+      # is a digit followed by anything, and the negated pattern
+      # excludes the suffixed tags the star would otherwise admit.
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+      - '!v*.*.*-*'
   pull_request:
     paths:
       - Dockerfile
@@ -35,6 +41,10 @@ on:
 
 permissions:
   contents: read
+  # Pushing to ghcr.io needs packages: write; main pushes and
+  # pull-request builds never reach the push steps, so the
+  # permission is unused there.
+  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -49,4 +59,24 @@ jobs:
         with:
           persist-credentials: false
       - name: Build image
-        run: docker build --tag freshcrab:ci .
+        run: |
+          set -euo pipefail
+          # Always built with the local tag; a version-tag push also
+          # tags the registry image with the version tag. Tagging
+          # locally is harmless on main pushes and pull requests —
+          # nothing is pushed there.
+          tags="--tag freshcrab:ci"
+          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_type }}" = "tag" ]; then
+            tags="$tags --tag ghcr.io/geckonia/freshcrab:${{ github.ref_name }}"
+          fi
+          # Word-splitting is intended: $tags is a list of --tag flags.
+          # shellcheck disable=SC2086
+          docker build $tags .
+      - name: Log in to ghcr.io
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          set -euo pipefail
+          printf '%s' "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+      - name: Push image
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: docker push ghcr.io/geckonia/freshcrab:${{ github.ref_name }}
