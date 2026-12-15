@@ -1681,13 +1681,14 @@ fn is_open_submit_duplicate(err: &GeectlError) -> bool {
 /// `SrFiling::file_forward` guard: a foreign forward opened
 /// between the evaluation and the POST. It arrives as
 /// AlreadyExists with the guard's wording ("already exists for
-/// the same hop"); the wording anchor is what separates it from
-/// a submit duplicate, which shares the kind. Any other kind,
-/// or an AlreadyExists without the guard wording, is not this
-/// refusal.
+/// the same hop"). The wording anchor reads the error's context,
+/// not its Display: Display always carries the kind message, so the
+/// anchor is what separates it from a submit duplicate, which shares
+/// the kind. Any other kind, or an AlreadyExists without the guard
+/// wording, is not this refusal.
 fn is_foreign_open_forward(err: &GeectlError) -> bool {
     err.kind() == ErrorKind::AlreadyExists
-        && err.to_string().contains("already exists for the same hop")
+        && err.context.contains("already exists for the same hop")
 }
 
 /// The maintenance-incident dedup refusal arrives as
@@ -4441,6 +4442,27 @@ mod tests {
             "an open maintenance_incident request already targets foo",
         );
         assert!(!is_open_maintenance_incident_duplicate(&old_wording));
+    }
+
+    #[test]
+    fn foreign_open_forward_matcher_reads_context() {
+        // The fourth AlreadyExists matcher follows the rule the
+        // other three state: the wording anchor reads the error's
+        // context, not its Display.
+        let forward = GeectlError::new(
+            ErrorKind::AlreadyExists,
+            "an open submit request already exists for the same hop",
+        );
+        assert!(is_foreign_open_forward(&forward));
+        // The guard wording is what separates it from a submit
+        // duplicate, which shares the kind.
+        let submit = GeectlError::new(ErrorKind::AlreadyExists, "already exists");
+        assert!(!is_foreign_open_forward(&submit));
+        let other_kind = GeectlError::new(
+            ErrorKind::InvalidInput,
+            "an open submit request already exists for the same hop",
+        );
+        assert!(!is_foreign_open_forward(&other_kind));
     }
 
     #[test]
