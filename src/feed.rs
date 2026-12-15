@@ -394,7 +394,7 @@ mod tests {
                 "<package name=\"outside\" project=\"devel:outside\"><person userid=\"bob\" role=\"maintainer\"/></package>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory><entry name=\"foo\"/></directory>",
             );
         let obs = ObsClient::with_credentials(
