@@ -5326,7 +5326,7 @@ mod tests {
         let cutoff = HYGIENE_NOW - BROKEN_DURATION_SECS;
         FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory",
+                "https://api.opensuse.org/source/openSUSE:Factory",
                 "<directory></directory>",
             )
             .with(
@@ -5345,7 +5345,7 @@ mod tests {
                 &alice_meta(),
             )
             .with(
-                "https://api.opensuse.org/public/source/home:alice",
+                "https://api.opensuse.org/source/home:alice",
                 "<directory><entry name=\"broken\"/></directory>",
             )
             .with(
@@ -5749,11 +5749,8 @@ mod tests {
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
         queue.set_notifier(notifier);
-        let http = hygiene_http().with_status(
-            "https://api.opensuse.org/public/source/home:alice",
-            500,
-            "",
-        );
+        let http =
+            hygiene_http().with_status("https://api.opensuse.org/source/home:alice", 500, "");
         let obs = obs_with_creds(&http);
         let config = hygiene_config();
         let projects = resolve_hygiene_projects_for_obs(&config, &[], &obs).unwrap();
