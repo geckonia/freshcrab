@@ -48,8 +48,19 @@ pub fn dry() -> DryRun {
 /// with a Basic pair here. The fake HTTP layer matches on URL
 /// only and ignores the pair, so the values are arbitrary.
 pub fn test_obs_client(http: &dyn geectl::http::HttpClient) -> geectl::obs::ObsClient<'_> {
-    geectl::obs::ObsClient::with_credentials(
+    test_obs_client_with_base(http, geectl::obs::OBS_API_BASE)
+}
+
+/// A credentialed OBS client over `http` for a custom API base,
+/// for tests: the same Basic pair as `test_obs_client`, for the
+/// instances whose base is not the default.
+pub fn test_obs_client_with_base<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+    base: &str,
+) -> geectl::obs::ObsClient<'a> {
+    geectl::obs::ObsClient::with_base_and_credentials(
         http,
+        base,
         geectl::auth::Credentials::Basic {
             username: "test".to_string(),
             password: "test".to_string(),
