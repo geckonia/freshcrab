@@ -39780,7 +39780,7 @@ mod tests {
         // No recorded revision: the package's current listing
         // carries the srcmd5 the write pins.
         let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/public/source/devel:foo/foo",
+            "https://api.opensuse.org/source/devel:foo/foo",
             "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"/>",
         );
         let client = ObsClient::with_base_and_credentials(
@@ -39798,8 +39798,8 @@ mod tests {
             RevisionSpec::Md5("0123456789abcdef0123456789abcdef".to_string())
         );
         assert_eq!(
-            http.gets(),
-            vec!["https://api.opensuse.org/public/source/devel:foo/foo".to_string()]
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/source/devel:foo/foo".to_string()]
         );
     }
 
@@ -39808,7 +39808,7 @@ mod tests {
         // A listing that carries no srcmd5 cannot pin the write:
         // a server-shape failure, never a validation failure.
         let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/public/source/devel:foo/foo",
+            "https://api.opensuse.org/source/devel:foo/foo",
             "<directory/>",
         );
         let client = ObsClient::with_base_and_credentials(
@@ -39832,7 +39832,7 @@ mod tests {
         // A listing read that fails is a server failure: the
         // write must not proceed unpinned.
         let http = FakeHttpClient::new().with_status(
-            "https://api.opensuse.org/public/source/devel:foo/foo",
+            "https://api.opensuse.org/source/devel:foo/foo",
             404,
             "not found",
         );
@@ -39857,7 +39857,7 @@ mod tests {
         // The listing at the resolved revision already shows the
         // file over the cap: refused before any byte is read.
         let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/public/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
+            "https://api.opensuse.org/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
             "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"1048577\"/></directory>",
         );
         let client = ObsClient::with_base_and_credentials(
@@ -39890,7 +39890,7 @@ mod tests {
         // whose size the listing does not carry all pass: the
         // bounded read stays the enforcement for those.
         let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/public/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
+            "https://api.opensuse.org/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
             "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"100\"/><entry name=\"bar.changes\"/></directory>",
         );
         let client = ObsClient::with_base_and_credentials(
@@ -40003,8 +40003,12 @@ mod tests {
                 "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
             )
             .with(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
+                "https://api.opensuse.org/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
                 "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"100\"/></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
+                "legacy body",
             );
         let client = ObsClient::with_base_and_credentials(
             &http,
@@ -40043,7 +40047,7 @@ mod tests {
                 "https://api.opensuse.org/public/source/home:alice/foo/foo.changes?rev=0123456789abcdef0123456789abcdef",
             )
             .with(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
+                "https://api.opensuse.org/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
                 "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"bar.changes\" size=\"100\"/></directory>",
             );
         let client = ObsClient::with_base_and_credentials(
@@ -40077,7 +40081,7 @@ mod tests {
         // The listing already shows the file over the cap: the
         // legacy fallback refuses without reading any byte.
         let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/public/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
+            "https://api.opensuse.org/source/home:alice/foo?rev=0123456789abcdef0123456789abcdef",
             "<directory srcmd5=\"0123456789abcdef0123456789abcdef\"><entry name=\"foo.changes\" size=\"1048577\"/></directory>",
         );
         let client = ObsClient::with_base_and_credentials(
