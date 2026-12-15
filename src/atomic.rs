@@ -368,6 +368,107 @@ mod tests {
             .collect()
     }
 
+    // Give each write a unique slot so a later success cannot mask a lost update.
+    fn mark_slot(
+        path: &Path,
+        slot: usize,
+        slots: usize,
+        conflicts: &mut usize,
+    ) -> Result<(), String> {
+        let cap = Some(slots as u64);
+        // Every stale snapshot requires at least one other writer to have landed.
+        for _ in 0..slots {
+            let (mut bytes, mtime) = read_guarded_bytes(path, cap)?.ok_or("missing state")?;
+            let hash = hash_bytes(&bytes);
+            assert_eq!(bytes[slot], b'0');
+            bytes[slot] = b'1';
+            let text = std::str::from_utf8(&bytes).unwrap();
+            if atomic_write_if_unchanged(path, text, Some(mtime), Some(hash), cap)? {
+                return Ok(());
+            }
+            *conflicts += 1;
+        }
+        Err("conflict budget exhausted".into())
+    }
+
+    #[test]
+    #[ignore = "offline contention benchmark; set FRESHCRAB_PERF_WRITES for writes per worker"]
+    fn perf_guarded_contention() {
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let writes = std::env::var("FRESHCRAB_PERF_WRITES")
+            .map(|s| s.parse::<usize>().unwrap())
+            .unwrap_or(2);
+        assert!((1..=128).contains(&writes));
+        let timeout = format!("still held after {GUARD_LOCK_RETRY_ATTEMPTS} attempts");
+        for workers in [1, 4, 16, 64] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("state");
+            let slots = workers * writes;
+            let mut expected = vec![b'1'; slots];
+            atomic_write(&path, &"0".repeat(slots)).unwrap();
+            let mut conflicts = 0;
+            let mut timeouts = 0;
+            let mut errors = Vec::new();
+            let elapsed = std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                let mut starts = Vec::new();
+                for worker in 0..workers {
+                    let path = &path;
+                    // Dropping the senders releases every worker if setup fails.
+                    let (start, ready) = mpsc::channel();
+                    starts.push(start);
+                    handles.push(scope.spawn(move || {
+                        let mut stale = 0;
+                        let mut failed = Vec::new();
+                        if ready.recv().is_err() {
+                            return (stale, failed);
+                        }
+                        for i in 0..writes {
+                            let slot = worker * writes + i;
+                            if let Err(e) = mark_slot(path, slot, slots, &mut stale) {
+                                failed.push((slot, e));
+                            }
+                        }
+                        (stale, failed)
+                    }));
+                }
+                let now = Instant::now();
+                for start in starts {
+                    start.send(()).unwrap();
+                }
+                for handle in handles {
+                    let (stale, failed) = handle.join().unwrap();
+                    conflicts += stale;
+                    for (slot, error) in failed {
+                        expected[slot] = b'0';
+                        if error.ends_with(&timeout) {
+                            timeouts += 1;
+                        } else {
+                            errors.push(error);
+                        }
+                    }
+                }
+                now.elapsed().as_secs_f64()
+            });
+            let state = std::fs::read(&path).unwrap();
+            let committed = slots - timeouts - errors.len();
+            let persisted = state.iter().filter(|&&b| b == b'1').count();
+            println!(
+                "guarded workers={workers} writes_per_worker={writes} committed={committed} \
+                 persisted={persisted} conflicts={conflicts} errors={} lock_timeouts={timeouts} \
+                 seconds={elapsed:.6} writes/s={:.1}",
+                timeouts + errors.len(),
+                committed as f64 / elapsed
+            );
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(committed > 0);
+            assert_eq!(state, expected);
+            assert!(tmp_files(dir.path()).is_empty());
+        }
+    }
+
     #[test]
     fn atomic_write_roundtrip_and_replace() {
         let dir = tempfile::TempDir::new().unwrap();
