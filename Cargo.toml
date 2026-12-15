@@ -78,11 +78,10 @@ time = { version = "0.3", default-features = false, features = ["parsing", "form
 # Factory/Leap repo patterns and the optional widening patterns.
 regex = "1"
 # The OBS library: the Factory reads, the devel lookup, the open-SR
-# check, and SR filing all come from geectl. Taken from git until
-# geectl 0.4.0 is published on crates.io, then back to the registry.
+# check, and SR filing all come from geectl.
 # Dependabot's weekly cargo updates propose each new geectl release
 # as its own PR — bump by changing the version in a reviewed PR.
-geectl = { git = "https://github.com/geckonia/geectl", version = "0.4.0" }
+geectl = "0.4.0"
 # CLI parsing (derive): the flags, --help and --version.
 clap = { version = "4", features = ["derive"] }
 # Generator-only: man pages and shell completions (feature gen).
