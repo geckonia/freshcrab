@@ -3944,32 +3944,55 @@ impl Queue {
         }
     }
 
-    /// Reconcile a stale lock held by another worker before a
-    /// takeover, with the same rules `reclaim_stale` applies — the
-    /// claim path never drops a lock silently. A lock held by the
-    /// same worker, or one that is not reclaimable yet, is not
-    /// stale: the caller leaves it to `lock_entry_for`, which
-    /// heartbeats the former and refuses the latter. A finished
-    /// run stays parked for collect, and an unreconciled action
-    /// intent stays for the reclaim cycle to escalate: both refuse
-    /// the takeover without mutating, so no prior work is lost.
-    /// A handover file is revoked before the spawn is cleared, so
-    /// a completed or failed run keeps its record for collect, a
-    /// permanently unreadable one stays for reclaim's triage, and
-    /// a transient revoke failure leaves the entry for the next
-    /// cycle. Only a revoked, removed, or gone handover clears
-    /// the spawn and drops the lock.
-    pub fn reconcile_stale_lock_for(
-        &mut self,
+    /// Map a handover revoke outcome to the takeover refusal it
+    /// carries, if any: a completed or failed run stays parked for
+    /// collect, a permanently unreadable file stays for triage, a
+    /// transient failure stays for the next cycle. One mapping for
+    /// both the read-only inspect and the live revoke, so the two
+    /// never drift apart; a revocable or gone file carries no
+    /// refusal.
+    fn handover_takeover_refusal(
+        package: &str,
+        path: &str,
+        outcome: Result<Option<crate::handover::RevokeOutcome>, crate::handover::RevokeError>,
+    ) -> Result<(), QueueError> {
+        match outcome {
+            Ok(Some(crate::handover::RevokeOutcome::Completed)) => Err(QueueError(format!(
+                "cannot take over {package}: its handover already completed and awaits collection; run collect or reclaim first"
+            ))),
+            Ok(Some(crate::handover::RevokeOutcome::Failed)) => Err(QueueError(format!(
+                "cannot take over {package}: its handover already failed and awaits collection; run collect or reclaim first"
+            ))),
+            Ok(Some(_)) | Ok(None) => Ok(()),
+            Err(e) if e.is_permanent() => Err(QueueError(format!(
+                "cannot take over {package}: handover file {path} permanently unreadable ({}); reclaim will escalate it for triage",
+                e.message()
+            ))),
+            Err(e) => Err(QueueError(format!(
+                "cannot take over {package}: cannot revoke handover file {path} ({}); retry next cycle",
+                e.message()
+            ))),
+        }
+    }
+
+    /// Read-only eligibility for taking over a stale lock: the
+    /// same refusals `reconcile_stale_lock_for` enforces — a
+    /// finished handover stays parked for collect, an
+    /// unreconciled action intent stays for the reclaim cycle,
+    /// and an unreadable handover stays for triage or retry —
+    /// without revoking, clearing, or dropping anything. A
+    /// dry-run claim or event reports those refusals like the
+    /// live path; only the revoke, the spawn clear, and the lock
+    /// drop are live-only. Returns `true` when a stale lock is
+    /// present and may be taken over, `false` when no stale lock
+    /// is present.
+    fn stale_takeover_eligible(
+        &self,
         package: &str,
         instance: &str,
         worker: &str,
         now: u64,
-        dry_run: &DryRun,
-    ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("reconcile stale lock for {package}")) {
-            return Ok(());
-        }
+    ) -> Result<bool, QueueError> {
         let (stale, finished, intent) = match self
             .entries
             .iter()
@@ -3986,7 +4009,7 @@ impl Queue {
             None => return Err(Self::no_entry_error(package, instance)),
         };
         if !stale {
-            return Ok(());
+            return Ok(false);
         }
         if finished {
             return Err(QueueError(format!(
@@ -3999,34 +4022,49 @@ impl Queue {
             )));
         }
         if let Some(path) = self.spawn_handover_path_for(package, instance) {
+            let outcome = crate::handover::inspect_handover_for_revoke(std::path::Path::new(&path));
+            Self::handover_takeover_refusal(package, &path, outcome)?;
+        }
+        Ok(true)
+    }
+
+    /// Reconcile a stale lock held by another worker before a
+    /// takeover, with the same rules `reclaim_stale` applies — the
+    /// claim path never drops a lock silently. A lock held by the
+    /// same worker, or one that is not reclaimable yet, is not
+    /// stale: the caller leaves it to `lock_entry_for`, which
+    /// heartbeats the former and refuses the latter. A finished
+    /// run stays parked for collect, and an unreconciled action
+    /// intent stays for the reclaim cycle to escalate: both refuse
+    /// the takeover without mutating, so no prior work is lost.
+    /// A handover file is revoked before the spawn is cleared, so
+    /// a completed or failed run keeps its record for collect, a
+    /// permanently unreadable one stays for reclaim's triage, and
+    /// a transient revoke failure leaves the entry for the next
+    /// cycle. Only a revoked, removed, or gone handover clears
+    /// the spawn and drops the lock. The eligibility runs in
+    /// dry-run too (see `stale_takeover_eligible`); the gate
+    /// below guards only the revoke, the spawn clear, and the
+    /// lock drop.
+    pub fn reconcile_stale_lock_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        worker: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !self.stale_takeover_eligible(package, instance, worker, now)? {
+            return Ok(());
+        }
+        if !dry_run.allow(&format!("reconcile stale lock for {package}")) {
+            return Ok(());
+        }
+        if let Some(path) = self.spawn_handover_path_for(package, instance) {
             let reason = "reclaimed for takeover by a new claim";
-            match crate::handover::revoke_handover_file(std::path::Path::new(&path), reason) {
-                Ok(crate::handover::RevokeOutcome::Completed) => {
-                    return Err(QueueError(format!(
-                        "cannot take over {package}: its handover already completed and awaits collection; run collect or reclaim first"
-                    )));
-                }
-                Ok(crate::handover::RevokeOutcome::Failed) => {
-                    return Err(QueueError(format!(
-                        "cannot take over {package}: its handover already failed and awaits collection; run collect or reclaim first"
-                    )));
-                }
-                Ok(crate::handover::RevokeOutcome::Revoked)
-                | Ok(crate::handover::RevokeOutcome::Removed)
-                | Ok(crate::handover::RevokeOutcome::Gone) => {}
-                Err(e) if e.is_permanent() => {
-                    return Err(QueueError(format!(
-                        "cannot take over {package}: handover file {path} permanently unreadable ({}); reclaim will escalate it for triage",
-                        e.message()
-                    )));
-                }
-                Err(e) => {
-                    return Err(QueueError(format!(
-                        "cannot take over {package}: cannot revoke handover file {path} ({}); retry next cycle",
-                        e.message()
-                    )));
-                }
-            }
+            let outcome =
+                crate::handover::revoke_handover_file(std::path::Path::new(&path), reason);
+            Self::handover_takeover_refusal(package, &path, outcome.map(Some))?;
         }
         // The spawn record clears with the lock, like the reclaim
         // arms: a lingering record would refuse the next spawn
@@ -4042,27 +4080,20 @@ impl Queue {
         Ok(())
     }
 
-    /// Move an entry to working (locked + `in_progress`) through
-    /// the one shared transition, read by the claim and working
-    /// event paths: a pending filing refuses the transition — the
-    /// filing is prior work, and starting work would hide it from
-    /// the pending-only submitter — and a stale lock is
-    /// reconciled before the lock is taken, never silently
-    /// dropped. The dispatcher keeps its own lock-only path: it
-    /// locks without flipping status, so a filing on a locked
-    /// entry still reaches the submitter's lock take.
-    pub fn transition_to_working_for(
-        &mut self,
+    /// Read-only eligibility for the shared working transition:
+    /// the entry must exist and be pending or in progress, no
+    /// filing may be pending, a stale lock must be takeable (see
+    /// `stale_takeover_eligible`), and a lock held by another
+    /// live holder refuses — the same refusals the live
+    /// transition enforces, checked before the dry-run gate so a
+    /// dry-run claim or event reports them.
+    fn working_transition_eligible(
+        &self,
         package: &str,
         instance: &str,
         executor: &str,
-        step: Option<&str>,
         now: u64,
-        dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        if !dry_run.allow(&format!("start work on {package} for {executor}")) {
-            return Ok(());
-        }
         let entry = self
             .entries
             .iter()
@@ -4078,6 +4109,43 @@ impl Queue {
             return Err(QueueError(format!(
                 "cannot start work on {package}: a filing is pending; file it or clear it via collect/reclaim first"
             )));
+        }
+        self.stale_takeover_eligible(package, instance, executor, now)?;
+        if let Some(lock) = &entry.lock {
+            if lock.locked_by != executor && !lock.reclaimable(now) {
+                return Err(QueueError(format!(
+                    "{package} is already locked by {}",
+                    lock.locked_by
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Move an entry to working (locked + `in_progress`) through
+    /// the one shared transition, read by the claim and working
+    /// event paths: a pending filing refuses the transition — the
+    /// filing is prior work, and starting work would hide it from
+    /// the pending-only submitter — and a stale lock is
+    /// reconciled before the lock is taken, never silently
+    /// dropped. The dispatcher keeps its own lock-only path: it
+    /// locks without flipping status, so a filing on a locked
+    /// entry still reaches the submitter's lock take. The
+    /// eligibility runs in dry-run too (see
+    /// `working_transition_eligible`); the gate below guards
+    /// only the lock take and the status flip.
+    pub fn transition_to_working_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        executor: &str,
+        step: Option<&str>,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        self.working_transition_eligible(package, instance, executor, now)?;
+        if !dry_run.allow(&format!("start work on {package} for {executor}")) {
+            return Ok(());
         }
         self.reconcile_stale_lock_for(package, instance, executor, now, dry_run)?;
         self.lock_entry_for(package, instance, executor, now, dry_run)?;
@@ -6243,6 +6311,56 @@ impl Queue {
                 }
             }
         }
+        // The arms below run their eligibility through the shared
+        // transition and reconcile paths, whose checks run before
+        // their own dry-run gates — but this gate returns before
+        // the arms run, so a dry-run event would skip them. Run
+        // the arm's checks here too, so a dry-run event reports
+        // the same refusals as the live path; the gate below
+        // still guards every write.
+        match at {
+            Some(_)
+                if matches!(
+                    event.to.as_str(),
+                    "blocked" | "ready-to-file" | "waiting-user"
+                ) =>
+            {
+                self.stale_takeover_eligible(package, instance, &agent, now_unix())?;
+            }
+            Some(_) if BOARD_WORKING_PHASES.contains(&event.to.as_str()) => {
+                self.working_transition_eligible(package, instance, &agent, now_unix())?;
+            }
+            None => {
+                // A queued event for an unknown item creates it:
+                // the live path refuses when the work item is
+                // already in flight or parked escalated on the
+                // same update (see `add`), so the dry run refuses
+                // the same way instead of reporting a would-do.
+                if self.in_flight_for(package, instance) {
+                    return Err(QueueError(format!(
+                        "cannot create {package}: the same work item is already in flight"
+                    )));
+                }
+                if let Some(existing) = self
+                    .entries
+                    .iter()
+                    .find(|e| e.matches_work_item(package, instance))
+                {
+                    // No Hotfix exception, unlike `add`: event
+                    // creation is always Routine, so a Hotfix
+                    // refresh can never arrive here.
+                    let upstream = event.upstream_version.as_deref().unwrap_or_default();
+                    if existing.status == "escalated"
+                        && compare_evr(&existing.upstream_version, upstream) == Ordering::Equal
+                    {
+                        return Err(QueueError(format!(
+                            "cannot create {package}: the same work item is already in flight"
+                        )));
+                    }
+                }
+            }
+            _ => {}
+        }
         if !dry_run.allow(&format!("record event for {package}: {}", event.event)) {
             return Ok(line);
         }
@@ -6409,9 +6527,6 @@ impl Queue {
                 self.entries[at].status
             )));
         }
-        if !dry_run.allow(&format!("claim {package} for {worker}")) {
-            return Ok(());
-        }
         let now = now_unix();
         // The journal's `from` is the phase before the claim:
         // board_phase returns a static phase, so capturing it
@@ -6419,8 +6534,13 @@ impl Queue {
         let from = Self::board_phase(&self.entries[at]);
         // The shared transition: a pending filing refuses the
         // claim, and a stale lock is reconciled (never silently
-        // dropped) before the lock is taken.
+        // dropped) before the lock is taken. The transition's
+        // eligibility runs in dry-run too, so the gate below
+        // guards only the journal, never the refusals.
         self.transition_to_working_for(package, instance, worker, None, now, dry_run)?;
+        if !dry_run.allow(&format!("claim {package} for {worker}")) {
+            return Ok(());
+        }
         let entry = &mut self.entries[at];
         // `to` is the board phase after the claim (the lock step,
         // or updating), never the store status.
@@ -18853,6 +18973,324 @@ mod tests {
         assert_eq!(entry.status, "pending");
         assert!(entry.pending_filing.is_some());
         assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dry_run_claim_and_working_event_refuse_a_pending_filing() {
+        // A dry-run claim or working event reports the pending
+        // filing like the live path, and leaves the entry
+        // untouched: no lock, no journal, filing still pending.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        assert!(q
+            .claim_entry_for("foo", "", "worker-1", Some("run-9"), &dry())
+            .is_err());
+        assert!(q
+            .record_external_event("foo", "", &board_event("updating"), &dry())
+            .is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.lock.is_none());
+        assert!(entry.events.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dry_run_claim_refuses_a_finished_handover_and_a_live_holder() {
+        // A stale lock is not a free takeover in dry-run either:
+        // a finished Muse run, an unreconciled action intent, and
+        // a live holder all refuse the dry-run claim, and the
+        // handover file stays byte-identical — no revoke, no
+        // removal. A stale lock with neither still reports the
+        // would-do and changes nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
+            .unwrap();
+        let now = now_unix();
+        q.entries[0].lock = Some(ItemLock::new("worker-1", now - 7200));
+        let handover_path = format!(
+            "{}/freshcrab-handover-finished-claim-dry-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        std::fs::write(
+            &handover_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "run_id": "run-9",
+                "backend": "muse",
+                "package": "foo",
+                "instance": "",
+                "factory_version": "1.9",
+                "upstream_version": "2.0",
+                "target": "factory",
+                "kind": "routine",
+                "brief_text": "brief",
+                "plan": {
+                    "package": "foo",
+                    "instance": "",
+                    "factory_version": "1.9",
+                    "upstream_version": "2.0",
+                    "source": "repology",
+                    "devel_project": null,
+                    "devel_package": null,
+                    "branch_project": null,
+                    "kind": "routine",
+                    "target": "factory",
+                    "changes_entry": "- Update to 2.0.",
+                    "description": "Update foo to 2.0.",
+                    "cves": [],
+                    "cve_regression_test": null
+                },
+                "workdir": "/tmp/run-9",
+                "completion_path": "/tmp/run-9/completion.json",
+                "verdict_path": "/tmp/run-9/verdict.json",
+                "log_path": "/tmp/run-9/agent-log.txt",
+                "heartbeat": {"package": "foo", "instance": ""},
+                "max_run_secs": 21600,
+                "state": "completed",
+                "created_at": "2026-12-12T09:58:29Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        q.entries[0].spawn_record =
+            Some(SpawnRecord::new_muse("run-9", &handover_path, "/tmp/run-9"));
+        // The live setup claim journaled once; the dry-run calls
+        // below must journal nothing more.
+        let events_before = q.find("foo").unwrap().events.len();
+        let bytes_before = std::fs::read(&handover_path).unwrap();
+        assert!(q
+            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry())
+            .is_err());
+        assert_eq!(std::fs::read(&handover_path).unwrap(), bytes_before);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(entry.events.len(), events_before);
+        // An unreconciled action intent refuses the same way.
+        q.entries[0].spawn_record = None;
+        q.entries[0].action_intent = Some("file the held SR".to_string());
+        assert!(q
+            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry())
+            .is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert_eq!(entry.action_intent.as_deref(), Some("file the held SR"));
+        assert_eq!(entry.events.len(), events_before);
+        // A live holder refuses the dry-run claim too: only a
+        // stale lock is takeable, and the lock stays put.
+        q.entries[0].action_intent = None;
+        q.entries[0].lock = Some(ItemLock::new("worker-1", now_unix()));
+        assert!(q
+            .claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry())
+            .is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert_eq!(entry.events.len(), events_before);
+        // Neither present: the stale lock reports the would-do
+        // and changes nothing — no lock take, no journal.
+        q.entries[0].lock = Some(ItemLock::new("worker-1", now - 7200));
+        let dry_run = dry();
+        q.claim_entry_for("foo", "", "worker-2", Some("run-10"), &dry_run)
+            .unwrap();
+        assert!(dry_run
+            .plan()
+            .iter()
+            .any(|line| line.contains("would: claim foo for worker-2")));
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.events.len(), events_before);
+        let _ = std::fs::remove_file(&handover_path);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dry_run_event_refuses_a_stale_finished_handover() {
+        // The working and blocked arms run the same stale-takeover
+        // eligibility in dry-run: a finished handover refuses the
+        // event and the handover file stays byte-identical.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.claim_entry_for("foo", "", "worker-1", Some("run-9"), &live())
+            .unwrap();
+        let now = now_unix();
+        q.entries[0].lock = Some(ItemLock::new("worker-1", now - 7200));
+        let handover_path = format!(
+            "{}/freshcrab-handover-finished-event-dry-{}",
+            std::env::temp_dir().display(),
+            std::process::id()
+        );
+        std::fs::write(
+            &handover_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "run_id": "run-9",
+                "backend": "muse",
+                "package": "foo",
+                "instance": "",
+                "factory_version": "1.9",
+                "upstream_version": "2.0",
+                "target": "factory",
+                "kind": "routine",
+                "brief_text": "brief",
+                "plan": {
+                    "package": "foo",
+                    "instance": "",
+                    "factory_version": "1.9",
+                    "upstream_version": "2.0",
+                    "source": "repology",
+                    "devel_project": null,
+                    "devel_package": null,
+                    "branch_project": null,
+                    "kind": "routine",
+                    "target": "factory",
+                    "changes_entry": "- Update to 2.0.",
+                    "description": "Update foo to 2.0.",
+                    "cves": [],
+                    "cve_regression_test": null
+                },
+                "workdir": "/tmp/run-9",
+                "completion_path": "/tmp/run-9/completion.json",
+                "verdict_path": "/tmp/run-9/verdict.json",
+                "log_path": "/tmp/run-9/agent-log.txt",
+                "heartbeat": {"package": "foo", "instance": ""},
+                "max_run_secs": 21600,
+                "state": "completed",
+                "created_at": "2026-12-12T09:58:29Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        q.entries[0].spawn_record =
+            Some(SpawnRecord::new_muse("run-9", &handover_path, "/tmp/run-9"));
+        // The live setup claim journaled once; the dry-run calls
+        // below must journal nothing more.
+        let events_before = q.find("foo").unwrap().events.len();
+        let bytes_before = std::fs::read(&handover_path).unwrap();
+        let mut updating = board_event("updating");
+        updating.agent = "worker-2".to_string();
+        assert!(q
+            .record_external_event("foo", "", &updating, &dry())
+            .is_err());
+        let mut blocked = board_event("blocked");
+        blocked.agent = "worker-2".to_string();
+        assert!(q
+            .record_external_event("foo", "", &blocked, &dry())
+            .is_err());
+        assert_eq!(std::fs::read(&handover_path).unwrap(), bytes_before);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(entry.events.len(), events_before);
+        let _ = std::fs::remove_file(&handover_path);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn dry_run_claim_refuses_a_permanently_unreadable_handover() {
+        // A stale lock with a malformed handover file refuses the
+        // dry-run claim like the live path (permanently
+        // unreadable), and the file stays untouched.
+        let dir = tempfile::TempDir::new().unwrap();
+        let handover_path = dir.path().join("run-1.json");
+        std::fs::write(&handover_path, "{not json").unwrap();
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/srv/work/run-1"),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let err = q
+            .claim_entry_for("foo", "", "worker-2", Some("run-2"), &dry())
+            .unwrap_err();
+        assert!(err.0.contains("permanently unreadable"), "{err}");
+        assert!(handover_path.exists());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.spawn_record.is_some());
+        assert!(entry.events.is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dry_run_claim_refuses_a_transiently_unreadable_handover() {
+        // A permission failure can heal, so it is transient: the
+        // dry-run claim refuses for the next cycle instead of
+        // reporting a would-do, and the spawn stays put.
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let handover_path = dir.path().join("run-1.json");
+        std::fs::write(&handover_path, "{}").unwrap();
+        std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_entry(&mut q, "foo", UpdateKind::Routine);
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/srv/work/run-1"),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let err = q
+            .claim_entry_for("foo", "", "worker-2", Some("run-2"), &dry())
+            .unwrap_err();
+        assert!(err.0.contains("retry next cycle"), "{err}");
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.spawn_record.is_some());
+        assert!(entry.events.is_empty());
+        std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dry_run_create_event_refuses_an_in_flight_item() {
+        // A queued event for an unknown item creates it — unless
+        // the work item is already in flight under another
+        // instance, when the live path refuses. The dry run refuses
+        // the same way instead of reporting a would-do. The same
+        // holds for a parked escalated entry on the same update.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let mut event = board_event("queued");
+        event.factory_version = Some("1.9".to_string());
+        event.upstream_version = Some("2.0".to_string());
+        assert!(q
+            .record_external_event("foo", "gitlab", &event, &dry())
+            .is_err());
+        assert!(q
+            .record_external_event("foo", "gitlab", &event, &live())
+            .is_err());
+        assert_eq!(q.entries.len(), 1);
+        q.set_status_for("foo", "", "escalated", &live()).unwrap();
+        assert!(q
+            .record_external_event("foo", "gitlab", &event, &dry())
+            .is_err());
+        assert!(q
+            .record_external_event("foo", "gitlab", &event, &live())
+            .is_err());
+        assert_eq!(q.entries.len(), 1);
         let _ = fs::remove_file(&path);
     }
 

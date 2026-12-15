@@ -1482,17 +1482,19 @@ fn recheck_revoke_target(path: &Path) -> Result<RecheckedRevoke, RevokeError> {
     }))
 }
 
-pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, RevokeError> {
-    // A persistently failing unlink leaves one moved-aside file
-    // per cycle: sweep the handover dir for stale trash on
-    // every revoke, before anything else.
-    if let Some(dir) = path.parent() {
-        sweep_revoke_trash(dir);
-    }
+/// The read-only revoke eligibility of a handover file: the
+/// same read and terminal guard `revoke_handover_file` applies
+/// before mutating, without the trash sweep or the write — a
+/// dry-run takeover check reports a completed, failed, or
+/// unreadable handover like the live revoke, while the file
+/// stays untouched. Returns the terminal outcome when the file
+/// parks for collect (`Completed`, `Failed`) or is already gone,
+/// and `None` when the file is revocable.
+pub fn inspect_handover_for_revoke(path: &Path) -> Result<Option<RevokeOutcome>, RevokeError> {
     let (live, text) = match read_live_handover(path) {
         Ok(found) => found,
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(RevokeOutcome::Gone);
+            return Ok(Some(RevokeOutcome::Gone));
         }
         Err((_, e)) => {
             // The bounded reader's error already names the file
@@ -1511,7 +1513,17 @@ pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, 
             live.display()
         ))
     })?;
-    if let Some(outcome) = terminal_revoke_outcome(&file, &live) {
+    Ok(terminal_revoke_outcome(&file, &live))
+}
+
+pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, RevokeError> {
+    // A persistently failing unlink leaves one moved-aside file
+    // per cycle: sweep the handover dir for stale trash on
+    // every revoke, before anything else.
+    if let Some(dir) = path.parent() {
+        sweep_revoke_trash(dir);
+    }
+    if let Some(outcome) = inspect_handover_for_revoke(path)? {
         return Ok(outcome);
     }
     // The guard above was checked on the first read; re-check it
@@ -3386,6 +3398,38 @@ mod tests {
     fn read_handover_file(path: &std::path::Path) -> HandoverFile {
         let text = std::fs::read_to_string(path).unwrap();
         serde_json::from_str(&text).unwrap()
+    }
+
+    #[test]
+    fn inspect_handover_for_revoke_reports_without_mutating() {
+        // The read-only inspect mirrors the revoke's first phase:
+        // completed and failed park, a revocable file reports
+        // none, a gone file reports gone, a malformed file errors
+        // permanent — and the file bytes never change.
+        let dir = tempfile::TempDir::new().unwrap();
+        let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        assert_eq!(
+            inspect_handover_for_revoke(&completed).unwrap(),
+            Some(RevokeOutcome::Completed)
+        );
+        let failed = write_handover_file(dir.path(), "run-2.json", HANDOVER_STATE_FAILED);
+        assert_eq!(
+            inspect_handover_for_revoke(&failed).unwrap(),
+            Some(RevokeOutcome::Failed)
+        );
+        let requested = write_handover_file(dir.path(), "run-3.json", HANDOVER_STATE_REQUESTED);
+        let bytes_before = std::fs::read(&requested).unwrap();
+        assert_eq!(inspect_handover_for_revoke(&requested).unwrap(), None);
+        assert_eq!(std::fs::read(&requested).unwrap(), bytes_before);
+        assert_eq!(
+            inspect_handover_for_revoke(&dir.path().join("run-9.json")).unwrap(),
+            Some(RevokeOutcome::Gone)
+        );
+        let malformed = dir.path().join("run-4.json");
+        std::fs::write(&malformed, "{not json").unwrap();
+        let err = inspect_handover_for_revoke(&malformed).unwrap_err();
+        assert!(err.is_permanent(), "{err}");
+        assert!(malformed.exists());
     }
 
     #[test]
