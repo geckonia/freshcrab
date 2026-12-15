@@ -64,6 +64,9 @@ jobs:
           workspaces: . -> target
       - name: Run the test suite
         run: cargo test --locked
+      - name: Run offline performance checks
+        timeout-minutes: 5
+        run: cargo test --locked perf_ -- --ignored --nocapture --test-threads=1
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Lint
