@@ -3795,7 +3795,15 @@ impl<'a> ReviewQueue<'a> {
                 let self_filed_at = self.records[i].self_filed_at.clone();
                 let testing_held = self.records[i].testing_held;
                 let testing_hold_refused = self.records[i].testing_hold_refused;
-                let testing_review_decision = self.records[i].testing_review_decision.clone();
+                // The testing-review decision does NOT carry
+                // across: it was recorded for the old instance's
+                // forward, and a rebind is another instance — the
+                // target pin could have moved with the URL change,
+                // and the binding-change reset would void the
+                // decision for that move. The hold and the refusal
+                // do carry: they only withhold, and the next
+                // testing run re-records the hold.
+                let had_testing_decision = self.records[i].testing_review_decision.is_some();
                 // The marker carries across — consumed without
                 // notifying when the dropped record was hotfix
                 // past its deadline: the period was never waited
@@ -3820,13 +3828,18 @@ impl<'a> ReviewQueue<'a> {
                 record.self_filed_at = self_filed_at;
                 record.testing_held = testing_held;
                 record.testing_hold_refused = testing_hold_refused;
-                record.testing_review_decision = testing_review_decision;
+                record.testing_review_decision = None;
                 record.cooldown_expired_notified = notified;
                 record.cooldown_expired_pending = pending;
                 record.audit_log.push(format!(
                     "{now}: instance alias rebound from {stored_url} to {}; record reset",
                     record.instance_url
                 ));
+                if had_testing_decision {
+                    record.audit_log.push(format!(
+                        "{now}: instance alias rebound; testing-review decision dropped (decided for the old instance)"
+                    ));
+                }
                 if self_filed {
                     record.audit_log.push(format!(
                         "{now}: self-filed cooldown carried across the rebind"
@@ -45512,15 +45525,28 @@ mod tests {
 
     #[test]
     fn upsert_rebind_carries_testing_hold() {
-        // The testing hold and its recorded decision carry
-        // across an instance rebind with the record, like the
-        // self-filed cooldown — the hold is record state, not
-        // instance state.
+        // The testing hold carries across an instance rebind
+        // with the record, like the self-filed cooldown — the
+        // hold is record state, not instance state. The recorded
+        // decision does not: it was made for the old instance's
+        // forward, and a rebind is another instance — the target
+        // pin could have moved with the URL change, and the
+        // binding-change reset would void the decision for that
+        // move. The fresh record carries no snapshot or ruleset
+        // version until classification re-supplies them, and the
+        // decision must already be gone by then.
+        let pinless = ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: None,
+        };
         let path = tmp_path("upsert-rebind-testing-hold");
         let mut store = Queue::open(&path).unwrap();
         let mut q = ReviewQueue::new(&mut store);
         let mut record = review_record("obs:123");
         record.instance_url = "https://api.opensuse.org".to_string();
+        record.binding = Some(pinless.clone());
         record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
         record.ruleset_version = Some("1".to_string());
         q.upsert(record);
@@ -45530,17 +45556,71 @@ mod tests {
             .unwrap()
             .testing_review_fingerprint()
             .expect("held with a snapshot");
+        {
+            let record = q.record_mut("default", "obs:123").unwrap();
+            record.testing_review_decision = Some(HandoffDecision::new(
+                &fingerprint,
+                "approve",
+                "tom",
+                None,
+                None,
+            ));
+        }
+        assert!(q
+            .find("default", "obs:123")
+            .unwrap()
+            .testing_review_approved());
+        // The alias rebounds to another URL, and the target pin
+        // moved with it: the fresh record carries no snapshot or
+        // ruleset version yet.
+        let mut moved = pinless.clone();
+        moved.target_commit = Some("othermd5".to_string());
         let mut rebound = review_record("obs:123");
         rebound.instance_url = "https://gitea.opensuse.org".to_string();
-        rebound.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
-        rebound.ruleset_version = Some("1".to_string());
+        rebound.binding = Some(moved);
         assert!(q.upsert(rebound));
         let record = q.find("default", "obs:123").unwrap();
         assert!(record.testing_held);
-        assert_eq!(
-            record.testing_review_fingerprint().as_deref(),
-            Some(fingerprint.as_str())
-        );
+        assert!(record.testing_review_decision.is_none());
+        assert!(!record.testing_review_approved());
+        assert!(record
+            .audit_log
+            .iter()
+            .any(|e| e.contains("instance alias rebound")));
+        assert!(record
+            .audit_log
+            .iter()
+            .any(|e| { e.contains("instance alias rebound; testing-review decision dropped") }));
+        // Classification re-supplies the snapshot and re-derives
+        // the ruleset version: a fingerprint exists again, and
+        // still nothing answers it, because the decision is gone.
+        {
+            let record = q.record_mut("default", "obs:123").unwrap();
+            record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+            record.ruleset_version = Some("1".to_string());
+        }
+        let record = q.find("default", "obs:123").unwrap();
+        assert!(record.testing_review_fingerprint().is_some());
+        assert!(record.testing_review_decision.is_none());
+        assert!(!record.testing_review_approved());
+        // The twin really does match: re-recording the old
+        // decision releases the forward — that is the learn rule,
+        // and why the rebind's decision drop (not the fingerprint)
+        // is what voids it. This re-record is test-only.
+        {
+            let record = q.record_mut("default", "obs:123").unwrap();
+            record.testing_review_decision = Some(HandoffDecision::new(
+                &fingerprint,
+                "approve",
+                "tom",
+                None,
+                None,
+            ));
+        }
+        assert!(q
+            .find("default", "obs:123")
+            .unwrap()
+            .testing_review_approved());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
