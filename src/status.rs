@@ -2135,11 +2135,11 @@ mod tests {
         http = http
             .with(search_url, &collection)
             .with(
-                "https://api.opensuse.org/public/source/home:alice/foo",
+                "https://api.opensuse.org/source/home:alice/foo",
                 "<directory name=\"foo\" srcmd5=\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"><entry name=\"foo.spec\" md5=\"11111111111111111111111111111111\" size=\"10\" mtime=\"1700000000\"/></directory>",
             )
             .with(
-                "https://api.opensuse.org/public/source/home:alice/foo?rev=3",
+                "https://api.opensuse.org/source/home:alice/foo?rev=3",
                 "<directory name=\"foo\" srcmd5=\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"><entry name=\"foo.spec\" md5=\"22222222222222222222222222222222\" size=\"10\" mtime=\"1600000000\"/></directory>",
             );
         let scan = InstanceScan {

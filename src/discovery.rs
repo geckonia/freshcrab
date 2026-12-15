@@ -3207,11 +3207,11 @@ mod tests {
         // (which forced Unknown/CheckFailed and blocked the package).
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/_meta",
                 "<project name=\"devel:foo\"><person userid=\"alice\" role=\"reviewer\"/></project>",
             )
             .with_status(
-                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/foo/_meta",
                 404,
                 "not found",
             );
@@ -3226,11 +3226,11 @@ mod tests {
         // still fails loudly, never "no reviewer role".
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/_meta",
                 "<project name=\"devel:foo\"><person userid=\"alice\" role=\"reviewer\"/></project>",
             )
             .with_status(
-                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/foo/_meta",
                 500,
                 "boom",
             );
