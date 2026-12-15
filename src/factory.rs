@@ -143,7 +143,7 @@ mod tests {
     #[test]
     fn get_spec_reads_through_geectl_cat() {
         let http = FakeHttpClient::new().with(SPEC_URL, "Name: foo\nVersion: 1.2.3\nRelease: 1\n");
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let factory = FactoryClient::new(&obs);
         assert_eq!(
             factory.get_spec("foo").unwrap(),
@@ -161,7 +161,7 @@ mod tests {
             LIST_URL,
             "<directory><entry name=\"bar\"/><entry name=\"foo\"/></directory>",
         );
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let factory = FactoryClient::new(&obs);
         assert_eq!(
             factory.list_packages().unwrap(),
@@ -176,7 +176,7 @@ mod tests {
         // encoded form.
         let url = "https://api.opensuse.org/public/source/openSUSE:Factory/libdbus-c%2B%2B/libdbus-c%2B%2B.spec";
         let http = FakeHttpClient::new().with(url, "Name: libdbus-c++\nVersion: 0.9.0\n");
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let factory = FactoryClient::new(&obs);
         assert_eq!(
             factory.get_version("libdbus-c++").unwrap(),
@@ -187,7 +187,7 @@ mod tests {
     #[test]
     fn dot_leading_package_is_rejected() {
         let http = FakeHttpClient::new();
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let factory = FactoryClient::new(&obs);
         let err = factory.get_spec(".foo").unwrap_err();
         assert_eq!(err.kind(), geectl::error::ErrorKind::InvalidInput);
@@ -202,7 +202,7 @@ mod tests {
             LIST_URL,
             "<directory>\n<entry name=\"bar\" originpackage=\"bar\"/>\n<entry name=\"foo:flavor\"/>\n</directory>\n",
         );
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let factory = FactoryClient::new(&obs);
         assert_eq!(
             factory.list_packages().unwrap(),
@@ -213,7 +213,7 @@ mod tests {
     #[test]
     fn list_packages_rejects_malformed_listing() {
         let http = FakeHttpClient::new().with(LIST_URL, "<directory><entry /></directory>");
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let factory = FactoryClient::new(&obs);
         assert!(factory.list_packages().is_err());
     }

@@ -3212,7 +3212,7 @@ mod tests {
                 404,
                 "not found",
             );
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let holders = obs.reviewers("devel:foo", "foo").unwrap();
         assert_eq!(holders, vec!["alice".to_string()]);
     }
@@ -3231,7 +3231,7 @@ mod tests {
                 500,
                 "boom",
             );
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         assert!(obs.reviewers("devel:foo", "foo").is_err());
     }
 
@@ -3434,7 +3434,7 @@ mod tests {
         // The owner search behind the read needs OBS credentials:
         // without them the read fails before any request.
         let http = FakeHttpClient::new();
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         assert!(ProjectMetaRead::project_maintainers(
             &obs,
             "devel:foo",
