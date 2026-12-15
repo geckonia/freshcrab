@@ -1438,11 +1438,13 @@ impl ReviewRecord {
     /// still answers the forward. A moved pin still voids it
     /// when the decision was recorded with a pin; when the
     /// decision was recorded without one, the upsert reset is
-    /// the guard — a move drops the snapshot this fingerprint
-    /// is computed from (see `classification_fingerprint_matches`).
-    /// A changed snapshot or a new ruleset version still void
-    /// it — the pin-less twin differs from the current
-    /// fingerprint only by the pin.
+    /// the guard — a move drops the recorded decision itself
+    /// (see `classification_fingerprint_matches`). Dropping the
+    /// snapshot alone would not guard it: the refresh
+    /// re-supplies the snapshot, and the pin-less twin then
+    /// equals the recorded fingerprint. A changed snapshot or a
+    /// new ruleset version still void it — the pin-less twin
+    /// differs from the current fingerprint only by the pin.
     fn testing_review_fingerprint_matches(&self, fingerprint: &str) -> bool {
         let Some(current) = self.testing_review_fingerprint() else {
             return false;
@@ -1477,8 +1479,8 @@ impl ReviewRecord {
     /// is the testing-review fingerprint for the forward. Mirrors
     /// `QueueEntry::testing_review_approved` — the single
     /// definition of the approval rule for a held forward. A
-    /// changed record moves the fingerprint, so an approval for
-    /// the old forward never releases the new one: the human
+    /// changed record drops the recorded decision, so an approval
+    /// for the old forward never releases the new one: the human
     /// must decide again, against the fingerprint the listing
     /// shows. Learning the target pin is not a change: an
     /// approval recorded before the pin was learned still
@@ -3920,6 +3922,28 @@ impl<'a> ReviewQueue<'a> {
                     let had_forward_verdict = existing.forward_verdict.is_some();
                     existing.forward_verdict = None;
                     existing.forward_decided_at = None;
+                    // The testing-review decision was recorded for
+                    // the old binding's forward, so it goes with
+                    // the classification: an approval for content
+                    // nobody reviewed must never release the new
+                    // binding's forward. The snapshot drop alone
+                    // is not the guard — the refresh re-supplies
+                    // the snapshot, and the matcher forgives the
+                    // pin the decision was recorded without, so a
+                    // decision recorded pinless would answer a
+                    // moved pin through its pin-less twin. The
+                    // hold stays: it is the sticky guard that
+                    // withholds the new forward until a human
+                    // decides again, and the next testing run
+                    // re-records it. Dropping it would let a live
+                    // run file a DUE in-Factory forward unreviewed
+                    // before the hold is re-recorded (the proof
+                    // waiver in `evaluate_forward` needs no
+                    // approval for one). The refusal mark stays
+                    // too: it only withholds, and the next hold
+                    // supersedes it.
+                    let had_testing_decision = existing.testing_review_decision.is_some();
+                    existing.testing_review_decision = None;
                     // The grace was started for the old content's
                     // classification, so it goes with it: a
                     // deadline for content nobody reviewed must
@@ -3997,6 +4021,11 @@ impl<'a> ReviewQueue<'a> {
                     if had_forward_verdict {
                         existing.audit_log.push(format!(
                             "{now}: binding changed; forward verdict dropped (decided for the old content)"
+                        ));
+                    }
+                    if had_testing_decision {
+                        existing.audit_log.push(format!(
+                            "{now}: binding changed; testing-review decision dropped (decided for the old content)"
                         ));
                     }
                     if had_grace {
@@ -10436,9 +10465,10 @@ fn binding_without_target_pin(binding: &Option<ReviewBinding>) -> Option<ReviewB
 /// cannot tell a first-learned pin from a moved one. The call
 /// sites guarantee that is a learn: a base move clears the
 /// stored fingerprint (the upsert reset drops the grace and the
-/// escalation) or the snapshot it is computed from (the reset
-/// drops the signal snapshot, so the testing-review fingerprint
-/// is empty), so a match here is always the read gap, never the
+/// escalation) or the recorded decision it would answer (the
+/// reset drops the testing-review decision, so no pre-move
+/// decision survives to match the re-supplied snapshot), so a
+/// match here is always the read gap, never the
 /// move. A moved source commit, different endpoints, a changed
 /// snapshot, or a new ruleset version still fail both halves.
 fn classification_fingerprint_matches(
@@ -45107,70 +45137,180 @@ mod tests {
         // no target pin; a later detail read learns the pin. The
         // pin is a read gap, not a change: the approval still
         // releases the forward, and a refusal still holds it. A
-        // moved pin is a different forward: neither answers it.
+        // moved pin is a different forward: the upsert reset drops
+        // the recorded decision, so neither answers it — even
+        // after the refresh re-supplies the snapshot and
+        // classification re-derives the ruleset version. The hold
+        // stays, so the new forward is still withheld until a
+        // human decides again.
         let pinless = ReviewBinding {
             source_repository: "home:alice/foo".to_string(),
             source_commit: Some("srcmd5".to_string()),
             target_repository: "devel:foo/foo".to_string(),
             target_commit: None,
         };
+        let path = tmp_path("testing-review-pin-move");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
         let mut record = review_record("obs:123");
         record.binding = Some(pinless.clone());
-        record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
-        record.ruleset_version = Some("1".to_string());
-        record.testing_held = true;
-        let fingerprint = record
-            .testing_review_fingerprint()
-            .expect("held with a snapshot");
-        record.testing_review_decision = Some(HandoffDecision::new(
-            &fingerprint,
-            "approve",
-            "tom",
-            None,
-            None,
-        ));
-        assert!(record.testing_review_approved());
-        assert!(record.answers_forward_decision("foo", &fingerprint));
+        queue.upsert(record);
+        // Seed the snapshot, ruleset, hold, and approval the way
+        // classification and the submitter leave them.
+        let fingerprint = {
+            let record = queue.record_mut("default", "obs:123").unwrap();
+            record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+            record.ruleset_version = Some("1".to_string());
+            record.testing_held = true;
+            let fingerprint = record
+                .testing_review_fingerprint()
+                .expect("held with a snapshot");
+            record.testing_review_decision = Some(HandoffDecision::new(
+                &fingerprint,
+                "approve",
+                "tom",
+                None,
+                None,
+            ));
+            fingerprint
+        };
+        assert!(queue
+            .find("default", "obs:123")
+            .unwrap()
+            .testing_review_approved());
+        assert!(queue
+            .find("default", "obs:123")
+            .unwrap()
+            .answers_forward_decision("foo", &fingerprint));
         // The detail read learns the target pin: the approval
-        // still answers the forward.
+        // still answers the forward — the pin merge means the
+        // learn is no reset.
         let mut learned = pinless.clone();
         learned.target_commit = Some("targetmd5".to_string());
+        let mut record = review_record("obs:123");
         record.binding = Some(learned);
+        queue.upsert(record);
+        let record = queue.find("default", "obs:123").unwrap();
         assert!(record.testing_review_approved());
         assert!(record.answers_forward_decision("foo", &fingerprint));
+        assert!(!record
+            .audit_log
+            .iter()
+            .any(|e| e.contains("binding changed")));
         // A refusal recorded under the same fingerprint holds
         // across the pin learn too.
-        record.testing_review_decision = Some(HandoffDecision::new(
-            &fingerprint,
-            "decline",
-            "tom",
-            None,
-            None,
-        ));
-        assert!(record.testing_review_declined());
-        // A moved pin is a different forward: neither the
-        // approval nor the refusal answers it. The move goes
-        // through the upsert reset, which drops the signal
-        // snapshot the fingerprint is computed from — so the
-        // forward carries no fingerprint at all afterwards. (A
-        // bare binding assignment without the reset would still
-        // match: the matcher forgives any pin when the decision
-        // was recorded without one, and the reset is the guard
-        // that makes that a learn, never a move.)
+        {
+            let record = queue.record_mut("default", "obs:123").unwrap();
+            record.testing_review_decision = Some(HandoffDecision::new(
+                &fingerprint,
+                "decline",
+                "tom",
+                None,
+                None,
+            ));
+        }
+        assert!(queue
+            .find("default", "obs:123")
+            .unwrap()
+            .testing_review_declined());
+        // A moved pin is a different forward: the move goes
+        // through the upsert reset, which drops the recorded
+        // decision — and the hold stays, so the new forward is
+        // still withheld until a human decides again.
         let mut moved = pinless.clone();
         moved.target_commit = Some("othermd5".to_string());
+        let mut record = review_record("obs:123");
         record.binding = Some(moved);
-        record.signal_snapshot = None;
-        assert!(!record.testing_review_declined());
-        record.testing_review_decision = Some(HandoffDecision::new(
-            &fingerprint,
-            "approve",
-            "tom",
-            None,
-            None,
-        ));
+        queue.upsert(record);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record
+            .audit_log
+            .iter()
+            .any(|e| e.contains("binding changed")));
+        assert!(record
+            .audit_log
+            .iter()
+            .any(|e| { e.contains("binding changed; testing-review decision dropped") }));
+        assert!(record.testing_review_decision.is_none());
         assert!(!record.testing_review_approved());
+        assert!(!record.testing_review_declined());
+        assert!(record.testing_held);
         assert!(!record.answers_forward_decision("foo", &fingerprint));
+        // The refresh re-supplies the snapshot and classification
+        // re-derives the ruleset version, so the fingerprint is
+        // the same as the old decision's — and still nothing
+        // answers it, because the decision is gone. This is the
+        // guard: the snapshot drop alone would not void it, since
+        // the pin-less twin equals the recorded fingerprint.
+        {
+            let record = queue.record_mut("default", "obs:123").unwrap();
+            record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+            record.ruleset_version = Some("1".to_string());
+        }
+        assert!(!queue
+            .find("default", "obs:123")
+            .unwrap()
+            .testing_review_approved());
+        // The twin really does match: re-recording the old
+        // decision releases the forward — that is the learn rule,
+        // and why the reset's decision drop (not the fingerprint)
+        // is what voids a move. This re-record is test-only.
+        {
+            let record = queue.record_mut("default", "obs:123").unwrap();
+            record.testing_review_decision = Some(HandoffDecision::new(
+                &fingerprint,
+                "approve",
+                "tom",
+                None,
+                None,
+            ));
+        }
+        assert!(queue
+            .find("default", "obs:123")
+            .unwrap()
+            .testing_review_approved());
+        // A decline recorded for the new forward is dropped by
+        // the next move the same way: the decision slot goes with
+        // the binding, whatever its value.
+        let fingerprint = queue
+            .find("default", "obs:123")
+            .unwrap()
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        {
+            let record = queue.record_mut("default", "obs:123").unwrap();
+            record.testing_review_decision = Some(HandoffDecision::new(
+                &fingerprint,
+                "decline",
+                "tom",
+                None,
+                None,
+            ));
+        }
+        assert!(queue
+            .find("default", "obs:123")
+            .unwrap()
+            .testing_review_declined());
+        let mut moved_again = pinless.clone();
+        moved_again.target_commit = Some("thirdmd5".to_string());
+        let mut record = review_record("obs:123");
+        record.binding = Some(moved_again);
+        queue.upsert(record);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert!(record.testing_review_decision.is_none());
+        assert!(!record.testing_review_declined());
+        assert!(record.testing_held);
+        {
+            let record = queue.record_mut("default", "obs:123").unwrap();
+            record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+            record.ruleset_version = Some("1".to_string());
+        }
+        assert!(!queue
+            .find("default", "obs:123")
+            .unwrap()
+            .testing_review_declined());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
