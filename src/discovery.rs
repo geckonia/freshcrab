@@ -5555,13 +5555,15 @@ mod tests {
         // Membership does not depend on position in the group
         // list: the user belongs to the second group only, and
         // an ask naming that group still buckets the item.
+        // `factory-reviewers` sorts first, so a leg that inspects
+        // only the first group never sees the membership.
         let mut source = FakeSource::new(vec![]);
         source = source.with_group_list(vec![
-            "reviewers".to_string(),
             "factory-reviewers".to_string(),
+            "reviewers".to_string(),
         ]);
-        source = source.with_group_members("reviewers", Ok(vec!["dave".to_string()]));
-        source = source.with_group_members("factory-reviewers", Ok(vec!["carol".to_string()]));
+        source = source.with_group_members("factory-reviewers", Ok(vec!["dave".to_string()]));
+        source = source.with_group_members("reviewers", Ok(vec!["carol".to_string()]));
         let obs = summary(PullRequestRef::Obs(7), "alice", PullRequestStatus::Open);
         source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs.clone()]));
         source = source.with_show(
@@ -5569,11 +5571,7 @@ mod tests {
             Ok(pull_request(
                 PullRequestRef::Obs(7),
                 "alice",
-                vec![opinion(
-                    "group factory-reviewers",
-                    Some("factory-reviewers"),
-                    None,
-                )],
+                vec![opinion("group reviewers", Some("reviewers"), None)],
                 None,
             )),
         );
