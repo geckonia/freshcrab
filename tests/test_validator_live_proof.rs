@@ -147,16 +147,14 @@ fn validator_live_proof() {
             return;
         }
     };
-    let creds = obs_credentials();
-    if mode == "post" && creds.is_none() {
-        panic!("post mode needs GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD");
-    }
+    // Every mode reads through the client, and geectl 0.4.0
+    // builds no anonymous client: the live proof needs OBS
+    // credentials in scan mode too, not just post mode.
+    let creds =
+        obs_credentials().expect("live proof needs GEECTL_OBS_USERNAME/GEECTL_OBS_PASSWORD");
 
     let http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
-    let obs = match &creds {
-        Some(creds) => geectl::obs::ObsClient::with_credentials(&http, creds.clone()).unwrap(),
-        None => geectl::obs::ObsClient::new(&http),
-    };
+    let obs = geectl::obs::ObsClient::with_credentials(&http, creds.clone()).unwrap();
     let source = PullRequestClient::new(Some(&obs), None);
     let ruleset = Ruleset::load("review_ruleset.json").unwrap();
     let freshness = freshness_token();
@@ -251,7 +249,7 @@ fn validator_live_proof() {
     // stop at its authority gate.
     assert_eq!(snapshot.review.state, "asked_pending");
     assert_no_submit_build_failure(&snapshot, &bad_id);
-    if let Some(Credentials::Basic { username, .. }) = &creds {
+    if let Credentials::Basic { username, .. } = &creds {
         assert_no_asked_review_for(&source, &snapshot, username);
     }
 
@@ -394,7 +392,7 @@ fn validator_live_proof() {
         alias: "default".to_string(),
         alias_configured: false,
         url: OBS_URL.to_string(),
-        obs_credentials: creds,
+        obs_credentials: Some(creds),
         gitea_credentials: None,
         obs_error: None,
         gitea_error: None,

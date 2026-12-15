@@ -789,11 +789,14 @@ fn missing_tumbleweed_target_project_counts_the_repo() {
 #[test]
 fn sweeps_without_credentials_fail_closed() {
     let http = FakeHttpClient::new();
-    let obs = ObsClient::new(&http);
-    let err = sweep_obsolete_repositories(&obs, PROJECT).unwrap_err();
-    assert_eq!(err.kind(), geectl::error::ErrorKind::ConfigError);
-    let err = sweep_long_broken(&obs, PROJECT, &factory_set(&[]), NOW).unwrap_err();
-    assert_eq!(err.kind(), geectl::error::ErrorKind::ConfigError);
+    // No credentials: geectl 0.4.0 refuses to build the client at
+    // all, so the sweeps never start and no read is attempted.
+    let Err(err) = ObsClient::with_credentials(&http, Credentials::None) else {
+        panic!("client built without credentials");
+    };
+    assert_eq!(err.kind(), geectl::error::ErrorKind::MissingCredentials);
+    assert!(http.gets().is_empty());
+    assert!(http.authed_gets().is_empty());
 }
 
 #[test]
