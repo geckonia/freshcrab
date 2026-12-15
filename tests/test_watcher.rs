@@ -26,7 +26,7 @@ fn watcher_for(foo_spec_version: &str, distrowatch_html: &str) -> Watcher<'stati
             distrowatch_html,
         )
         .with(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             &format!("Name: foo\nVersion: {foo_spec_version}\n"),
         );
     let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -118,7 +118,7 @@ fn dry_run_watcher_prints_would_queue_and_writes_nothing() {
             "<html></html>",
         )
         .with(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             "Name: foo\nVersion: 1.9\n",
         );
     let http: &'static FakeHttpClient = Box::leak(Box::new(http));
