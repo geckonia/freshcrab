@@ -395,9 +395,8 @@ mod tests {
         // write. The guard lock serializes check-plus-rename, so
         // exactly one writer wins each round and the loser sees
         // the change.
-        let dir = std::env::temp_dir().join("freshcrab-atomic-overlap");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("ledger.json");
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("ledger.json");
         std::fs::write(&path, "v0").unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         for round in 0..50u32 {
@@ -425,8 +424,6 @@ mod tests {
                 "round {round}: exactly one overlapping writer must win"
             );
         }
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_dir(&dir);
     }
 
     // Non-UTF8 filenames cannot exist on macOS: APFS rejects
