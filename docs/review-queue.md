@@ -100,7 +100,9 @@ succeed next run) never lists and never refreshes a listed entry.
 A listed item stays listed while it is unknown again, refreshes its
 last-seen, reason and target on a stable re-read, and leaves the list
 when the run reclassifies it on a fresh read (seen, no longer unknown
-for any reason). It retires only on absence from a complete poll: all
+for any reason). It retires only on absence from a complete poll, and
+only when it carries its owner — a record with no stored owner never
+retires. A complete poll means all
 four legs known, including every per-host GitHub and GitLab leg, so
 the open-only poll saw every open item and the absent one has closed.
 A partial poll retires nothing — absence from a poll that never saw
