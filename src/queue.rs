@@ -44,6 +44,7 @@ use crate::worker::{OcrVerdict, OcrVerdictKind};
 use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs_name::valid_obs_name;
+use percent_encoding::{utf8_percent_encode, AsciiSet};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
@@ -666,10 +667,11 @@ impl<'de> Deserialize<'de> for StoredUnknownItem {
 /// human review. `key` is the display identity — the instance
 /// alias plus the forge handle (`production:obs:59129`,
 /// `default:gitea:owner/repo#12`) — so the same request id on
-/// two instances is two list entries. The key string alone is
-/// not a unique identity: handles contain `:`, so `a` plus
-/// handle `b:obs:1` spells the same key as `a:b` plus handle
-/// `obs:1`. `alias` is the owning instance, stored separately
+/// two instances is two list entries. The key identifies one
+/// (alias, handle) pair: `key_for` percent-encodes `:` in the
+/// alias, so `a` plus handle `b:obs:1` keys as `a:b:obs:1`
+/// while `a:b` plus handle `obs:1` keys as `a%3Ab:obs:1`.
+/// `alias` is the owning instance, stored separately
 /// so ownership, refresh and reclassification compare the
 /// owner exactly instead of parsing the key. A record written
 /// before the alias was stored loads with an empty alias and
@@ -694,6 +696,34 @@ pub struct UnknownItemRecord {
     pub reason: String,
     pub first_seen: String,
     pub last_seen: String,
+}
+
+/// Bytes percent-encoded in an unknown-item key's alias part:
+/// `:` would erase the alias/handle boundary, and `%` would
+/// let a literal `%3A` alias collide with an escaped `:` —
+/// everything else passes through, so keys for `:`-free
+/// aliases are unchanged (`default:obs:1` stays `default:obs:1`).
+const UNKNOWN_ITEM_KEY_ENCODE_SET: &AsciiSet = &AsciiSet::EMPTY.add(b'%').add(b':');
+
+impl UnknownItemRecord {
+    /// The display key for one instance's unknown item: the
+    /// alias plus the forge handle, with `:` (and `%`) in the
+    /// alias percent-encoded. The key is injective in (alias,
+    /// handle) — two records share a key only when they are
+    /// the same instance's same item — so the status view never
+    /// shows two records under one key and a refresh never
+    /// pins another instance's record. Records written before
+    /// the escaping carry the old unescaped key; a refresh
+    /// builds the new key, lists the item again under it, and
+    /// the old record retires on the next complete poll for
+    /// its instance.
+    pub fn key_for(alias: &str, handle: &str) -> String {
+        format!(
+            "{}:{}",
+            utf8_percent_encode(alias, UNKNOWN_ITEM_KEY_ENCODE_SET),
+            handle
+        )
+    }
 }
 
 /// The latest reviewer-discovery run, one outcome per
@@ -7160,19 +7190,22 @@ impl Queue {
         // only stable ones merge into the list.
         let fresh_keys: BTreeSet<String> = fresh
             .iter()
-            .map(|item| format!("{alias}:{}", item.handle))
+            .map(|item| UnknownItemRecord::key_for(alias, &item.handle))
             .collect();
         let mut added = 0usize;
         for item in fresh.iter().filter(|item| item.is_stable()) {
-            let key = format!("{alias}:{}", item.handle);
-            // The refresh matches on owner and key together:
-            // the key string alone collides across instances
-            // when aliases contain `:` (`a` + `b:obs:1` spells
-            // the same key as `a:b` + `obs:1`), so a key-only
-            // match could refresh another instance's record. A
-            // record written before the alias was stored carries
-            // no owner; the refreshing instance owns this key
-            // now, so the refresh pins it.
+            let key = UnknownItemRecord::key_for(alias, &item.handle);
+            // The refresh matches on owner and key together.
+            // The key alone identifies one (alias, handle)
+            // pair (`key_for` escapes `:` in the alias), so
+            // two instances' items never share a key — but a
+            // record written before the alias was stored
+            // carries no owner, and its key was built before
+            // the escaping, so it may spell another
+            // instance's pair. The owner check stays: only a
+            // record owned by this instance, or one with no
+            // owner yet, refreshes here — and the refresh pins
+            // an ownerless record to this instance.
             match self.unknown_items.iter_mut().find(|stored| {
                 stored.key == key && (stored.alias == alias || stored.alias.is_empty())
             }) {
@@ -7199,7 +7232,7 @@ impl Queue {
         }
         let seen_keys: BTreeSet<String> = seen
             .iter()
-            .map(|handle| format!("{alias}:{handle}"))
+            .map(|handle| UnknownItemRecord::key_for(alias, handle))
             .collect();
         let before = self.unknown_items.len();
         self.unknown_items.retain(|stored| {
@@ -9068,10 +9101,12 @@ mod tests {
 
     #[test]
     fn unknown_items_refresh_matches_owner_not_key() {
-        // The key string alone collides when aliases contain
-        // `:`: `a` plus handle `b:obs:1` spells the same key as
-        // `a:b` plus handle `obs:1`. A refresh from `a` must
-        // not touch `a:b`'s record — it lists its own.
+        // Aliases containing `:` used to spell the same key as
+        // another instance's pair: `a` plus handle `b:obs:1`
+        // and `a:b` plus handle `obs:1` both keyed `a:b:obs:1`.
+        // The key escapes `:` in the alias, so the two records
+        // key differently. A refresh from `a` must not touch
+        // `a:b`'s record — it lists its own.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let (added, removed) = q.merge_unknown_items(
@@ -9088,9 +9123,9 @@ mod tests {
         );
         assert_eq!((added, removed), (1, 0));
         assert_eq!(q.unknown_items().len(), 1);
-        // `a` reports the colliding handle: a second record,
-        // same key string, its own alias — `a:b`'s entry keeps
-        // its first_seen and target.
+        // `a` reports the handle that used to collide: a second
+        // record under its own key — `a:b`'s entry keeps its
+        // first_seen and target.
         let (added, removed) = q.merge_unknown_items(
             "a",
             &[UnknownItem {
@@ -9105,15 +9140,22 @@ mod tests {
         );
         assert_eq!((added, removed), (1, 0));
         assert_eq!(q.unknown_items().len(), 2);
-        assert!(q
+        // The two records key differently: no two records
+        // share one display key.
+        let keys: BTreeSet<&str> = q
             .unknown_items()
             .iter()
-            .all(|stored| stored.key == "a:b:obs:1"));
+            .map(|stored| stored.key.as_str())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains("a:b:obs:1"));
+        assert!(keys.contains("a%3Ab:obs:1"));
         let other = q
             .unknown_items()
             .iter()
             .find(|stored| stored.alias == "a:b")
             .expect("a:b record survives");
+        assert_eq!(other.key, "a%3Ab:obs:1");
         assert_eq!(other.first_seen, "2026-12-14T15:00:00Z");
         assert_eq!(other.target, "home:alice/foo");
         let own = q
@@ -9121,8 +9163,72 @@ mod tests {
             .iter()
             .find(|stored| stored.alias == "a")
             .expect("a record listed");
+        assert_eq!(own.key, "a:b:obs:1");
         assert_eq!(own.first_seen, "2026-12-14T16:00:00Z");
         assert_eq!(own.target, "home:alice/bar");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unknown_items_empty_alias_pin_keeps_keys_distinct() {
+        // The nit this pins down: a record written before the
+        // alias was stored loads with an empty alias and the old
+        // unescaped key (`a:b:obs:1` — which instance owned it
+        // is not recorded). A refresh from `a` pins it to `a`;
+        // a refresh from `a:b` must then list its own item
+        // under its own key, never a second record sharing
+        // `a:b:obs:1`.
+        let path = tmp_path();
+        fs::write(
+            &path,
+            r#"{"unknown_items": [{"key": "a:b:obs:1", "alias": "", "target": "home:alice/foo", "reason": "target repository is not project/package", "first_seen": "2026-12-14T14:00:00Z", "last_seen": "2026-12-14T14:00:00Z"}]}"#,
+        )
+        .unwrap();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(q.unknown_items().len(), 1);
+        assert_eq!(q.unknown_items()[0].alias, "");
+        // `a` refreshes the handle its key spells: the legacy
+        // record gains its owner, no new record appears.
+        let (added, removed) = q.merge_unknown_items(
+            "a",
+            &[UnknownItem {
+                handle: "b:obs:1".to_string(),
+                target: "home:alice/bar".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &BTreeSet::from(["b:obs:1".to_string()]),
+            true,
+            "2026-12-14T15:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (0, 0));
+        assert_eq!(q.unknown_items().len(), 1);
+        assert_eq!(q.unknown_items()[0].alias, "a");
+        assert_eq!(q.unknown_items()[0].key, "a:b:obs:1");
+        // `a:b` reports its own handle: a second record, under
+        // its own key — no two records share one display key.
+        let (added, removed) = q.merge_unknown_items(
+            "a:b",
+            &[UnknownItem {
+                handle: "obs:1".to_string(),
+                target: "home:alice/foo".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &BTreeSet::from(["obs:1".to_string()]),
+            true,
+            "2026-12-14T16:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (1, 0));
+        assert_eq!(q.unknown_items().len(), 2);
+        let keys: BTreeSet<&str> = q
+            .unknown_items()
+            .iter()
+            .map(|stored| stored.key.as_str())
+            .collect();
+        assert_eq!(keys.len(), 2);
+        assert!(keys.contains("a:b:obs:1"));
+        assert!(keys.contains("a%3Ab:obs:1"));
         let _ = fs::remove_file(&path);
     }
 
