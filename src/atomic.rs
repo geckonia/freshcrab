@@ -462,6 +462,17 @@ mod tests {
                 timeouts + errors.len(),
                 committed as f64 / elapsed
             );
+            // The realistic envelope: one guarded file is written by
+            // the daemon plus a few short-lived CLIs (heartbeat,
+            // operator action, revoke) — never dozens of sustained
+            // writers. A lock timeout inside the envelope fails a
+            // heartbeat report, so the envelope pins zero timeouts;
+            // 64 sustained writers exceed it and their timeouts stay
+            // reported, not asserted: the callers retry them as
+            // transient errors and every acknowledged write persists.
+            if workers <= 16 {
+                assert_eq!(timeouts, 0, "guard lock timeouts at {workers} workers");
+            }
             assert!(errors.is_empty(), "{errors:?}");
             assert!(committed > 0);
             assert_eq!(state, expected);
