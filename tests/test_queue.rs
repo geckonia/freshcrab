@@ -8,6 +8,57 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[test]
+#[ignore = "offline performance suite"]
+fn perf_queue_status() {
+    use freshcrab::status::{run_status_in_flight, run_status_json};
+    use std::time::Instant;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("queue.json");
+    let config = dir.path().join("config.yaml");
+    fs::write(&config, "{}\n").unwrap();
+    let (path, config) = (path.to_str().unwrap(), config.to_str().unwrap());
+    freshcrab::observer::Observer::initialize(
+        &freshcrab::config::Config::default().observer,
+        path,
+        &live(),
+    )
+    .unwrap();
+    for (rows, packages) in [(1_000, 1_000), (10_000, 10_000), (10_000, 100)] {
+        let entries: Vec<_> = (0..rows)
+            .map(|i| {
+                serde_json::json!({
+                    "package": format!("pkg-{:06}", i % packages),
+                    "factory_version": "1", "upstream_version": "2",
+                    "status": "pending", "created_at": "0", "updated_at": i.to_string()
+                })
+            })
+            .collect();
+        serde_json::to_writer(
+            fs::File::create(path).unwrap(),
+            &serde_json::json!({"entries": entries}),
+        )
+        .unwrap();
+
+        let start = Instant::now();
+        let (_, busy) = run_status_in_flight(path, config, true).unwrap();
+        let gate = start.elapsed();
+        assert!(!busy);
+        let start = Instant::now();
+        let text = run_status_json(None, path, config).unwrap();
+        let status = start.elapsed();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let open = doc["open"].as_array().unwrap();
+        assert_eq!(open.len(), packages);
+        for (i, entry) in open.iter().enumerate() {
+            assert_eq!(entry["package"], format!("pkg-{i:06}"));
+            assert_eq!(entry["updated_at"], (rows - packages + i).to_string());
+        }
+        eprintln!("queue rows={rows} packages={packages} gate={gate:?} status={status:?}");
+    }
+}
+
 fn tmp_path() -> String {
     // A process-wide counter alongside the clock makes the path
     // unique: parallel tests can otherwise share a nanosecond and
