@@ -489,10 +489,7 @@ pub enum NotifyEvent {
 /// The durable one-per-decision marker (#632): the escalation
 /// reason and the fingerprint of the snapshot the escalation
 /// was raised on, as separate fields. Both fields carry user
-/// text, so joining them into one string with a delimiter
-/// cannot round-trip: the delimiter may appear in either
-/// field, and splitting the joined marker back apart
-/// reconstructs the wrong reason.
+/// text, so no delimiter separates them unambiguously.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscalationMarker {
     pub reason: String,
@@ -605,11 +602,7 @@ impl NotifyEvent {
     /// stores it on the entry (`escalation_notified`) so a
     /// re-escalation of the same unknown notifies nothing
     /// across daemon restarts, while a new unknown (a new
-    /// fingerprint) notifies again. The fields stay separate
-    /// because both carry user text: no delimiter separates
-    /// them unambiguously -- a pipe in the ask used to corrupt
-    /// the reason when promotion split the joined marker back
-    /// apart.
+    /// fingerprint) notifies again.
     pub fn escalation_marker(&self) -> Option<EscalationMarker> {
         match self {
             NotifyEvent::BlockedEscalated {

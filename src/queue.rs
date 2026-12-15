@@ -19014,12 +19014,11 @@ mod tests {
 
     #[test]
     fn escalation_marker_survives_pipe_in_ask() {
-        // A pipe in the ask used to corrupt the marker: the marker
-        // joined reason and fingerprint with `|`, and promotion
-        // recovered the reason with `rsplit_once('|')`, so an ask
-        // `A|B` rebuilt the reason as `choose|event:A` -- delivery
-        // never promoted, and the reopen re-sent with the wrong
-        // reason. The marker now carries the fields separately.
+        // A pipe in the ask must not corrupt the marker: the
+        // marker carries reason and fingerprint as separate
+        // fields, so an ask `A|B` delivers once, promotes, and
+        // a repeat escalation of the same decision sends
+        // nothing.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_foo(&mut q);
