@@ -1026,7 +1026,7 @@ mod tests {
                 "Version: 1\n",
             );
         }
-        let obs = geectl::obs::ObsClient::new(&specs);
+        let obs = crate::test_support::test_obs_client(&specs);
         let pages = Pages(Cell::new(0));
         let watcher = Watcher::new(&pages, FactoryClient::new(&obs), None, live());
         let (entries, coverage) = watcher.check_packages(&["a", "b", "c", "d"]);
