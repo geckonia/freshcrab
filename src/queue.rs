@@ -36,6 +36,7 @@ use crate::review_queue::{
     cap_reached, compact_review_records, repair_review_records, ReviewRecord,
     TERMINAL_RETENTION_DAYS,
 };
+use crate::sources::ForgeKind;
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::{compare_evr, is_newer};
 use crate::waits::WaitState;
@@ -583,9 +584,10 @@ impl ReviewerDiscoveryInstance {
 /// rendered string. Queue files written before the structured
 /// form store `"<handle>: <reason>"` strings; those load through
 /// the same fields (split on the first `": "` when the part
-/// before it carries no space — a handle never does, so a
-/// spaced part is a bare reason with an empty handle, the
-/// instance-level form whose reason itself carries `": "`).
+/// before it is a handle — spaceless and forge-prefixed, since
+/// every handle carries one — and otherwise the whole string is
+/// a bare reason with an empty handle, the instance-level form
+/// whose reason itself carries `": "`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StoredUnknownItem {
     pub handle: String,
@@ -616,15 +618,23 @@ impl<'de> Deserialize<'de> for StoredUnknownItem {
         }
         match Repr::deserialize(deserializer)? {
             Repr::Structured { handle, reason } => Ok(StoredUnknownItem { handle, reason }),
-            // A handle never contains a space, so a
-            // pre-": " part with one is not a handle: the whole
-            // string is a bare reason (an instance-level unknown,
-            // whose rendered form carries ": " inside the reason).
+            // A handle never contains a space, and every
+            // handle carries a forge prefix
+            // (`ForgeKind::handle_prefix`): a pre-": " part with
+            // a space, or without a forge prefix, is not a
+            // handle — the whole string is a bare reason (an
+            // instance-level unknown, whose rendered form carries
+            // ": " inside the reason, `unscannable: detail`
+            // included).
             Repr::Rendered(text) => match text.split_once(": ") {
-                Some((handle, reason)) if !handle.contains(' ') => Ok(StoredUnknownItem {
-                    handle: handle.to_string(),
-                    reason: reason.to_string(),
-                }),
+                Some((handle, reason))
+                    if !handle.contains(' ') && ForgeKind::has_handle_prefix(handle) =>
+                {
+                    Ok(StoredUnknownItem {
+                        handle: handle.to_string(),
+                        reason: reason.to_string(),
+                    })
+                }
                 _ => Ok(StoredUnknownItem {
                     handle: String::new(),
                     reason: text,
@@ -9067,6 +9077,30 @@ mod tests {
             serde_json::from_str("\"obs:1: detail read failed\"").unwrap();
         assert_eq!(legacy.handle, "obs:1");
         assert_eq!(legacy.reason, "detail read failed");
+        // A second forge handle loads the same way, so the
+        // prefix rule is the forge table, not one spelling.
+        let gitea: StoredUnknownItem =
+            serde_json::from_str("\"gitea:production:owner/repo#12: detail read failed\"").unwrap();
+        assert_eq!(gitea.handle, "gitea:production:owner/repo#12");
+        assert_eq!(gitea.reason, "detail read failed");
+        let gitlab: StoredUnknownItem =
+            serde_json::from_str("\"gitlab:gitlab.example.com:42!7: detail read failed\"").unwrap();
+        assert_eq!(gitlab.handle, "gitlab:gitlab.example.com:42!7");
+        assert_eq!(gitlab.reason, "detail read failed");
+        // An instance-level legacy string whose reason starts
+        // with a spaceless word loads as a bare reason, never as
+        // a handle named after that word — alongside the real
+        // forge handles above, so rendering alone cannot mask
+        // the difference — and renders back to the same string.
+        let unscannable: StoredUnknownItem =
+            serde_json::from_str("\"unscannable: detail\"").unwrap();
+        assert_eq!(unscannable.handle, "");
+        assert_eq!(unscannable.reason, "unscannable: detail");
+        assert_eq!(unscannable.render(), "unscannable: detail");
+        let unreachable: StoredUnknownItem =
+            serde_json::from_str("\"unreachable: connection refused\"").unwrap();
+        assert_eq!(unreachable.handle, "");
+        assert_eq!(unreachable.reason, "unreachable: connection refused");
         let bare: StoredUnknownItem = serde_json::from_str("\"just a reason\"").unwrap();
         assert_eq!(bare.handle, "");
         assert_eq!(bare.reason, "just a reason");
