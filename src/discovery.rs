@@ -1275,7 +1275,7 @@ fn user_maintains_package(
             // the name is a group id and the entry carries
             // neither whois email nor realname, so the
             // flattened list cannot tell whether the grant belongs
-            // to the person `user` or to the group. The expansion
+            // to the person `user` or to the group. The group check
             // below answers Yes under the group reading only when
             // `user` is a group member; a No there would drop a
             // grant the read cannot disprove, so it fails closed:
@@ -1287,13 +1287,16 @@ fn user_maintains_package(
             let unprovable = maintainers
                 .iter()
                 .any(|role| role.name == user && groups.contains(&role.name));
-            let logins = expand_maintainer_logins(maintainers, groups, |group| {
-                memberships
-                    .members(source, group)
-                    .map(|members| members.into_iter().collect())
-            })
-            .map_err(|error| format!("maintainer read failed: {error}"))?;
-            if logins.contains(user) {
+            // Unlike a direct grant, a group match cannot mask a later read failure.
+            let mut member = false;
+            for role in maintainers {
+                if groups.contains(&role.name) {
+                    member |= memberships
+                        .is_group_member(source, &role.name, user)
+                        .map_err(|error| format!("maintainer read failed: {error}"))?;
+                }
+            }
+            if member {
                 return Ok(true);
             }
             if unprovable {
@@ -3829,13 +3832,14 @@ mod tests {
         source = source.with_group_members("team", Ok(vec!["carol".to_string()]));
         let mut lookups = 0;
         let mut directory = GroupDirectory::new(&source);
+        let memberships = GroupMembershipCache::new();
         assert!(user_maintains_package(
             &source,
             "carol",
             "devel:foo",
             "foo",
             &mut directory,
-            &GroupMembershipCache::new(),
+            &memberships,
             &mut lookups,
             10
         )
@@ -3846,11 +3850,50 @@ mod tests {
             "devel:foo",
             "foo",
             &mut directory,
-            &GroupMembershipCache::new(),
+            &memberships,
             &mut lookups,
             10
         )
         .unwrap());
+        assert_eq!(source.group_members_calls(), 1);
+    }
+
+    #[test]
+    fn package_group_match_does_not_mask_a_later_failure() {
+        let roles = ["team", "unavailable"]
+            .into_iter()
+            .map(|name| NamedRole {
+                name: name.into(),
+                role: "maintainer".into(),
+                email: None,
+                realname: None,
+            })
+            .collect();
+        let source = FakeSource::new(vec![])
+            .with_maintainers("devel:foo", "foo", Ok(roles))
+            .with_group_list(vec!["team".into(), "unavailable".into()])
+            .with_group_members("team", Ok(vec!["carol".into()]))
+            .with_group_members("unavailable", Err(geectl_error("offline")));
+        let mut directory = GroupDirectory::new(&source);
+        let memberships = GroupMembershipCache::new();
+        let mut lookups = 0;
+        for _ in 0..2 {
+            let reason = user_maintains_package(
+                &source,
+                "carol",
+                "devel:foo",
+                "foo",
+                &mut directory,
+                &memberships,
+                &mut lookups,
+                2,
+            )
+            .unwrap_err();
+            assert!(reason.starts_with("maintainer read failed:"));
+            assert!(reason.contains("offline"));
+        }
+        assert_eq!(source.group_members_calls(), 3);
+        assert_eq!(lookups, 2);
     }
 
     #[test]
