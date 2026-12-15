@@ -16586,7 +16586,8 @@ fn follow_up_write_obs(
     }
     let report = geectl::working_copy::commit(
         &mut wc,
-        &client,
+        Some(&client),
+        &instance.url,
         &config,
         message,
         geectl::working_copy::ServiceSkips::none(),
