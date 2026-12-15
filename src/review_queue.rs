@@ -23464,11 +23464,11 @@ mod tests {
             .unwrap();
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                &crate::test_support::obs_file_url(OBS_FILING_URL, "openSUSE:Factory", "foo", "_meta"),
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:foo\" package=\"foo\"/></package>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/bar/_meta",
+                &crate::test_support::obs_file_url(OBS_FILING_URL, "openSUSE:Factory", "bar", "_meta"),
                 "<package name=\"bar\" project=\"openSUSE:Factory\"><title>bar</title></package>",
             )
             .with(
@@ -23592,11 +23592,11 @@ mod tests {
         let store = queued_foo_store(&path);
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                &crate::test_support::obs_file_url(OBS_FILING_URL, "openSUSE:Factory", "foo", "_meta"),
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:foo\" package=\"foo\"/></package>",
             )
             .with(
-                "https://staging.obs.example/public/source/openSUSE:Factory/foo/_meta",
+                &crate::test_support::obs_file_url("https://staging.obs.example", "openSUSE:Factory", "foo", "_meta"),
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:staging\" package=\"foo\"/></package>",
             );
         let scan = filing_url_scan();
@@ -23626,11 +23626,11 @@ mod tests {
         let store = queued_foo_store(&path);
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                &crate::test_support::obs_file_url(OBS_FILING_URL, "openSUSE:Factory", "foo", "_meta"),
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:foo\" package=\"foo\"/></package>",
             )
             .with_status(
-                "https://staging.obs.example/public/source/openSUSE:Factory/foo/_meta",
+                &crate::test_support::obs_file_url("https://staging.obs.example", "openSUSE:Factory", "foo", "_meta"),
                 500,
                 "boom",
             );

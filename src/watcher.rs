@@ -1020,8 +1020,11 @@ mod tests {
         let mut specs = FakeHttpClient::new();
         for name in ["a", "b", "c", "d"] {
             specs = specs.with(
-                &format!(
-                    "https://api.opensuse.org/public/source/openSUSE:Factory/{name}/{name}.spec"
+                &crate::test_support::obs_file_url(
+                    "https://api.opensuse.org",
+                    "openSUSE:Factory",
+                    name,
+                    &format!("{name}.spec"),
                 ),
                 "Version: 1\n",
             );
