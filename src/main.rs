@@ -2026,12 +2026,13 @@ fn obs_credentials_for_default() -> Result<(String, Option<Credentials>), Geectl
 }
 
 /// Build the OBS client on the given HTTP client, for the given
-/// API URL: authenticated when credentials are present, anonymous
-/// otherwise. The client and the credentials resolve for the same
-/// URL: `with_credentials` would pin the client to the production
-/// API while the credentials came from a custom default, pairing
-/// one instance's credentials with production. One construction
-/// path for the pipeline and the hygiene subcommand.
+/// API URL: authenticated when credentials are present, and failing
+/// closed without them — geectl 0.4.0 builds no anonymous client.
+/// The client and the credentials resolve for the same URL:
+/// `with_credentials` would pin the client to the production API
+/// while the credentials came from a custom default, pairing one
+/// instance's credentials with production. One construction path
+/// for the pipeline and the hygiene subcommand.
 fn obs_client<'a>(
     http: &'a dyn geectl::http::HttpClient,
     url: &str,
@@ -2039,7 +2040,7 @@ fn obs_client<'a>(
 ) -> Result<geectl::obs::ObsClient<'a>, GeectlError> {
     match credentials {
         Some(creds) => geectl::obs::ObsClient::with_base_and_credentials(http, url, creds.clone()),
-        None => geectl::obs::ObsClient::with_base(http, url),
+        None => geectl::obs::ObsClient::with_base_and_credentials(http, url, Credentials::None),
     }
 }
 

@@ -31,7 +31,7 @@ fn watcher_for(foo_spec_version: &str, distrowatch_html: &str) -> Watcher<'stati
         );
     let http: &'static FakeHttpClient = Box::leak(Box::new(http));
     let obs: &'static geectl::obs::ObsClient<'static> =
-        Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        Box::leak(Box::new(freshcrab::test_support::test_obs_client(http)));
     let dry_run: &'static DryRun = Box::leak(Box::new(DryRun::new(false)));
     Watcher::new(http, FactoryClient::new(obs), None, dry_run)
 }
@@ -123,7 +123,7 @@ fn dry_run_watcher_prints_would_queue_and_writes_nothing() {
         );
     let http: &'static FakeHttpClient = Box::leak(Box::new(http));
     let obs: &'static geectl::obs::ObsClient<'static> =
-        Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        Box::leak(Box::new(freshcrab::test_support::test_obs_client(http)));
     let dry_run: &'static DryRun = Box::leak(Box::new(dry_run));
     let watcher = Watcher::new(http, FactoryClient::new(obs), None, dry_run);
     let entry = watcher.check_package("foo").unwrap().entry.unwrap();

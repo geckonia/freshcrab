@@ -34,7 +34,7 @@ fn payload() -> SrPayload {
 /// package-scoped search URL is no longer queried at filing time.
 fn hop_search_url() -> String {
     let probe = FakeHttpClient::new();
-    let obs = ObsClient::new(&probe);
+    let obs = freshcrab::test_support::test_obs_client(&probe);
     obs.search_url_for_target("home:scarabeus_iv", "foo", "devel:languages:python", "foo")
         .unwrap()
 }
@@ -214,16 +214,16 @@ fn live_posts_xml_and_returns_request_id() {
 
 #[test]
 fn live_without_credentials_fails_closed() {
-    let live = DryRun::new(false);
     let http = FakeHttpClient::new().with_post(
         "https://api.opensuse.org/request?cmd=create&addrevision=1",
         "<request id=\"1400001\"></request>",
     );
-    // No credentials on the OBS client.
-    let obs = ObsClient::new(&http);
-    let filing = SrFiling::new(&obs, &live, geectl::validators::ValidatorRegistry::new());
-    assert!(filing.file(&payload()).is_err());
-    // The POST count is zero.
+    // No credentials: geectl 0.4.0 refuses to build the client at
+    // all, so the filing never starts and no POST is attempted.
+    let Err(err) = ObsClient::with_credentials(&http, Credentials::None) else {
+        panic!("client built without credentials");
+    };
+    assert_eq!(err.kind(), ErrorKind::MissingCredentials);
     assert!(http.posted().is_empty());
 }
 
