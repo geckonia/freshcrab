@@ -2924,11 +2924,7 @@ impl std::ops::Deref for StatusQueue {
 
 impl StatusQueue {
     pub(crate) fn open(path: &str) -> Result<Self, QueueError> {
-        let mut queue = Queue::empty(path, None);
-        if Path::new(path).exists() {
-            queue.load_from_text(queue.read_text()?)?;
-        }
-        Ok(Self(queue))
+        Queue::read_store(path).map(Self)
     }
 }
 
@@ -2994,9 +2990,18 @@ impl Queue {
     /// still land a heartbeat without taking the lock. Status uses
     /// `StatusQueue` instead, since it never writes.
     pub fn open_read(path: &str) -> Result<Self, QueueError> {
+        let mut queue = Self::read_store(path)?;
+        queue.refresh_loaded_snapshots();
+        Ok(queue)
+    }
+
+    fn read_store(path: &str) -> Result<Self, QueueError> {
         let mut queue = Self::empty(path, None);
-        if Path::new(path).exists() {
-            queue.load()?;
+        if Path::new(path)
+            .try_exists()
+            .map_err(|e| QueueError(format!("cannot inspect queue file {path}: {e}")))?
+        {
+            queue.load_from_text(queue.read_text()?)?;
         }
         Ok(queue)
     }
@@ -8575,6 +8580,19 @@ mod tests {
         assert_eq!(foo.upstream_version, "2.0");
         assert_eq!(q2.find("bar").unwrap().status, "blocked");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn queue_readers_distinguish_missing_files_from_lookup_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("store");
+        let path = parent.join("queue.json");
+        let path = path.to_str().unwrap();
+        assert!(StatusQueue::open(path).unwrap().entries().is_empty());
+        fs::write(parent, "").unwrap();
+        assert!(StatusQueue::open(path).is_err());
+        assert!(Queue::open_read(path).is_err());
     }
 
     #[test]
