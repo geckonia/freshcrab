@@ -711,13 +711,14 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
 /// board's open shape; `counts` tallies the open items by status;
 /// `budget` is the month/today spend with the attribution
 /// breakdown, or `null` when the ledger cannot be read;
-/// `in_flight` is the same answer `--in-flight` gates on.
+/// `in_flight` is the same answer `--in-flight` gates on,
+/// fail-closed: an unreadable store reads as busy, never idle.
 /// `packages` narrows the open items (and the counts) to the
 /// named packages; the budget and in-flight answers are global
 /// and ignore it. `queue_error` names the queue load failure, or
 /// is `null` when the store read — an unreadable store reads as
-/// empty open items and no work in flight, so the failure must
-/// be visible in the document, not silent.
+/// empty open items, so the failure must be visible in the
+/// document, not silent.
 pub fn run_status_json(
     packages: Option<&[String]>,
     queue_path: &str,
@@ -754,12 +755,16 @@ pub fn run_status_json(
         })
     });
     let in_flight = in_flight_entries(&data, now);
+    // Fail-closed, like `--in-flight`: a queue that cannot be
+    // loaded is busy, never idle — the entries are empty because
+    // the store did not read, not because no work is in flight.
+    let in_flight_busy = data.queue_error.is_some() || !in_flight.is_empty();
     let doc = serde_json::json!({
         "open": open.iter().map(|entry| open_item_json(entry, now)).collect::<Vec<_>>(),
         "counts": counts,
         "budget": budget,
         "in_flight": {
-            "in_flight": !in_flight.is_empty(),
+            "in_flight": in_flight_busy,
             "entries": in_flight,
         },
         "queue_error": data.queue_error,
@@ -5015,6 +5020,11 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(doc["in_flight"], true);
         assert!(doc["error"].is_string(), "doc was: {text}");
+        // The plain `status --json` view agrees on the same file:
+        // its in-flight answer fails closed too.
+        let status_text = run_status_json(None, &queue_path, &config_path).unwrap();
+        let status_doc: serde_json::Value = serde_json::from_str(&status_text).unwrap();
+        assert_eq!(status_doc["in_flight"]["in_flight"], true);
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
     }
@@ -5031,6 +5041,14 @@ mod tests {
         let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert!(doc["queue_error"].is_string(), "doc was: {text}");
         assert_eq!(doc["open"], serde_json::json!([]));
+        // The in-flight answer fails closed on the same file:
+        // busy, never idle, like the `--in-flight` view.
+        assert_eq!(doc["in_flight"]["in_flight"], true);
+        let (in_flight_text, in_flight_busy) =
+            run_status_in_flight(&queue_path, &config_path, true).unwrap();
+        assert!(in_flight_busy, "text was: {in_flight_text}");
+        let in_flight_doc: serde_json::Value = serde_json::from_str(&in_flight_text).unwrap();
+        assert_eq!(in_flight_doc["in_flight"], true);
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
         let _ = std::fs::remove_file(&config_path);
     }
