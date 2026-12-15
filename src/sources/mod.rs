@@ -63,6 +63,18 @@ pub enum ForgeKind {
 }
 
 impl ForgeKind {
+    /// Every variant, in one place: the enumeration other code
+    /// iterates — a new variant belongs here, so a list built
+    /// from it cannot silently omit one.
+    pub const ALL: [ForgeKind; 6] = [
+        ForgeKind::Obs,
+        ForgeKind::Gitea,
+        ForgeKind::GitHub,
+        ForgeKind::GitLab,
+        ForgeKind::Bugwarden,
+        ForgeKind::Jira,
+    ];
+
     /// The config spelling (`forges:` in `config.yaml`).
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -90,6 +102,19 @@ impl ForgeKind {
             ForgeKind::Bugwarden => "bugzilla:",
             ForgeKind::Jira => "jira:",
         }
+    }
+
+    /// True when `text` starts with a known queue-handle prefix
+    /// (`"obs:"`, `"gitea:"`, ...): every queue handle carries
+    /// one, so the legacy string form of a stored unknown item
+    /// only splits a handle off when the part before the first
+    /// `": "` carries one — any other part is the first word of
+    /// an instance-level reason, never a handle. Reads the one
+    /// prefix table, so a prefix rename lands once.
+    pub fn has_handle_prefix(text: &str) -> bool {
+        Self::ALL
+            .iter()
+            .any(|forge| text.starts_with(forge.handle_prefix()))
     }
 
     /// True for the forges geectl covers: their reads go through
@@ -777,6 +802,31 @@ mod tests {
             assert_eq!(name.parse::<ForgeKind>().unwrap(), kind);
         }
         assert!("bitbucket".parse::<ForgeKind>().is_err());
+    }
+
+    #[test]
+    fn has_handle_prefix_matches_only_forge_handles() {
+        // Every builder handle starts with a forge prefix;
+        // anything else — a bare word, a word that merely
+        // starts with a forge name, a handle-shaped string
+        // without the prefix — is not a handle.
+        assert!(ForgeKind::has_handle_prefix("obs:1"));
+        assert!(ForgeKind::has_handle_prefix(
+            "gitea:production:owner/repo#12"
+        ));
+        assert!(ForgeKind::has_handle_prefix(
+            "github:github.com:geckonia/freshcrab#12"
+        ));
+        assert!(ForgeKind::has_handle_prefix(
+            "gitlab:gitlab.example.com:42!7"
+        ));
+        assert!(ForgeKind::has_handle_prefix("bugzilla:production:123"));
+        assert!(ForgeKind::has_handle_prefix("jira:production:KEY-1"));
+        assert!(!ForgeKind::has_handle_prefix("unscannable"));
+        assert!(!ForgeKind::has_handle_prefix("obsolete:1"));
+        assert!(!ForgeKind::has_handle_prefix("production:obs:1"));
+        assert!(!ForgeKind::has_handle_prefix("obs"));
+        assert!(!ForgeKind::has_handle_prefix(""));
     }
 
     #[test]
