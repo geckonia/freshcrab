@@ -7582,15 +7582,17 @@ mod tests {
 
     #[test]
     fn config_cache_reloads_only_when_the_file_changed() {
-        let path =
-            std::env::temp_dir().join(format!("freshcrab-webui-cache-{}.yaml", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        std::fs::write(
-            &path,
-            "ui_port: 9001
-",
-        )
-        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        // Consecutive writes can share a filesystem timestamp.
+        let write_config = |port, seconds| {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&path).unwrap();
+            writeln!(file, "ui_port: {port}").unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds))
+                .unwrap();
+        };
+        write_config(9001, 10);
         let mut cache = ConfigCache::default();
         let mut config = Config::default();
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
@@ -7601,12 +7603,7 @@ mod tests {
         );
         // A changed file reloads; a missing file falls back to
         // the defaults, like the status path, and records the error.
-        std::fs::write(
-            &path,
-            "ui_port: 9002
-",
-        )
-        .unwrap();
+        write_config(9002, 20);
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
         assert_eq!(config.ui_port, 9002);
         std::fs::remove_file(&path).unwrap();
@@ -7615,16 +7612,10 @@ mod tests {
         assert!(cache.gate.last_error.is_some());
         assert!(cache.config_error().is_some());
         // A restored file reloads again and clears the error.
-        std::fs::write(
-            &path,
-            "ui_port: 9003
-",
-        )
-        .unwrap();
+        write_config(9003, 30);
         cache.reload_if_stale(path.to_str().unwrap(), &mut config);
         assert_eq!(config.ui_port, 9003);
         assert!(cache.config_error().is_none());
-        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
