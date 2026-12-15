@@ -774,8 +774,8 @@ pub fn run_status_json(
     // loaded is busy, never idle — the entries are empty because
     // the store did not read, not because no work is in flight.
     let in_flight_busy = data.queue_error.is_some() || !in_flight.is_empty();
-    let doc = serde_json::json!({
-        "open": open.iter().map(|entry| open_item_json(entry, now)).collect::<Vec<_>>(),
+    let mut doc = serde_json::json!({
+        "open": null,
         "counts": counts,
         "budget": budget,
         "in_flight": {
@@ -784,6 +784,12 @@ pub fn run_status_json(
         },
         "queue_error": data.queue_error,
     });
+    // Move the items in directly: json! would copy every event journal again.
+    doc["open"] = serde_json::Value::Array(
+        open.into_iter()
+            .map(|entry| open_item_json(entry, now))
+            .collect(),
+    );
     serde_json::to_string_pretty(&doc).map_err(|e| format!("cannot serialize status JSON: {e}"))
 }
 
