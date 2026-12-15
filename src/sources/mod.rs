@@ -64,8 +64,9 @@ pub enum ForgeKind {
 
 impl ForgeKind {
     /// Every variant, in one place: the enumeration other code
-    /// iterates — a new variant belongs here, so a list built
-    /// from it cannot silently omit one.
+    /// iterates. Hand-maintained — a new variant must be added
+    /// here too; nothing enforces it, and an omission silently
+    /// narrows `has_handle_prefix`.
     pub const ALL: [ForgeKind; 6] = [
         ForgeKind::Obs,
         ForgeKind::Gitea,
