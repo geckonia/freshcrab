@@ -69,6 +69,22 @@ pub fn test_obs_client_with_base<'a>(
     .expect("test credentials are a Basic pair")
 }
 
+/// The URL the credentialed `ObsClient` requests for a package file:
+/// `{base}/source/{project}/{package}/{file}` — the authenticated
+/// route geectl 0.4.0 reads, never the `/public/` route the
+/// credential-less client used. Fixtures that feed an `ObsClient`
+/// build their URLs here, so the route lives in one place and a
+/// route change is a single edit, not a fixture-by-fixture tail.
+pub fn obs_file_url(base: &str, project: &str, package: &str, file: &str) -> String {
+    format!(
+        "{}/source/{}/{}/{}",
+        base.trim_end_matches('/'),
+        project,
+        package,
+        file
+    )
+}
+
 /// One host's token as a per-host map, for the single-host fixtures.
 /// Unit tests only: the daemon ingest and registry fixtures use it.
 #[cfg(test)]
