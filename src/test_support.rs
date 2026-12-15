@@ -42,6 +42,22 @@ pub fn dry() -> DryRun {
     DryRun::new(true)
 }
 
+/// A credentialed OBS client over `http` for tests: geectl 0.4.0
+/// builds no client without credentials, so the suites that used
+/// to construct the credential-less `ObsClient::new` build one
+/// with a Basic pair here. The fake HTTP layer matches on URL
+/// only and ignores the pair, so the values are arbitrary.
+pub fn test_obs_client(http: &dyn geectl::http::HttpClient) -> geectl::obs::ObsClient<'_> {
+    geectl::obs::ObsClient::with_credentials(
+        http,
+        geectl::auth::Credentials::Basic {
+            username: "test".to_string(),
+            password: "test".to_string(),
+        },
+    )
+    .expect("test credentials are a Basic pair")
+}
+
 /// One host's token as a per-host map, for the single-host fixtures.
 /// Unit tests only: the daemon ingest and registry fixtures use it.
 #[cfg(test)]

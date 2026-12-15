@@ -10792,7 +10792,7 @@ mod gate_tests {
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        Box::leak(Box::new(geectl::obs::ObsClient::new(http)))
+        Box::leak(Box::new(crate::test_support::test_obs_client(http)))
     }
 
     /// An OBS client over canned reads for Factory package `foo`
@@ -10804,7 +10804,7 @@ mod gate_tests {
             "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title></package>",
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        Box::leak(Box::new(geectl::obs::ObsClient::new(http)))
+        Box::leak(Box::new(crate::test_support::test_obs_client(http)))
     }
 
     /// An OBS client whose devel lookup fails: the `_meta` read
@@ -10816,7 +10816,7 @@ mod gate_tests {
             "boom",
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        Box::leak(Box::new(geectl::obs::ObsClient::new(http)))
+        Box::leak(Box::new(crate::test_support::test_obs_client(http)))
     }
 
     /// An HTTP client whose `_meta` read fails with a transient
@@ -10942,7 +10942,7 @@ mod gate_tests {
             failures: 1,
         };
         let http: &'static FlakyMetaHttp = Box::leak(Box::new(http));
-        let obs = geectl::obs::ObsClient::new(http);
+        let obs = crate::test_support::test_obs_client(http);
         let found = devel_project_with_retry(&obs, "openSUSE:Factory", "foo").unwrap();
         assert_eq!(
             found,
@@ -10965,7 +10965,7 @@ mod gate_tests {
             failures: 3,
         };
         let http: &'static FlakyMetaHttp = Box::leak(Box::new(http));
-        let obs = geectl::obs::ObsClient::new(http);
+        let obs = crate::test_support::test_obs_client(http);
         assert!(devel_project_with_retry(&obs, "openSUSE:Factory", "foo").is_err());
         assert_eq!(*http.calls.lock().unwrap(), 3);
     }
@@ -12728,7 +12728,7 @@ mod gate_tests {
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        let obs = Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
         let path = tmp_path();
         let queue = Queue::open(&path).unwrap();
         let entry = gate_entry("1.0", "2.0");
@@ -12798,7 +12798,7 @@ mod gate_tests {
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        Box::leak(Box::new(geectl::obs::ObsClient::new(http)))
+        Box::leak(Box::new(crate::test_support::test_obs_client(http)))
     }
 
     #[test]
@@ -13027,7 +13027,7 @@ mod gate_tests {
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        let obs = Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
         let source = PipelineGateSource::new(
             obs,
             InstanceIdentities::new(),
@@ -13189,7 +13189,7 @@ mod gate_tests {
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        let obs = Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
         let source = PipelineGateSource::new(
             obs,
             identities,

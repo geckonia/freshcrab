@@ -1204,11 +1204,11 @@ mod tests {
                 "https://api.suse.example/public/source/SUSE:SLE-15-SP6/foo/foo.spec",
                 "suse spec",
             );
-        let default_obs = ObsClient::new(&http);
+        let default_obs = crate::test_support::test_obs_client(&http);
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
         );
         clients.insert(
             "suse".to_string(),
@@ -1272,11 +1272,11 @@ mod tests {
                 "https://api.suse.example/public/source/SUSE:SLE-15-SP6/foo/foo.spec",
                 "suse spec",
             );
-        let default_obs = ObsClient::new(&http);
+        let default_obs = crate::test_support::test_obs_client(&http);
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
         );
         clients.insert(
             "suse".to_string(),
@@ -1333,11 +1333,11 @@ mod tests {
             "https://src.opensuse.org/api/v1/user",
             r#"{"login": "scarabeus_iv", "full_name": "Tomas Chvatal", "email": "tomas.chvatal@gmail.com"}"#,
         );
-        let default_obs = ObsClient::new(&http);
+        let default_obs = crate::test_support::test_obs_client(&http);
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
         );
         clients.insert(
             "suse".to_string(),
@@ -1382,11 +1382,11 @@ mod tests {
         // with the instance it was resolved for, whatever label it
         // is asked about.
         let http = FakeHttpClient::new();
-        let default_obs = ObsClient::new(&http);
+        let default_obs = crate::test_support::test_obs_client(&http);
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
         );
         clients.insert(
             "suse".to_string(),
@@ -1474,11 +1474,11 @@ mod tests {
         // to it, and a view literally named `default` on another
         // URL is not the default instance.
         let http = FakeHttpClient::new();
-        let default_obs = ObsClient::new(&http);
+        let default_obs = crate::test_support::test_obs_client(&http);
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
         );
         clients.insert(
             "suse".to_string(),
@@ -1541,7 +1541,7 @@ mod tests {
     #[test]
     fn resolve_instance_on_a_single_client_gateway() {
         let http = FakeHttpClient::new();
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let gateway = GeectlObsGateway::new(&obs);
         // One client only: it IS the default client, so the empty
         // label and the `default` label both resolve to it. The
@@ -1580,11 +1580,11 @@ mod tests {
     #[test]
     fn for_instance_refuses_an_alias_with_no_client() {
         let http = FakeHttpClient::new();
-        let default_obs = ObsClient::new(&http);
+        let default_obs = crate::test_support::test_obs_client(&http);
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), ObsClient::new(&http)),
+            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
             &default_obs,
@@ -1612,7 +1612,7 @@ mod tests {
             "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
             "default spec",
         );
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let gateway = GeectlObsGateway::new(&obs);
         // One client only: an empty label routes to it, as
         // does a label naming the default alias — the single
@@ -1657,7 +1657,7 @@ mod tests {
             "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
             "default spec",
         );
-        let default_obs = ObsClient::new(&http);
+        let default_obs = crate::test_support::test_obs_client(&http);
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "suse".to_string(),
@@ -2141,7 +2141,7 @@ mod tests {
     #[test]
     fn dry_run_filing_lines_reach_freshcrab_plan() {
         let http = FakeHttpClient::new();
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let gateway = GeectlObsGateway::new(&obs);
         let dry = DryRun::new(true);
 
@@ -2269,7 +2269,7 @@ mod tests {
     #[test]
     fn file_maintenance_update_gitea_target_without_client_fails_closed() {
         let http = FakeHttpClient::new();
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let gateway = GeectlObsGateway::new(&obs);
         let dry = DryRun::new(true);
         let options =
@@ -2307,7 +2307,7 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/pool/foo",
                 r#"{"owner": {"login": "pool"}, "name": "foo", "full_name": "pool/foo", "default_branch": "factory", "private": false, "clone_url": "https://src.opensuse.org/pool/foo.git", "ssh_url": "gitea@src.opensuse.org:pool/foo.git"}"#,
             );
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -2336,7 +2336,7 @@ mod tests {
                 404,
                 "404 page not found",
             );
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -2370,7 +2370,7 @@ mod tests {
                 }
             }"#,
         );
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -2416,7 +2416,7 @@ mod tests {
                 "Reviewers": ["alice", "bob"],
             }"#,
         );
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",
@@ -2457,7 +2457,7 @@ mod tests {
                 "https://src.opensuse.org/api/v1/repos/devel:foo/foo",
                 r#"{"owner": {"login": "devel:foo"}, "name": "foo", "full_name": "devel:foo/foo", "default_branch": "factory", "private": false, "clone_url": "https://src.opensuse.org/devel:foo/foo.git", "ssh_url": "gitea@src.opensuse.org:devel:foo/foo.git"}"#,
             );
-        let obs = ObsClient::new(&http);
+        let obs = crate::test_support::test_obs_client(&http);
         let gitea = GiteaClient::with_base(
             &http,
             "https://src.opensuse.org",

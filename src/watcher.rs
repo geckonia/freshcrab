@@ -542,7 +542,7 @@ mod tests {
         http: &'static FakeHttpClient,
         dry_run: &'static DryRun,
     ) -> Watcher<'static> {
-        let obs = Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
         Watcher::new(http, FactoryClient::new(obs), None, dry_run)
     }
 
@@ -806,7 +806,7 @@ mod tests {
         dry_run: &'static DryRun,
         policy: Box<dyn UpdatePolicy + 'static>,
     ) -> Watcher<'static> {
-        let obs = Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
         Watcher::new(http, FactoryClient::new(obs), None, dry_run).with_policy(policy)
     }
 
@@ -1116,7 +1116,7 @@ mod tests {
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
-        let obs = Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
         let watcher = Watcher::new(
             http,
             FactoryClient::new(obs),
@@ -1225,7 +1225,7 @@ mod tests {
         dry_run: &'static DryRun,
         repo: &'static str,
     ) -> Watcher<'static> {
-        let obs = Box::leak(Box::new(geectl::obs::ObsClient::new(http)));
+        let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
         let checker = crate::collectors::upstream::GithubReleasesChecker::new(http, repo);
         Watcher::new(
             http,
