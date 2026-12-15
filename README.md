@@ -58,6 +58,35 @@ it. See `docs/architecture.md`.
 
 ## Run it (container)
 
+### Container image
+
+Every release publishes the image to `ghcr.io/geckonia/freshcrab`,
+tagged with the release version (no `:main`, no `:latest`):
+
+```sh
+podman pull ghcr.io/geckonia/freshcrab:v0.1.3
+```
+
+No image exists for releases tagged before this lands — the first
+published image is v0.1.3. Run the daemon from it:
+
+```sh
+mkdir -p state
+podman run --rm \
+  -e GEECTL_OBS_USERNAME=<username> -e GEECTL_OBS_PASSWORD=<password> \
+  -e GITHUB_TOKEN=<token> \
+  -v "$PWD/config.yaml:/app/config.yaml:ro,z" \
+  -v "$PWD/review_ruleset.json:/app/review_ruleset.json:ro,z" \
+  -v "$PWD/state:/app/state:z" \
+  -p 127.0.0.1:8080:8080 \
+  ghcr.io/geckonia/freshcrab:v0.1.3 \
+  --live --testing --config /app/config.yaml --queue /app/state/queue.json daemon
+```
+
+`--live --testing` does the real work and files nothing. Full detail —
+credentials, mounts, and the observer budget a live run needs — is in
+`docs/runbook.md` (Run the container).
+
 Build the image and run the watcher in report-only mode:
 
 ```sh
