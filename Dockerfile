@@ -53,9 +53,9 @@ RUN cargo build --release --locked
 # carries just the skill docs.
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS skill
 
-ARG PACKAGING_SKILL_TAG=v4.7.0
+ARG PACKAGING_SKILL_TAG=v4.7.1
 # The commit the tag points to, pinned alongside it and verified below.
-ARG PACKAGING_SKILL_SHA=ee5bd0eba2cef5a1d2d6cd6ee18b87fb8013a490
+ARG PACKAGING_SKILL_SHA=4f06b530651d0059a26a8b742a7e542c25f84977
 
 RUN zypper --non-interactive refresh && \
     zypper --non-interactive install --no-recommends git \
