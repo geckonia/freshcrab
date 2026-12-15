@@ -1021,7 +1021,7 @@ mod tests {
         for name in ["a", "b", "c", "d"] {
             specs = specs.with(
                 &crate::test_support::obs_file_url(
-                    "https://api.opensuse.org",
+                    geectl::obs::OBS_API_BASE,
                     "openSUSE:Factory",
                     name,
                     &format!("{name}.spec"),
