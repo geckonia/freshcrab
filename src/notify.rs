@@ -70,6 +70,7 @@ use crate::review_queue::ReviewRecord;
 use crate::url::{canonical_url, is_http_base, strip_api_suffix};
 use geectl::auth::same_api_url;
 use geectl::obs::OBS_API_BASE;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
@@ -485,6 +486,19 @@ pub enum NotifyEvent {
     },
 }
 
+/// The durable one-per-decision marker (#632): the escalation
+/// reason and the fingerprint of the snapshot the escalation
+/// was raised on, as separate fields. Both fields carry user
+/// text, so joining them into one string with a delimiter
+/// cannot round-trip: the delimiter may appear in either
+/// field, and splitting the joined marker back apart
+/// reconstructs the wrong reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EscalationMarker {
+    pub reason: String,
+    pub fingerprint: String,
+}
+
 impl NotifyEvent {
     /// The review-queue-item event for a record: emitted when
     /// classification lands it in the `mid`/`human` tier.
@@ -585,23 +599,27 @@ impl NotifyEvent {
         }
     }
 
-    /// The durable one-per-decision marker (#632):
-    /// `reason|fingerprint` for a blocked/escalated event,
-    /// `None` for every other kind. The queue stores it on the
-    /// entry (`escalation_notified`) so a re-escalation of the
-    /// same unknown notifies nothing across daemon restarts,
-    /// while a new unknown (a new fingerprint) notifies again.
-    pub fn escalation_marker(&self) -> Option<String> {
+    /// The durable one-per-decision marker (#632): the reason
+    /// and fingerprint of a blocked/escalated event, as
+    /// separate fields, `None` for every other kind. The queue
+    /// stores it on the entry (`escalation_notified`) so a
+    /// re-escalation of the same unknown notifies nothing
+    /// across daemon restarts, while a new unknown (a new
+    /// fingerprint) notifies again. The fields stay separate
+    /// because both carry user text: no delimiter separates
+    /// them unambiguously -- a pipe in the ask used to corrupt
+    /// the reason when promotion split the joined marker back
+    /// apart.
+    pub fn escalation_marker(&self) -> Option<EscalationMarker> {
         match self {
             NotifyEvent::BlockedEscalated {
                 reason,
                 fingerprint,
                 ..
-            } => Some(format!(
-                "{}|{}",
-                reason,
-                fingerprint.clone().unwrap_or_default()
-            )),
+            } => Some(EscalationMarker {
+                reason: reason.clone(),
+                fingerprint: fingerprint.clone().unwrap_or_default(),
+            }),
             _ => None,
         }
     }
@@ -2962,8 +2980,11 @@ mod tests {
             _ => panic!("blocked_package must build a BlockedEscalated event"),
         }
         assert_eq!(
-            event.escalation_marker().as_deref(),
-            Some("no devel project|updating:which path?")
+            event.escalation_marker(),
+            Some(EscalationMarker {
+                reason: "no devel project".to_string(),
+                fingerprint: "updating:which path?".to_string(),
+            })
         );
         // No handoff, no question: the reason discriminates, as
         // before — the marker keys on the reason alone.
@@ -2989,7 +3010,13 @@ mod tests {
             }
             _ => panic!("blocked_package must build a BlockedEscalated event"),
         }
-        assert_eq!(event.escalation_marker().as_deref(), Some("build failure|"));
+        assert_eq!(
+            event.escalation_marker(),
+            Some(EscalationMarker {
+                reason: "build failure".to_string(),
+                fingerprint: String::new(),
+            })
+        );
     }
 
     #[test]

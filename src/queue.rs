@@ -31,7 +31,7 @@ use crate::discovery::LegOutcome;
 use crate::dry_run::DryRun;
 use crate::gates::{record_gate_run, GateRecord, GateRun};
 use crate::ident::{forge_of_backend, package_of_target};
-use crate::notify::{Notifier, NotifyEvent};
+use crate::notify::{EscalationMarker, Notifier, NotifyEvent};
 use crate::review_queue::{
     cap_reached, compact_review_records, repair_review_records, ReviewRecord,
     TERMINAL_RETENTION_DAYS,
@@ -1465,27 +1465,28 @@ pub struct QueueEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<QueueEvent>,
     /// The durable "one notification per decision" marker (#632):
-    /// the escalation the notifier confirmed delivered, as
-    /// `reason|fingerprint`. The in-memory dedup covers one
-    /// run; this marker covers daemon restarts — a re-escalation
-    /// with the same marker notifies nothing, a new unknown
-    /// re-notifies. Cleared when a decision unparks the entry.
-    /// None on entries never escalated since this field landed;
-    /// omitted from the serialized store while none.
+    /// the escalation the notifier confirmed delivered, as the
+    /// reason and fingerprint in separate fields. The in-memory
+    /// dedup covers one run; this marker covers daemon restarts
+    /// — a re-escalation with the same marker notifies nothing,
+    /// a new unknown re-notifies. Cleared when a decision
+    /// unparks the entry. None on entries never escalated since
+    /// this field landed; omitted from the serialized store
+    /// while none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub escalation_notified: Option<String>,
+    pub escalation_notified: Option<EscalationMarker>,
     /// The outstanding escalation notification: the escalation
     /// the notifier recorded but has not confirmed delivered,
-    /// as `reason|fingerprint` — the same marker as
-    /// `escalation_notified`. The marker moves from here to
-    /// `escalation_notified` only when a flush confirms
-    /// delivery (see `promote_delivered_notifications`): a
-    /// failed send leaves it here, so the next run re-sends
+    /// as the reason and fingerprint in separate fields — the
+    /// same marker as `escalation_notified`. The marker moves
+    /// from here to `escalation_notified` only when a flush
+    /// confirms delivery (see `promote_delivered_notifications`):
+    /// a failed send leaves it here, so the next run re-sends
     /// it instead of suppressing the retry. None when nothing
     /// is outstanding; omitted from the serialized store
     /// while none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub escalation_pending: Option<String>,
+    pub escalation_pending: Option<EscalationMarker>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -3667,17 +3668,14 @@ impl Queue {
             let Some(marker) = entry.escalation_pending.clone() else {
                 continue;
             };
-            // The marker is `reason|fingerprint`: the reason
-            // rebuilds the event from the entry's current handoff,
-            // so the rebuilt event matches the recorded one when
-            // the handoff is unchanged — the normal case. A handoff
-            // that moved since the marker was set leaves the
-            // pending marker for the next escalation to supersede.
-            let reason = match marker.rsplit_once('|') {
-                Some((reason, _)) => reason,
-                None => marker.as_str(),
-            };
-            let event = NotifyEvent::blocked_package(entry, reason);
+            // The marker carries the reason separately from the
+            // fingerprint: the reason rebuilds the event from the
+            // entry's current handoff, so the rebuilt event matches
+            // the recorded one when the handoff is unchanged — the
+            // normal case. A handoff that moved since the marker
+            // was set leaves the pending marker for the next
+            // escalation to supersede.
+            let event = NotifyEvent::blocked_package(entry, &marker.reason);
             if self.notifier.was_told(&event, false) {
                 entry.escalation_notified = Some(marker);
                 entry.escalation_pending = None;
@@ -3720,11 +3718,7 @@ impl Queue {
             let Some(marker) = &entry.escalation_pending else {
                 continue;
             };
-            let reason = match marker.rsplit_once('|') {
-                Some((reason, _)) => reason,
-                None => marker.as_str(),
-            };
-            let event = NotifyEvent::blocked_package(entry, reason);
+            let event = NotifyEvent::blocked_package(entry, &marker.reason);
             self.notifier.notify(&event);
         }
         for record in &self.reviews {
@@ -18412,6 +18406,86 @@ mod tests {
         assert_eq!(journal.next.as_deref(), Some("mechanical: retry the build"));
         assert_eq!(journal.from, "waiting-user");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn escalation_marker_survives_pipe_in_ask() {
+        // A pipe in the ask used to corrupt the marker: the marker
+        // joined reason and fingerprint with `|`, and promotion
+        // recovered the reason with `rsplit_once('|')`, so an ask
+        // `A|B` rebuilt the reason as `choose|event:A` -- delivery
+        // never promoted, and the reopen re-sent with the wrong
+        // reason. The marker now carries the fields separately.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let client = Arc::new(
+            FakeHttpClient::new()
+                .with_post("https://discord.example/hook", "")
+                .with_post("https://slack.example/hook", ""),
+        );
+        q.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        ));
+        let record = HandoffRecord::new(
+            HandoffKind::Human,
+            "event",
+            HandoffProgress::default(),
+            vec![],
+            "A|B",
+            "evidence",
+            1,
+            "dispatcher",
+            Some(3000),
+        );
+        q.escalate_with_handoff("foo", "choose", Some(record), &live())
+            .unwrap();
+        let marker = q.find("foo").unwrap().escalation_pending.clone();
+        assert!(marker.is_some());
+        assert!(q.find("foo").unwrap().escalation_notified.is_none());
+        q.save_and_flush(&live()).unwrap();
+        // Delivered once, promoted: the marker moved, nothing is
+        // outstanding.
+        assert_eq!(client.posted().len(), 2);
+        assert_eq!(q.find("foo").unwrap().escalation_notified, marker);
+        assert!(q.find("foo").unwrap().escalation_pending.is_none());
+        drop(q);
+        // Reopen: no second send, and a repeat escalation of the
+        // same decision notifies nothing new.
+        let mut q = Queue::open(&path).unwrap();
+        let client = Arc::new(
+            FakeHttpClient::new()
+                .with_post("https://discord.example/hook", "")
+                .with_post("https://slack.example/hook", ""),
+        );
+        q.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        ));
+        q.notifier().flush(&live());
+        assert!(client.posted().is_empty());
+        let record = HandoffRecord::new(
+            HandoffKind::Human,
+            "event",
+            HandoffProgress::default(),
+            vec![],
+            "A|B",
+            "evidence",
+            1,
+            "dispatcher",
+            Some(3000),
+        );
+        q.escalate_with_handoff("foo", "choose", Some(record), &live())
+            .unwrap();
+        q.save_and_flush(&live()).unwrap();
+        assert!(client.posted().is_empty());
+        assert_eq!(q.find("foo").unwrap().escalation_notified, marker);
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
