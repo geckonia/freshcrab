@@ -13,6 +13,7 @@
 //! version, newest upstream version, collector source — and writes
 //! nothing to the queue.
 
+use crate::collectors::distrowatch::{DistrowatchCollector, DistrowatchSweep};
 use crate::collectors::upstream::UpstreamChecker;
 use crate::collectors::{
     confirmed_candidate, pypi_name, Candidate, Collector, CollectorOutcome, CollectorRead,
@@ -210,6 +211,14 @@ impl<'a> Watcher<'a> {
     /// prints what it WOULD queue and returns the entry (the caller
     /// decides whether to persist it; the queue also consults dry-run).
     pub fn check_package(&self, package: &str) -> Result<PackageCheck, WatchError> {
+        self.check_in_sweep(package, &DistrowatchSweep::default())
+    }
+
+    fn check_in_sweep(
+        &self,
+        package: &str,
+        sweep: &DistrowatchSweep,
+    ) -> Result<PackageCheck, WatchError> {
         // Leap targets are planned: fail loudly before any
         // network I/O, so no rate-limited collector requests are burned
         // (and no package names disclosed) for a refused target.
@@ -233,7 +242,11 @@ impl<'a> Watcher<'a> {
             }
         };
 
-        let collectors = collectors_for(self.http, package);
+        let collectors = collectors_with_distrowatch(
+            self.http,
+            package,
+            DistrowatchCollector::for_sweep(self.http, sweep),
+        );
         let (candidates, outcomes) = crate::collectors::collect_outcomes(package, &collectors);
         let upstream_ref = self.upstream.as_deref();
         // An upstream confirm that errors fails the confirmation:
@@ -351,8 +364,9 @@ impl<'a> Watcher<'a> {
         // twenty packages read as down for one. Built after the
         // sweep, once every affected package is known.
         let mut lost_warnings: Vec<(String, String, Vec<String>)> = Vec::new();
+        let sweep = DistrowatchSweep::default();
         for package in packages {
-            match self.check_package(package) {
+            match self.check_in_sweep(package, &sweep) {
                 Ok(check) => {
                     if let Some(entry) = check.entry {
                         entries.push(entry);
@@ -478,6 +492,14 @@ impl<'a> Watcher<'a> {
 /// Build the collector list for one package, in priority order. The PyPI
 /// collector is only included for Python packages, with the PyPI name.
 pub fn collectors_for<'a>(http: &'a dyn HttpClient, package: &str) -> Vec<Box<dyn Collector + 'a>> {
+    collectors_with_distrowatch(http, package, DistrowatchCollector::new(http))
+}
+
+fn collectors_with_distrowatch<'a>(
+    http: &'a dyn HttpClient,
+    package: &str,
+    distrowatch: DistrowatchCollector<'a>,
+) -> Vec<Box<dyn Collector + 'a>> {
     let mut collectors: Vec<Box<dyn Collector + 'a>> = vec![
         Box::new(crate::collectors::repology::RepologyCollector::new(http)),
         Box::new(crate::collectors::anitya::AnityaCollector::new(http)),
@@ -490,9 +512,7 @@ pub fn collectors_for<'a>(http: &'a dyn HttpClient, package: &str) -> Vec<Box<dy
             pypi_name: pypi,
         }));
     }
-    collectors.push(Box::new(
-        crate::collectors::distrowatch::DistrowatchCollector::new(http),
-    ));
+    collectors.push(Box::new(distrowatch));
     collectors
 }
 
@@ -968,6 +988,65 @@ mod tests {
     }
 
     #[test]
+    fn distrowatch_retries_losses_and_refreshes_between_sweeps() {
+        use crate::collectors::distrowatch::DISTROWATCH_URL;
+        use std::cell::Cell;
+
+        struct Pages(Cell<usize>);
+        impl HttpClient for Pages {
+            fn get(&self, url: &str) -> Result<String, HttpError> {
+                if url.starts_with("https://repology.org/") {
+                    return Ok(r#"[{"repo":"fedora_41","version":"2","status":"newest"}]"#.into());
+                }
+                if url.starts_with("https://release-monitoring.org/") {
+                    return Ok(r#"{"items":[]}"#.into());
+                }
+                assert_eq!(url, DISTROWATCH_URL);
+                let call = self.0.get() + 1;
+                self.0.set(call);
+                match call {
+                    1 => Err(HttpError::Other("offline".into())),
+                    2 => Ok("<table><tr><td>b</td><td>2</td></tr>".into()),
+                    3 => Ok("<table><tr><td>c</td><td>2</td></tr></table>".into()),
+                    _ => Ok("<table><tr><td>d</td><td>2</td></tr></table>".into()),
+                }
+            }
+
+            fn post(&self, _: &str, _: &str, _: Option<(&str, &str)>) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+
+        let mut specs = FakeHttpClient::new();
+        for name in ["a", "b", "c", "d"] {
+            specs = specs.with(
+                &format!(
+                    "https://api.opensuse.org/public/source/openSUSE:Factory/{name}/{name}.spec"
+                ),
+                "Version: 1\n",
+            );
+        }
+        let obs = geectl::obs::ObsClient::new(&specs);
+        let pages = Pages(Cell::new(0));
+        let watcher = Watcher::new(&pages, FactoryClient::new(&obs), None, live());
+        let (entries, coverage) = watcher.check_packages(&["a", "b", "c", "d"]);
+        assert_eq!(pages.0.get(), 3);
+        assert_eq!(coverage.packages[0].lost, ["distrowatch"]);
+        assert_eq!(coverage.packages[1].lost, ["distrowatch"]);
+        assert!(coverage.packages[2..].iter().all(|p| p.lost.is_empty()));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].package, "c");
+
+        let (entries, coverage) = watcher.check_packages(&["c", "d"]);
+        assert_eq!(pages.0.get(), 4);
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].package, "d");
+        watcher.check_package("d").unwrap();
+        assert_eq!(pages.0.get(), 5);
+    }
+
+    #[test]
     fn spec_without_version_is_not_probed() {
         // A spec with no Version field: the Factory read gives no
         // version, so no collector runs — the check is explicitly
@@ -985,6 +1064,7 @@ mod tests {
         assert!(!check.probed);
         assert!(check.outcomes.is_empty());
         let (entries, coverage) = watcher.check_packages(&["foo"]);
+        assert!(http.gets().iter().all(|url| !url.contains("distrowatch")));
         assert!(entries.is_empty());
         assert_eq!(coverage.checked, 0);
         assert!(coverage.failed.is_empty());

@@ -40,6 +40,8 @@ use html5ever::tokenizer::{
     BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::Mutex;
 
 pub const DISTROWATCH_URL: &str = "https://distrowatch.com/table.php?distribution=opensuse";
 
@@ -385,6 +387,20 @@ fn check_table_shape(sink: &PageSink) -> Result<(), HttpError> {
 /// target row is not a hit, and an unlisted package on a complete
 /// page reads a clean miss, never Lost.
 pub fn parse_distrowatch_page(html: &str, package: &str) -> Result<Option<Candidate>, HttpError> {
+    Ok(candidate(&parse_versions(html)?, package))
+}
+
+type Versions = HashMap<String, String>;
+
+fn candidate(versions: &Versions, package: &str) -> Option<Candidate> {
+    versions.get(package).map(|version| Candidate {
+        collector: "distrowatch",
+        version: version.clone(),
+        multi_source: false,
+    })
+}
+
+fn parse_versions(html: &str) -> Result<Versions, HttpError> {
     // One tokenizer pass feeds the single sink: it proves the
     // page complete and reads the rows together. The shape
     // verdict still gates the rows — a truncated page reads Lost
@@ -398,19 +414,15 @@ pub fn parse_distrowatch_page(html: &str, package: &str) -> Result<Option<Candid
     let sink = tokenizer.sink;
     check_table_shape(&sink)?;
     let mut saw_complete_row = false;
+    let mut versions = Versions::new();
     for cells in sink.rows.into_inner() {
-        let cells: Vec<String> = cells
-            .into_iter()
-            .map(|cell| cell.trim().to_string())
-            .collect();
-        if cells.len() >= 2 {
+        if let [name, version, ..] = cells.as_slice() {
             saw_complete_row = true;
-            if cells[0] == package && !cells[1].is_empty() {
-                return Ok(Some(Candidate {
-                    collector: "distrowatch",
-                    version: cells[1].clone(),
-                    multi_source: false,
-                }));
+            let version = version.trim();
+            if !version.is_empty() {
+                versions
+                    .entry(name.trim().to_owned())
+                    .or_insert_with(|| version.to_owned());
             }
         }
     }
@@ -419,16 +431,39 @@ pub fn parse_distrowatch_page(html: &str, package: &str) -> Result<Option<Candid
             "distrowatch page carries no complete table rows".to_string(),
         ));
     }
-    Ok(None)
+    Ok(versions)
+}
+
+#[derive(Default)]
+pub(crate) struct DistrowatchSweep(Mutex<Option<Versions>>);
+
+impl DistrowatchSweep {
+    fn lookup(&self, http: &dyn HttpClient, package: &str) -> Result<Option<Candidate>, HttpError> {
+        // Serialize the first fetch; a failed read leaves the next package free to retry.
+        let mut page = self.0.lock().unwrap();
+        let versions = match page.as_ref() {
+            Some(versions) => versions,
+            None => page.insert(parse_versions(&http.get(DISTROWATCH_URL)?)?),
+        };
+        Ok(candidate(versions, package))
+    }
 }
 
 pub struct DistrowatchCollector<'a> {
     http: &'a dyn HttpClient,
+    sweep: Option<&'a DistrowatchSweep>,
 }
 
 impl<'a> DistrowatchCollector<'a> {
     pub fn new(http: &'a dyn HttpClient) -> Self {
-        DistrowatchCollector { http }
+        DistrowatchCollector { http, sweep: None }
+    }
+
+    pub(crate) fn for_sweep(http: &'a dyn HttpClient, sweep: &'a DistrowatchSweep) -> Self {
+        Self {
+            http,
+            sweep: Some(sweep),
+        }
     }
 }
 
@@ -438,14 +473,42 @@ impl<'a> Collector for DistrowatchCollector<'a> {
     }
 
     fn latest_version(&self, package: &str) -> Result<Option<Candidate>, HttpError> {
-        let body = self.http.get(DISTROWATCH_URL)?;
-        parse_distrowatch_page(&body, package)
+        let Some(sweep) = self.sweep else {
+            return parse_distrowatch_page(&self.http.get(DISTROWATCH_URL)?, package);
+        };
+        sweep.lookup(self.http, package)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn concurrent_lookups_share_the_first_valid_page() {
+        let http = crate::http::FakeHttpClient::new().with(
+            DISTROWATCH_URL,
+            "<table><tr><td>foo</td><td> </td></tr>\
+             <tr><td> foo </td><td> 2 </td></tr>\
+             <tr><td>foo</td><td>3</td></tr></table>",
+        );
+        let sweep = DistrowatchSweep::default();
+        std::thread::scope(|scope| {
+            for package in ["foo", "missing", "Foo", "foo"] {
+                let (http, sweep) = (&http, &sweep);
+                scope.spawn(move || {
+                    let hit = DistrowatchCollector::for_sweep(http, sweep)
+                        .latest_version(package)
+                        .unwrap();
+                    assert_eq!(
+                        hit.as_ref().map(|c| c.version.as_str()),
+                        (package == "foo").then_some("2")
+                    );
+                });
+            }
+        });
+        assert_eq!(http.gets(), [DISTROWATCH_URL]);
+    }
 
     const FIXTURE: &str = r#"<html><body><table>
 <tr><th>Package</th><th>Version</th></tr>
