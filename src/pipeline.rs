@@ -9066,11 +9066,11 @@ mod discovery_tests {
             .unwrap();
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo-renamed\"/></package>",
             )
             .with_status(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/bar/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
                 404,
                 "not found",
             );
@@ -9135,7 +9135,7 @@ mod discovery_tests {
             .unwrap();
         queue.set_status("foo", "in_progress", &dry_run).unwrap();
         let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo-renamed\"/></package>",
         );
         let scan = InstanceScan {
@@ -9195,7 +9195,7 @@ mod discovery_tests {
             )
             .unwrap();
         let http = FakeHttpClient::new().with_status(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             500,
             "boom",
         );
@@ -9251,7 +9251,7 @@ mod discovery_tests {
             )
             .unwrap();
         let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo-renamed\"/></package>",
         );
         let scan = InstanceScan {
@@ -10772,23 +10772,23 @@ mod gate_tests {
     fn gate_obs() -> &'static geectl::obs::ObsClient<'static> {
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.spec",
                 "Name: foo\nVersion: 1.0\n",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.changes",
                 "",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/_meta",
                 "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/foo/_meta",
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -10800,7 +10800,7 @@ mod gate_tests {
     /// `<devel>` element, so the devel lookup reads `Ok(None)`.
     fn no_devel_gate_obs() -> &'static geectl::obs::ObsClient<'static> {
         let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title></package>",
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -10811,7 +10811,7 @@ mod gate_tests {
     /// answers 500, so the devel lookup reads `Err`.
     fn broken_gate_obs() -> &'static geectl::obs::ObsClient<'static> {
         let http = FakeHttpClient::new().with_status(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
             500,
             "boom",
         );
@@ -11028,23 +11028,23 @@ mod gate_tests {
     ) -> &'static geectl::obs::ObsClient<'static> {
         let mut http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.spec",
                 "Name: foo\nVersion: 1.0\n",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.changes",
                 "",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/_meta",
                 "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/foo/_meta",
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             );
         for (id, xml) in requests {
@@ -11075,23 +11075,23 @@ mod gate_tests {
     ) -> &'static geectl::obs::ObsClient<'static> {
         let mut http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo-renamed\"/></package>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo-renamed/foo-renamed.spec",
+                "https://api.opensuse.org/source/devel:foo/foo-renamed/foo-renamed.spec",
                 "Name: foo-renamed\nVersion: 1.0\n",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo-renamed/foo-renamed.changes",
+                "https://api.opensuse.org/source/devel:foo/foo-renamed/foo-renamed.changes",
                 "",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/_meta",
                 "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo-renamed/_meta",
+                "https://api.opensuse.org/source/devel:foo/foo-renamed/_meta",
                 "<package name=\"foo-renamed\" project=\"devel:foo\"><title>foo-renamed</title></package>",
             );
         for (id, xml) in requests {
@@ -11202,23 +11202,23 @@ mod gate_tests {
         ));
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.spec",
                 "Name: foo\nVersion: 1.0\n",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.changes",
                 "",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/_meta",
                 "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/foo/_meta",
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             )
             .with_status(
@@ -12055,7 +12055,7 @@ mod gate_tests {
     fn renamed_gate_obs() -> &'static geectl::obs::ObsClient<'static> {
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo-renamed\"/></package>",
             )
             .with(
@@ -12708,23 +12708,23 @@ mod gate_tests {
         // fetched, never a second devel lookup.
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.spec",
                 "Name: foo\nVersion: 1.0\n",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.changes",
                 "",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/_meta",
                 "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/foo/_meta",
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -12732,7 +12732,7 @@ mod gate_tests {
         let path = tmp_path();
         let queue = Queue::open(&path).unwrap();
         let entry = gate_entry("1.0", "2.0");
-        let factory_meta = "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta";
+        let factory_meta = "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta";
         // With the scope's resolution the gate never reads the
         // Factory meta, across two evaluations.
         let mut resolutions = std::collections::BTreeMap::new();
@@ -12750,7 +12750,9 @@ mod gate_tests {
         .with_devel_resolutions(resolutions);
         let _ = source.gate_input(&queue, "foo", &entry).unwrap();
         let _ = source.gate_input(&queue, "foo", &entry).unwrap();
-        assert!(!http.gets().iter().any(|url| url == factory_meta));
+        // The meta read is credentialed in geectl 0.4.0, so it
+        // lands in authed_gets, not gets.
+        assert!(!http.authed_gets().iter().any(|url| url == factory_meta));
         // Without it, the Factory meta is read once for both
         // evaluations — the per-run cache, not one read per call.
         let source = PipelineGateSource::new(
@@ -12763,7 +12765,7 @@ mod gate_tests {
         let _ = source.gate_input(&queue, "foo", &entry).unwrap();
         let _ = source.gate_input(&queue, "foo", &entry).unwrap();
         assert_eq!(
-            http.gets()
+            http.authed_gets()
                 .iter()
                 .filter(|url| *url == factory_meta)
                 .count(),
@@ -12778,23 +12780,23 @@ mod gate_tests {
     fn gate_obs_with_spec(spec: &str) -> &'static geectl::obs::ObsClient<'static> {
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.spec",
                 spec,
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.changes",
                 "",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/_meta",
                 "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/foo/_meta",
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -13006,24 +13008,24 @@ mod gate_tests {
         let queue = Queue::open(&path).unwrap();
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
             )
             .with_status(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.spec",
                 404,
                 "not found",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.changes",
                 "",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/_meta",
                 "<project name=\"devel:foo\"><title>devel:foo</title><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/foo/_meta",
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -13169,23 +13171,23 @@ mod gate_tests {
         // still counts: the flattened filter would drop him.
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/_meta",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
                 "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:foo\" package=\"foo\"/></package>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.spec",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.spec",
                 "Name: foo\nVersion: 1.0\n",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/foo.changes",
+                "https://api.opensuse.org/source/devel:foo/foo/foo.changes",
                 "",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/_meta",
                 "<project name=\"devel:foo\"><person userid=\"martin\" role=\"reviewer\"/><scmsync>https://src.opensuse.org/devel:foo/foo</scmsync></project>",
             )
             .with(
-                "https://api.opensuse.org/public/source/devel:foo/foo/_meta",
+                "https://api.opensuse.org/source/devel:foo/foo/_meta",
                 "<package name=\"foo\" project=\"devel:foo\"><title>foo</title></package>",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
