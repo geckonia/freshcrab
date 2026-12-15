@@ -2517,7 +2517,7 @@ mod tests {
     #[test]
     fn obs_client_binds_credentials_to_the_configured_url() {
         let http = freshcrab::http::FakeHttpClient::new().with(
-            "https://api.suse.example/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.suse.example/source/openSUSE:Factory/foo/foo.spec",
             "suse spec",
         );
         let creds = Some(geectl::auth::Credentials::Basic {
@@ -2534,11 +2534,11 @@ mod tests {
             "suse spec"
         );
         assert!(
-            http.gets().contains(
-                &"https://api.suse.example/public/source/openSUSE:Factory/foo/foo.spec".to_string()
+            http.authed_gets().contains(
+                &"https://api.suse.example/source/openSUSE:Factory/foo/foo.spec".to_string()
             ),
-            "expected the read on the custom base, got {:?}",
-            http.gets()
+            "expected the credentialed read on the custom base, got {:?}",
+            http.authed_gets()
         );
     }
 

@@ -53,7 +53,7 @@ fn meta_url(project: &str) -> String {
 }
 
 fn list_url(project: &str) -> String {
-    format!("https://api.opensuse.org/public/source/{project}")
+    format!("https://api.opensuse.org/source/{project}")
 }
 
 fn results_url(project: &str) -> String {
