@@ -755,6 +755,9 @@ pub fn reviewer_discovery_split(
         Some(user) => groups_of_user(obs_source, user, &mut directory, &memberships),
         None => Ok(Vec::new()),
     };
+    let group_names = obs_groups
+        .as_ref()
+        .map(|groups| groups.iter().map(String::as_str).collect::<BTreeSet<_>>());
     discovery.obs_leg = discover_leg(
         || {
             let groups = match &obs_groups {
@@ -797,8 +800,8 @@ pub fn reviewer_discovery_split(
                 // group resolution failed, so this closure only
                 // runs with the groups resolved — there is no
                 // empty fallback to take.
-                obs_groups
-                    .as_deref()
+                group_names
+                    .as_ref()
                     .expect("OBS groups resolved: the search errors otherwise"),
             );
         },
@@ -1437,7 +1440,7 @@ fn classify_obs(
     discovery: &mut ReviewerDiscovery,
     directory: &mut GroupDirectory<'_>,
     memberships: &GroupMembershipCache,
-    user_groups: &[String],
+    user_groups: &BTreeSet<&str>,
 ) {
     let handle = summary.reference.to_string();
     let Some(pull_request) = detail(
@@ -1581,7 +1584,7 @@ fn review_asked_of_user(
     memberships: &GroupMembershipCache,
     lookups: &mut usize,
     max_detail_lookups: usize,
-    user_groups: &[String],
+    user_groups: &BTreeSet<&str>,
 ) -> AskOutcome {
     let mut unknown: Option<String> = None;
     for part in review.reviewer.split(", ") {
@@ -1595,7 +1598,7 @@ fn review_asked_of_user(
         // by_group: the ask names the user when the group is
         // one of the user's own, resolved once per run.
         if let Some(group) = part.strip_prefix("group ") {
-            if user_groups.iter().any(|name| name == group) {
+            if user_groups.contains(group) {
                 return AskOutcome::Yes;
             }
             continue;
@@ -5477,6 +5480,49 @@ mod tests {
         ));
         // Unscoped keeps every row.
         assert!(in_scope(ForgeKind::GitLab, "group/sub/other", None));
+    }
+
+    #[test]
+    fn reviewer_discovery_keeps_user_and_group_identities_distinct() {
+        let mut source = FakeSource::new(vec![])
+            .with_group_list(vec!["team".to_string(), "carol".to_string()])
+            .with_group_members("team", Ok(vec!["carol".to_string()]))
+            .with_group_members("carol", Ok(vec!["dave".to_string()]));
+        let mut rows = Vec::new();
+        for (id, ask, group) in [
+            (1, "user carol", None),
+            (2, "group team", Some("team")),
+            (3, "user team", None),
+            (4, "group carol", Some("carol")),
+        ] {
+            let reference = PullRequestRef::Obs(id);
+            rows.push(summary(reference.clone(), "alice", PullRequestStatus::Open));
+            source = source.with_show(
+                &format!("obs:{id}"),
+                Ok(pull_request(
+                    reference,
+                    "alice",
+                    vec![opinion(ask, group, None)],
+                    None,
+                )),
+            );
+        }
+        source = source.with_search(PullRequestBackend::Obs, Ok(rows));
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(discovery.is_complete());
+        assert_eq!(discovery.bucket_b.len(), 2);
+        for id in [1, 2] {
+            assert!(discovery
+                .bucket_b
+                .iter()
+                .any(|item| item.reference == PullRequestRef::Obs(id)));
+        }
+        let searches = source.searches();
+        let (query, groups) = &searches[0];
+        assert_eq!(query.reviewer.as_deref(), Some("carol"));
+        assert_eq!(groups, &["team"]);
+        assert_eq!(source.group_list_calls(), 1);
+        assert_eq!(source.group_members_calls(), 2);
     }
 
     #[test]
