@@ -824,7 +824,7 @@ impl ObsGateway for GeectlObsGateway<'_> {
         // sees it: the public listing 404s on a project that exists
         // but is not publicly visible, which would read as
         // unoccupied.
-        match self.obs.list_packages_authenticated(project) {
+        match self.obs.list_packages(project) {
             Ok(packages) => Ok(Some(packages)),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e),

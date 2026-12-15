@@ -204,7 +204,7 @@ fn repo_is_tumbleweed_resolved(
             return Ok(false);
         }
         if !cache.contains_key(&path_project) {
-            match obs.project_meta_authenticated(&path_project) {
+            match obs.project_meta(&path_project) {
                 Ok(target) => {
                     cache.insert(path_project.clone(), Some(target));
                 }
@@ -407,7 +407,7 @@ pub fn sweep_obsolete_repositories(
     project: &str,
 ) -> Result<Vec<ObsoleteRepository>, GeectlError> {
     require_credentials(obs)?;
-    let meta = obs.project_meta_authenticated(project)?;
+    let meta = obs.project_meta(project)?;
     sweep_obsolete_repositories_with_meta(obs, project, &meta)
 }
 
@@ -427,7 +427,7 @@ fn sweep_obsolete_repositories_with_meta(
     for repo in &meta.repositories {
         for (path_project, path_repository) in &repo.paths {
             if !target_metas.contains_key(path_project) {
-                match obs.project_meta_authenticated(path_project) {
+                match obs.project_meta(path_project) {
                     Ok(target) => {
                         target_metas.insert(path_project.clone(), Some(target));
                     }
@@ -523,7 +523,7 @@ pub fn sweep_long_broken(
     now_unix: u64,
 ) -> Result<Vec<LongBrokenPackage>, GeectlError> {
     require_credentials(obs)?;
-    let meta = obs.project_meta_authenticated(project)?;
+    let meta = obs.project_meta(project)?;
     sweep_long_broken_with_meta(obs, project, factory_packages, now_unix, &meta)
 }
 
@@ -714,7 +714,7 @@ pub fn sweep_project(
     now_unix: u64,
 ) -> Result<ProjectHygiene, GeectlError> {
     require_credentials(obs)?;
-    let meta = obs.project_meta_authenticated(project)?;
+    let meta = obs.project_meta(project)?;
     Ok(ProjectHygiene {
         project: project.to_string(),
         obsolete_repositories: sweep_obsolete_repositories_with_meta(obs, project, &meta)?,
