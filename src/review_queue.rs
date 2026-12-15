@@ -4650,6 +4650,10 @@ impl<'a> ReviewQueue<'a> {
             None => {
                 record.lock = Some(ItemLock::new(executor, now));
                 record.attempts += 1;
+                // This process owns the lock from here on: a later
+                // merge keeps it over a disk lock (see
+                // `merge_lock_fields`).
+                self.store.mark_record_lock_taken(instance, reference);
             }
         }
         record.updated_at = now_iso();

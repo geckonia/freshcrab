@@ -2599,6 +2599,16 @@ pub struct Queue {
     /// the same oracle for review records, keyed by (instance,
     /// reference).
     loaded_reviews: std::collections::HashMap<(String, String), ReviewRecord>,
+    /// Entries whose assignment lock this process took since the
+    /// load, keyed by (package, instance): a lock the live daemon
+    /// took wins a merge even when the snapshot — refreshed by our
+    /// own save — already carries it, while a lock merely loaded
+    /// adopts a CLI takeover or clear. In-memory only, never
+    /// persisted; cleared on load, and pruned on snapshot refresh
+    /// to entries that still hold a lock.
+    entry_locks_taken: std::collections::HashSet<(String, String)>,
+    /// The same, for review records, keyed by (instance, reference).
+    record_locks_taken: std::collections::HashSet<(String, String)>,
     entries: Vec<QueueEntry>,
     reviews: Vec<ReviewRecord>,
     pool_stamps: Vec<PoolStamp>,
@@ -2808,6 +2818,8 @@ impl Queue {
             loaded_hash: None,
             loaded_entries: std::collections::HashMap::new(),
             loaded_reviews: std::collections::HashMap::new(),
+            entry_locks_taken: std::collections::HashSet::new(),
+            record_locks_taken: std::collections::HashSet::new(),
             entries: Vec::new(),
             reviews: Vec::new(),
             pool_stamps: Vec::new(),
@@ -2824,6 +2836,14 @@ impl Queue {
             lock_file,
             notifier: Notifier::disabled(),
         }
+    }
+
+    /// Mark the record lock as taken by this process (see
+    /// `record_locks_taken`): the record-lock take site lives on
+    /// `ReviewQueue`, which reaches the store, not the sets.
+    pub(crate) fn mark_record_lock_taken(&mut self, instance: &str, reference: &str) {
+        self.record_locks_taken
+            .insert((instance.to_string(), reference.to_string()));
     }
 
     /// The notification sink attached to this store.
@@ -2928,6 +2948,12 @@ impl Queue {
         self.llm_outage_packages = store.llm_outage_packages;
         self.last_cycle_dispatch = store.last_cycle_dispatch;
         self.refresh_loaded_snapshots();
+        // A (re)load means nothing in memory was taken by this
+        // process: every lock in the store came from the file, so
+        // a CLI takeover of one is adopted like any other disk
+        // change — the taken marks from before the load are stale.
+        self.entry_locks_taken.clear();
+        self.record_locks_taken.clear();
         // A reload (a restart, or the daemon's cycle-start
         // reload) re-records the outstanding notifications
         // into the notifier, so the next flush sends them. A
@@ -2951,6 +2977,26 @@ impl Queue {
             .iter()
             .map(|r| ((r.instance.clone(), r.reference.clone()), r.clone()))
             .collect();
+        // A lock this process took stays taken only while the entry
+        // or record still holds a lock: releasing it (or dropping
+        // the entry) releases the claim, so a later disk lock for
+        // the same work item is adopted like any other CLI change.
+        let live_entry_locks: std::collections::HashSet<(String, String)> = self
+            .entries
+            .iter()
+            .filter(|e| e.lock.is_some())
+            .map(|e| (e.package.clone(), e.instance.clone()))
+            .collect();
+        self.entry_locks_taken
+            .retain(|key| live_entry_locks.contains(key));
+        let live_record_locks: std::collections::HashSet<(String, String)> = self
+            .reviews
+            .iter()
+            .filter(|r| r.lock.is_some())
+            .map(|r| (r.instance.clone(), r.reference.clone()))
+            .collect();
+        self.record_locks_taken
+            .retain(|key| live_record_locks.contains(key));
     }
 
     /// Merge what a lock-bypassing writer (the heartbeat CLI) landed
@@ -3013,6 +3059,9 @@ impl Queue {
             return Ok(false);
         }
         let mut merged = false;
+        // One clock reading for the whole merge: staleness is
+        // judged at the same instant for every entry and record.
+        let now = now_unix();
         // Disk-only entries and records are adopted wholesale: the
         // daemon never saw them, so nothing in memory conflicts.
         for disk_entry in &disk.entries {
@@ -3054,10 +3103,19 @@ impl Queue {
             else {
                 continue;
             };
+            // The disk copy carries the load-time identity: the daemon
+            // may have re-stamped the in-memory instance since the
+            // load (a Hotfix refresh stamps "" -> "default", see
+            // `Queue::add`), so the memory key misses the snapshot
+            // and the CLI mutation is lost. The disk entry is the
+            // one being merged, so its key is the oracle's key.
             let snapshot = self
                 .loaded_entries
-                .get(&(entry.package.clone(), entry.instance.clone()));
-            if Self::merge_entry_fields(entry, snapshot, disk_entry)? {
+                .get(&(disk_entry.package.clone(), disk_entry.instance.clone()));
+            let daemon_took = self
+                .entry_locks_taken
+                .contains(&(entry.package.clone(), entry.instance.clone()));
+            if Self::merge_entry_fields(entry, snapshot, disk_entry, daemon_took, now)? {
                 merged = true;
             }
         }
@@ -3072,7 +3130,10 @@ impl Queue {
             let snapshot = self
                 .loaded_reviews
                 .get(&(record.instance.clone(), record.reference.clone()));
-            if Self::merge_record_fields(record, snapshot, disk_record)? {
+            let daemon_took = self
+                .record_locks_taken
+                .contains(&(record.instance.clone(), record.reference.clone()));
+            if Self::merge_record_fields(record, snapshot, disk_record, daemon_took, now)? {
                 merged = true;
             }
         }
@@ -3083,15 +3144,79 @@ impl Queue {
         Ok(merged)
     }
 
+    /// Merge the disk lock into the in-memory lock with the load-time
+    /// snapshot as the oracle (the shared lock rule for entries and
+    /// records), in this order: a disk lock of the same identity
+    /// merges only its newer heartbeat fields; a stale (reclaimable)
+    /// in-memory lock yields to a disk takeover or clear, so a CLI
+    /// takeover of a stuck dispatch survives the daemon's next save
+    /// (see `daemon_save_adopts_a_cli_takeover_of_a_stale_lock`); the
+    /// daemon's lock wins when the daemon took it since the load
+    /// (`daemon_took`) or touched it since the snapshot (memory
+    /// differs from snapshot) — a disk lock of a different identity
+    /// never displaces a live one (see
+    /// `daemon_save_does_not_merge_a_different_lock`). The taken
+    /// flag is the discriminator the snapshot cannot give: our own
+    /// saves refresh the snapshot, so a lock the daemon took reads
+    /// memory-equals-snapshot exactly like a lock it merely loaded.
+    /// When the daemon neither took nor touched the lock (memory
+    /// equals snapshot), a changed or removed disk lock is a CLI
+    /// mutation — a takeover or a clear — and is adopted whole, so
+    /// a daemon save never writes a stale lock back over a CLI
+    /// claim or resurrects a lock the CLI cleared. Returns the
+    /// merged lock and whether anything was adopted.
+    fn merge_lock_fields(
+        memory: &Option<ItemLock>,
+        snapshot: &Option<ItemLock>,
+        disk: &Option<ItemLock>,
+        daemon_took: bool,
+        now: u64,
+    ) -> (Option<ItemLock>, bool) {
+        // Same identity on both sides: merge the newer heartbeat
+        // fields, whichever side wins the identity below.
+        if let (Some(memory), Some(disk_lock)) = (memory, disk) {
+            if memory.locked_by == disk_lock.locked_by && memory.locked_at == disk_lock.locked_at {
+                let mut lock = memory.clone();
+                let adopted = lock.merge_heartbeat(disk_lock);
+                return (Some(lock), adopted);
+            }
+        }
+        // A stale in-memory lock is dead work, however the daemon
+        // got it — but only against a disk change: a takeover (a
+        // different lock on disk) or a clear (the snapshot held a
+        // lock the disk removed) wins, so the daemon's next save
+        // never writes the stale lock back over the takeover. A
+        // disk that never carried the lock says nothing about it:
+        // the daemon's own take is not on disk yet, so the
+        // daemon-wins rule below keeps it. A live lock keeps that
+        // rule too.
+        if memory.as_ref().is_some_and(|lock| lock.reclaimable(now))
+            && (disk.is_some() || snapshot.is_some())
+        {
+            return (disk.clone(), disk != memory);
+        }
+        // A lock this process took, or one the daemon touched since
+        // the snapshot, is owned by the live daemon: it wins.
+        if daemon_took || memory != snapshot {
+            return (memory.clone(), false);
+        }
+        // Untouched, and a different (or removed) disk lock: adopt it.
+        (disk.clone(), disk != memory)
+    }
+
     /// Merge one shared entry's disk copy into the in-memory entry,
     /// field by field, with the load-time snapshot as the oracle: a
     /// field the daemon did not touch since the load (memory equals
     /// snapshot) adopts the disk value; a field the daemon touched
     /// (memory differs from snapshot) keeps the in-memory value. The
     /// journal always unions — it is append-only, so both actors'
-    /// events survive — and a lock the daemon holds keeps its
-    /// heartbeat fields merged from the disk lock of the same
-    /// identity. Returns true when the entry changed. The merge runs
+    /// events survive — and the lock follows the shared merge (see
+    /// `merge_lock_fields`): a live daemon lock wins when the daemon
+    /// touched it, a stale one yields to the disk lock, a changed or
+    /// removed disk lock on an untouched entry is adopted whole, and
+    /// a disk lock of the same identity merges only its newer
+    /// heartbeat fields. Returns true when the entry changed. The
+    /// merge runs
     /// over the serialized JSON values, so a field added to the
     /// struct later is covered without a new merge arm: the field
     /// lists are the structs themselves. An entry created in memory
@@ -3101,6 +3226,8 @@ impl Queue {
         entry: &mut QueueEntry,
         snapshot: Option<&QueueEntry>,
         disk: &QueueEntry,
+        daemon_took: bool,
+        now: u64,
     ) -> Result<bool, QueueError> {
         let Some(snapshot) = snapshot else {
             return Ok(false);
@@ -3130,6 +3257,33 @@ impl Queue {
             // adopt-when-untouched rule.
             if key == "events" || key == "lock" || key == "updated_at" {
                 continue;
+            }
+            if key == "escalation_pending" {
+                // A superseding escalation (new ask) landing on disk
+                // while the daemon promotes the old marker: the
+                // daemon cleared the field (memory null) for the old
+                // marker, but the disk marker is a newer one, not
+                // the promoted one — adopt it instead of dropping
+                // the new ask's delivery record, or the next
+                // re-escalation sends it once more. Any other case
+                // (the daemon's own marker in memory, or the disk
+                // still carrying the promoted marker) follows the
+                // plain rule below.
+                let memory_cleared = mem_v.get(key).is_none_or(|v| v.is_null());
+                if memory_cleared {
+                    if let Some(disk_marker) = disk_v.get(key) {
+                        if !disk_marker.is_null() && Some(disk_marker) != snap_v.get(key) {
+                            let Some(merged) = merged_v.as_object_mut() else {
+                                return Err(QueueError(
+                                    "queue entry did not serialize as an object".to_string(),
+                                ));
+                            };
+                            merged.insert(key.to_string(), disk_marker.clone());
+                            adopted = true;
+                            continue;
+                        }
+                    }
+                }
             }
             if mem_v.get(key) == snap_v.get(key) {
                 if disk_v.get(key) != mem_v.get(key) {
@@ -3163,31 +3317,14 @@ impl Queue {
             let overflow = journal.len() - QUEUE_EVENT_JOURNAL_CAP;
             journal.drain(..overflow);
         }
-        // Lock: adopt the disk lock whole only when the entry
-        // was unlocked at load (the snapshot lock is None)
-        // and the daemon still holds no lock — a CLI claim
-        // on an unlocked entry lands this way. A disk lock
-        // of a different identity on an entry the daemon
-        // locked never displaces the daemon's lock (see
-        // `daemon_save_does_not_merge_a_different_lock`);
-        // the daemon's claim wins. When the daemon holds
-        // the same lock identity as the disk lock, merge the
-        // disk lock's newer heartbeat fields into it.
-        let mut merged_lock = entry.lock.clone();
-        if snapshot.lock.is_none() && entry.lock.is_none() {
-            if disk.lock.is_some() {
-                adopted = true;
-            }
-            merged_lock = disk.lock.clone();
-        } else if let (Some(memory), Some(disk_lock)) = (&entry.lock, &disk.lock) {
-            if memory.locked_by == disk_lock.locked_by && memory.locked_at == disk_lock.locked_at {
-                let mut lock = memory.clone();
-                if lock.merge_heartbeat(disk_lock) {
-                    adopted = true;
-                }
-                merged_lock = Some(lock);
-            }
-        }
+        // Lock: the shared merge (see `merge_lock_fields`) — a live
+        // daemon lock wins when the daemon took or touched it, a
+        // stale one yields to the disk lock; a changed or removed
+        // disk lock on an untouched entry is a CLI takeover or clear
+        // and is adopted whole.
+        let (merged_lock, lock_adopted) =
+            Self::merge_lock_fields(&entry.lock, &snapshot.lock, &disk.lock, daemon_took, now);
+        adopted = adopted || lock_adopted;
         let mut merged_entry: QueueEntry = serde_json::from_value(merged_v)
             .map_err(|e| QueueError(format!("cannot deserialize merged queue entry: {e}")))?;
         merged_entry.events = journal;
@@ -3235,6 +3372,8 @@ impl Queue {
         record: &mut ReviewRecord,
         snapshot: Option<&ReviewRecord>,
         disk: &ReviewRecord,
+        daemon_took: bool,
+        now: u64,
     ) -> Result<bool, QueueError> {
         let Some(snapshot) = snapshot else {
             return Ok(false);
@@ -3289,27 +3428,14 @@ impl Queue {
                 }
             }
         }
-        // Lock: the same rule as entries — adopt the disk lock
-        // whole only when the record was unlocked at load and
-        // the daemon still holds no lock; otherwise merge
-        // heartbeat fields when the daemon holds the same lock
-        // identity, and keep the daemon's lock against a
-        // different identity.
-        let mut merged_lock = record.lock.clone();
-        if snapshot.lock.is_none() && record.lock.is_none() {
-            if disk.lock.is_some() {
-                adopted = true;
-            }
-            merged_lock = disk.lock.clone();
-        } else if let (Some(memory), Some(disk_lock)) = (&record.lock, &disk.lock) {
-            if memory.locked_by == disk_lock.locked_by && memory.locked_at == disk_lock.locked_at {
-                let mut lock = memory.clone();
-                if lock.merge_heartbeat(disk_lock) {
-                    adopted = true;
-                }
-                merged_lock = Some(lock);
-            }
-        }
+        // Lock: the shared merge (see `merge_lock_fields`) — a live
+        // daemon lock wins when the daemon took or touched it, a
+        // stale one yields to the disk lock; a changed or removed
+        // disk lock on an untouched record is a CLI takeover or clear
+        // and is adopted whole.
+        let (merged_lock, lock_adopted) =
+            Self::merge_lock_fields(&record.lock, &snapshot.lock, &disk.lock, daemon_took, now);
+        adopted = adopted || lock_adopted;
         let mut merged_record: ReviewRecord = serde_json::from_value(merged_v)
             .map_err(|e| QueueError(format!("cannot deserialize merged review record: {e}")))?;
         merged_record.lock = merged_lock;
@@ -5630,15 +5756,28 @@ impl Queue {
     /// parked live-executor run keeps its lock and its spawn until
     /// the collect step finishes it — resetting one would drop
     /// the lock and orphan the spawn, and the next dispatch would
-    /// re-spawn the same entry. The full reclaim (kill the
-    /// container, clear the record) is the reclaim integration's
-    /// job, not this reset's.
+    /// re-spawn the same entry. The same holds for a live lock
+    /// with no spawn behind it (an external worker's claim): the
+    /// reset only reclaims entries whose lock is absent or has
+    /// made no progress for the worker limit. The full reclaim
+    /// (kill the container, clear the record) is the reclaim
+    /// integration's job, not this reset's.
     pub fn reset_stale_in_progress(&mut self, dry_run: &DryRun) -> Result<usize, QueueError> {
+        // A live holder's lock keeps its entry working: the reset
+        // moves entries out of working through `set_status_for`,
+        // which clears the lock — an external worker's live claim
+        // (no spawn record behind it) must not be reset away by a
+        // dispatch cycle starting mid-claim. Only a lock with no
+        // progress for the worker limit is stranded; a crashed
+        // dispatcher's lock is stale by then, so crash recovery
+        // still resets it.
+        let now = now_unix();
         let stranded: Vec<(String, String)> = self
             .entries
             .iter()
             .filter(|e| e.status == "in_progress")
             .filter(|e| e.spawn_record.is_none())
+            .filter(|e| e.lock.as_ref().is_none_or(|lock| lock.is_stale(now)))
             .map(|e| (e.package.clone(), e.instance.clone()))
             .collect();
         let count = stranded.len();
@@ -5710,6 +5849,11 @@ impl Queue {
             None => {
                 entry.lock = Some(ItemLock::new(executor, now));
                 entry.attempts += 1;
+                // This process owns the lock from here on: a later
+                // merge keeps it over a disk lock (see
+                // `merge_lock_fields`).
+                self.entry_locks_taken
+                    .insert((package.to_string(), instance.to_string()));
             }
         }
         entry.updated_at = now_iso();
@@ -5884,6 +6028,11 @@ impl Queue {
             format!("{package} (instance {instance})")
         };
         let line = format!("{item} {from}→{}: {}", event.to, event.event);
+        let agent = if event.agent.is_empty() {
+            "external".to_string()
+        } else {
+            event.agent.clone()
+        };
         // State checks before the dry-run gate, so a dry-run
         // event for a missing, already-open, or wrong-state item
         // errors like the live path instead of reporting a
@@ -5950,14 +6099,53 @@ impl Queue {
             }
             _ => {}
         }
+        // A "blocked" event discards a pending filing, a
+        // "blocked"/"ready-to-file" event releases the assignment
+        // lock, and a "waiting-user" event escalates, which clears
+        // the lock, a pending filing and the action intent: all
+        // three run through paths that clear without the
+        // working-transition checks. Apply those checks here — a
+        // pending filing refuses "blocked" and "waiting-user" (the
+        // filing is prior work), a lockless unreconciled intent
+        // refuses "waiting-user", and a live lock held by another
+        // agent refuses any of the three events; only the holder
+        // may release its own entry. A stale lock is reconciled
+        // in the arm below, like the working transition.
+        if let Some(at) = at {
+            let entry = &self.entries[at];
+            if event.to == "blocked" && entry.pending_filing.is_some() {
+                return Err(QueueError(format!(
+                    "cannot record blocked for {package}: a filing is pending; file it or clear it via collect/reclaim first"
+                )));
+            }
+            if event.to == "waiting-user" && entry.pending_filing.is_some() {
+                return Err(QueueError(format!(
+                    "cannot record waiting-user for {package}: a filing is pending; file it or clear it via collect/reclaim first"
+                )));
+            }
+            if event.to == "waiting-user" && entry.action_intent.is_some() && entry.lock.is_none() {
+                return Err(QueueError(format!(
+                    "cannot record waiting-user for {package}: unreconciled action intent ({}); reclaim will escalate it",
+                    entry.action_intent.as_deref().unwrap_or_default()
+                )));
+            }
+            if matches!(
+                event.to.as_str(),
+                "blocked" | "ready-to-file" | "waiting-user"
+            ) {
+                if let Some(lock) = &entry.lock {
+                    if lock.locked_by != agent && !lock.reclaimable(now_unix()) {
+                        return Err(QueueError(format!(
+                            "cannot record {} for {package}: entry is locked by a live holder ({})",
+                            event.to, lock.locked_by
+                        )));
+                    }
+                }
+            }
+        }
         if !dry_run.allow(&format!("record event for {package}: {}", event.event)) {
             return Ok(line);
         }
-        let agent = if event.agent.is_empty() {
-            "external".to_string()
-        } else {
-            event.agent.clone()
-        };
         match at {
             None => {
                 let (Some(factory_version), Some(upstream_version)) =
@@ -6011,7 +6199,14 @@ impl Queue {
                     // carries the ask and its options and the
                     // journal records the escalation (the
                     // escalate hook appends it, so this arm
-                    // appends nothing itself).
+                    // appends nothing itself). The escalation
+                    // clears the lock, a pending filing and the
+                    // action intent, so a stale lock is
+                    // reconciled first: a finished handover or
+                    // an unreconciled intent refuses the event
+                    // instead of being discarded, like the
+                    // working transition.
+                    self.reconcile_stale_lock_for(package, instance, &agent, now_unix(), dry_run)?;
                     let ask = event.ask.clone().ok_or_else(|| {
                         QueueError("--ask is required with --to waiting-user".to_string())
                     })?;
@@ -6043,6 +6238,7 @@ impl Queue {
                     return Ok(line);
                 }
                 if event.to == "ready-to-file" {
+                    self.reconcile_stale_lock_for(package, instance, &agent, now_unix(), dry_run)?;
                     self.set_status_for(package, instance, "pending", dry_run)?;
                 } else if BOARD_WORKING_PHASES.contains(&event.to.as_str()) {
                     // The shared transition: a pending filing
@@ -6059,6 +6255,7 @@ impl Queue {
                     )?;
                 } else {
                     // "blocked": the remaining board phase.
+                    self.reconcile_stale_lock_for(package, instance, &agent, now_unix(), dry_run)?;
                     self.set_status_for(package, instance, "blocked", dry_run)?;
                 }
                 let mut journal =
@@ -7207,6 +7404,7 @@ pub(crate) fn unique_tmp_path(prefix: &str) -> String {
 mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
+    use crate::review_queue::ReviewQueue;
     use crate::worker::OcrVerdictKind;
     use std::sync::Arc;
 
@@ -13170,6 +13368,58 @@ mod tests {
     }
 
     #[test]
+    fn reset_stale_in_progress_skips_a_live_lock_and_resets_a_stale_one() {
+        // The dispatch-start reset moves entries out of working
+        // through `set_status_for`, which clears the lock: a live
+        // external claim (no spawn behind it) must not be reset
+        // away mid-claim, while a stale lock still resets.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.add(
+            QueueEntry::new(
+                "bar",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        // foo is held live (fresh heartbeat); bar's lock is stale
+        // (taken at 1000, no progress since).
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", now_unix(), &live())
+            .unwrap();
+        q.set_status("bar", "in_progress", &live()).unwrap();
+        q.lock_entry("bar", "worker-1", 1000, &live()).unwrap();
+        assert_eq!(q.reset_stale_in_progress(&live()).unwrap(), 1);
+        let foo = q.find("foo").unwrap();
+        assert_eq!(foo.status, "in_progress");
+        assert_eq!(foo.lock.as_ref().unwrap().locked_by, "worker-1");
+        let bar = q.find("bar").unwrap();
+        assert_eq!(bar.status, "pending");
+        assert!(bar.lock.is_none());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn reclaimable_spawns_snapshot() {
         // foo: reclaimable lock + spawn -> included. bar:
         // reclaimable lock, no spawn -> excluded. baz: fresh
@@ -15182,6 +15432,58 @@ mod tests {
     }
 
     #[test]
+    fn merge_disk_changes_adopts_a_cli_claim_after_an_instance_restamp() {
+        // OCR low 2: the daemon's Hotfix refresh stamps the
+        // in-memory instance ("" -> "default") after the load, so a
+        // snapshot lookup by the memory instance misses and the CLI
+        // claim is lost. The snapshot is looked up by the disk
+        // entry's identity, which still carries the load-time one.
+        // The refresh only runs for a non-in-flight entry, so the
+        // daemon finishes the entry in memory first (unsaved, so
+        // the disk copy is still pending for the CLI's claim).
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        daemon.set_status("foo", "done", &live()).unwrap();
+        // The CLI claims the entry as loaded (instance "").
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.claim_entry_for("foo", "", "worker-1", None, &live())
+            .unwrap();
+        assert!(matches!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(cli);
+        // A Hotfix refresh stamps the in-memory instance; the
+        // snapshot still keys the entry under "".
+        let mut hotfix = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Hotfix,
+        );
+        hotfix.instance = "default".to_string();
+        daemon.add(hotfix, DedupChecks::none(), &live()).unwrap();
+        assert_eq!(
+            daemon.find_for("foo", "default").unwrap().instance,
+            "default"
+        );
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        let entry = q.find_for("foo", "default").unwrap();
+        assert_eq!(entry.instance, "default");
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.events.iter().any(|e| e.event == "claimed"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn merge_disk_changes_unions_journals() {
         // Finding 1: the journal is per-entry and append-only, so a
         // daemon save must union the disk journal with its own —
@@ -15435,8 +15737,12 @@ mod tests {
         let path = tmp_path();
         let mut daemon = Queue::open(&path).unwrap();
         add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        // A fresh lock: the daemon-wins rule needs a live lock —
+        // a stale one yields to the disk lock (see
+        // `merge_lock_fields`).
+        let now = now_unix();
         daemon
-            .lock_entry("foo", "dispatcher", 1000, &live())
+            .lock_entry("foo", "dispatcher", now, &live())
             .unwrap();
         daemon.save(&live()).unwrap();
         let mut other = Queue::open_read(&path).unwrap();
@@ -15464,7 +15770,127 @@ mod tests {
         let lock = q.find("foo").unwrap().lock.clone().unwrap();
         assert_eq!(lock.locked_by, "dispatcher");
         assert_eq!(lock.step, None);
-        assert_eq!(lock.last_progress_at, "1000");
+        assert_eq!(lock.last_progress_at, now.to_string());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn daemon_save_does_not_merge_a_different_record_lock() {
+        // Records share the lock rule (see `merge_lock_fields`):
+        // a lock the daemon took after load wins over a disk lock
+        // of a different identity, even though the snapshot —
+        // refreshed by the daemon's own save — already carries it.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        let record = ReviewRecord::new("obs:123", "default", "obs", "bump foo", "someone", None);
+        daemon.reviews_mut().push(record);
+        daemon.save(&live()).unwrap();
+        // A fresh lock: the daemon-wins rule needs a live lock —
+        // a stale one yields to the disk lock (see
+        // `merge_lock_fields`).
+        let now = now_unix();
+        // The daemon takes the record lock after load and saves.
+        {
+            let mut reviews = ReviewQueue::new(&mut daemon);
+            assert!(reviews
+                .lock_record("default", "obs:123", "dispatcher", now, &live())
+                .unwrap());
+            reviews.save(&live()).unwrap();
+        }
+        // Another writer replaces the record lock on disk.
+        let mut other = Queue::open_read(&path).unwrap();
+        let record = other
+            .reviews_mut()
+            .iter_mut()
+            .find(|r| r.instance == "default")
+            .unwrap();
+        record.lock = Some(ItemLock::new("other-worker", 1000));
+        assert!(matches!(
+            other.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(other);
+        // The daemon's own change is an unrelated entry; its save
+        // must keep its own record lock.
+        add_entry(&mut daemon, "bar", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        let record = q
+            .reviews()
+            .iter()
+            .find(|r| r.instance == "default")
+            .unwrap();
+        assert_eq!(record.lock.as_ref().unwrap().locked_by, "dispatcher");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn daemon_save_adopts_a_cli_takeover_of_a_stale_lock() {
+        // CR3 finding 1: the daemon starts with a stale lock held
+        // by A (snapshot and memory both hold A) and the CLI claim
+        // replaces it with B. The daemon's next unrelated save
+        // must adopt B, not write A back.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.lock_entry("foo", "worker-a", 1000, &live()).unwrap();
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        // Reopen as the held-open daemon: the snapshot holds A.
+        let mut daemon = Queue::open(&path).unwrap();
+        // The CLI takes over the stale lock (taken at 1000, no
+        // progress since — reclaimable at any real now).
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.claim_entry_for("foo", "", "worker-b", None, &live())
+            .unwrap();
+        assert!(matches!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(cli);
+        // The daemon's own change is a new entry; its save must keep
+        // that and adopt the CLI's takeover.
+        add_entry(&mut daemon, "bar", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        assert!(q.find("bar").is_some());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-b");
+        assert!(entry.events.iter().any(|e| e.event == "claimed"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn daemon_save_adopts_a_cli_cleared_lock() {
+        // CR3 finding 1, second half: a lock the CLI cleared on
+        // disk must stay cleared — the daemon's save must not
+        // resurrect it.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.lock_entry("foo", "worker-a", 1000, &live()).unwrap();
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let mut daemon = Queue::open(&path).unwrap();
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.unlock_entry("foo", &live()).unwrap();
+        assert!(matches!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(cli);
+        add_entry(&mut daemon, "bar", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        assert!(q.find("bar").is_some());
+        assert!(q.find("foo").unwrap().lock.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -17329,6 +17755,139 @@ mod tests {
     }
 
     #[test]
+    fn external_event_blocked_refuses_a_live_holder_and_keeps_lock_and_spawn() {
+        // CR3 finding 2: a "blocked" event from another agent must
+        // not strip a live holder's lock or spawn. (Recording a
+        // filing releases the lock by design, so the filing case
+        // is covered by the pending-filing test below.)
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        // The holder works the entry and records a spawn.
+        q.record_external_event("foo", "", &board_event("updating"), &live())
+            .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(
+                "run-1",
+                "container-1",
+                "freshcrab-worker-run-1",
+                "/srv/work/run-1",
+            ),
+            &live(),
+        )
+        .unwrap();
+        let mut other = board_event("blocked");
+        other.agent = "worker-2".to_string();
+        assert!(q.record_external_event("foo", "", &other, &live()).is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(entry.events.len(), 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_blocked_refuses_a_pending_filing() {
+        // CR3 finding 2: "blocked" clears a pending filing, so a
+        // filing in flight refuses the event even with no lock held.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        assert!(q
+            .record_external_event("foo", "", &board_event("blocked"), &live())
+            .is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.events.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_blocked_by_the_holder_releases_its_own_lock() {
+        // The holder may block its own entry: the lock releases
+        // and the status moves.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_external_event("foo", "", &board_event("updating"), &live())
+            .unwrap();
+        q.record_external_event("foo", "", &board_event("blocked"), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "blocked");
+        assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_blocked_reconciles_a_stale_lock() {
+        // A stale lock held by another agent is reconciled, not
+        // refused: the holder is dead, so the event proceeds and
+        // the lock releases.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let mut event = board_event("blocked");
+        event.agent = "worker-2".to_string();
+        q.record_external_event("foo", "", &event, &live()).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "blocked");
+        assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_ready_to_file_refuses_a_live_holder() {
+        // ready-to-file releases the lock too: another agent's
+        // event must not strip the holder's lock or filing. The
+        // filing is recorded first (a working transition refuses
+        // a pending filing, and recording one releases the lock),
+        // then the holder takes the lock over the filed entry.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        q.lock_entry("foo", "worker-1", now_unix(), &live())
+            .unwrap();
+        let mut event = board_event("ready-to-file");
+        event.agent = "worker-2".to_string();
+        assert!(q.record_external_event("foo", "", &event, &live()).is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.pending_filing.is_some());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_ready_to_file_by_the_holder_keeps_the_filing() {
+        // The holder may send ready-to-file for its own entry: the
+        // lock releases and the filing survives for the submitter.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        q.lock_entry("foo", "worker-1", now_unix(), &live())
+            .unwrap();
+        q.record_external_event("foo", "", &board_event("ready-to-file"), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.lock.is_none());
+        assert!(entry.pending_filing.is_some());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
     fn external_event_waiting_user_escalates_with_ask_and_options() {
         // waiting-user opens a decision: the ask and options
         // land on the handoff, the journal carries the
@@ -17359,6 +17918,132 @@ mod tests {
         assert_eq!(journal.event, "escalated");
         assert_eq!(journal.ask.as_deref(), Some("which path?"));
         assert_eq!(journal.options, vec!["drop it", "ship it"]);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_waiting_user_refuses_a_live_holder_and_keeps_state() {
+        // CR4 finding 1: a "waiting-user" event from another agent
+        // must not strip a live holder's lock, spawn or action
+        // intent — the escalation would clear them all without
+        // checking ownership.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_external_event("foo", "", &board_event("updating"), &live())
+            .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new(
+                "run-1",
+                "container-1",
+                "freshcrab-worker-run-1",
+                "/srv/work/run-1",
+            ),
+            &live(),
+        )
+        .unwrap();
+        q.record_action_intent_for("foo", "", "file the held SR", &live())
+            .unwrap();
+        let mut other = board_event("waiting-user");
+        other.agent = "worker-2".to_string();
+        other.ask = Some("which path?".to_string());
+        assert!(q.record_external_event("foo", "", &other, &live()).is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(entry.action_intent.as_deref(), Some("file the held SR"));
+        assert_eq!(entry.events.len(), 1);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_waiting_user_refuses_a_pending_filing() {
+        // CR4 finding 1: escalation clears a pending filing, so a
+        // filing in flight refuses the event even from the holder.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_pending_filing("foo", pending_filing(), &live())
+            .unwrap();
+        let mut event = board_event("waiting-user");
+        event.ask = Some("which path?".to_string());
+        assert!(q.record_external_event("foo", "", &event, &live()).is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.pending_filing.is_some());
+        assert!(entry.events.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_waiting_user_refuses_an_unreconciled_intent() {
+        // CR4 finding 1: a stale lock carrying an action intent is
+        // unreconciled work — the event refuses instead of
+        // discarding the intent, and the entry is untouched.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_action_intent_for("foo", "", "file the held SR", &live())
+            .unwrap();
+        let mut event = board_event("waiting-user");
+        event.agent = "worker-2".to_string();
+        event.ask = Some("which path?".to_string());
+        assert!(q.record_external_event("foo", "", &event, &live()).is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert_eq!(entry.action_intent.as_deref(), Some("file the held SR"));
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_waiting_user_reconciles_a_stale_lock() {
+        // A stale lock with no unreconciled work is reconciled,
+        // not refused: the holder is dead, so the event proceeds
+        // and the lock releases into the escalation.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        let mut event = board_event("waiting-user");
+        event.agent = "worker-2".to_string();
+        event.ask = Some("which path?".to_string());
+        q.record_external_event("foo", "", &event, &live()).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.lock.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn external_event_waiting_user_refuses_a_lockless_intent() {
+        // An intent with no lock behind it is unreconciled work
+        // too: no holder owns it, so the escalation would discard
+        // it without anyone to answer for it. The holder blocking
+        // its own entry leaves the intent behind (see
+        // `record_action_intent_for_is_first_wins_and_survives_unlock`).
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.lock_entry("foo", "worker-1", now_unix(), &live())
+            .unwrap();
+        q.record_action_intent_for("foo", "", "file the held SR", &live())
+            .unwrap();
+        q.record_external_event("foo", "", &board_event("blocked"), &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "blocked");
+        assert!(entry.lock.is_none());
+        assert_eq!(entry.action_intent.as_deref(), Some("file the held SR"));
+        let mut event = board_event("waiting-user");
+        event.ask = Some("which path?".to_string());
+        assert!(q.record_external_event("foo", "", &event, &live()).is_err());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "blocked");
+        assert_eq!(entry.action_intent.as_deref(), Some("file the held SR"));
         let _ = fs::remove_file(&path);
     }
 
@@ -17769,6 +18454,74 @@ mod tests {
         assert!(q.find("foo").unwrap().escalation_pending.is_none());
         assert_eq!(client.posted().len(), 2);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn daemon_save_keeps_a_superseding_escalation_marker() {
+        // OCR nit: a CLI superseding escalation (new ask) landing
+        // on disk between the daemon's flush and its promotion
+        // save must survive that save — the new marker stays
+        // pending and the old one stays notified.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_foo(&mut daemon);
+        daemon.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            Arc::new(
+                FakeHttpClient::new()
+                    .with_post("https://discord.example/hook", "")
+                    .with_post("https://slack.example/hook", ""),
+            ),
+        ));
+        let record = handoff_record();
+        daemon
+            .escalate_with_handoff("foo", "build failure needs judgment", Some(record), &live())
+            .unwrap();
+        let old_marker = daemon.find("foo").unwrap().escalation_pending.clone();
+        assert!(old_marker.is_some());
+        // Persist the marker so the snapshot carries it.
+        daemon.save(&live()).unwrap();
+        // The daemon's flush delivers the old marker and its
+        // promotion moves it to notified in memory — the CLI
+        // supersedes on disk before the promotion save lands.
+        daemon.notifier().flush(&live());
+        assert!(daemon.promote_delivered_notifications());
+        assert!(daemon.find("foo").unwrap().escalation_pending.is_none());
+        assert_eq!(daemon.find("foo").unwrap().escalation_notified, old_marker);
+        // The CLI supersedes with a new ask (new fingerprint).
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            Arc::new(
+                FakeHttpClient::new()
+                    .with_post("https://discord.example/hook", "")
+                    .with_post("https://slack.example/hook", ""),
+            ),
+        ));
+        let mut other = handoff_record();
+        other.unknown = "is the failure flaky?".to_string();
+        other.fingerprint = "build:is the failure flaky?".to_string();
+        cli.escalate_with_handoff("foo", "build failure needs judgment", Some(other), &live())
+            .unwrap();
+        let new_marker = cli.find("foo").unwrap().escalation_pending.clone();
+        assert!(new_marker.is_some());
+        assert_ne!(new_marker, old_marker);
+        assert!(matches!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(cli);
+        // The promotion save merges the CLI's new marker in.
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.escalation_notified, old_marker);
+        assert_eq!(entry.escalation_pending, new_marker);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
