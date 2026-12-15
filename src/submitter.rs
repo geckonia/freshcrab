@@ -2646,12 +2646,14 @@ fn build_forward_input_with_role(
     devel: DevelRelation,
     link_exception: bool,
     owners: Vec<Owner>,
-    mut project_maintainers: Vec<String>,
+    project_maintainers: Vec<String>,
     git_package_maintainers: Vec<String>,
     reviewer_role: ReviewerRole,
 ) -> Result<Option<ForwardRead>, GeectlError> {
-    project_maintainers.sort();
-    project_maintainers.dedup();
+    let project_maintainers: std::collections::BTreeSet<String> =
+        project_maintainers.into_iter().collect();
+    let git_package_maintainers: std::collections::BTreeSet<String> =
+        git_package_maintainers.into_iter().collect();
     let gate_input = gate_input_from_authority(
         &candidate.devel_project,
         &candidate.package,

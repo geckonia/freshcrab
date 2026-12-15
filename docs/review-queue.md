@@ -86,6 +86,33 @@ reassignment, exclusion, absence from a complete poll, or a human
 decision, so the set tracks the live open bugs rather than
 accumulating with history.
 
+### Unknown items needing human review
+
+A discovery run that cannot classify an item records it, structured,
+in the queue's durable unknown-items list, keyed by
+`{instance}:{handle}` with the item's target and the reason it could
+not be classified. Only stably unclassifiable items list: a reason
+that is a property of the item's own data (an unparsable target, an
+unprovable grant, an ask shape the daemon cannot evaluate, a team ask
+with no verifiable identity). A transient failure (a read that may
+succeed next run) never lists and never refreshes a listed entry.
+
+A listed item stays listed while it is unknown again, refreshes its
+last-seen, reason and target on a stable re-read, and leaves the list
+when the run reclassifies it on a fresh read (seen, no longer unknown
+for any reason). It retires only on absence from a complete poll: all
+four legs known, including every per-host GitHub and GitLab leg, so
+the open-only poll saw every open item and the absent one has closed.
+A partial poll retires nothing — absence from a poll that never saw
+the item proves nothing.
+
+A fresh unknown whose key is listed and whose reason is stable does
+not fail the dispatch gate on its own: it is a known-unknown, exempt
+from the next run on. The reason need not be the one it listed with,
+only stable. An unlisted unknown fails the gate, and a listed item
+failing transiently this run fails too. The status view lists
+every item needing human review with its key, target and reason.
+
 ## Authority
 
 - Act (comment, decline, accept, commit) only where the acting

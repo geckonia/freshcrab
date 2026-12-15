@@ -27,7 +27,7 @@
 
 use crate::cli::HEARTBEAT_STEPS;
 use crate::config::{AgentBackend, Priority};
-use crate::discovery::LegOutcome;
+use crate::discovery::{LegOutcome, UnknownItem};
 use crate::dry_run::DryRun;
 use crate::gates::{record_gate_run, GateRecord, GateRun};
 use crate::ident::{forge_of_backend, package_of_target};
@@ -540,9 +540,11 @@ pub struct ReviewerDiscoveryInstance {
     /// Per-host GitLab buckets, as above.
     #[serde(default)]
     pub bucket_gitlab_by_host: BTreeMap<String, Vec<ReviewerDiscoveryBucketItem>>,
-    /// `"<handle>: <reason>"` per unreadable item.
+    /// One structured item per unreadable item: the handle plus
+    /// its reason. The gate matches on the handle and the reason
+    /// separately, never by parsing a rendered string.
     #[serde(default)]
-    pub unknown_items: Vec<String>,
+    pub unknown_items: Vec<StoredUnknownItem>,
     #[serde(default)]
     pub warnings: Vec<String>,
 }
@@ -573,6 +575,99 @@ impl ReviewerDiscoveryInstance {
             && self.github_legs.values().all(|leg| leg.is_known())
             && self.gitlab_legs.values().all(|leg| leg.is_known())
     }
+}
+
+/// One unknown item as stored on a reviewer-discovery instance:
+/// the handle plus its reason, structured — the gate matches on
+/// the handle and the reason separately, never by parsing a
+/// rendered string. Queue files written before the structured
+/// form store `"<handle>: <reason>"` strings; those load through
+/// the same fields (split on the first `": "` when the part
+/// before it carries no space — a handle never does, so a
+/// spaced part is a bare reason with an empty handle, the
+/// instance-level form whose reason itself carries `": "`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StoredUnknownItem {
+    pub handle: String,
+    pub reason: String,
+}
+
+impl StoredUnknownItem {
+    /// Render the item the way the old string form spelled it,
+    /// for log lines: `"<handle>: <reason>"`, or the bare reason
+    /// when the item carries no handle (an instance-level
+    /// unknown).
+    pub fn render(&self) -> String {
+        if self.handle.is_empty() {
+            self.reason.clone()
+        } else {
+            format!("{}: {}", self.handle, self.reason)
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for StoredUnknownItem {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Structured { handle: String, reason: String },
+            Rendered(String),
+        }
+        match Repr::deserialize(deserializer)? {
+            Repr::Structured { handle, reason } => Ok(StoredUnknownItem { handle, reason }),
+            // A handle never contains a space, so a
+            // pre-": " part with one is not a handle: the whole
+            // string is a bare reason (an instance-level unknown,
+            // whose rendered form carries ": " inside the reason).
+            Repr::Rendered(text) => match text.split_once(": ") {
+                Some((handle, reason)) if !handle.contains(' ') => Ok(StoredUnknownItem {
+                    handle: handle.to_string(),
+                    reason: reason.to_string(),
+                }),
+                _ => Ok(StoredUnknownItem {
+                    handle: String::new(),
+                    reason: text,
+                }),
+            },
+        }
+    }
+}
+
+/// One item the reviewer discovery could not classify, kept on
+/// the durable unknown-items list: never acted upon, never a
+/// gate failure on its own, reported in the status view for
+/// human review. `key` is the display identity — the instance
+/// alias plus the forge handle (`production:obs:59129`,
+/// `default:gitea:owner/repo#12`) — so the same request id on
+/// two instances is two list entries. The key string alone is
+/// not a unique identity: handles contain `:`, so `a` plus
+/// handle `b:obs:1` spells the same key as `a:b` plus handle
+/// `obs:1`. `alias` is the owning instance, stored separately
+/// so ownership, refresh and reclassification compare the
+/// owner exactly instead of parsing the key. A record written
+/// before the alias was stored loads with an empty alias and
+/// is never retired by another instance's poll; it gains its
+/// owner on its next refresh. `target` is the target
+/// repository as listed (the unparsable string itself when the
+/// target could not be split). `first_seen`/`last_seen` are ISO
+/// instants; a listed item is reclassified on a fresh detail
+/// read when it reappears, and leaves the list then — or retires
+/// when a complete poll no longer lists it (see
+/// `Queue::merge_unknown_items`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnknownItemRecord {
+    pub key: String,
+    /// The owning instance alias, compared exactly wherever
+    /// ownership matters (see `Queue::merge_unknown_items` and
+    /// the gate's listed-unknown exemption). Defaults to empty
+    /// for records written before it existed.
+    #[serde(default)]
+    pub alias: String,
+    pub target: String,
+    pub reason: String,
+    pub first_seen: String,
+    pub last_seen: String,
 }
 
 /// The latest reviewer-discovery run, one outcome per
@@ -2469,6 +2564,10 @@ struct QueueStoreFile {
     /// without the field load with none (no run has recorded yet).
     #[serde(default)]
     reviewer_discovery: Option<ReviewerDiscoveryRecord>,
+    /// The durable unknown-items list (see `UnknownItemRecord`).
+    /// Queue files without the field load with none.
+    #[serde(default)]
+    unknown_items: Vec<UnknownItemRecord>,
     /// The submission baseline for the delta watch.
     /// Queue files without the field load with none (no run has
     /// established it yet).
@@ -2621,6 +2720,9 @@ pub struct Queue {
     /// before the first run. Persisted with the store (see
     /// `QueueStoreFile`).
     reviewer_discovery: Option<ReviewerDiscoveryRecord>,
+    /// The durable unknown-items list. Persisted with the store
+    /// (see `QueueStoreFile`).
+    unknown_items: Vec<UnknownItemRecord>,
     /// The submission baseline for the delta watch,
     /// or None before the first run. Persisted with the store (see
     /// `QueueStoreFile`).
@@ -2826,6 +2928,7 @@ impl Queue {
             pool_stamps: Vec::new(),
             cleanup_last_run_unix: None,
             reviewer_discovery: None,
+            unknown_items: Vec::new(),
             submission_baseline: None,
             decisions: Vec::new(),
             scan_cursor: None,
@@ -2891,6 +2994,7 @@ impl Queue {
                 pool_stamps: Vec::new(),
                 cleanup_last_run_unix: None,
                 reviewer_discovery: None,
+                unknown_items: Vec::new(),
                 submission_baseline: None,
                 decisions: Vec::new(),
                 scan_cursor: None,
@@ -2941,6 +3045,7 @@ impl Queue {
         self.pool_stamps = store.pool_stamps;
         self.cleanup_last_run_unix = store.cleanup_last_run_unix;
         self.reviewer_discovery = store.reviewer_discovery;
+        self.unknown_items = store.unknown_items;
         self.submission_baseline = store.submission_baseline;
         self.decisions = store.decisions;
         self.scan_cursor = store.scan_cursor;
@@ -3541,6 +3646,7 @@ impl Queue {
             pool_stamps: self.pool_stamps.clone(),
             cleanup_last_run_unix: self.cleanup_last_run_unix,
             reviewer_discovery: self.reviewer_discovery.clone(),
+            unknown_items: self.unknown_items.clone(),
             submission_baseline: self.submission_baseline.clone(),
             decisions: self.decisions.clone(),
             scan_cursor: self.scan_cursor.clone(),
@@ -6808,6 +6914,140 @@ impl Queue {
         self.reviewer_discovery.as_ref()
     }
 
+    /// The durable unknown-items list, if any have recorded.
+    pub fn unknown_items(&self) -> &[UnknownItemRecord] {
+        &self.unknown_items
+    }
+
+    /// Merge one discovery run's unknowns for one instance into
+    /// the durable list, prune what the run reclassified, and
+    /// retire what a complete poll proves closed. Only stably
+    /// unclassifiable unknowns merge (`UnknownItem::is_stable`):
+    /// a new stable key is added with `first_seen`/`last_seen`
+    /// at `now`, a known stable key refreshes `last_seen`, reason
+    /// and target. A transient unknown is never listed and never
+    /// refreshes a listed entry: a transient re-read proves
+    /// nothing about the item — its stable reason, if it had
+    /// one, stands until a fresh read reclassifies it — and an
+    /// item that stays unreadable for a transient reason must
+    /// keep failing the gate until it is reclassified, never go
+    /// exempt by listing.
+    /// A listed key the run reclassified on its fresh read
+    /// (`seen`, the kept rows' handles — a detail read, or the
+    /// list read alone on the GitHub/GitLab legs) but did not
+    /// find unknown again for any reason leaves the list — it
+    /// was reclassified (bucketed, or dropped as out-of-scope).
+    /// A listed key unknown again this run, stably or
+    /// transiently, stays: only a reclassification prunes.
+    /// Retirement: a listed key the poll no longer lists leaves
+    /// only when the poll was complete (`poll_complete` — every
+    /// leg of the instance Known, none truncated or failed). The
+    /// polls list open items only, so a complete poll's absence
+    /// proves the item closed; a partial poll omits items it
+    /// never saw, so its absences retire nothing — a listed key
+    /// absent from a partial poll stays. An instance the run did
+    /// not scan at all is never merged, so its keys stay too.
+    /// Retirement is scoped the same way: a complete poll
+    /// retires only keys carrying this instance's alias —
+    /// another instance's listed key stays, even when this
+    /// poll is complete, because only that instance's own
+    /// poll can prove its items closed.
+    /// In dry-run the list is not recorded. Returns (added,
+    /// removed), counting pruned and retired keys together as
+    /// removed.
+    pub fn merge_unknown_items(
+        &mut self,
+        alias: &str,
+        fresh: &[UnknownItem],
+        seen: &BTreeSet<String>,
+        poll_complete: bool,
+        now: &str,
+        dry_run: &DryRun,
+    ) -> (usize, usize) {
+        if !dry_run.allow("record unknown items") {
+            return (0, 0);
+        }
+        // Every fresh unknown counts against pruning — a listed
+        // key unknown again this run was not reclassified — but
+        // only stable ones merge into the list.
+        let fresh_keys: BTreeSet<String> = fresh
+            .iter()
+            .map(|item| format!("{alias}:{}", item.handle))
+            .collect();
+        let mut added = 0usize;
+        for item in fresh.iter().filter(|item| item.is_stable()) {
+            let key = format!("{alias}:{}", item.handle);
+            // The refresh matches on owner and key together:
+            // the key string alone collides across instances
+            // when aliases contain `:` (`a` + `b:obs:1` spells
+            // the same key as `a:b` + `obs:1`), so a key-only
+            // match could refresh another instance's record. A
+            // record written before the alias was stored carries
+            // no owner; the refreshing instance owns this key
+            // now, so the refresh pins it.
+            match self.unknown_items.iter_mut().find(|stored| {
+                stored.key == key && (stored.alias == alias || stored.alias.is_empty())
+            }) {
+                Some(stored) => {
+                    if stored.alias.is_empty() {
+                        stored.alias = alias.to_string();
+                    }
+                    stored.last_seen = now.to_string();
+                    stored.reason = item.reason.clone();
+                    stored.target = item.target.clone();
+                }
+                None => {
+                    self.unknown_items.push(UnknownItemRecord {
+                        key,
+                        alias: alias.to_string(),
+                        target: item.target.clone(),
+                        reason: item.reason.clone(),
+                        first_seen: now.to_string(),
+                        last_seen: now.to_string(),
+                    });
+                    added += 1;
+                }
+            }
+        }
+        let seen_keys: BTreeSet<String> = seen
+            .iter()
+            .map(|handle| format!("{alias}:{handle}"))
+            .collect();
+        let before = self.unknown_items.len();
+        self.unknown_items.retain(|stored| {
+            // Another instance's record: this poll is not its
+            // poll — it may never have run, or may have failed —
+            // so its keys stay whatever this poll proves.
+            // Ownership is the stored alias, compared exactly:
+            // the `{alias}:{handle}` key string collides when
+            // aliases contain `:` — `a:b:obs:1` passes a
+            // `starts_with("a:")` check, so a complete empty
+            // poll for `a` would retire `a:b`'s records. The
+            // fresh/seen key checks below only run for records
+            // this ownership check already accepted, so they
+            // are alias-scoped too. A record with no stored
+            // alias (written before the alias was stored)
+            // belongs to no poll here: it stays, and gains its
+            // owner on its next refresh.
+            if stored.alias.is_empty() || stored.alias != alias {
+                return true;
+            }
+            // Unknown again this run: still open, still listed.
+            if fresh_keys.contains(&stored.key) {
+                return true;
+            }
+            // Reclassified on a fresh read: bucketed, or dropped
+            // as out-of-scope.
+            if seen_keys.contains(&stored.key) {
+                return false;
+            }
+            // Absent from the poll: only a complete poll proves
+            // closure. A partial poll retires nothing.
+            !poll_complete
+        });
+        (added, before - self.unknown_items.len())
+    }
+
     /// Record a submission baseline, replacing the
     /// previous baseline wholesale. In dry-run the baseline is not
     /// persisted.
@@ -8350,7 +8590,10 @@ mod tests {
                     gitlab_legs: BTreeMap::new(),
                     bucket_github_by_host: BTreeMap::new(),
                     bucket_gitlab_by_host: BTreeMap::new(),
-                    unknown_items: vec!["obs:124: detail failed".to_string()],
+                    unknown_items: vec![StoredUnknownItem {
+                        handle: "obs:124".to_string(),
+                        reason: "detail failed".to_string(),
+                    }],
                     warnings: vec!["gitea leg failed".to_string()],
                 }],
             },
@@ -8372,6 +8615,367 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains(r#""gitea_leg": "unknown: search failed""#));
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unknown_items_merge_inserts_updates_and_prunes() {
+        // Only stably unclassifiable unknowns land on the durable
+        // list, keyed by "{alias}:{handle}": a repeat refreshes
+        // last_seen, reason and target without moving first_seen;
+        // a transient unknown is never listed and never refreshes
+        // a listed entry; a listed item the run reclassified on
+        // its fresh read (seen, no longer unknown for any reason)
+        // leaves; a listed item absent from the poll stays, and so
+        // does a listed item unknown again for a transient reason.
+        // A dry run records nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert!(q.unknown_items().is_empty());
+        let seen: BTreeSet<String> = [
+            "obs:1".to_string(),
+            "obs:2".to_string(),
+            "obs:3".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        let (added, removed) = q.merge_unknown_items(
+            "default",
+            &[
+                UnknownItem {
+                    handle: "obs:1".to_string(),
+                    target: "home:alice/foo".to_string(),
+                    reason: "target repository is not project/package".to_string(),
+                },
+                UnknownItem {
+                    handle: "obs:2".to_string(),
+                    target: "devel:foo/foo".to_string(),
+                    reason: "detail budget reached".to_string(),
+                },
+                UnknownItem {
+                    handle: "obs:3".to_string(),
+                    target: "devel:bar/bar".to_string(),
+                    reason: "detail budget reached".to_string(),
+                },
+            ],
+            &seen,
+            true,
+            "2026-12-14T15:00:00Z",
+            &live(),
+        );
+        // Only the stable obs:1 lists: the transient obs:2 and
+        // obs:3 never do.
+        assert_eq!((added, removed), (1, 0));
+        assert_eq!(q.unknown_items().len(), 1);
+        assert_eq!(q.unknown_items()[0].key, "default:obs:1");
+        assert_eq!(q.unknown_items()[0].first_seen, "2026-12-14T15:00:00Z");
+        // Second run: obs:1 unknown again for a transient reason
+        // — the stored stable entry is not refreshed, and the
+        // item stays listed: a transient re-read is not a
+        // reclassification. obs:2 reclassified (seen, no longer
+        // unknown) but was never listed, so nothing prunes.
+        let seen: BTreeSet<String> = ["obs:1".to_string(), "obs:2".to_string()]
+            .into_iter()
+            .collect();
+        let (added, removed) = q.merge_unknown_items(
+            "default",
+            &[UnknownItem {
+                handle: "obs:1".to_string(),
+                target: "home:alice/foo".to_string(),
+                reason: "detail fetch failed: gone".to_string(),
+            }],
+            &seen,
+            true,
+            "2026-12-14T15:30:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (0, 0));
+        assert_eq!(q.unknown_items().len(), 1);
+        let first = &q.unknown_items()[0];
+        assert_eq!(first.key, "default:obs:1");
+        assert_eq!(first.first_seen, "2026-12-14T15:00:00Z");
+        assert_eq!(first.last_seen, "2026-12-14T15:00:00Z");
+        assert_eq!(first.reason, "target repository is not project/package");
+        // Third run: obs:1 reclassified (seen, no longer unknown)
+        // — it leaves the list.
+        let seen: BTreeSet<String> = ["obs:1".to_string()].into_iter().collect();
+        let (added, removed) =
+            q.merge_unknown_items("default", &[], &seen, true, "2026-12-14T16:00:00Z", &live());
+        assert_eq!((added, removed), (0, 1));
+        assert!(q.unknown_items().is_empty());
+        // Dry run records nothing.
+        let (added, removed) = q.merge_unknown_items(
+            "default",
+            &[UnknownItem {
+                handle: "obs:9".to_string(),
+                target: "home:alice/foo".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &BTreeSet::new(),
+            true,
+            "2026-12-14T16:30:00Z",
+            &dry(),
+        );
+        assert_eq!((added, removed), (0, 0));
+        assert!(q.unknown_items().is_empty());
+        // The list survives save/load.
+        q.merge_unknown_items(
+            "default",
+            &[UnknownItem {
+                handle: "obs:1".to_string(),
+                target: "home:alice/foo".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &BTreeSet::new(),
+            true,
+            "2026-12-14T17:00:00Z",
+            &live(),
+        );
+        q.save(&live()).unwrap();
+        drop(q);
+        let reloaded = Queue::open(&path).unwrap();
+        assert_eq!(reloaded.unknown_items().len(), 1);
+        assert_eq!(reloaded.unknown_items()[0].key, "default:obs:1");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unknown_items_retire_only_on_a_complete_poll() {
+        // A listed item a complete open-only poll no longer
+        // lists has closed, so it retires; the same absence on
+        // a partial poll retires nothing — the poll never saw
+        // the item, so absence proves nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let (added, removed) = q.merge_unknown_items(
+            "default",
+            &[UnknownItem {
+                handle: "obs:1".to_string(),
+                target: "home:alice/foo".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &BTreeSet::from(["obs:1".to_string()]),
+            true,
+            "2026-12-14T15:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (1, 0));
+        assert_eq!(q.unknown_items().len(), 1);
+        // Partial poll, item absent: retires nothing.
+        let (added, removed) = q.merge_unknown_items(
+            "default",
+            &[],
+            &BTreeSet::new(),
+            false,
+            "2026-12-14T16:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (0, 0));
+        assert_eq!(q.unknown_items().len(), 1);
+        // Complete poll, item absent: retires.
+        let (added, removed) = q.merge_unknown_items(
+            "default",
+            &[],
+            &BTreeSet::new(),
+            true,
+            "2026-12-14T17:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (0, 1));
+        assert!(q.unknown_items().is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unknown_items_retirement_is_scoped_to_the_polling_instance() {
+        // A complete poll for one instance retires only that
+        // instance's records: another instance's listed key
+        // survives a complete empty poll for the first, and a
+        // partial poll for the first retires nothing at all.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for alias in ["a", "b"] {
+            let (added, removed) = q.merge_unknown_items(
+                alias,
+                &[UnknownItem {
+                    handle: "obs:1".to_string(),
+                    target: "home:alice/foo".to_string(),
+                    reason: "target repository is not project/package".to_string(),
+                }],
+                &BTreeSet::from(["obs:1".to_string()]),
+                true,
+                "2026-12-14T15:00:00Z",
+                &live(),
+            );
+            assert_eq!((added, removed), (1, 0));
+        }
+        assert_eq!(q.unknown_items().len(), 2);
+        // Partial poll for A: retires nothing.
+        let (added, removed) = q.merge_unknown_items(
+            "a",
+            &[],
+            &BTreeSet::new(),
+            false,
+            "2026-12-14T16:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (0, 0));
+        assert_eq!(q.unknown_items().len(), 2);
+        // Complete empty poll for A: removes only A's entry.
+        let (added, removed) = q.merge_unknown_items(
+            "a",
+            &[],
+            &BTreeSet::new(),
+            true,
+            "2026-12-14T17:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (0, 1));
+        assert_eq!(q.unknown_items().len(), 1);
+        assert_eq!(q.unknown_items()[0].key, "b:obs:1");
+        // Aliases that overlap as prefixes: `a:b`'s key
+        // `a:b:obs:1` passes a `starts_with("a:")` check, so a
+        // complete empty poll for `a` must still leave it — the
+        // owner is the stored alias, compared exactly.
+        let (added, removed) = q.merge_unknown_items(
+            "a:b",
+            &[UnknownItem {
+                handle: "obs:1".to_string(),
+                target: "home:alice/foo".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &BTreeSet::from(["obs:1".to_string()]),
+            true,
+            "2026-12-14T18:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (1, 0));
+        assert_eq!(q.unknown_items().len(), 2);
+        // Complete empty poll for `a`: retires nothing — `a`
+        // owns no record here — and leaves `a:b`'s record.
+        let (added, removed) = q.merge_unknown_items(
+            "a",
+            &[],
+            &BTreeSet::new(),
+            true,
+            "2026-12-14T19:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (0, 0));
+        assert_eq!(q.unknown_items().len(), 2);
+        // Complete empty poll for `a:b` retires its own record.
+        let (added, removed) = q.merge_unknown_items(
+            "a:b",
+            &[],
+            &BTreeSet::new(),
+            true,
+            "2026-12-14T20:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (0, 1));
+        assert_eq!(q.unknown_items().len(), 1);
+        assert_eq!(q.unknown_items()[0].key, "b:obs:1");
+        assert_eq!(q.unknown_items()[0].alias, "b");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unknown_items_refresh_matches_owner_not_key() {
+        // The key string alone collides when aliases contain
+        // `:`: `a` plus handle `b:obs:1` spells the same key as
+        // `a:b` plus handle `obs:1`. A refresh from `a` must
+        // not touch `a:b`'s record — it lists its own.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let (added, removed) = q.merge_unknown_items(
+            "a:b",
+            &[UnknownItem {
+                handle: "obs:1".to_string(),
+                target: "home:alice/foo".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &BTreeSet::from(["obs:1".to_string()]),
+            true,
+            "2026-12-14T15:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (1, 0));
+        assert_eq!(q.unknown_items().len(), 1);
+        // `a` reports the colliding handle: a second record,
+        // same key string, its own alias — `a:b`'s entry keeps
+        // its first_seen and target.
+        let (added, removed) = q.merge_unknown_items(
+            "a",
+            &[UnknownItem {
+                handle: "b:obs:1".to_string(),
+                target: "home:alice/bar".to_string(),
+                reason: "target repository is not project/package".to_string(),
+            }],
+            &BTreeSet::from(["b:obs:1".to_string()]),
+            true,
+            "2026-12-14T16:00:00Z",
+            &live(),
+        );
+        assert_eq!((added, removed), (1, 0));
+        assert_eq!(q.unknown_items().len(), 2);
+        assert!(q
+            .unknown_items()
+            .iter()
+            .all(|stored| stored.key == "a:b:obs:1"));
+        let other = q
+            .unknown_items()
+            .iter()
+            .find(|stored| stored.alias == "a:b")
+            .expect("a:b record survives");
+        assert_eq!(other.first_seen, "2026-12-14T15:00:00Z");
+        assert_eq!(other.target, "home:alice/foo");
+        let own = q
+            .unknown_items()
+            .iter()
+            .find(|stored| stored.alias == "a")
+            .expect("a record listed");
+        assert_eq!(own.first_seen, "2026-12-14T16:00:00Z");
+        assert_eq!(own.target, "home:alice/bar");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn stored_unknown_item_loads_the_legacy_string_form() {
+        // Queue files written before the structured form store
+        // "<handle>: <reason>" strings: they load as structured
+        // items, and the structured form round-trips.
+        let legacy: StoredUnknownItem =
+            serde_json::from_str("\"obs:1: detail read failed\"").unwrap();
+        assert_eq!(legacy.handle, "obs:1");
+        assert_eq!(legacy.reason, "detail read failed");
+        let bare: StoredUnknownItem = serde_json::from_str("\"just a reason\"").unwrap();
+        assert_eq!(bare.handle, "");
+        assert_eq!(bare.reason, "just a reason");
+        // The instance-level legacy string carries ": " inside
+        // its reason: it loads as a bare reason, never as a
+        // handle named after its first words, and renders back
+        // to the same string.
+        let instance: StoredUnknownItem = serde_json::from_str(
+            "\"instance removed from the config: its records are orphaned and their last-known buckets are discarded\"",
+        )
+        .unwrap();
+        assert_eq!(instance.handle, "");
+        assert_eq!(
+            instance.reason,
+            "instance removed from the config: its records are orphaned and their last-known buckets are discarded"
+        );
+        assert_eq!(
+            instance.render(),
+            "instance removed from the config: its records are orphaned and their last-known buckets are discarded"
+        );
+        let item = StoredUnknownItem {
+            handle: "obs:1".to_string(),
+            reason: "detail read failed".to_string(),
+        };
+        let text = serde_json::to_string(&item).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StoredUnknownItem>(&text).unwrap(),
+            item
+        );
     }
 
     #[test]

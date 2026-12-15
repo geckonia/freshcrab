@@ -358,8 +358,7 @@ pub fn autoforward_gate(input: &AutoforwardInput) -> AutoforwardVerdict {
 /// logins into the `Owner.persons` passed in, carrying the
 /// group's role — no new parameter. An actual member then
 /// grants through the person entry, while the group id
-/// itself still never grants. The gate has no production
-/// callers yet.
+/// itself still never grants.
 ///
 /// The inputs are reads that succeeded, and empty means
 /// proven-absent: an empty `owners` means the owner search ran
@@ -382,8 +381,8 @@ pub fn gate_input_from_authority(
     link_exception: bool,
     caller: &str,
     owners: &[Owner],
-    project_maintainers: &[String],
-    git_package_maintainers: &[String],
+    project_maintainers: &std::collections::BTreeSet<String>,
+    git_package_maintainers: &std::collections::BTreeSet<String>,
     reviewer_role: ReviewerRole,
 ) -> AutoforwardInput {
     // Only package-scoped owner entries feed the package legs: an
@@ -407,7 +406,7 @@ pub fn gate_input_from_authority(
         // The git file's package entry is package maintainership
         // of this package too: a caller it names holds the first
         // leg alongside the OBS package-scoped owners.
-        || git_package_maintainers.iter().any(|name| name == caller);
+        || git_package_maintainers.contains(caller);
     // Existence needs no identity: a group maintainer still
     // means the package has a maintainer.
     let package_has_any_maintainer = package_entries
@@ -423,7 +422,7 @@ pub fn gate_input_from_authority(
         link_exception,
         reviewer_role,
         caller_package_maintainer,
-        caller_project_maintainer: project_maintainers.iter().any(|name| name == caller),
+        caller_project_maintainer: project_maintainers.contains(caller),
         package_has_any_maintainer,
     }
 }
@@ -1394,6 +1393,10 @@ mod tests {
         git_package_maintainers: &[String],
         reviewer_role: ReviewerRole,
     ) -> AutoforwardInput {
+        let project_maintainers: std::collections::BTreeSet<String> =
+            project_maintainers.iter().cloned().collect();
+        let git_package_maintainers: std::collections::BTreeSet<String> =
+            git_package_maintainers.iter().cloned().collect();
         gate_input_from_authority(
             "devel:languages:python",
             "foo",
@@ -1402,8 +1405,8 @@ mod tests {
             false,
             "alice",
             owners,
-            project_maintainers,
-            git_package_maintainers,
+            &project_maintainers,
+            &git_package_maintainers,
             reviewer_role,
         )
     }
