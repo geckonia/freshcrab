@@ -51,7 +51,7 @@ use crate::observer::Observer;
 use crate::queue::{
     now_iso, now_unix, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue, QueueEntry,
     QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
-    ReviewerDiscoveryRecord, SpawnRecord, StoredUnknownItem, SubmissionBaseline,
+    ReviewerDiscoveryRecord, SpawnRecord, StoredUnknownItem, SubmissionBaseline, UnknownItemRecord,
     DAILY_SR_CAP_REASON,
 };
 use crate::review_queue::{
@@ -5739,8 +5739,9 @@ impl GateSource for PipelineGateSource<'_, '_> {
                 // transiently unknown items fail closed. The match
                 // is on the owning alias plus the structured handle
                 // and reason, never a parsed string; the list keys
-                // on (alias, `"{alias}:{handle}"`) — the bare key
-                // alone collides when aliases contain `:`.
+                // on (alias, key) with the key built by
+                // `UnknownItemRecord::key_for`, so the pair stays
+                // exact even when aliases contain `:`.
                 let unlisted: Vec<&StoredUnknownItem> = instance
                     .unknown_items
                     .iter()
@@ -5748,7 +5749,7 @@ impl GateSource for PipelineGateSource<'_, '_> {
                         !(UnknownItem::reason_is_stable(&item.reason)
                             && self.listed_unknowns.contains(&(
                                 instance.alias.clone(),
-                                format!("{}:{}", instance.alias, item.handle),
+                                UnknownItemRecord::key_for(&instance.alias, &item.handle),
                             )))
                     })
                     .collect();
@@ -12616,8 +12617,14 @@ mod gate_tests {
             ..Default::default()
         });
         let listed: std::collections::BTreeSet<(String, String)> = [
-            ("api".to_string(), "api:obs:1".to_string()),
-            ("api".to_string(), "api:obs:2".to_string()),
+            (
+                "api".to_string(),
+                UnknownItemRecord::key_for("api", "obs:1"),
+            ),
+            (
+                "api".to_string(),
+                UnknownItemRecord::key_for("api", "obs:2"),
+            ),
         ]
         .into_iter()
         .collect();
@@ -12641,10 +12648,10 @@ mod gate_tests {
 
     #[test]
     fn gate_exempts_listed_unknowns_only_for_the_owning_instance() {
-        // The bare `{alias}:{handle}` key collides when aliases
-        // contain `:`: instance `a` reporting handle `b:obs:1`
-        // spells the same key as `a:b`'s listed `obs:1`. The
-        // exemption compares the owning alias exactly, so `a`'s
+        // Instance `a` reporting handle `b:obs:1` keys as
+        // `a:b:obs:1`, while `a:b`'s listed `obs:1` keys as
+        // `a%3Ab:obs:1` — the keys differ, and the exemption
+        // compares the owning alias exactly besides, so `a`'s
         // item still fails the gate while `a:b`'s stays exempt.
         let path = tmp_path();
         let queue = Queue::open(&path).unwrap();
@@ -12662,10 +12669,12 @@ mod gate_tests {
             }],
             ..Default::default()
         });
-        let listed: std::collections::BTreeSet<(String, String)> =
-            [("a:b".to_string(), "a:b:obs:1".to_string())]
-                .into_iter()
-                .collect();
+        let listed: std::collections::BTreeSet<(String, String)> = [(
+            "a:b".to_string(),
+            UnknownItemRecord::key_for("a:b", "obs:1"),
+        )]
+        .into_iter()
+        .collect();
         let source = PipelineGateSource::new(
             gate_obs(),
             InstanceIdentities::new(),
