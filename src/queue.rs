@@ -2761,7 +2761,7 @@ pub struct Queue {
     /// The entries as loaded (or as last successfully saved): the
     /// "did the daemon touch this field?" oracle for the disk merge
     /// in `save` (see `merge_disk_changes`). Keyed by the entry
-    /// identity (package, instance). Populated by `load_from_text`
+    /// identity (package, instance). Populated by `load`
     /// and refreshed after a successful save; never touched by a
     /// failed save or a `Changed` guarded save.
     loaded_entries: std::collections::HashMap<(String, String), QueueEntry>,
@@ -2911,6 +2911,27 @@ impl DecisionTarget for ReviewRecord {
     }
 }
 
+/// A status view has no merge baseline, so it must never expose `&mut Queue`.
+pub(crate) struct StatusQueue(Queue);
+
+impl std::ops::Deref for StatusQueue {
+    type Target = Queue;
+
+    fn deref(&self) -> &Queue {
+        &self.0
+    }
+}
+
+impl StatusQueue {
+    pub(crate) fn open(path: &str) -> Result<Self, QueueError> {
+        let mut queue = Queue::empty(path, None);
+        if Path::new(path).exists() {
+            queue.load_from_text(queue.read_text()?)?;
+        }
+        Ok(Self(queue))
+    }
+}
+
 impl Queue {
     /// Open the queue at `path`. A missing file is an empty queue.
     ///
@@ -2970,9 +2991,8 @@ impl Queue {
     /// a writer's read-modify-write. The guarded save
     /// (`save_if_unmodified`) is the exception: it checks the load-time
     /// mtime and refuses when the file moved, so a read-only load can
-    /// still land a heartbeat without taking the lock. The held-filings
-    /// listing on `status` is the reader: the live view stays readable
-    /// while the daemon runs.
+    /// still land a heartbeat without taking the lock. Status uses
+    /// `StatusQueue` instead, since it never writes.
     pub fn open_read(path: &str) -> Result<Self, QueueError> {
         let mut queue = Self::empty(path, None);
         if Path::new(path).exists() {
@@ -3038,9 +3058,15 @@ impl Queue {
     /// Load the queue state file: the store object (`entries` plus
     /// `reviews`), or a legacy bare array of updater entries.
     pub fn load(&mut self) -> Result<(), QueueError> {
-        let text = fs::read_to_string(&self.path)
-            .map_err(|e| QueueError(format!("cannot read queue file {}: {e}", self.path)))?;
-        self.load_from_text(text)
+        self.load_from_text(self.read_text()?)?;
+        // Only a writer needs a baseline; status and the transient disk copy never save.
+        self.refresh_loaded_snapshots();
+        Ok(())
+    }
+
+    fn read_text(&self) -> Result<String, QueueError> {
+        fs::read_to_string(&self.path)
+            .map_err(|e| QueueError(format!("cannot read queue file {}: {e}", self.path)))
     }
 
     /// Parse queue state already read from the file: the parse half
@@ -3123,7 +3149,6 @@ impl Queue {
         self.llm_backend_outage = store.llm_backend_outage;
         self.llm_outage_packages = store.llm_outage_packages;
         self.last_cycle_dispatch = store.last_cycle_dispatch;
-        self.refresh_loaded_snapshots();
         // A (re)load means nothing in memory was taken by this
         // process: every lock in the store came from the file, so
         // a CLI takeover of one is adopted like any other disk
@@ -3140,7 +3165,7 @@ impl Queue {
 
     /// Refresh the load-time snapshots to the in-memory state: the
     /// store now matches the file just written. Called at the end of
-    /// `load_from_text` and after a successful `save` or a `Written`
+    /// a mutable load and after a successful `save` or a `Written`
     /// guarded save, never after a failed or refused write.
     fn refresh_loaded_snapshots(&mut self) {
         self.loaded_entries = self
@@ -8550,6 +8575,30 @@ mod tests {
         assert_eq!(foo.upstream_version, "2.0");
         assert_eq!(q2.find("bar").unwrap().status, "blocked");
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn status_skips_merge_snapshots_but_guarded_reader_keeps_them() {
+        let path = tmp_path();
+        let review = ReviewRecord::new("obs:123", "default", "", "bump foo", "someone", None);
+        let store = serde_json::json!({
+            "entries": [{"package":"foo","factory_version":"1","upstream_version":"2",
+                         "status":"pending","created_at":"1","updated_at":"1"}],
+            "reviews": [review],
+        });
+        fs::write(&path, store.to_string()).unwrap();
+
+        let status = StatusQueue::open(&path).unwrap();
+        assert_eq!(status.find("foo").unwrap().status, "pending");
+        assert_eq!(status.reviews()[0].backend, "obs");
+        assert!(status.loaded_entries.is_empty());
+        assert!(status.loaded_reviews.is_empty());
+
+        let reader = Queue::open_read(&path).unwrap();
+        assert_eq!(reader.loaded_entries.len(), 1);
+        assert_eq!(reader.loaded_reviews.len(), 1);
+        assert!(!Path::new(&format!("{path}.lock")).exists());
+        fs::remove_file(path).unwrap();
     }
 
     #[test]
