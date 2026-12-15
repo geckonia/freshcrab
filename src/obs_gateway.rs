@@ -1197,11 +1197,11 @@ mod tests {
     fn for_instance_routes_reads_through_the_instance_client() {
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "default spec",
             )
             .with(
-                "https://api.suse.example/public/source/SUSE:SLE-15-SP6/foo/foo.spec",
+                "https://api.suse.example/source/SUSE:SLE-15-SP6/foo/foo.spec",
                 "suse spec",
             );
         let default_obs = crate::test_support::test_obs_client(&http);
@@ -1217,12 +1217,7 @@ mod tests {
             "suse".to_string(),
             (
                 "https://api.suse.example".to_string(),
-                ObsClient::with_base_and_credentials(
-                    &http,
-                    "https://api.suse.example",
-                    geectl::auth::Credentials::None,
-                )
-                .unwrap(),
+                crate::test_support::test_obs_client_with_base(&http, "https://api.suse.example"),
             ),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
@@ -1268,11 +1263,11 @@ mod tests {
         // through the wrong instance.
         let http = FakeHttpClient::new()
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "default spec",
             )
             .with(
-                "https://api.suse.example/public/source/SUSE:SLE-15-SP6/foo/foo.spec",
+                "https://api.suse.example/source/SUSE:SLE-15-SP6/foo/foo.spec",
                 "suse spec",
             );
         let default_obs = crate::test_support::test_obs_client(&http);
@@ -1288,12 +1283,7 @@ mod tests {
             "suse".to_string(),
             (
                 "https://api.suse.example".to_string(),
-                ObsClient::with_base_and_credentials(
-                    &http,
-                    "https://api.suse.example",
-                    geectl::auth::Credentials::None,
-                )
-                .unwrap(),
+                crate::test_support::test_obs_client_with_base(&http, "https://api.suse.example"),
             ),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
@@ -1352,12 +1342,7 @@ mod tests {
             "suse".to_string(),
             (
                 "https://api.suse.example".to_string(),
-                ObsClient::with_base_and_credentials(
-                    &http,
-                    "https://api.suse.example",
-                    geectl::auth::Credentials::None,
-                )
-                .unwrap(),
+                crate::test_support::test_obs_client_with_base(&http, "https://api.suse.example"),
             ),
         );
         let gitea = GiteaClient::with_base(
@@ -1404,12 +1389,7 @@ mod tests {
             "suse".to_string(),
             (
                 "https://api.suse.example".to_string(),
-                ObsClient::with_base_and_credentials(
-                    &http,
-                    "https://api.suse.example",
-                    geectl::auth::Credentials::None,
-                )
-                .unwrap(),
+                crate::test_support::test_obs_client_with_base(&http, "https://api.suse.example"),
             ),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
@@ -1499,12 +1479,7 @@ mod tests {
             "suse".to_string(),
             (
                 "https://api.suse.example".to_string(),
-                ObsClient::with_base_and_credentials(
-                    &http,
-                    "https://api.suse.example",
-                    geectl::auth::Credentials::None,
-                )
-                .unwrap(),
+                crate::test_support::test_obs_client_with_base(&http, "https://api.suse.example"),
             ),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
@@ -1627,7 +1602,7 @@ mod tests {
     #[test]
     fn for_instance_on_a_single_client_gateway_refuses_a_named_alias() {
         let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             "default spec",
         );
         let obs = crate::test_support::test_obs_client(&http);
@@ -1672,7 +1647,7 @@ mod tests {
         // default work still files through the default client,
         // while a named alias without a view refuses.
         let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             "default spec",
         );
         let default_obs = crate::test_support::test_obs_client(&http);
@@ -1681,12 +1656,7 @@ mod tests {
             "suse".to_string(),
             (
                 "https://api.suse.example".to_string(),
-                ObsClient::with_base_and_credentials(
-                    &http,
-                    "https://api.suse.example",
-                    geectl::auth::Credentials::None,
-                )
-                .unwrap(),
+                crate::test_support::test_obs_client_with_base(&http, "https://api.suse.example"),
             ),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
@@ -2152,13 +2122,41 @@ mod tests {
     /// freshcrab's plan: filing in dry-run returns None and the
     /// would-file lines land in `DryRun::plan()`. Deleting the merge
     /// in `file_submit` / `file_maintenance_update` must fail this.
-    /// The submit target is a devel project, not Factory, so the
-    /// factory check before the dry-run guard returns
-    /// `SkippedDryRunWithoutCredentials` without credentials (no
-    /// network); the fake HTTP client carries no responses.
+    /// The client carries credentials in geectl 0.4.0, so the
+    /// Factory-record check before the dry-run guard reads the
+    /// Factory meta; the fake carries the record naming the
+    /// target as the recorded devel, and the filing proceeds.
     #[test]
     fn dry_run_filing_lines_reach_freshcrab_plan() {
-        let http = FakeHttpClient::new();
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><title>foo</title><devel project=\"devel:languages:python\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/home:scarabeus_iv/foo",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27maintenance_incident%27%20and%20action%5Bsource%2F%40package%3D%27foo.openSUSE_Leap_15.6_Update%27%20and%20target%2F%40project%3D%27openSUSE%3AMaintenance%27%5D",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27change_devel%27%20and%20action%5Btarget%2F%40project%3D%27devel%3Alanguages%3Apython%27%20and%20target%2F%40package%3D%27foo%27%5D",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/search/request?match=%28state%2F%40name%3D%27new%27%20or%20state%2F%40name%3D%27review%27%29%20and%20action%2F%40type%3D%27delete%27%20and%20action%5Btarget%2F%40project%3D%27home%3Ascarabeus_iv%27%5D",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/search/package?match=devel%2F%40project%3D%27home%3Ascarabeus_iv%27%20and%20devel%2F%40package%3D%27foo%27",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:languages:python\n",
+            );
         let obs = crate::test_support::test_obs_client(&http);
         let gateway = GeectlObsGateway::new(&obs);
         let dry = DryRun::new(true);
