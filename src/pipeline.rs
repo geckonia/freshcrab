@@ -2319,9 +2319,10 @@ pub fn run_pipeline_once(
         // is different: it would strike every candidate, so
         // `Queue::add` returns it as an error and the run fails
         // loudly below instead of exiting 0 with an empty batch.
-        // The refusal is `MissingCredentials`; a Bearer token without
-        // a username is still `ConfigError` (geectl
-        // `obs/request.rs:3265`). The error passes through verbatim.
+        // The refusal is `MissingCredentials`: the search refuses without auth
+        // after building its URL, and a Bearer token is auth — no username
+        // is involved (geectl `has_auth` accepts Basic and Bearer alike).
+        // The error passes through verbatim.
         let has_open_sr = |pkg: &str| obs.has_open_sr(pkg);
         // The devel-package lookup names the renamed target for the
         // open-SR check: the submit request targets the devel
