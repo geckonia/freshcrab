@@ -7,9 +7,18 @@
 #
 # Publishing policy: the image is published to
 # `ghcr.io/geckonia/freshcrab` only when a version tag is pushed
-# (bare `vX.Y.Z`, the same filter as release.yml), tagged with the
-# version tag. No publishing on main pushes, no `:main` tag.
-# Pull-request builds stay push-free.
+# (bare `vX.Y.Z`), tagged with the version tag. No publishing on
+# main pushes, no `:main` tag. Pull-request builds stay push-free.
+#
+# A tag push publishes only after the `validate` job passes the same
+# checks release.yml's check-version runs: the tag (minus `v`) must
+# equal the manifest version, the tag commit must be main's tip, and
+# no temporary geectl source may be active. The image is built once
+# by the `build` job, saved as an artifact, and pushed by the
+# separate `publish` job, which alone carries `packages: write` —
+# the build job, which runs on pull requests too, never holds it.
+# The validated tag and the login values reach the shell only through
+# quoted environment variables, never interpolated into shell source.
 name: Build container image
 
 on:
@@ -22,11 +31,17 @@ on:
     branches:
       - main
     tags:
-      # Bare vX.Y.Z only, the same filter as release.yml: each segment
-      # is a digit followed by anything, and the negated pattern
-      # excludes the suffixed tags the star would otherwise admit.
+      # Bare vX.Y.Z only. Push-tag filters are globs, not regex, so a
+      # `+` quantifier would be a literal character and never match;
+      # each segment is a digit followed by anything, and the negated
+      # patterns below exclude the suffixed tags the star would
+      # otherwise admit (a glob cannot say "ends with a digit") and
+      # the four-segment tags (`v1.2.3.4`). The validate job still
+      # requires exact equality with the manifest version, so a tag
+      # the glob lets through fails there before anything publishes.
       - 'v[0-9]*.[0-9]*.[0-9]*'
       - '!v*.*.*-*'
+      - '!v*.*.*.*'
   pull_request:
     paths:
       - Dockerfile
@@ -41,17 +56,78 @@ on:
 
 permissions:
   contents: read
-  # Pushing to ghcr.io needs packages: write; main pushes and
-  # pull-request builds never reach the push steps, so the
-  # permission is unused there.
-  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The same release validation release.yml's check-version runs, so
+  # the image job can never publish a tag the release would reject.
+  # Main pushes and pull requests have no version to validate and
+  # pass straight through; only tag pushes are checked.
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Derive and check the version
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          # Only tag pushes publish: main pushes and pull requests
+          # build only, with no version to validate.
+          if [ "$GITHUB_REF_TYPE" != "tag" ]; then
+            exit 0
+          fi
+          # Strip the leading `v`: vX.Y.Z -> X.Y.Z.
+          version="${GITHUB_REF_NAME#v}"
+          # Scope to the [package] table and tolerate spacing and a
+          # trailing comment around the value, so a `version =` in any
+          # earlier table cannot win and valid formatting is accepted.
+          # A workspace-inherited version yields nothing and fails
+          # closed below, as it must: there is no literal to compare.
+          manifest=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml | head -1)
+          test -n "$manifest" || { echo "no [package] version found" >&2; exit 1; }
+          if [ "$version" != "$manifest" ]; then
+            echo "version $version != manifest version $manifest" >&2
+            exit 1
+          fi
+          # A tag must point at main's tip: a matching-version tag on a
+          # feature branch or a stale commit never publishes.
+          # `ahead_by` alone is one-sided — a stale ancestor is 0
+          # ahead — so `behind_by` is checked too; only 0/0 (the tag
+          # commit is main's tip) passes.
+          ahead=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .ahead_by)
+          behind=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .behind_by)
+          if [ "$ahead" != "0" ] || [ "$behind" != "0" ]; then
+            echo "tag commit $GITHUB_SHA is $ahead ahead / $behind behind main; refusing to publish" >&2
+            exit 1
+          fi
+          # A [patch.crates-io] section makes `cargo package` strip the patch
+          # from the published manifest, so the published crate would require
+          # a registry geectl version that does not exist yet. A git-sourced
+          # geectl dependency is stripped the same way. Refuse the image
+          # for the same reason: a tag cut with either active is not a
+          # releasable state.
+          if grep -Eq "^[[:space:]]*\[[[:space:]]*[\"']?patch[\"']?[[:space:]]*\.[[:space:]]*[\"']?crates-io[\"']?[[:space:]]*\]" Cargo.toml; then
+            echo "::error::Cargo.toml still carries [patch.crates-io]; remove the temporary geectl git patch before tagging a release" >&2
+            exit 1
+          fi
+          if grep -Eq "^[[:space:]]*geectl[[:space:]]*=[[:space:]]*\\{[^}]*git[[:space:]]*=" Cargo.toml; then
+            echo "::error::Cargo.toml still takes geectl from git; restore the registry dependency before tagging a release" >&2
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: validate
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -59,24 +135,74 @@ jobs:
         with:
           persist-credentials: false
       - name: Build image
+        env:
+          IMAGE_NAME: ghcr.io/geckonia/freshcrab
+          IMAGE_TAG: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
           # Always built with the local tag; a version-tag push also
-          # tags the registry image with the version tag. Tagging
-          # locally is harmless on main pushes and pull requests —
-          # nothing is pushed there.
+          # tags the registry image with the validated version tag.
+          # Tagging locally is harmless on main pushes and pull
+          # requests — nothing is pushed there.
           tags="--tag freshcrab:ci"
-          if [ "${{ github.event_name }}" = "push" ] && [ "${{ github.ref_type }}" = "tag" ]; then
-            tags="$tags --tag ghcr.io/geckonia/freshcrab:${{ github.ref_name }}"
+          if [ -n "$IMAGE_TAG" ]; then
+            tags="$tags --tag $IMAGE_NAME:$IMAGE_TAG"
           fi
           # Word-splitting is intended: $tags is a list of --tag flags.
           # shellcheck disable=SC2086
           docker build $tags .
-      - name: Log in to ghcr.io
+      - name: Save image for the publish job
         if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          IMAGE_NAME: ghcr.io/geckonia/freshcrab
+          IMAGE_TAG: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
-          printf '%s' "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
-      - name: Push image
+          test -n "$IMAGE_TAG" || { echo "no validated version; refusing to save" >&2; exit 1; }
+          docker save "$IMAGE_NAME:$IMAGE_TAG" -o image.tar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: github.event_name == 'push' && github.ref_type == 'tag'
-        run: docker push ghcr.io/geckonia/freshcrab:${{ github.ref_name }}
+        with:
+          name: container-image
+          path: image.tar
+          if-no-files-found: error
+          retention-days: 1
+
+  # Tag pushes only, after validation and the build: the publish job
+  # alone carries packages: write. The build job runs on pull
+  # requests too and never holds it.
+  publish:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [validate, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: container-image
+          path: image
+          if-no-files-found: error
+      - name: Load image
+        env:
+          IMAGE_NAME: ghcr.io/geckonia/freshcrab
+          IMAGE_TAG: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          test -n "$IMAGE_TAG" || { echo "no validated version; refusing to publish" >&2; exit 1; }
+          docker load -i image/image.tar
+          docker image inspect "$IMAGE_NAME:$IMAGE_TAG" >/dev/null
+      - name: Log in to ghcr.io
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$GH_ACTOR" --password-stdin
+      - name: Push image
+        env:
+          IMAGE_NAME: ghcr.io/geckonia/freshcrab
+          IMAGE_TAG: ${{ needs.validate.outputs.version }}
+        run: docker push "$IMAGE_NAME:$IMAGE_TAG"

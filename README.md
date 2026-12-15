@@ -67,13 +67,16 @@ tagged with the release version (no `:main`, no `:latest`):
 podman pull ghcr.io/geckonia/freshcrab:v0.1.3
 ```
 
-Run the daemon from it:
+Run the daemon from it. Export the credentials first — the run
+passes only their names, never their values:
 
 ```sh
+export GEECTL_OBS_USERNAME=<username>
+export GEECTL_OBS_PASSWORD=<password>
+export GITHUB_TOKEN=<token>
 mkdir -p state
 podman run --rm \
-  -e GEECTL_OBS_USERNAME=<username> -e GEECTL_OBS_PASSWORD=<password> \
-  -e GITHUB_TOKEN=<token> \
+  -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD -e GITHUB_TOKEN \
   -v "$PWD/config.yaml:/app/config.yaml:ro,z" \
   -v "$PWD/review_ruleset.json:/app/review_ruleset.json:ro,z" \
   -v "$PWD/state:/app/state:z" \

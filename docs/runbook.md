@@ -22,10 +22,12 @@ environment variables (names only — values never go in a file the
 image reads):
 
 ```sh
+export GEECTL_OBS_USERNAME=<username>
+export GEECTL_OBS_PASSWORD=<password>
+export GITHUB_TOKEN=<token>
 mkdir -p state
 podman run --rm \
-  -e GEECTL_OBS_USERNAME=<username> -e GEECTL_OBS_PASSWORD=<password> \
-  -e GITHUB_TOKEN=<token> \
+  -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD -e GITHUB_TOKEN \
   -v "$PWD/config.yaml:/app/config.yaml:ro,z" \
   -v "$PWD/review_ruleset.json:/app/review_ruleset.json:ro,z" \
   -v "$PWD/state:/app/state:z" \
@@ -883,8 +885,8 @@ podman run --rm --entrypoint sh localhost/freshcrab-worker:latest -c 'for tool i
 Secrets stay outside the image. OBS credentials and the GitHub
 and GitLab tokens are injected at run time:
 
-- **In the container:** pass environment variables,
-  e.g. `podman run --rm -e GEECTL_OBS_USERNAME=<username> -e GEECTL_OBS_PASSWORD=<redacted> freshcrab ...`.
+- **In the container:** pass environment variables by name,
+  e.g. `podman run --rm -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD freshcrab ...` with the values pre-exported.
 - **In CI:** GitHub Actions secrets.
 
 The watcher and queue mostly need no credentials in report-only mode:
@@ -906,7 +908,9 @@ reads an oscrc file, so no credential file is mounted. Pass them to the
 container with `-e`:
 
 ```sh
-podman run --rm -e GEECTL_OBS_USERNAME=<username> -e GEECTL_OBS_PASSWORD=<redacted> \
+export GEECTL_OBS_USERNAME=<username>
+export GEECTL_OBS_PASSWORD=<password>
+podman run --rm -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD \
   -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo
 ```
 
@@ -915,7 +919,7 @@ closed as above, and any live filing attempt fails loudly instead of
 filing anonymously.
 
 The GitHub and GitLab tokens (`GITHUB_TOKEN`, `GITLAB_TOKEN` for the default host, `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` per host) are
-passed the same way (`-e GITHUB_TOKEN=...`). Without a token the
+passed the same way (`-e GITHUB_TOKEN`, with the value pre-exported). Without a token the
 forge registers inert and polls nothing; without the repo list the
 GitHub source does the same. A rejected token fails the poll for
 that forge with a fixed "token rejected" string and the other
