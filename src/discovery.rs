@@ -703,7 +703,8 @@ pub fn reviewer_discovery(
 /// identity, never "nothing pending". Group reviews are in the
 /// poll on the OBS leg: the leg resolves the user's groups once
 /// per run and carries them in the search, and the classifier
-/// buckets a `by_group` ask naming one of them. A failed group
+/// buckets a `by_group` ask naming one of them, checked against
+/// a membership set built once per pass. A failed group
 /// resolution reads the OBS leg UNKNOWN, never a user-only filter.
 /// `packages` scopes the legs to queued packages (the Factory name
 /// plus the devel name of each queued package): a row is in scope
@@ -755,6 +756,20 @@ pub fn reviewer_discovery_split(
         Some(user) => groups_of_user(obs_source, user, &mut directory, &memberships),
         None => Ok(Vec::new()),
     };
+    // The acting user's OBS groups as a membership set, built
+    // once per discovery pass: the classifier checks membership
+    // per review ask, so a per-ask slice scan would rescan the
+    // list for every ask. The slice stays for geectl's search
+    // API (`search_with_reviewer_groups` takes `&[String]`).
+    // A failed resolution leaves the set empty, but the
+    // classifier never runs then: the search closure below
+    // returns Err while the resolution failed.
+    let obs_group_set: BTreeSet<&str> = obs_groups
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(String::as_str)
+        .collect();
     discovery.obs_leg = discover_leg(
         || {
             let groups = match &obs_groups {
@@ -793,13 +808,7 @@ pub fn reviewer_discovery_split(
                 leg_discovery,
                 &mut directory,
                 &memberships,
-                // The search closure above returns Err while the
-                // group resolution failed, so this closure only
-                // runs with the groups resolved — there is no
-                // empty fallback to take.
-                obs_groups
-                    .as_deref()
-                    .expect("OBS groups resolved: the search errors otherwise"),
+                &obs_group_set,
             );
         },
     );
@@ -1437,7 +1446,7 @@ fn classify_obs(
     discovery: &mut ReviewerDiscovery,
     directory: &mut GroupDirectory<'_>,
     memberships: &GroupMembershipCache,
-    user_groups: &[String],
+    user_group_set: &BTreeSet<&str>,
 ) {
     let handle = summary.reference.to_string();
     let Some(pull_request) = detail(
@@ -1524,7 +1533,7 @@ fn classify_obs(
             memberships,
             lookups,
             max_detail_lookups,
-            user_groups,
+            user_group_set,
         ) {
             AskOutcome::Yes => {
                 matched = true;
@@ -1561,9 +1570,9 @@ enum AskOutcome {
 }
 
 /// True when a pending review ask names `user`: by user (exact
-/// login), by group naming one of the user's groups (resolved
-/// once per run for the leg filter), or by project/package the
-/// user maintains.
+/// login), by group naming one of the user's groups (the
+/// membership set built once per discovery pass), or by
+/// project/package the user maintains.
 /// `reviewer` is `ReviewTarget::describe`: the parts present are
 /// joined with `", "`, so one ask can name several targets
 /// ("user carol, project devel:foo/package foo"). Every part is
@@ -1581,7 +1590,7 @@ fn review_asked_of_user(
     memberships: &GroupMembershipCache,
     lookups: &mut usize,
     max_detail_lookups: usize,
-    user_groups: &[String],
+    user_group_set: &BTreeSet<&str>,
 ) -> AskOutcome {
     let mut unknown: Option<String> = None;
     for part in review.reviewer.split(", ") {
@@ -1593,9 +1602,10 @@ fn review_asked_of_user(
             continue;
         }
         // by_group: the ask names the user when the group is
-        // one of the user's own, resolved once per run.
+        // one of the user's own, in the membership set built
+        // once per discovery pass.
         if let Some(group) = part.strip_prefix("group ") {
-            if user_groups.iter().any(|name| name == group) {
+            if user_group_set.contains(group) {
                 return AskOutcome::Yes;
             }
             continue;
@@ -5524,6 +5534,39 @@ mod tests {
         );
         let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
         assert!(discovery.bucket_b.is_empty());
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
+    fn reviewer_by_group_buckets_when_member_of_second_group() {
+        // A by_group ask naming the second of the user's groups
+        // buckets the item: the classifier checks the membership
+        // set built once per pass, not a first-match scan.
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_group_list(vec![
+            "reviewers".to_string(),
+            "factory-reviewers".to_string(),
+        ]);
+        source = source.with_group_members("reviewers", Ok(vec!["dave".to_string()]));
+        source = source.with_group_members("factory-reviewers", Ok(vec!["carol".to_string()]));
+        let obs = summary(PullRequestRef::Obs(7), "alice", PullRequestStatus::Open);
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs.clone()]));
+        source = source.with_show(
+            "obs:7",
+            Ok(pull_request(
+                PullRequestRef::Obs(7),
+                "alice",
+                vec![opinion(
+                    "group factory-reviewers",
+                    Some("factory-reviewers"),
+                    None,
+                )],
+                None,
+            )),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(discovery.bucket_b.len(), 1);
+        assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(7));
         assert!(discovery.unknown_items.is_empty());
     }
 
