@@ -12,9 +12,7 @@ podman pull ghcr.io/geckonia/freshcrab:v0.1.3
 
 If the pull reports the image as not found or unauthorized, log in
 first — `podman login ghcr.io` with a personal access token carrying
-`read:packages` — then pull again. No image exists for releases tagged before this lands: v0.1.2
-and earlier have no image — the first published image will be the
-next release tag (v0.1.3). Main pushes build the image but never
+`read:packages` — then pull again. Main pushes build the image but never
 publish it, so there is no `:main` tag.
 
 Run the daemon from the image. The entrypoint is `freshcrab` with a

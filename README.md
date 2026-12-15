@@ -67,8 +67,7 @@ tagged with the release version (no `:main`, no `:latest`):
 podman pull ghcr.io/geckonia/freshcrab:v0.1.3
 ```
 
-No image exists for releases tagged before this lands — the first
-published image is v0.1.3. Run the daemon from it:
+Run the daemon from it:
 
 ```sh
 mkdir -p state
