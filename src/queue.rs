@@ -3238,8 +3238,30 @@ impl Queue {
         // One clock reading for the whole merge: staleness is
         // judged at the same instant for every entry and record.
         let now = now_unix();
+        // Keep instance wildcards and first-match order within each package.
+        fn by_package(entries: &[QueueEntry]) -> std::collections::HashMap<&str, Vec<&QueueEntry>> {
+            let mut index = std::collections::HashMap::with_capacity(entries.len());
+            for entry in entries {
+                index
+                    .entry(entry.package.as_str())
+                    .or_insert_with(Vec::new)
+                    .push(entry);
+            }
+            index
+        }
+        fn first_match<'a>(
+            candidates: &[&'a QueueEntry],
+            entry: &QueueEntry,
+        ) -> Option<&'a QueueEntry> {
+            candidates
+                .iter()
+                .copied()
+                .find(|e| e.matches_work_item(&entry.package, &entry.instance))
+        }
         // Disk-only entries and records are adopted wholesale: the
         // daemon never saw them, so nothing in memory conflicts.
+        let mut memory = by_package(&self.entries);
+        let mut additions = Vec::new();
         for disk_entry in &disk.entries {
             // Work-item identity, not strict identity: an
             // empty instance is a wildcard (see
@@ -3249,15 +3271,15 @@ impl Queue {
             // disk-only — adopting it would duplicate the
             // work item, and the next load's compact would
             // drop the refreshed entry on an updated_at tie.
-            if !self
-                .entries
-                .iter()
-                .any(|e| e.matches_work_item(&disk_entry.package, &disk_entry.instance))
-            {
-                self.entries.push(disk_entry.clone());
+            let candidates = memory.entry(&disk_entry.package).or_default();
+            if first_match(candidates, disk_entry).is_none() {
+                candidates.push(disk_entry);
+                additions.push(disk_entry.clone());
                 merged = true;
             }
         }
+        drop(memory);
+        self.entries.extend(additions);
         for disk_record in &disk.reviews {
             if !self
                 .reviews
@@ -3271,14 +3293,21 @@ impl Queue {
         // Shared entries and records merge field by field against
         // the load-time snapshot (see `merge_entry_fields` /
         // `merge_record_fields`).
+        let on_disk = by_package(&disk.entries);
         for entry in self.entries.iter_mut() {
-            let Some(disk_entry) = disk
-                .entries
-                .iter()
-                .find(|e| e.matches_work_item(&entry.package, &entry.instance))
+            let Some(disk_entry) = on_disk
+                .get(entry.package.as_str())
+                .and_then(|candidates| first_match(candidates, entry))
             else {
                 continue;
             };
+            // Even equal rows may need journal trimming or lock reconciliation.
+            if entry.lock.is_none()
+                && entry.events.len() <= QUEUE_EVENT_JOURNAL_CAP
+                && entry == disk_entry
+            {
+                continue;
+            }
             // The disk copy carries the load-time identity: the daemon
             // may have re-stamped the in-memory instance since the
             // load (a Hotfix refresh stamps "" -> "default", see
@@ -16316,6 +16345,28 @@ mod tests {
         assert_eq!(lock.progress_at, "2000");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_disk_changes_wildcard_uses_first_disk_instance() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut daemon = Queue::open(path).unwrap();
+        daemon.entries = vec![hotfix_entry("foo", "z"), hotfix_entry("foo", "a")];
+        daemon.save(&live()).unwrap();
+        daemon.entries.truncate(1);
+        daemon.entries[0].instance.clear();
+        let mut cli = Queue::open_read(path).unwrap();
+        cli.entries[0].attempts = 3;
+        cli.entries[1].attempts = 7;
+        assert!(matches!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        assert!(daemon.merge_disk_changes().unwrap());
+        assert_eq!(daemon.entries.len(), 1);
+        assert_eq!(daemon.entries[0].attempts, 3);
     }
 
     #[test]
