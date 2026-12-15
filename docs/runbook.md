@@ -2,6 +2,59 @@
 
 ## Run the container
 
+Every release publishes the image to `ghcr.io/geckonia/freshcrab`,
+tagged with the release version. Pull the image for the release you
+want to run:
+
+```sh
+podman pull ghcr.io/geckonia/freshcrab:v0.1.3
+```
+
+If the pull reports the image as not found or unauthorized, log in
+first — `podman login ghcr.io` with a personal access token carrying
+`read:packages` — then pull again. No image exists for releases tagged before this lands: v0.1.2
+and earlier have no image — the first published image will be the
+next release tag (v0.1.3). Main pushes build the image but never
+publish it, so there is no `:main` tag.
+
+Run the daemon from the image. The entrypoint is `freshcrab` with a
+default `--config /app/config.yaml`; mount your config over it, mount
+a writable directory for the queue state, and pass the credentials as
+environment variables (names only — values never go in a file the
+image reads):
+
+```sh
+mkdir -p state
+podman run --rm \
+  -e GEECTL_OBS_USERNAME=<username> -e GEECTL_OBS_PASSWORD=<password> \
+  -e GITHUB_TOKEN=<token> \
+  -v "$PWD/config.yaml:/app/config.yaml:ro,z" \
+  -v "$PWD/review_ruleset.json:/app/review_ruleset.json:ro,z" \
+  -v "$PWD/state:/app/state:z" \
+  -p 127.0.0.1:8080:8080 \
+  ghcr.io/geckonia/freshcrab:v0.1.3 \
+  --live --testing --config /app/config.yaml --queue /app/state/queue.json daemon
+```
+
+A missing queue file starts as an empty queue; the daemon keeps
+the state in it (copy an existing `queue.json` in to resume one).
+Make the state directory first — the daemon writes the queue and
+its lock file there. The `:z` on the mounts relabels them for the
+container; on an SELinux-enforcing host the container cannot read
+them without it. The review ruleset ships in the repo but not in the
+image, so mount it too — without it review-queue classification
+fails (the cycle still runs, but nothing classifies). `--live` turns live
+mode on and `--testing` holds every filing for human review, so the
+run does the real work and files nothing. A live run needs a finite
+observer budget (`token_cap` and/or `money_cap_micros` in the
+`observer:` section of the config) or the daemon refuses to start;
+see Run the daemon. The full credential set is in Credentials below
+(per-host `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>`, the
+`GEECTL_OBS_*_<ALIAS>` per-instance variables, the provider key,
+`FRESHCRAB_UI_TOKEN`). The image is the same build as the worker
+image, so `agent: container_image` can point at the published image
+too.
+
 Build the image and run the watcher in report-only mode (it prints the
 queue as JSON and files nothing):
 
