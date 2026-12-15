@@ -179,6 +179,11 @@ pub fn bearer_auth_header(token: &str) -> String {
 /// per call and live outside the client, so collector requests stay
 /// unauthenticated.
 pub trait HttpClient {
+    /// Opt in to concurrent watcher GETs. Stateful clients may require serial reads.
+    fn for_parallel_gets(&self) -> Option<&(dyn HttpClient + Sync)> {
+        None
+    }
+
     fn get(&self, url: &str) -> Result<String, HttpError>;
 
     /// A GET with HTTP Basic auth. The default implementation ignores
@@ -238,6 +243,10 @@ impl Default for UreqClient {
 }
 
 impl HttpClient for UreqClient {
+    fn for_parallel_gets(&self) -> Option<&(dyn HttpClient + Sync)> {
+        Some(self)
+    }
+
     fn get(&self, url: &str) -> Result<String, HttpError> {
         let mut resp = self
             .agent

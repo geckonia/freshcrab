@@ -13,10 +13,14 @@
 //! version, newest upstream version, collector source — and writes
 //! nothing to the queue.
 
+use crate::collectors::anitya::AnityaCollector;
 use crate::collectors::distrowatch::{DistrowatchCollector, DistrowatchSweep};
+use crate::collectors::pypi::PypiCollector;
+use crate::collectors::repology::RepologyCollector;
 use crate::collectors::upstream::UpstreamChecker;
 use crate::collectors::{
-    confirmed_candidate, pypi_name, Candidate, Collector, CollectorOutcome, CollectorRead,
+    confirmed_candidate, probe, pypi_name, summarize, Candidate, Collector, CollectorOutcome,
+    CollectorRead,
 };
 use crate::cve::CveValidator;
 use crate::discovery::{CoverageVerdict, PackageCoverage};
@@ -153,6 +157,7 @@ pub struct WatchCoverage {
 
 pub struct Watcher<'a> {
     http: &'a dyn HttpClient,
+    repology: RepologyCollector<'a>,
     factory: FactoryClient<'a>,
     upstream: Option<Box<dyn UpstreamChecker + 'a>>,
     dry_run: &'a DryRun,
@@ -175,6 +180,7 @@ impl<'a> Watcher<'a> {
     ) -> Self {
         Watcher {
             http,
+            repology: RepologyCollector::new(http),
             factory,
             upstream,
             dry_run,
@@ -242,12 +248,17 @@ impl<'a> Watcher<'a> {
             }
         };
 
-        let collectors = collectors_with_distrowatch(
-            self.http,
-            package,
-            DistrowatchCollector::for_sweep(self.http, sweep),
-        );
-        let (candidates, outcomes) = crate::collectors::collect_outcomes(package, &collectors);
+        let (candidates, outcomes) = match self.http.for_parallel_gets() {
+            Some(http) => collect_parallel(http, &self.repology, package, sweep),
+            None => {
+                let collectors = collectors_with_distrowatch(
+                    self.http,
+                    package,
+                    DistrowatchCollector::for_sweep(self.http, sweep),
+                );
+                crate::collectors::collect_outcomes(package, &collectors)
+            }
+        };
         let upstream_ref = self.upstream.as_deref();
         // An upstream confirm that errors fails the confirmation:
         // the candidate stays unconfirmed (never queued on a garbage
@@ -489,6 +500,45 @@ impl<'a> Watcher<'a> {
     }
 }
 
+// At most three workers plus the caller. Keep Repology's pacing Cell on
+// the caller across packages and join in priority order, never finish order.
+fn collect_parallel(
+    http: &(dyn HttpClient + Sync),
+    repology: &RepologyCollector<'_>,
+    package: &str,
+    sweep: &DistrowatchSweep,
+) -> (Vec<Candidate>, Vec<CollectorOutcome>) {
+    let pypi = pypi_name(package);
+    std::thread::scope(|scope| {
+        // A thread limit should cost parallelism, not a lost provider or a panic.
+        let anitya = || probe(&AnityaCollector::new(http), package);
+        let anitya_worker = std::thread::Builder::new().spawn_scoped(scope, anitya).ok();
+        let pypi = pypi.as_deref().map(|name| {
+            let lookup = move || probe(&PypiCollector::new(http), name);
+            (
+                lookup,
+                std::thread::Builder::new().spawn_scoped(scope, lookup).ok(),
+            )
+        });
+        let lookup = || probe(&DistrowatchCollector::for_sweep(http, sweep), package);
+        let table = if sweep.is_cached() {
+            None
+        } else {
+            std::thread::Builder::new().spawn_scoped(scope, lookup).ok()
+        };
+
+        let primary = probe(repology, package);
+        let anitya = anitya_worker.map_or_else(anitya, |worker| worker.join().unwrap());
+        let pypi = pypi.map(|(lookup, worker)| worker.map_or_else(lookup, |w| w.join().unwrap()));
+        let table = table.map_or_else(lookup, |worker| worker.join().unwrap());
+        summarize(
+            [Some(primary), Some(anitya), pypi, Some(table)]
+                .into_iter()
+                .flatten(),
+        )
+    })
+}
+
 /// Build the collector list for one package, in priority order. The PyPI
 /// collector is only included for Python packages, with the PyPI name.
 pub fn collectors_for<'a>(http: &'a dyn HttpClient, package: &str) -> Vec<Box<dyn Collector + 'a>> {
@@ -501,8 +551,8 @@ fn collectors_with_distrowatch<'a>(
     distrowatch: DistrowatchCollector<'a>,
 ) -> Vec<Box<dyn Collector + 'a>> {
     let mut collectors: Vec<Box<dyn Collector + 'a>> = vec![
-        Box::new(crate::collectors::repology::RepologyCollector::new(http)),
-        Box::new(crate::collectors::anitya::AnityaCollector::new(http)),
+        Box::new(RepologyCollector::new(http)),
+        Box::new(AnityaCollector::new(http)),
     ];
     if let Some(pypi) = pypi_name(package) {
         // The PyPI collector queries by PyPI name; bind it to the mapped
@@ -528,7 +578,7 @@ impl<'a> Collector for PypiByName<'a> {
     }
 
     fn latest_version(&self, _package: &str) -> Result<Option<Candidate>, HttpError> {
-        let inner = crate::collectors::pypi::PypiCollector::new(self.http);
+        let inner = PypiCollector::new(self.http);
         inner.latest_version(&self.pypi_name)
     }
 }
@@ -552,6 +602,92 @@ mod tests {
 
     fn dry() -> &'static DryRun {
         Box::leak(Box::new(DryRun::new(true)))
+    }
+
+    #[test]
+    fn parallel_reads_are_package_bounded_and_keep_priority() {
+        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::time::Duration;
+
+        struct Controlled(Sender<(String, SyncSender<String>)>);
+
+        impl HttpClient for Controlled {
+            fn for_parallel_gets(&self) -> Option<&(dyn HttpClient + Sync)> {
+                Some(self)
+            }
+
+            fn get(&self, url: &str) -> Result<String, HttpError> {
+                let (send, receive) = sync_channel(0);
+                self.0.send((url.into(), send)).unwrap();
+                Ok(receive.recv().unwrap())
+            }
+
+            fn post(&self, _: &str, _: &str, _: Option<(&str, &str)>) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+
+        let (send, requests) = channel();
+        let http = Controlled(send);
+        let mut specs = FakeHttpClient::new();
+        for name in ["python-foo", "bar"] {
+            specs = specs.with(
+                &crate::test_support::obs_file_url(
+                    geectl::obs::OBS_API_BASE,
+                    "openSUSE:Factory",
+                    name,
+                    &format!("{name}.spec"),
+                ),
+                "Version: 1\n",
+            );
+        }
+        let obs = crate::test_support::test_obs_client(&specs);
+        let mut watcher = Watcher::new(&http, FactoryClient::new(&obs), None, live());
+        watcher.repology = RepologyCollector::with_interval(&http, Duration::ZERO);
+        let (entries, coverage) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // Withhold all replies until every eligible GET is in flight.
+                // The timeout only breaks deadlock on a serial regression.
+                for (name, count) in [("python-foo", 4), ("bar", 2)] {
+                    let mut pending = (0..count)
+                        .map(|_| requests.recv_timeout(Duration::from_secs(30)).unwrap())
+                        .collect::<Vec<_>>();
+                    pending.sort_by_key(|(url, _)| url.contains("repology.org"));
+                    for (url, reply) in pending {
+                        let body = if url.contains("repology.org") {
+                            assert!(url.ends_with(name));
+                            r#"[{"repo":"a","version":"2","status":"newest"},{"repo":"b","version":"2","status":"newest"}]"#
+                        } else if url.contains("release-monitoring.org") {
+                            assert!(url.ends_with(name));
+                            r#"{"items":[{"version":"3"}]}"#
+                        } else if url == "https://pypi.org/pypi/foo/json" {
+                            assert_eq!(name, "python-foo");
+                            r#"{"info":{"version":"3"}}"#
+                        } else {
+                            assert!(url.contains("distrowatch.com"));
+                            assert_eq!(name, "python-foo");
+                            "<table><tr><td>bar</td><td>2</td></tr></table>"
+                        };
+                        reply.send(body.into()).unwrap();
+                    }
+                }
+            });
+            watcher.check_packages(&["python-foo", "bar"])
+        });
+        assert_eq!(entries.len(), 2);
+        assert!(entries
+            .iter()
+            .all(|e| e.source == "repology" && e.upstream_version == "2"));
+        assert!(coverage.warnings.is_empty());
+        let sources = |i: usize| {
+            coverage.packages[i]
+                .sources
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sources(0), ["repology", "anitya", "pypi", "distrowatch"]);
+        assert_eq!(sources(1), ["repology", "anitya", "distrowatch"]);
     }
 
     #[test]
