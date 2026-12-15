@@ -270,6 +270,18 @@ cargo test
 No live network is used in the tests; fixtures stand in for Repology,
 Anitya, PyPI, Distrowatch, and the OBS API.
 
+Stable CI runs the offline performance fixtures serially after the main
+suite. For comparable timings, run both revisions on the same host with
+optimizations enabled:
+
+```sh
+cargo test --locked --release perf_ -- --ignored --nocapture --test-threads=1
+```
+
+Compare the reported timings at matching workload sizes. CI checks the
+results and bounds total runtime rather than enforcing per-run timings
+on shared runners.
+
 ## License
 
 Apache License 2.0 — see `LICENSE`.
