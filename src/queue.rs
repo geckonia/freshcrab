@@ -2457,10 +2457,14 @@ pub enum GuardedSave {
 /// kept entry has no intent of its own (see `carry_lock_intent`).
 fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
     let mut kept: Vec<QueueEntry> = Vec::new();
+    // An empty instance matches the first slot, and replacement can change its instance.
+    let mut slots = std::collections::HashMap::<String, Vec<usize>>::new();
     for entry in entries {
-        let at = kept
+        let candidates = slots.entry(entry.package.clone()).or_default();
+        let at = candidates
             .iter()
-            .position(|kept| kept.matches_work_item(&entry.package, &entry.instance));
+            .copied()
+            .find(|&i| kept[i].matches_work_item(&entry.package, &entry.instance));
         match at {
             Some(at) => {
                 let prev = kept[at].updated_at.parse::<u64>().unwrap_or(0);
@@ -2477,7 +2481,10 @@ fn compact(entries: Vec<QueueEntry>) -> Vec<QueueEntry> {
                     carry_lock_intent(&mut kept[at], &entry);
                 }
             }
-            None => kept.push(entry),
+            None => {
+                candidates.push(kept.len());
+                kept.push(entry);
+            }
         }
     }
     kept
@@ -8154,6 +8161,30 @@ mod tests {
         // longer returns another instance's entry.
         assert!(q.find("foo").is_none());
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn compact_matches_the_current_instance_in_first_seen_order() {
+        let entries = [
+            ("foo", "a"),
+            ("bar", "a"),
+            ("foo", "b"),
+            ("foo", ""),
+            ("foo", "c"),
+            ("foo", "a"),
+        ]
+        .into_iter()
+        .map(|(package, instance)| hotfix_entry(package, instance))
+        .collect();
+        let kept = compact(entries);
+        let identities: Vec<_> = kept
+            .iter()
+            .map(|e| (e.package.as_str(), e.instance.as_str()))
+            .collect();
+        assert_eq!(
+            identities,
+            [("foo", "c"), ("bar", "a"), ("foo", "b"), ("foo", "a")]
+        );
     }
 
     #[test]
