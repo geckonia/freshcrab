@@ -676,13 +676,15 @@ impl<'de> Deserialize<'de> for StoredUnknownItem {
 /// owner exactly instead of parsing the key. A record written
 /// before the alias was stored loads with an empty alias and
 /// is never retired by another instance's poll; it gains its
-/// owner on its next refresh. `target` is the target
+/// owner when a refresh spells its legacy key (see `key_for`).
+/// `target` is the target
 /// repository as listed (the unparsable string itself when the
 /// target could not be split). `first_seen`/`last_seen` are ISO
 /// instants; a listed item is reclassified on a fresh detail
-/// read when it reappears, and leaves the list then — or retires
-/// when a complete poll no longer lists it (see
-/// `Queue::merge_unknown_items`).
+/// read when it reappears, and leaves the list then — or, when it
+/// carries its owner, retires when a complete poll no longer
+/// lists it (see `Queue::merge_unknown_items`). A record with no
+/// stored owner never retires (see `key_for`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnknownItemRecord {
     pub key: String,
@@ -714,9 +716,13 @@ impl UnknownItemRecord {
     /// shows two records under one key and a refresh never
     /// pins another instance's record. Records written before
     /// the escaping carry the old unescaped key; a refresh
-    /// builds the new key, lists the item again under it, and
-    /// the old record retires on the next complete poll for
-    /// its instance.
+    /// builds the new key and lists the item again under it.
+    /// The old record retires on the next complete poll for
+    /// its instance when it already carries its owner. A record
+    /// with no stored owner is never retired by a poll (see
+    /// `Queue::merge_unknown_items`): it lingers under its old
+    /// key until a refresh spells that key and pins it to its
+    /// instance.
     pub fn key_for(alias: &str, handle: &str) -> String {
         format!(
             "{}:{}",
@@ -7249,7 +7255,8 @@ impl Queue {
             // are alias-scoped too. A record with no stored
             // alias (written before the alias was stored)
             // belongs to no poll here: it stays, and gains its
-            // owner on its next refresh.
+            // owner when a refresh spells its legacy key (see
+            // `key_for`).
             if stored.alias.is_empty() || stored.alias != alias {
                 return true;
             }
