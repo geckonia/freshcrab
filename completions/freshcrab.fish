@@ -101,7 +101,7 @@ complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l packag
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l maintainer -d 'check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global: available after a subcommand too' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l pending-filing -d 'a filing is pending for this item'
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -s h -l help -d 'Print help'
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand event" -l to -d 'the board phase the item moves to: queued, updating, gating, reviewing, fixing, ready-to-file, filed, landed, forwarded, blocked, waiting-user' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand event" -l to -d 'the board phase the item moves to: queued, updating, gating, reviewing, fixing, ready-to-file, blocked, waiting-user' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand event" -l agent -d 'the worker recording the event (default "external")' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand event" -l event -d 'the event name printed in the board\'s line (default "transition")' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand event" -l blocker -d 'the blocker the event reports, if any' -r
