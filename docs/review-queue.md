@@ -388,7 +388,9 @@ All signals are read through geectl:
   a per-tier value in the ruleset: package maintainer 7 days,
   project maintainer 3 days, factory maintainer 1 day. During the
   grace period the item is cancelled on an owner objection, a
-  binding change, or a review-state change. A fix by the owner
+  binding change, or a review-state change. Learning the target
+  pin is not a binding change: a grace seeded before the pin was
+  learned keeps its deadline. A fix by the owner
   inside the grace period stands the agent down.
 - Only after the grace period expires does the exact fix get gated
   (verified) before approval. A human approves — OBS review-approve,
@@ -677,7 +679,9 @@ human decision.
   mutating act landed; the item parks for manual handling and is
   never auto-retried.
 - Parked records re-open on change: an escalated record stays parked
-  while its snapshot and ruleset version are unchanged. A record
+  while its snapshot and ruleset version are unchanged. Learning
+  the target pin is not a change: a record escalated before the pin
+  was learned stays parked. A record
   parked before it was ever classified carries no stored ruleset
   version, so its park cannot prove itself — the next classify run
   re-opens it once; after that it parks under its real fingerprint

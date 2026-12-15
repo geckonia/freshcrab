@@ -81,7 +81,10 @@
 //! classification skips it while the fingerprint is unchanged,
 //! and re-classifies it only when its server state changes (a
 //! different fingerprint clears the escalation and re-opens the
-//! record). A human decision (`approved` | `declined` |
+//! record). Learning the target pin is not a server-state change:
+//! the parked record stays parked when the pin is first learned
+//! (see `classification_fingerprint_matches`). A human decision
+//! (`approved` | `declined` |
 //! `dismissed`) is recorded on the item and moves it to
 //! `terminal`, so a re-run never re-escalates the same
 //! submission. The run report lists the human-tier items with
@@ -220,7 +223,9 @@
 //! fingerprint plus the recorded action, like the comment
 //! stage — and the grace itself: a grace already running for
 //! the current content fingerprint is never restarted, and a
-//! content move starts a fresh grace. The comment carries
+//! content move starts a fresh grace. Learning the target pin is
+//! not a content move: a grace seeded before the pin was learned
+//! keeps its deadline. The comment carries
 //! the grace (tier and days, never the absolute deadline, so
 //! the body stays deterministic across runs); the deadline
 //! lives on the record (`grace_until`, `grace_tier`,
@@ -595,6 +600,9 @@ pub struct ReviewRecord {
     /// escalation was raised on (step 4). Classification skips an
     /// escalated record while this still matches the current
     /// snapshot, and re-opens it when the snapshot changes.
+    /// Learning the target pin does not re-open it: the match
+    /// forgives a pin learned since the escalation (see
+    /// `classification_fingerprint_matches`).
     #[serde(default)]
     pub escalation_fingerprint: Option<String>,
     /// The human decision on this item, if a human acted (step
@@ -851,7 +859,9 @@ pub struct ReviewRecord {
     /// running grace period was started for. A fingerprint move
     /// re-opens the grace: the record re-classifies and the stage
     /// starts a fresh grace for the new classification instead of
-    /// honouring the old one.
+    /// honouring the old one. Learning the target pin is not a
+    /// move: a grace seeded before the pin was learned keeps its
+    /// deadline (see `content_fingerprint_matches`).
     #[serde(default)]
     pub grace_fingerprint: Option<String>,
     /// The time the running grace period started (epoch seconds,
@@ -1331,12 +1341,21 @@ impl ReviewRecord {
     /// as the escalation fingerprint: the snapshot the escalation
     /// was raised on.
     pub fn forward_fingerprint(&self) -> String {
+        self.forward_fingerprint_for(&self.binding)
+    }
+
+    /// The forward fingerprint over `binding`: the single
+    /// computation behind `forward_fingerprint`, so the
+    /// testing-review match can also read the fingerprint from
+    /// before the target pin was learned (see
+    /// `testing_review_fingerprint_matches`).
+    fn forward_fingerprint_for(&self, binding: &Option<ReviewBinding>) -> String {
         match &self.signal_snapshot {
             Some(stored) => match serde_json::from_value::<SignalSnapshot>(stored.clone()) {
                 Ok(snapshot) => classification_fingerprint(
                     self.ruleset_version.as_deref().unwrap_or(""),
                     &snapshot,
-                    &self.binding,
+                    binding,
                 ),
                 Err(_) => String::new(),
             },
@@ -1412,16 +1431,43 @@ impl ReviewRecord {
         ))
     }
 
+    /// True when `fingerprint` is a testing-review fingerprint for
+    /// this forward: the current one, or the one from before the
+    /// target pin was learned. The pin is a read gap, not a
+    /// change: a decision recorded before the pin was learned
+    /// still answers the forward. A moved pin still voids it
+    /// when the decision was recorded with a pin; when the
+    /// decision was recorded without one, the upsert reset is
+    /// the guard — a move drops the snapshot this fingerprint
+    /// is computed from (see `classification_fingerprint_matches`).
+    /// A changed snapshot or a new ruleset version still void
+    /// it — the pin-less twin differs from the current
+    /// fingerprint only by the pin.
+    fn testing_review_fingerprint_matches(&self, fingerprint: &str) -> bool {
+        let Some(current) = self.testing_review_fingerprint() else {
+            return false;
+        };
+        if current == fingerprint {
+            return true;
+        }
+        let blanked = HandoffRecord::fingerprint_for(
+            TESTING_REVIEW_STEP,
+            &self.forward_fingerprint_for(&binding_without_target_pin(&self.binding)),
+        );
+        blanked == fingerprint
+    }
+
     /// True when this forward answers a handoff decision for
     /// (package, fingerprint): the forward's package and its
     /// testing-review fingerprint both match. The one answering
     /// rule: the handoff-decision recorder and the decide arm
-    /// both read it, so what a decision answers changes once.
+    /// both read it, so what a decision answers changes once. A
+    /// decision recorded before the target pin was learned still
+    /// answers the forward (see
+    /// `testing_review_fingerprint_matches`).
     pub fn answers_forward_decision(&self, package: &str, fingerprint: &str) -> bool {
         self.forward_package().is_some_and(|p| p == package)
-            && self
-                .testing_review_fingerprint()
-                .is_some_and(|f| f == fingerprint)
+            && self.testing_review_fingerprint_matches(fingerprint)
     }
 
     /// Whether the record carries an approved testing review for
@@ -1434,7 +1480,9 @@ impl ReviewRecord {
     /// changed record moves the fingerprint, so an approval for
     /// the old forward never releases the new one: the human
     /// must decide again, against the fingerprint the listing
-    /// shows.
+    /// shows. Learning the target pin is not a change: an
+    /// approval recorded before the pin was learned still
+    /// releases the forward.
     pub fn testing_review_approved(&self) -> bool {
         let Some(decision) = self.testing_review_decision.as_ref() else {
             return false;
@@ -1442,10 +1490,7 @@ impl ReviewRecord {
         if !decision.decision.eq_ignore_ascii_case("approve") {
             return false;
         }
-        let Some(fingerprint) = self.testing_review_fingerprint() else {
-            return false;
-        };
-        decision.fingerprint == fingerprint
+        self.testing_review_fingerprint_matches(&decision.fingerprint)
     }
 
     /// Whether the record carries an explicit refusal of its withheld
@@ -1456,7 +1501,9 @@ impl ReviewRecord {
     /// graduated package (the graduation exemption releases only
     /// unreviewed forwards, never a declined one). Any non-approve
     /// value counts: feedback text is a refusal of this forward,
-    /// not an approval deferred.
+    /// not an approval deferred. Like an approval, a refusal
+    /// recorded before the target pin was learned still holds
+    /// the forward.
     pub fn testing_review_declined(&self) -> bool {
         let Some(decision) = self.testing_review_decision.as_ref() else {
             return false;
@@ -1464,10 +1511,7 @@ impl ReviewRecord {
         if decision.decision.eq_ignore_ascii_case("approve") {
             return false;
         }
-        let Some(fingerprint) = self.testing_review_fingerprint() else {
-            return false;
-        };
-        decision.fingerprint == fingerprint
+        self.testing_review_fingerprint_matches(&decision.fingerprint)
     }
 
     /// The cooldown expiry timestamp, when this record has one:
@@ -10090,7 +10134,10 @@ pub fn classify_records(
         }
         if record.status == "escalated" {
             // Parked (step 4): re-classify only when the server
-            // state changed. The fingerprint is over the current
+            // state changed. Learning the target pin is not a
+            // server-state change (see
+            // `classification_fingerprint_matches`). The fingerprint
+            // is over the current
             // snapshot and the LOADED ruleset version, so a new
             // ruleset re-opens the record too (the stored
             // version is the old one — using it would park the
@@ -10102,12 +10149,17 @@ pub fn classify_records(
                 None => true,
                 Some(stored) => match serde_json::from_value::<SignalSnapshot>(stored.clone()) {
                     Ok(snapshot) => {
-                        let fingerprint = classification_fingerprint(
-                            &ruleset.version,
-                            &snapshot,
-                            &record.binding,
-                        );
-                        record.escalation_fingerprint.as_deref() == Some(fingerprint.as_str())
+                        record
+                            .escalation_fingerprint
+                            .as_deref()
+                            .is_some_and(|stored| {
+                                classification_fingerprint_matches(
+                                    stored,
+                                    &ruleset.version,
+                                    &snapshot,
+                                    &record.binding,
+                                )
+                            })
                     }
                     Err(_) => false,
                 },
@@ -10361,6 +10413,71 @@ pub fn content_fingerprint(
     hash_fingerprint(ruleset_version, &snapshot, binding)
 }
 
+/// The binding with the target pin blanked: the binding as a
+/// summary read it, before a detail read learned the pin. A
+/// fingerprint over this binding is the fingerprint the record
+/// carried before the pin was learned.
+fn binding_without_target_pin(binding: &Option<ReviewBinding>) -> Option<ReviewBinding> {
+    binding.as_ref().map(|binding| ReviewBinding {
+        target_commit: None,
+        ..binding.clone()
+    })
+}
+
+/// True when `stored` is the classification fingerprint of
+/// (`ruleset_version`, `snapshot`, `binding`) — or of the same
+/// triple with the target pin not yet learned. A summary with no
+/// target pin seeds a fingerprint the detail read then moves by
+/// learning the pin; the pin is a read gap, not a change, so a
+/// stored fingerprint still matches the pin-less triple. A moved
+/// pin still fails both halves when the stored fingerprint was
+/// computed with a pin; when the stored fingerprint was itself
+/// computed without a pin, any pin matches — the matcher alone
+/// cannot tell a first-learned pin from a moved one. The call
+/// sites guarantee that is a learn: a base move clears the
+/// stored fingerprint (the upsert reset drops the grace and the
+/// escalation) or the snapshot it is computed from (the reset
+/// drops the signal snapshot, so the testing-review fingerprint
+/// is empty), so a match here is always the read gap, never the
+/// move. A moved source commit, different endpoints, a changed
+/// snapshot, or a new ruleset version still fail both halves.
+fn classification_fingerprint_matches(
+    stored: &str,
+    ruleset_version: &str,
+    snapshot: &SignalSnapshot,
+    binding: &Option<ReviewBinding>,
+) -> bool {
+    stored == classification_fingerprint(ruleset_version, snapshot, binding)
+        || stored
+            == classification_fingerprint(
+                ruleset_version,
+                snapshot,
+                &binding_without_target_pin(binding),
+            )
+}
+
+/// True when `stored` is the content fingerprint of
+/// (`ruleset_version`, `snapshot`, `binding`) — or of the same
+/// triple with the target pin not yet learned: the grace twin of
+/// `classification_fingerprint_matches`, with the same read-gap
+/// rule (see there), including its pinless-stored caveat — a
+/// base move clears the stored grace, so a match here is always
+/// the read gap.
+fn content_fingerprint_matches(
+    stored: &str,
+    ruleset_version: &str,
+    snapshot: &SignalSnapshot,
+    binding: &Option<ReviewBinding>,
+) -> bool {
+    stored == content_fingerprint(ruleset_version, snapshot, binding)
+        || stored
+            == content_fingerprint(
+                ruleset_version,
+                snapshot,
+                &binding_without_target_pin(binding),
+            )
+}
+
 /// The snapshot with its per-run fields blanked: the read time
 /// changes on every run and is not server state, and the
 /// freshness token is per-run too — either would flip the
@@ -10397,6 +10514,11 @@ fn hash_fingerprint(
     // binding never loses a known pin (the upsert merges pins
     // before comparing), so the pin is stable once learned, and
     // learning it is a one-time move, not a per-refresh flip.
+    // The comparisons that read the fingerprint forgive that one
+    // move (see `classification_fingerprint_matches` and
+    // `content_fingerprint_matches`): a grace seeded or an
+    // escalation parked before the pin was learned still matches
+    // it — the fingerprint changes, the behaviour does not.
     // The source commit stays: a moved head must still move the
     // fingerprint.
     let text = serde_json::to_string(&(ruleset_version, snapshot, binding)).unwrap_or_default();
@@ -15329,16 +15451,19 @@ pub fn accept_trivial_on(
         // review-only change reposts the comment but leaves the
         // seed standing — re-seeding would move the seed past the
         // approval that authorizes the follow-up and stall the
-        // record forever.
+        // record forever. Learning the target pin is not a content
+        // move either: a grace seeded before the pin was learned
+        // still runs (see `content_fingerprint_matches`).
         // A grace whose deadline does not parse is not running:
         // only a corrupt record can carry one (`set_grace` always
         // writes a parseable deadline), and treating it as running
         // would warn forever instead of re-seeding a valid grace.
-        let grace_running = record.grace_fingerprint.as_deref() == Some(grace_fingerprint.as_str())
-            && record
-                .grace_until
-                .as_deref()
-                .is_some_and(|until| until.parse::<u64>().is_ok());
+        let grace_running = record.grace_fingerprint.as_deref().is_some_and(|stored| {
+            content_fingerprint_matches(stored, &ruleset.version, &snapshot, &record.binding)
+        }) && record
+            .grace_until
+            .as_deref()
+            .is_some_and(|until| until.parse::<u64>().is_ok());
         let accept_done =
             queue.action_recorded(instance_alias, &record.reference, "accept", &fingerprint);
         // A grace already running for this content needs
@@ -15878,11 +16003,16 @@ pub fn follow_up_trivial_on(
         // The content fingerprint must still match the one the grace was
         // seeded with: a drift that preserves the binding and the
         // verdict is still a content change, and the invariant is
-        // that a fingerprint move re-opens grace. Enforcing under
-        // the old deadline would write on content the approval
-        // never saw. A missing fingerprint is an incomplete grace:
-        // fail closed the same way.
-        if record.grace_fingerprint.as_deref() != Some(grace_fingerprint.as_str()) {
+        // that a fingerprint move re-opens grace. Learning the
+        // target pin is not a move: a grace seeded before the pin
+        // was learned still matches (see
+        // `content_fingerprint_matches`). Enforcing under the old
+        // deadline would write on content the approval never saw.
+        // A missing fingerprint is an incomplete grace: fail closed
+        // the same way.
+        if !record.grace_fingerprint.as_deref().is_some_and(|stored| {
+            content_fingerprint_matches(stored, &ruleset.version, &snapshot, &record.binding)
+        }) {
             if record.grace_fingerprint.is_none() {
                 eprintln!(
                     "warning: grace for {} on {instance_alias} has no fingerprint; skipping (incomplete grace)",
@@ -32139,6 +32269,106 @@ mod tests {
     }
 
     #[test]
+    fn fingerprint_matches_forgive_pin_learn() {
+        // #643: the fingerprints themselves still move when the
+        // pin is first learned (see `fingerprints_keep_target_commit`) —
+        // but the comparisons that read them forgive that one move.
+        // A moved pin, a moved source commit, a changed snapshot,
+        // or a new ruleset version still fail both halves.
+        let snapshot = trivial_snapshot();
+        let pinless = ReviewBinding {
+            source_repository: "home:alice/pkg".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "openSUSE:Factory/pkg".to_string(),
+            target_commit: None,
+        };
+        let mut learned = pinless.clone();
+        learned.target_commit = Some("targetmd5".to_string());
+        let mut moved = pinless.clone();
+        moved.target_commit = Some("othermd5".to_string());
+        let stored_classification =
+            classification_fingerprint("1", &snapshot, &Some(pinless.clone()));
+        let stored_content = content_fingerprint("1", &snapshot, &Some(pinless.clone()));
+        // The pin learned since the seed still matches.
+        assert!(classification_fingerprint_matches(
+            &stored_classification,
+            "1",
+            &snapshot,
+            &Some(learned.clone())
+        ));
+        assert!(content_fingerprint_matches(
+            &stored_content,
+            "1",
+            &snapshot,
+            &Some(learned.clone())
+        ));
+        // A pin that moves after it was known matches neither
+        // half: the stored fingerprint was computed with the old
+        // pin, and the pin-less twin is a different value.
+        let stored_pinned_classification =
+            classification_fingerprint("1", &snapshot, &Some(learned.clone()));
+        let stored_pinned_content = content_fingerprint("1", &snapshot, &Some(learned.clone()));
+        assert!(!classification_fingerprint_matches(
+            &stored_pinned_classification,
+            "1",
+            &snapshot,
+            &Some(moved.clone())
+        ));
+        assert!(!content_fingerprint_matches(
+            &stored_pinned_content,
+            "1",
+            &snapshot,
+            &Some(moved.clone())
+        ));
+        // A stored fingerprint computed without a pin matches any
+        // pin: the matcher alone cannot tell a first-learned pin
+        // from a moved one. The call sites guarantee this is a
+        // learn — a base move clears the stored fingerprint (or
+        // the snapshot it is computed from) — so a match here is
+        // always the read gap, never the move.
+        assert!(classification_fingerprint_matches(
+            &stored_classification,
+            "1",
+            &snapshot,
+            &Some(moved.clone())
+        ));
+        assert!(content_fingerprint_matches(
+            &stored_content,
+            "1",
+            &snapshot,
+            &Some(moved)
+        ));
+        // A changed snapshot matches neither half, pin or no pin.
+        let mut changed = snapshot.clone();
+        changed.diff.files = vec!["other.changes".to_string()];
+        assert!(!classification_fingerprint_matches(
+            &stored_classification,
+            "1",
+            &changed,
+            &Some(learned.clone())
+        ));
+        assert!(!content_fingerprint_matches(
+            &stored_content,
+            "1",
+            &changed,
+            &Some(learned)
+        ));
+        // A new ruleset version matches neither half.
+        assert!(!classification_fingerprint_matches(
+            &stored_classification,
+            "2",
+            &snapshot,
+            &Some(pinless.clone())
+        ));
+        assert!(!content_fingerprint_matches(
+            &stored_content,
+            "2",
+            &snapshot,
+            &Some(pinless)
+        ));
+    }
+
+    #[test]
     fn content_fingerprint_ignores_review_signal() {
         // The review signal is not grace content: an approval arrival
         // (new reviewer, new state) must not move the content
@@ -32296,6 +32526,188 @@ mod tests {
         assert_eq!(record.tier, "auto");
         assert_eq!(record.escalation_reason, None);
         assert_eq!(record.escalated_at, None);
+        assert_eq!(record.escalation_fingerprint, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn classify_records_parks_escalated_on_pin_learn() {
+        // #643: a summary with no target pin escalates (failed
+        // read), and a later detail read learns the pin. The pin
+        // is a read gap, not a change: the record stays parked,
+        // not re-escalated, and the escalation timestamp does not
+        // move.
+        let path = tmp_path("handoff-park-pin-learn");
+        let live_run = live();
+        let pinless = ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: None,
+        };
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                "obs:123", "default", "obs", "bump foo", "someone", None,
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
+            queue.upsert(ReviewRecord::new(
+                "obs:124",
+                "default",
+                "obs",
+                "bump bar",
+                "someone",
+                Some(pinless.clone()),
+            ));
+            let mut failed = base_snapshot();
+            failed.read_errors = vec!["build: connection refused".to_string()];
+            queue.set_signal_snapshot("default", "obs:124", serde_json::to_value(failed).unwrap());
+            queue.save(&live_run).unwrap();
+        }
+        let report = {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+        };
+        assert_eq!(report.classified, 2);
+        assert_eq!(report.human, 1);
+        let (escalated_at, escalation_fingerprint) = {
+            let mut store = Queue::open(&path).unwrap();
+            let queue = ReviewQueue::new(&mut store);
+            let record = queue.find("default", "obs:124").unwrap();
+            assert_eq!(record.status, "escalated");
+            assert_eq!(record.matched_rule.as_deref(), Some("failed-read"));
+            (
+                record.escalated_at.clone().unwrap(),
+                record.escalation_fingerprint.clone().unwrap(),
+            )
+        };
+        // The detail read learns the target pin: the binding
+        // fills in, the classification is not reset, and the
+        // record stays parked.
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            let mut record = queue.find("default", "obs:124").unwrap().clone();
+            let mut learned = pinless.clone();
+            learned.target_commit = Some("targetmd5".to_string());
+            record.binding = Some(learned);
+            queue.upsert(record);
+            let record = queue.find("default", "obs:124").unwrap();
+            assert_eq!(record.status, "escalated");
+            assert_eq!(record.tier, "human");
+            assert_eq!(
+                record.escalation_fingerprint.as_deref(),
+                Some(escalation_fingerprint.as_str())
+            );
+            queue.save(&live_run).unwrap();
+        }
+        let report = {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+        };
+        assert_eq!(report.skipped_escalated, 1);
+        assert_eq!(report.classified, 1);
+        assert_eq!(report.auto, 1);
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        let record = queue.find("default", "obs:124").unwrap();
+        assert_eq!(record.escalated_at.as_deref(), Some(escalated_at.as_str()));
+        assert_eq!(
+            record.escalation_fingerprint.as_deref(),
+            Some(escalation_fingerprint.as_str())
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn classify_records_reopens_escalated_on_base_move() {
+        // #643, contrast: a pin that MOVES (both sides know a
+        // pin, and they differ) is a real base move, not a
+        // read gap — the upsert resets the classification, the
+        // escalation clears, and the next classify run re-opens
+        // and re-escalates the record under a new fingerprint.
+        let path = tmp_path("handoff-reopen-base-move");
+        let live_run = live();
+        let pinned = ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: Some("targetmd5".to_string()),
+        };
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                "obs:123", "default", "obs", "bump foo", "someone", None,
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(base_snapshot()).unwrap(),
+            );
+            queue.upsert(ReviewRecord::new(
+                "obs:124",
+                "default",
+                "obs",
+                "bump bar",
+                "someone",
+                Some(pinned.clone()),
+            ));
+            let mut failed = base_snapshot();
+            failed.read_errors = vec!["build: connection refused".to_string()];
+            queue.set_signal_snapshot("default", "obs:124", serde_json::to_value(failed).unwrap());
+            queue.save(&live_run).unwrap();
+        }
+        {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let queue = ReviewQueue::new(&mut store);
+            let record = queue.find("default", "obs:124").unwrap();
+            assert_eq!(record.status, "escalated");
+            assert!(record.escalation_fingerprint.is_some());
+        }
+        // The base moves: the upsert resets the record, so the
+        // escalation is gone before the next classify run.
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            let mut record = queue.find("default", "obs:124").unwrap().clone();
+            let mut moved = pinned.clone();
+            moved.target_commit = Some("othermd5".to_string());
+            record.binding = Some(moved);
+            queue.upsert(record);
+            let record = queue.find("default", "obs:124").unwrap();
+            assert_eq!(record.status, "open");
+            assert_eq!(record.escalation_fingerprint, None);
+            queue.save(&live_run).unwrap();
+        }
+        // The next classify run does not park it: it re-opens.
+        // The reset also dropped the snapshot (it described the old
+        // binding), so the record cannot re-classify yet — it waits
+        // for a refresh to supply a new snapshot, open and with no
+        // escalation, instead of re-escalating on stale signals.
+        let report = {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap()
+        };
+        assert_eq!(report.skipped_escalated, 0);
+        assert_eq!(report.classified, 1);
+        assert_eq!(report.human, 0);
+        let mut store = Queue::open(&path).unwrap();
+        let queue = ReviewQueue::new(&mut store);
+        let record = queue.find("default", "obs:124").unwrap();
+        assert_eq!(record.status, "open");
+        assert_eq!(record.signal_snapshot, None);
         assert_eq!(record.escalation_fingerprint, None);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -39724,6 +40136,108 @@ mod tests {
     }
 
     #[test]
+    fn follow_up_trivial_on_keeps_grace_when_pin_learned() {
+        // #643: the grace was seeded for a summary-discovered
+        // record (no target pin); a later detail read learns the
+        // pin. The pin is a read gap, not a content move: the
+        // follow-up still runs against the original deadline
+        // instead of skipping for a moved fingerprint.
+        let path = tmp_path("follow-up-pin-learn");
+        let live_run = live();
+        let dry_run = dry();
+        let pinless = ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: None,
+        };
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                "obs:123",
+                "default",
+                "obs",
+                "bump foo",
+                "someone",
+                Some(pinless.clone()),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(graded_trivial_snapshot()).unwrap(),
+            );
+            queue.save(&live_run).unwrap();
+        }
+        {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            let fingerprint = content_fingerprint(
+                &shipped_ruleset().version,
+                &graded_trivial_snapshot(),
+                &Some(pinless.clone()),
+            );
+            assert!(queue.set_grace(
+                "default",
+                "obs:123",
+                FOLLOW_UP_GRACE_UNTIL,
+                "package",
+                &fingerprint,
+                FOLLOW_UP_GRACE_STARTED
+            ));
+            queue.save(&live_run).unwrap();
+        }
+        // The detail read learns the target pin.
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            let mut record = queue.find("default", "obs:123").unwrap().clone();
+            let mut learned = pinless.clone();
+            learned.target_commit = Some("targetmd5".to_string());
+            record.binding = Some(learned);
+            queue.upsert(record);
+            queue.save(&live_run).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show(
+                "obs:123",
+                Ok(obs_pr_with_reviews(vec![review_opinion_at(
+                    "user alice",
+                    OpinionState::Approved,
+                    FOLLOW_UP_APPROVED_AT,
+                )])),
+            )
+            .with_diff("obs:123", Ok(TRIVIAL_CHANGES_DIFF.to_string()));
+        let http = FakeHttpClient::new();
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let report = follow_up_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            FOLLOW_UP_NOW,
+            &dry_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+            &http,
+        );
+        assert_eq!(report.planned, 1);
+        assert_eq!(report.followed_up, 0);
+        assert_eq!(report.skipped_other, 0);
+        queue.save(&dry_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn follow_up_trivial_on_skips_an_incomplete_grace() {
         // A grace with a deadline but no fingerprint is
         // incomplete: fail closed, never enforced under a
@@ -41182,6 +41696,101 @@ mod tests {
         let record = queue.find("default", "obs:123").unwrap();
         assert_eq!(record.grace_until.as_deref(), Some("606800"));
         assert_ne!(record.grace_fingerprint, first_fingerprint);
+        queue.save(&live_run).unwrap();
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn accept_trivial_on_keeps_grace_when_pin_learned() {
+        // #643: the grace was seeded for a summary-discovered
+        // record (no target pin); a later detail read learns the
+        // pin. The pin is a read gap, not a content move: the
+        // comment is adopted, not reposted, and the grace keeps
+        // its original deadline instead of restarting.
+        let path = tmp_path("accept-pin-learn");
+        let live_run = live();
+        let pinless = ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: None,
+        };
+        {
+            let mut store = Queue::open(&path).unwrap();
+            let mut queue = ReviewQueue::new(&mut store);
+            queue.upsert(ReviewRecord::new(
+                "obs:123",
+                "default",
+                "obs",
+                "bump foo",
+                "someone",
+                Some(pinless.clone()),
+            ));
+            queue.set_signal_snapshot(
+                "default",
+                "obs:123",
+                serde_json::to_value(graded_trivial_snapshot()).unwrap(),
+            );
+            queue.save(&live_run).unwrap();
+        }
+        {
+            let mut store = Queue::open(&path).unwrap();
+            classify_records("review_ruleset.json", &mut store, &live_run, None).unwrap();
+        }
+        let ruleset = shipped_ruleset();
+        let source = with_guard_answers(FakeSource::new(vec![]))
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("alice")]))
+            .with_project_maintainers("devel:foo", Ok(vec![]));
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let first = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            1000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(first.graces_started, 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        let first_until = record.grace_until.clone();
+        let first_fingerprint = record.grace_fingerprint.clone();
+        // The detail read learns the target pin: the binding
+        // fills in without a classification reset, and the grace
+        // stands.
+        let mut record = queue.find("default", "obs:123").unwrap().clone();
+        let mut learned = pinless.clone();
+        learned.target_commit = Some("targetmd5".to_string());
+        record.binding = Some(learned);
+        queue.upsert(record);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_until, first_until);
+        assert_eq!(record.grace_fingerprint, first_fingerprint);
+        let second = accept_trivial_on(
+            &source,
+            PullRequestBackend::Obs,
+            &test_instance(),
+            &mut queue,
+            &test_config(),
+            2000,
+            &live_run,
+            &ruleset,
+            &ActionBudget::for_tests(),
+            None,
+        );
+        assert_eq!(second.posted, 0);
+        assert_eq!(second.skipped_adopted, 1);
+        assert_eq!(second.graces_started, 0);
+        assert_eq!(source.posted().len(), 1);
+        let record = queue.find("default", "obs:123").unwrap();
+        assert_eq!(record.grace_until, first_until);
+        assert_eq!(record.grace_fingerprint, first_fingerprint);
         queue.save(&live_run).unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -44490,6 +45099,78 @@ mod tests {
         changed.build.status = "any_failed".to_string();
         record.signal_snapshot = Some(serde_json::to_value(changed).unwrap());
         assert!(!record.testing_review_approved());
+    }
+
+    #[test]
+    fn testing_review_approval_survives_pin_learn() {
+        // #643: the forward was approved while the record carried
+        // no target pin; a later detail read learns the pin. The
+        // pin is a read gap, not a change: the approval still
+        // releases the forward, and a refusal still holds it. A
+        // moved pin is a different forward: neither answers it.
+        let pinless = ReviewBinding {
+            source_repository: "home:alice/foo".to_string(),
+            source_commit: Some("srcmd5".to_string()),
+            target_repository: "devel:foo/foo".to_string(),
+            target_commit: None,
+        };
+        let mut record = review_record("obs:123");
+        record.binding = Some(pinless.clone());
+        record.signal_snapshot = Some(serde_json::to_value(base_snapshot()).unwrap());
+        record.ruleset_version = Some("1".to_string());
+        record.testing_held = true;
+        let fingerprint = record
+            .testing_review_fingerprint()
+            .expect("held with a snapshot");
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "approve",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(record.testing_review_approved());
+        assert!(record.answers_forward_decision("foo", &fingerprint));
+        // The detail read learns the target pin: the approval
+        // still answers the forward.
+        let mut learned = pinless.clone();
+        learned.target_commit = Some("targetmd5".to_string());
+        record.binding = Some(learned);
+        assert!(record.testing_review_approved());
+        assert!(record.answers_forward_decision("foo", &fingerprint));
+        // A refusal recorded under the same fingerprint holds
+        // across the pin learn too.
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "decline",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(record.testing_review_declined());
+        // A moved pin is a different forward: neither the
+        // approval nor the refusal answers it. The move goes
+        // through the upsert reset, which drops the signal
+        // snapshot the fingerprint is computed from — so the
+        // forward carries no fingerprint at all afterwards. (A
+        // bare binding assignment without the reset would still
+        // match: the matcher forgives any pin when the decision
+        // was recorded without one, and the reset is the guard
+        // that makes that a learn, never a move.)
+        let mut moved = pinless.clone();
+        moved.target_commit = Some("othermd5".to_string());
+        record.binding = Some(moved);
+        record.signal_snapshot = None;
+        assert!(!record.testing_review_declined());
+        record.testing_review_decision = Some(HandoffDecision::new(
+            &fingerprint,
+            "approve",
+            "tom",
+            None,
+            None,
+        ));
+        assert!(!record.testing_review_approved());
+        assert!(!record.answers_forward_decision("foo", &fingerprint));
     }
 
     #[test]
