@@ -271,8 +271,10 @@ pub trait ObsGateway {
     /// is the current srcmd5 or expands to the current files, so
     /// the package has not changed since the decline. A declined
     /// revision that no longer carries the tree means the decline
-    /// is fixed. A missing revision or an unreadable package does
-    /// not carry.
+    /// is fixed. No revision reads nothing and is not carried; an
+    /// absent package is not carried either. An unparsable
+    /// revision, or a revision whose listing cannot be read,
+    /// fails closed with an error instead of guessing.
     fn source_revision_carries_current(
         &self,
         project: &str,

@@ -2726,7 +2726,12 @@ fn build_forward_input_with_role(
         Some(accepted_forward)
     };
     let declined_fixed = if declined_own && !accepted_forward && !open_own {
-        declined_own_fixed(gateway, candidate, declined_own_source_rev.as_deref())
+        declined_own_fixed(
+            gateway,
+            candidate,
+            declined_own_source_rev.as_deref(),
+            devel_exists,
+        )
     } else {
         false
     };
@@ -2829,13 +2834,20 @@ fn newest_declined_own_source_rev(
 /// Whether the newest declined own forward's revision still
 /// carries the current tree: a revision that no longer carries
 /// means the package changed since the decline, so the decline
-/// is fixed. A missing revision, a read failure, or a revision
-/// that still carries all read unfixed (fail-closed).
+/// is fixed. A missing revision, an absent devel package, a read
+/// failure, or a revision that still carries all read unfixed
+/// (fail-closed): the gateway reports an absent package as not
+/// carried (Ok(false)), which is not a change, so the existence
+/// the caller already established decides it.
 fn declined_own_fixed(
     gateway: &dyn ObsGateway,
     candidate: &ForwardCandidate,
     declined_own_source_rev: Option<&str>,
+    devel_exists: bool,
 ) -> bool {
+    if !devel_exists {
+        return false;
+    }
     match declined_own_source_rev {
         Some(rev) => matches!(
             gateway.source_revision_carries_current(
@@ -4826,16 +4838,40 @@ mod tests {
         };
         let mut gateway = FakeObsGateway::new();
         gateway.source_revision_carries_current = Ok(false);
-        assert!(declined_own_fixed(&gateway, &candidate, Some("abc123")));
+        assert!(declined_own_fixed(
+            &gateway,
+            &candidate,
+            Some("abc123"),
+            true
+        ));
+        // An absent devel package never reads fixed: the gateway
+        // reports an absent package as not carried (Ok(false)),
+        // which is not a change — the decline stands.
+        assert!(!declined_own_fixed(
+            &gateway,
+            &candidate,
+            Some("abc123"),
+            false
+        ));
         // The tree is unchanged: the decline is not fixed.
         gateway.source_revision_carries_current = Ok(true);
-        assert!(!declined_own_fixed(&gateway, &candidate, Some("abc123")));
+        assert!(!declined_own_fixed(
+            &gateway,
+            &candidate,
+            Some("abc123"),
+            true
+        ));
         // A failed carries read fails closed to unfixed.
         gateway.source_revision_carries_current =
             Err(GeectlError::new(ErrorKind::ServerError, "boom"));
-        assert!(!declined_own_fixed(&gateway, &candidate, Some("abc123")));
+        assert!(!declined_own_fixed(
+            &gateway,
+            &candidate,
+            Some("abc123"),
+            true
+        ));
         // No pinned revision: unfixed without asking.
-        assert!(!declined_own_fixed(&gateway, &candidate, None));
+        assert!(!declined_own_fixed(&gateway, &candidate, None, true));
     }
 
     #[test]
