@@ -2193,7 +2193,8 @@ struct QueueRow {
     /// The batch-board phase for an updater entry (queued,
     /// updating, gating, reviewing, fixing, ready-to-file,
     /// filed, landed, forwarded, blocked, waiting-user); empty
-    /// for a review record, which the board does not cover.
+    /// for a review record, which the board does not cover, and
+    /// for skipped work, which is off the board.
     phase: String,
     /// True when an in-progress entry's lock is stale (no
     /// progress, or the updater went silent outside the build
@@ -2324,8 +2325,13 @@ fn remaining_secs(until: Option<&str>, now: u64) -> Option<u64> {
     until.checked_sub(now)
 }
 
-/// One updater entry as a dashboard row.
-fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config) -> QueueRow {
+/// One updater entry as a dashboard row. Staleness reads the
+/// current time (#648): the snapshot stamp is when the snapshot
+/// was taken, which can lag a cycle behind — a lock that went
+/// stale after the take still shows fresh against it. The ask
+/// reads only while the entry waits on a human: a handoff record
+/// on another status is fix-work routing, not an open question.
+fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config, now: u64) -> QueueRow {
     let (priority, overridden) =
         config.effective_priority_with_override(&entry.package, entry.kind.default_priority());
     QueueRow {
@@ -2337,11 +2343,15 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config) -> Q
         is_record: false,
         state: entry.status.clone(),
         phase: Queue::board_phase(entry).to_string(),
-        stale: Queue::board_stale(entry, snapshot.snapshot_at),
-        ask: entry
-            .handoff
-            .as_ref()
-            .map(|handoff| handoff.unknown.clone()),
+        stale: Queue::board_stale(entry, now),
+        ask: if entry.status == "escalated" {
+            entry
+                .handoff
+                .as_ref()
+                .map(|handoff| handoff.unknown.clone())
+        } else {
+            None
+        },
         kind: update_kind_str(entry.kind).to_string(),
         priority,
         priority_overridden: overridden,
@@ -2422,7 +2432,7 @@ fn filtered_sorted_rows(
         .entries
         .iter()
         .filter(|entry| list_day_matches_entry(entry, query))
-        .map(|entry| entry_row(entry, snapshot, config))
+        .map(|entry| entry_row(entry, snapshot, config, now))
         .chain(
             snapshot
                 .reviews
@@ -3091,7 +3101,25 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
     }
     // The metered-use breakdown by package and phase, same
     // wording as `render_budget_section` in status.rs, so the
-    // dashboard and `freshcrab status` can never disagree.
+    // dashboard and `freshcrab status` can never disagree:
+    // today's rows under today's total, the month's under the
+    // month's.
+    if !snapshot.attribution_today.is_empty() {
+        out.push_str("<h3>By package and phase today (metered use)</h3>\n<ul>\n");
+        for row in &snapshot.attribution_today {
+            out.push_str(&format!(
+                "<li>{} {} {}/{}: {} fresh + {} cached tokens ({})</li>\n",
+                escape_html(&row.package),
+                escape_html(&row.step),
+                escape_html(&row.model),
+                escape_html(&row.backend),
+                row.input.saturating_add(row.output),
+                row.cache_read.saturating_add(row.cache_write),
+                format_micros(row.cost_micros),
+            ));
+        }
+        out.push_str("</ul>\n");
+    }
     if !snapshot.attribution_month.is_empty() {
         out.push_str("<h3>By package and phase (metered use)</h3>\n<ul>\n");
         for row in &snapshot.attribution_month {
@@ -6673,23 +6701,23 @@ mod tests {
         // The board fields on the row: a working entry reads its
         // lock step as the phase, a stale lock marks stale, an
         // escalated entry reads waiting-user with the ask, and a
-        // review record carries none of them.
+        // review record carries none of them. Staleness reads the
+        // current time, not the snapshot stamp, so lock times are
+        // relative to wall time here.
         let snapshot = canned_snapshot();
         let config = canned_config();
-        // Lock times are relative to the snapshot stamp, not
-        // wall time: the canned snapshot stamps 1_700_000_000.
-        let now = snapshot.snapshot_at;
+        let now = now_unix();
         let mut working = test_entry("working", UpdateKind::Routine);
         working.status = "in_progress".to_string();
         working.lock = Some(ItemLock::new("worker-1", now));
-        let row = entry_row(&working, &snapshot, &config);
+        let row = entry_row(&working, &snapshot, &config, now);
         assert_eq!(row.phase, "updating");
         assert!(!row.stale);
         assert_eq!(row.ask, None);
         let mut stale = test_entry("stale", UpdateKind::Routine);
         stale.status = "in_progress".to_string();
         stale.lock = Some(ItemLock::new("worker-1", now - 3600));
-        let row = entry_row(&stale, &snapshot, &config);
+        let row = entry_row(&stale, &snapshot, &config, now);
         assert_eq!(row.phase, "updating");
         assert!(row.stale);
         let mut waiting = test_entry("waiting", UpdateKind::Routine);
@@ -6708,10 +6736,37 @@ mod tests {
             )
             .with_options(vec!["drop it".to_string(), "ship it".to_string()]),
         );
-        let row = entry_row(&waiting, &snapshot, &config);
+        let row = entry_row(&waiting, &snapshot, &config, now);
         assert_eq!(row.phase, "waiting-user");
         assert!(!row.stale);
         assert_eq!(row.ask.as_deref(), Some("which path?"));
+        // A pending entry carrying a handoff (fix-work routing)
+        // shows no ask: the question belongs to waiting-user only.
+        let mut routing = test_entry("routing", UpdateKind::Routine);
+        routing.handoff = Some(
+            HandoffRecord::new(
+                HandoffKind::Human,
+                "fixing",
+                HandoffProgress::default(),
+                Vec::new(),
+                "which fix?",
+                "fix-work routing",
+                1,
+                "worker-1",
+                None,
+            )
+            .with_options(vec!["drop it".to_string(), "ship it".to_string()]),
+        );
+        let row = entry_row(&routing, &snapshot, &config, now);
+        assert_eq!(row.phase, "queued");
+        assert_eq!(row.ask, None);
+        // Skipped work is off the board: a done entry without an
+        // SR projects as no phase, never queued.
+        let mut skipped = test_entry("skipped", UpdateKind::Routine);
+        skipped.status = "done".to_string();
+        let row = entry_row(&skipped, &snapshot, &config, now);
+        assert_eq!(row.phase, "");
+        assert_eq!(row.state, "done");
         let record = test_record("obs:9", "default");
         let row = record_row(&record, &config, now_unix());
         assert_eq!(row.phase, "");
@@ -6776,6 +6831,7 @@ mod tests {
         assert_eq!(json["attribution_today"][0]["cache_read"], 20);
         assert_eq!(json["attribution_month"][0]["step"], "build");
         let html = render_budget_panel(&panel);
+        assert!(html.contains("By package and phase today (metered use)"));
         assert!(html.contains("By package and phase (metered use)"));
         assert!(html.contains("foo build test-model/opencode: 150 fresh + 25 cached tokens"));
     }

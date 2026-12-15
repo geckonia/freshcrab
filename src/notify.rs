@@ -487,13 +487,22 @@ pub enum NotifyEvent {
 }
 
 /// The durable one-per-decision marker (#632): the escalation
-/// reason and the fingerprint of the snapshot the escalation
-/// was raised on, as separate fields. Both fields carry user
-/// text, so no delimiter separates them unambiguously.
+/// reason, the fingerprint of the snapshot the escalation
+/// was raised on, and the choices offered, as separate fields.
+/// The choices are part of the decision: the same question
+/// with changed options is a new telling, so it re-notifies
+/// instead of deduping against the old choices. The fields
+/// carry user text, so no delimiter separates them unambiguously.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EscalationMarker {
     pub reason: String,
     pub fingerprint: String,
+    /// The choices offered with the question; empty for a
+    /// reason-only escalation. Defaults on load, so markers
+    /// stored before the choices joined the marker read as
+    /// offering none.
+    #[serde(default)]
+    pub options: Vec<String>,
 }
 
 impl NotifyEvent {
@@ -596,22 +605,24 @@ impl NotifyEvent {
         }
     }
 
-    /// The durable one-per-decision marker (#632): the reason
-    /// and fingerprint of a blocked/escalated event, as
+    /// The durable one-per-decision marker (#632): the reason,
+    /// fingerprint and options of a blocked/escalated event, as
     /// separate fields, `None` for every other kind. The queue
     /// stores it on the entry (`escalation_notified`) so a
-    /// re-escalation of the same unknown notifies nothing
+    /// re-escalation of the same decision notifies nothing
     /// across daemon restarts, while a new unknown (a new
-    /// fingerprint) notifies again.
+    /// fingerprint) or changed options notify again.
     pub fn escalation_marker(&self) -> Option<EscalationMarker> {
         match self {
             NotifyEvent::BlockedEscalated {
                 reason,
                 fingerprint,
+                options,
                 ..
             } => Some(EscalationMarker {
                 reason: reason.clone(),
                 fingerprint: fingerprint.clone().unwrap_or_default(),
+                options: options.clone(),
             }),
             _ => None,
         }
@@ -780,22 +791,27 @@ impl NotifyEvent {
     /// changed is a new telling, so it is held until the new
     /// evidence is delivered.
     fn dedup_key(&self) -> NotifyKey {
-        let (reason, fingerprint, ask) = match self {
+        let (reason, fingerprint, ask, options) = match self {
             NotifyEvent::BlockedEscalated {
                 reason,
                 fingerprint,
                 ask,
+                options,
                 ..
             } => (
                 reason.clone(),
                 fingerprint.clone().unwrap_or_default(),
                 ask.clone().unwrap_or_default(),
+                options.clone(),
             ),
             NotifyEvent::ReviewQueueItem { fingerprint, .. }
             | NotifyEvent::CooldownExpired { fingerprint, .. }
-            | NotifyEvent::HotfixArrived { fingerprint, .. } => {
-                (String::new(), fingerprint.clone(), String::new())
-            }
+            | NotifyEvent::HotfixArrived { fingerprint, .. } => (
+                String::new(),
+                fingerprint.clone(),
+                String::new(),
+                Vec::new(),
+            ),
             NotifyEvent::HygieneCandidate { fingerprint, .. } => {
                 // The reason is the notified evidence (the title):
                 // an entry re-notified on changed evidence is a new
@@ -808,6 +824,7 @@ impl NotifyEvent {
                     self.item().title.clone(),
                     fingerprint.clone(),
                     String::new(),
+                    Vec::new(),
                 )
             }
         };
@@ -820,6 +837,7 @@ impl NotifyEvent {
             reason,
             fingerprint,
             ask,
+            options,
             url: item.url.as_deref().map_or_else(String::new, canonical_url),
         }
     }
@@ -954,7 +972,11 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
     // Truncate the head first, so the link line always survives:
     // a long title must not push the URL past the cut.
     // Both link lines and the ask lines count against the head
-    // cap, so a long title truncates before any of them.
+    // cap, so a long title truncates before any of them. The ask
+    // lines are capped text too: a long ask with ten long options
+    // alone exceeds the channel limit, so the ask lines truncate
+    // to the budget left after the head and the links — the whole
+    // message stays within MAX_MESSAGE_CHARS, links included.
     let url_len = item
         .url
         .as_ref()
@@ -964,13 +986,22 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
             .ui_url
             .as_ref()
             .map(|u| u.chars().count() + 1)
-            .unwrap_or(0)
-        + ask_lines.chars().count();
-    let head_cap = MAX_MESSAGE_CHARS.saturating_sub(url_len);
+            .unwrap_or(0);
+    let head_cap = MAX_MESSAGE_CHARS.saturating_sub(url_len + ask_lines.chars().count());
     if head.chars().count() > head_cap {
         let truncated: String = head.chars().take(head_cap.saturating_sub(3)).collect();
         head = format!("{truncated}...");
     }
+    let ask_budget = MAX_MESSAGE_CHARS.saturating_sub(head.chars().count() + url_len);
+    let ask_lines = if ask_lines.chars().count() > ask_budget {
+        let truncated: String = ask_lines
+            .chars()
+            .take(ask_budget.saturating_sub(3))
+            .collect();
+        format!("{truncated}...")
+    } else {
+        ask_lines
+    };
     head.push_str(&ask_lines);
     if let Some(url) = &item.url {
         head.push_str(&format!("\n{url}"));
@@ -992,6 +1023,7 @@ struct NotifyKey {
     reason: String,
     fingerprint: String,
     ask: String,
+    options: Vec<String>,
     url: String,
 }
 
@@ -2928,7 +2960,7 @@ mod tests {
 
     /// An updater entry with a handoff (#632): the ask, options,
     /// and fingerprint ride on the escalation event, and the
-    /// durable marker keys on the reason and fingerprint.
+    /// durable marker keys on the reason, fingerprint and options.
     fn handoff_entry() -> QueueEntry {
         let mut entry = QueueEntry::new(
             "foo",
@@ -2977,6 +3009,7 @@ mod tests {
             Some(EscalationMarker {
                 reason: "no devel project".to_string(),
                 fingerprint: "updating:which path?".to_string(),
+                options: vec!["drop it".to_string(), "ship it".to_string()],
             })
         );
         // No handoff, no question: the reason discriminates, as
@@ -3008,6 +3041,7 @@ mod tests {
             Some(EscalationMarker {
                 reason: "build failure".to_string(),
                 fingerprint: String::new(),
+                options: Vec::new(),
             })
         );
     }
@@ -3015,6 +3049,24 @@ mod tests {
     #[test]
     fn escalation_marker_is_none_for_other_kinds() {
         assert_eq!(review_queue_item(test_item()).escalation_marker(), None);
+    }
+
+    #[test]
+    fn escalation_marker_changes_with_options() {
+        // The durable marker is the dedup identity: the same
+        // question with changed options is a new decision, so
+        // a re-escalation re-notifies instead of deduping
+        // against the old choices.
+        let entry = handoff_entry();
+        let first = NotifyEvent::blocked_package(&entry, "no devel project");
+        let mut reworded = handoff_entry();
+        reworded.handoff.as_mut().unwrap().options = vec!["park it".to_string()];
+        let changed = NotifyEvent::blocked_package(&reworded, "no devel project");
+        assert_ne!(first.escalation_marker(), changed.escalation_marker());
+        // Same question, same options: the same marker, no
+        // re-notify.
+        let repeat = NotifyEvent::blocked_package(&entry, "no devel project");
+        assert_eq!(first.escalation_marker(), repeat.escalation_marker());
     }
 
     #[test]
@@ -3071,6 +3123,48 @@ mod tests {
         other.handoff.as_mut().unwrap().unknown = "drop it or ship it?".to_string();
         let changed = NotifyEvent::blocked_package(&other, "no devel project");
         assert_ne!(first.dedup_key(), changed.dedup_key());
+        // Changed choices are a new telling too: the same
+        // question with different options re-notifies instead of
+        // deduping against the old decision.
+        let mut reworded = handoff_entry();
+        reworded.handoff.as_mut().unwrap().options = vec!["park it".to_string()];
+        let changed_options = NotifyEvent::blocked_package(&reworded, "no devel project");
+        assert_ne!(first.dedup_key(), changed_options.dedup_key());
+    }
+
+    #[test]
+    fn format_message_truncates_long_ask_and_options_within_limit() {
+        // The whole message fits the channel limit, ask and
+        // options included: a 300-character ask with ten
+        // 300-character options alone exceeds it, so the ask
+        // lines truncate and the link line survives the cut.
+        let mut entry = handoff_entry();
+        let handoff = entry.handoff.as_mut().unwrap();
+        handoff.unknown = "x".repeat(300);
+        handoff.options = (0..10).map(|_| "y".repeat(300)).collect();
+        let event = NotifyEvent::blocked_package(&entry, "no devel project");
+        let message = format_message(&event);
+        assert!(
+            message.chars().count() <= MAX_MESSAGE_CHARS,
+            "message is {} chars",
+            message.chars().count()
+        );
+        assert!(message.contains("Ask: x"));
+        assert!(message.contains("..."));
+        assert!(
+            message.lines().last().unwrap().starts_with("https://"),
+            "message was: {message}"
+        );
+        let slack = format_message_slack(&event);
+        assert!(
+            slack.chars().count() <= MAX_MESSAGE_CHARS,
+            "slack message is {} chars",
+            slack.chars().count()
+        );
+        assert!(
+            slack.lines().last().unwrap().starts_with("https://"),
+            "slack message was: {slack}"
+        );
     }
 
     #[test]

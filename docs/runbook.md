@@ -552,16 +552,19 @@ freshcrab --live event <package> --to <phase> [--agent <id>] [--event <name>] [-
 ```
 
 Phases: `queued`, `updating`, `gating`, `reviewing`, `fixing`,
-`ready-to-file`, `filed`, `landed`, `forwarded`, `blocked`,
-`waiting-user`. A `queued` event for an unknown package creates
-the entry and needs `--factory-version` and `--upstream-version`.
-`--ask` opens a human decision and only goes with `--to
-waiting-user`; `--options` needs `--ask`. `filed`, `landed` and
-`forwarded` are recorded by the submitter/forward path, never by
-an event. A `blocked` event on a `done` or `escalated` entry is
-refused. A decision resolves through `decide`, never through
-`event` — there is no `--resolve` flag. The command prints
-`<package> <old>→<new>: <event>` on success. Every accepted
+`ready-to-file`, `blocked`, `waiting-user`. A `queued` event for
+an unknown package creates the entry and needs
+`--factory-version` and `--upstream-version`. `--ask` opens a
+human decision and only goes with `--to waiting-user`; `--options`
+needs `--ask`. `filed`, `landed` and `forwarded` are recorded by
+the submitter/forward path, never by an event. `--agent`, `--ask`
+and each `--options` choice must be nonblank, and `--options`
+takes at most 10 choices. A `blocked` event on a `done` or
+`escalated` entry is refused. A decision resolves through
+`decide`, never through `event` — there is no `--resolve` flag.
+The command prints `<package> <old>→<new>: <event>` on success;
+in dry-run mode it prints `would record event: <package>
+<old>→<new>: <event>` instead of recording. Every accepted
 transition appends to the entry's event journal, visible in
 `status --json` and on the item page.
 
@@ -572,7 +575,8 @@ for it:
 freshcrab --live claim <package> --worker <id> [--run <id>] [--instance <instance>]
 ```
 
-The entry must be `pending` or `in_progress`. A live holder is
+The entry must be `pending` or `in_progress`, and `--worker`
+must be nonblank. A live holder is
 refused; the same worker heartbeats; a stale lock is reclaimed.
 After the claim, report progress with `heartbeat` as usual; lock
 progress feeds stale reclaim and content-silence escalation.

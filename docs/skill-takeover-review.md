@@ -1106,13 +1106,17 @@ with the lock step; `ready-to-file` is a pending filing;
 `filed`/`landed`/`forwarded` are the submitter/forward states;
 `blocked` is `blocked`; `waiting-user` is `escalated` with an
 open decision. `freshcrab status --json` lists open items with
-their phase, step, agent, blocker, ask, options, stale flag and
-journal; the web UI queue rows carry the phase, stale flag and
-ask, and the item page carries the full entry. `freshcrab event`
-records a transition with the board's validation rules: unknown
-phases, bad package names, control characters and text over 300
-characters are refused; `--ask` needs `--to waiting-user`;
-`--options` needs `--ask`; versions only with `--to queued`. A
+their phase, step, agent, blocker, stale flag and journal, plus
+the ask and options for a waiting-user entry; the web UI queue
+rows carry the phase, stale flag and ask, and the item page
+carries the full entry. `freshcrab event` records a transition
+with the board's validation rules: unknown phases and phases an
+event cannot write (`filed`, `landed`, `forwarded`), bad package
+names, control characters, text over 300 characters, blank agent,
+ask or option text and more than 10 options are refused; `--ask`
+needs `--to waiting-user`; `--options` needs `--ask`; versions
+only with `--to queued`. A dry run prints `would record event:
+...` instead of recording. A
 `queued` event for an unknown item creates the entry and needs
 `--factory-version` and `--upstream-version` — freshcrab entries
 are watcher-created with versions, so the board's bare creation
@@ -1127,7 +1131,8 @@ reclaim, content-silence escalation and dispatch limits. The one
 missing wire was the external-worker case — a worker freshcrab
 did not spawn but which works a handover. `freshcrab claim
 <package> --worker <id> [--run <id>]` takes the queue lock for
-that worker (a live holder is refused, a stale lock is reclaimed),
+that worker (a blank worker is refused, a live holder is refused,
+a stale lock is reclaimed),
 so `heartbeat` works for it and lock progress feeds the same
 stale reclaim and content-silence escalation. The wake half is
 the generic handover watcher (#630), not built here.

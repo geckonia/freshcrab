@@ -72,6 +72,22 @@ pub const BOARD_PHASES: &[&str] = &[
     "waiting-user",
 ];
 
+/// The board phases an external event may write (#648): every
+/// board phase except `filed` / `landed` / `forwarded`, which
+/// the submitter and forward paths record, never an external
+/// event. The help text and the usage errors name these, so an
+/// orchestrator is never offered a phase the event refuses.
+pub const BOARD_WRITABLE_PHASES: &[&str] = &[
+    "queued",
+    "updating",
+    "gating",
+    "reviewing",
+    "fixing",
+    "ready-to-file",
+    "blocked",
+    "waiting-user",
+];
+
 /// The working board phases: the ones that map onto an
 /// `in_progress` entry with the lock's step carrying the phase.
 pub const BOARD_WORKING_PHASES: &[&str] = &["updating", "gating", "reviewing", "fixing"];
@@ -1561,10 +1577,11 @@ pub struct QueueEntry {
     pub events: Vec<QueueEvent>,
     /// The durable "one notification per decision" marker (#632):
     /// the escalation the notifier confirmed delivered, as the
-    /// reason and fingerprint in separate fields. The in-memory
-    /// dedup covers one run; this marker covers daemon restarts
-    /// — a re-escalation with the same marker notifies nothing,
-    /// a new unknown re-notifies. Cleared when a decision
+    /// reason, fingerprint and options in separate fields. The
+    /// in-memory dedup covers one run; this marker covers daemon
+    /// restarts — a re-escalation with the same marker notifies
+    /// nothing, a new unknown or changed options re-notify.
+    /// Cleared when a decision
     /// unparks the entry. None on entries never escalated since
     /// this field landed; omitted from the serialized store
     /// while none.
@@ -1572,8 +1589,8 @@ pub struct QueueEntry {
     pub escalation_notified: Option<EscalationMarker>,
     /// The outstanding escalation notification: the escalation
     /// the notifier recorded but has not confirmed delivered,
-    /// as the reason and fingerprint in separate fields — the
-    /// same marker as `escalation_notified`. The marker moves
+    /// as the reason, fingerprint and options in separate fields
+    /// — the same marker as `escalation_notified`. The marker moves
     /// from here to `escalation_notified` only when a flush
     /// confirms delivery (see `promote_delivered_notifications`):
     /// a failed send leaves it here, so the next run re-sends
@@ -5293,12 +5310,13 @@ impl Queue {
         entry.updated_at = now_iso();
         let event = NotifyEvent::blocked_package(entry, reason);
         // One notification per decision, durably: the pending
-        // marker names the (reason, fingerprint) recorded but
-        // not yet confirmed delivered. A re-escalation of the
-        // same unknown notifies nothing once the marker is
-        // delivered — the human already has the question —
-        // while a new unknown (a new fingerprint) notifies
-        // again. The in-memory dedup covers one run; the
+        // marker names the (reason, fingerprint, options)
+        // recorded but not yet confirmed delivered. A
+        // re-escalation of the same decision notifies nothing
+        // once the marker is delivered — the human already has
+        // the question — while a new unknown (a new
+        // fingerprint) or changed options notify again. The
+        // in-memory dedup covers one run; the
         // pending marker covers daemon restarts. The journal
         // records the escalation either way. The marker is set
         // only when notify() records the event: a disabled
@@ -5963,7 +5981,12 @@ impl Queue {
     /// The board phase an entry projects to (#632): the phase
     /// `status --json` and the web UI show for the entry, derived
     /// from the freshcrab state — the journal carries the board
-    /// phase as recorded, this is the current projection.
+    /// phase as recorded, this is the current projection. A done
+    /// entry without an SR is skipped work (devel already new, an
+    /// open SR already targets it): it is off the board, not
+    /// queued — projecting it as queued claims finished work
+    /// still awaits doing. An empty phase is the same "no board
+    /// phase" a review record carries.
     pub fn board_phase(entry: &QueueEntry) -> &'static str {
         match entry.status.as_str() {
             "escalated" => "waiting-user",
@@ -5985,7 +6008,7 @@ impl Queue {
                 if entry.sr_id.is_some() {
                     "filed"
                 } else {
-                    "queued"
+                    ""
                 }
             }
         }
@@ -6041,11 +6064,29 @@ impl Queue {
         Ok(())
     }
 
+    /// Validate one `freshcrab event` text field that must carry
+    /// a value (#648): the worker recording the event, the
+    /// question it asks, the choices it offers. Blank (empty or
+    /// whitespace-only) is refused like a control character or an
+    /// over-long field — a blank worker names nobody, a blank
+    /// question asks nothing, and a blank choice is no choice.
+    /// The backend re-validates (it is not CLI-only).
+    fn validate_event_text_nonblank(text: &str, field: &str) -> Result<(), QueueError> {
+        if text.trim().is_empty() {
+            return Err(QueueError(format!("invalid {field}: must not be blank")));
+        }
+        Self::validate_event_text(text, field)
+    }
+
     /// Record one board event for an entry, from an external
     /// orchestrator (#632): the `freshcrab event` backend. The
-    /// board's validation rules apply: the phase must be a known
-    /// board phase; text fields carry no control characters and
-    /// at most `EVENT_TEXT_CAP` characters; an event for an
+    /// board's validation rules apply: the phase must be a
+    /// writable board phase (`BOARD_WRITABLE_PHASES` — the
+    /// submitter/forward phases are refused as input errors);
+    /// text fields carry no control characters and at most
+    /// `EVENT_TEXT_CAP` characters; the worker, the question and
+    /// the choices must be nonblank; at most
+    /// `EVENT_OPTIONS_CAP` options; an event for an
     /// unknown item in any phase other than `queued` is refused;
     /// a `queued` event for an already-open item is refused
     /// (transition it instead); `--ask` is only valid with
@@ -6071,21 +6112,36 @@ impl Queue {
         // would-do (the board exits 2 on bad input; the CLI maps
         // the error kind).
         if !BOARD_PHASES.contains(&event.to.as_str()) {
-            return Err(QueueError(format!("unknown board phase: {:?}", event.to)));
+            return Err(QueueError(format!(
+                "unknown board phase: {:?}; the writable phases are {}",
+                event.to,
+                BOARD_WRITABLE_PHASES.join(", ")
+            )));
+        }
+        if !BOARD_WRITABLE_PHASES.contains(&event.to.as_str()) {
+            return Err(QueueError(format!(
+                "cannot record {} for {package}: the {} phase is recorded by the submitter / forward path, not by an external event",
+                event.to, event.to
+            )));
         }
         if !valid_obs_name(package) {
             return Err(QueueError(format!("invalid package name: {package:?}")));
         }
-        Self::validate_event_text(&event.agent, "agent")?;
+        Self::validate_event_text_nonblank(&event.agent, "agent")?;
         Self::validate_event_text(&event.event, "event")?;
         if let Some(blocker) = &event.blocker {
             Self::validate_event_text(blocker, "blocker")?;
         }
         if let Some(ask) = &event.ask {
-            Self::validate_event_text(ask, "ask")?;
+            Self::validate_event_text_nonblank(ask, "ask")?;
+        }
+        if event.options.len() > EVENT_OPTIONS_CAP {
+            return Err(QueueError(format!(
+                "--options takes at most {EVENT_OPTIONS_CAP} options"
+            )));
         }
         for option in &event.options {
-            Self::validate_event_text(option, "option")?;
+            Self::validate_event_text_nonblank(option, "option")?;
         }
         if let Some(version) = &event.factory_version {
             Self::validate_event_text(version, "factory-version")?;
@@ -6149,15 +6205,17 @@ impl Queue {
                 )));
             }
             Some(at) if event.to == "queued" => {
+                // Skipped work projects no phase: the refusal
+                // reads the entry status instead of an empty
+                // phase.
+                let phase = Self::board_phase(&self.entries[at]);
+                let phase = if phase.is_empty() {
+                    self.entries[at].status.as_str()
+                } else {
+                    phase
+                };
                 return Err(QueueError(format!(
-                    "cannot queue {package}: the item is already open (phase {})",
-                    Self::board_phase(&self.entries[at])
-                )));
-            }
-            Some(_) if matches!(event.to.as_str(), "filed" | "landed" | "forwarded") => {
-                return Err(QueueError(format!(
-                    "cannot record {} for {package}: the {} phase is recorded by the submitter / forward path, not by an external event",
-                    event.to, event.to
+                    "cannot queue {package}: the item is already open (phase {phase})"
                 )));
             }
             Some(at)
@@ -6389,7 +6447,7 @@ impl Queue {
         run: Option<&str>,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        Self::validate_event_text(worker, "worker")?;
+        Self::validate_event_text_nonblank(worker, "worker")?;
         if let Some(run) = run {
             Self::validate_event_text(run, "run")?;
         }
@@ -18098,7 +18156,8 @@ mod tests {
         // pending without a filing is queued, with one it is
         // ready-to-file; in-progress reads the lock step (a step
         // outside gating/reviewing/fixing is updating); done
-        // with an SR id is filed, without one it is queued.
+        // with an SR id is filed, without one it is off the board
+        // (skipped work projects as no phase, never queued).
         let mut entry = QueueEntry::new(
             "foo",
             "1.9",
@@ -18125,7 +18184,7 @@ mod tests {
         entry.status = "escalated".to_string();
         assert_eq!(Queue::board_phase(&entry), "waiting-user");
         entry.status = "done".to_string();
-        assert_eq!(Queue::board_phase(&entry), "queued");
+        assert_eq!(Queue::board_phase(&entry), "");
         entry.sr_id = Some("1401757".to_string());
         assert_eq!(Queue::board_phase(&entry), "filed");
     }
@@ -18216,6 +18275,51 @@ mod tests {
         assert!(q
             .record_external_event("foo", "", &board_event("updating"), &dry())
             .is_err());
+        // A known phase the event cannot write is an input
+        // error naming the writable phases, not a store error:
+        // filed, landed and forwarded belong to the submitter /
+        // forward path.
+        let err = q
+            .record_external_event("foo", "", &board_event("filed"), &dry())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not by an external event"),
+            "err was: {err}"
+        );
+        let err = q
+            .record_external_event("foo", "", &board_event("nope"), &dry())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("writable phases are"),
+            "err was: {err}"
+        );
+        // The worker, the question and the choices must be
+        // nonblank: a blank worker names nobody, a blank
+        // question asks nothing, a blank choice is no choice.
+        let mut event = board_event("updating");
+        event.agent = "   ".to_string();
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        let mut event = board_event("waiting-user");
+        event.ask = Some("  ".to_string());
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        let mut event = board_event("waiting-user");
+        event.ask = Some("which path?".to_string());
+        event.options = vec!["drop it".to_string(), " ".to_string()];
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        // More options than the cap is refused, not silently
+        // truncated to the first ten.
+        let mut event = board_event("waiting-user");
+        event.ask = Some("which path?".to_string());
+        event.options = (0..=EVENT_OPTIONS_CAP)
+            .map(|i| format!("option {i}"))
+            .collect();
+        assert!(q.record_external_event("foo", "", &event, &dry()).is_err());
+        // A blank claim worker is refused the same way.
+        add_foo(&mut q);
+        assert!(q.claim_entry_for("foo", "", "  ", None, &dry()).is_err());
+        assert!(q
+            .claim_entry_for("foo", "", "worker-1", None, &dry())
+            .is_ok());
         let _ = fs::remove_file(&path);
     }
 
@@ -18936,7 +19040,7 @@ mod tests {
     #[test]
     fn escalation_marker_survives_repeat_and_clears_on_decide() {
         // One notification per decision, durably: the pending
-        // marker records the reason and fingerprint, delivery
+        // marker records the reason, fingerprint and options, delivery
         // moves it onto the notified marker, a repeat escalation
         // with the same unknown keeps it, a new unknown moves it,
         // and the decision clears both so a later re-escalation
@@ -19086,6 +19190,69 @@ mod tests {
         q.save_and_flush(&live()).unwrap();
         assert!(client.posted().is_empty());
         assert_eq!(q.find("foo").unwrap().escalation_notified, marker);
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn escalation_marker_re_notifies_on_changed_options() {
+        // The durable marker carries the options: the same
+        // question with changed choices is a new decision, so
+        // a re-escalation re-notifies instead of deduping
+        // against the old choices — the human keeps the new
+        // options, not the ones already told.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        let client = Arc::new(
+            FakeHttpClient::new()
+                .with_post("https://discord.example/hook", "")
+                .with_post("https://slack.example/hook", ""),
+        );
+        q.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            client.clone(),
+        ));
+        let record = HandoffRecord::new(
+            HandoffKind::Human,
+            "event",
+            HandoffProgress::default(),
+            vec![],
+            "which path?",
+            "evidence",
+            1,
+            "dispatcher",
+            Some(3000),
+        )
+        .with_options(vec!["drop it".to_string(), "ship it".to_string()]);
+        q.escalate_with_handoff("foo", "choose", Some(record), &live())
+            .unwrap();
+        q.save_and_flush(&live()).unwrap();
+        assert_eq!(client.posted().len(), 2);
+        let marker = q.find("foo").unwrap().escalation_notified.clone();
+        assert!(marker.is_some());
+        // Same question, changed options: a new decision, told
+        // again — two more sends, and the marker moved to the
+        // new choices.
+        let record = HandoffRecord::new(
+            HandoffKind::Human,
+            "event",
+            HandoffProgress::default(),
+            vec![],
+            "which path?",
+            "evidence",
+            1,
+            "dispatcher",
+            Some(3000),
+        )
+        .with_options(vec!["park it".to_string()]);
+        q.escalate_with_handoff("foo", "choose", Some(record), &live())
+            .unwrap();
+        q.save_and_flush(&live()).unwrap();
+        assert_eq!(client.posted().len(), 4);
+        assert_ne!(q.find("foo").unwrap().escalation_notified, marker);
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

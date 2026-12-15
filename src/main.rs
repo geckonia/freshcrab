@@ -176,6 +176,19 @@ fn check_event_text(text: &str, field: &str) -> Result<(), ExitCode> {
     Ok(())
 }
 
+/// Validate one `event` / `claim` text field that must carry a
+/// value (#648): blank (empty or whitespace-only) is a usage
+/// error (exit 2), like a control character or an over-long
+/// field. The backend re-validates (it is not CLI-only); this is
+/// the exit-code mapping.
+fn check_event_text_nonblank(text: &str, field: &str) -> Result<(), ExitCode> {
+    if text.trim().is_empty() {
+        eprintln!("invalid {field}: must not be blank");
+        return Err(ExitCode::from(2));
+    }
+    check_event_text(text, field)
+}
+
 /// Run a review-record operator action: open the queue store, act on
 /// the review queue, save, and report. The act returns true when it
 /// matched a record, false for no record. Any store failure (open,
@@ -658,8 +671,14 @@ fn main() -> ExitCode {
         }
         if !freshcrab::queue::BOARD_PHASES.contains(&to.as_str()) {
             eprintln!(
-                "--to {to:?} is not a known board phase ({}); the board phases are fixed",
-                freshcrab::queue::BOARD_PHASES.join(", ")
+                "--to {to:?} is not a known board phase; the writable phases are {}",
+                freshcrab::queue::BOARD_WRITABLE_PHASES.join(", ")
+            );
+            return ExitCode::from(2);
+        }
+        if !freshcrab::queue::BOARD_WRITABLE_PHASES.contains(&to.as_str()) {
+            eprintln!(
+                "--to {to:?} is not writable by an event: the {to} phase is recorded by the submitter / forward path, not by an external event"
             );
             return ExitCode::from(2);
         }
@@ -667,7 +686,7 @@ fn main() -> ExitCode {
             eprintln!("invalid package name: {package:?}");
             return ExitCode::from(2);
         }
-        if let Err(code) = check_event_text(agent, "agent") {
+        if let Err(code) = check_event_text_nonblank(agent, "agent") {
             return code;
         }
         if let Err(code) = check_event_text(event, "event") {
@@ -679,12 +698,19 @@ fn main() -> ExitCode {
             }
         }
         if let Some(ask) = ask {
-            if let Err(code) = check_event_text(ask, "ask") {
+            if let Err(code) = check_event_text_nonblank(ask, "ask") {
                 return code;
             }
         }
+        if options.len() > freshcrab::queue::EVENT_OPTIONS_CAP {
+            eprintln!(
+                "--options takes at most {} options",
+                freshcrab::queue::EVENT_OPTIONS_CAP
+            );
+            return ExitCode::from(2);
+        }
         for option in options {
-            if let Err(code) = check_event_text(option, "option") {
+            if let Err(code) = check_event_text_nonblank(option, "option") {
                 return code;
             }
         }
@@ -752,7 +778,7 @@ fn main() -> ExitCode {
             eprintln!("invalid package name: {package:?}");
             return ExitCode::from(2);
         }
-        if let Err(code) = check_event_text(worker, "worker") {
+        if let Err(code) = check_event_text_nonblank(worker, "worker") {
             return code;
         }
         if let Some(run) = run {
@@ -1351,7 +1377,8 @@ fn main() -> ExitCode {
     // mode resolves. Dry-run by default: pass --live before event
     // to write. The backend prints the board's line; a store
     // error exits 1, the input errors were refused at detection
-    // (exit 2).
+    // (exit 2). A dry run prints the would-do form of the line,
+    // so its output never reads as a recorded transition.
     if let Some((
         package,
         to,
@@ -1386,7 +1413,11 @@ fn main() -> ExitCode {
             },
         ) {
             Ok(line) => {
-                println!("{line}");
+                if dry_run.enabled() {
+                    println!("would record event: {line}");
+                } else {
+                    println!("{line}");
+                }
                 return ExitCode::from(0);
             }
             Err(code) => return code,

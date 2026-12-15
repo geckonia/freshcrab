@@ -288,7 +288,7 @@ pub enum Commands {
         #[arg(value_name = "package")]
         package: String,
 
-        /// the board phase the item moves to: queued, updating, gating, reviewing, fixing, ready-to-file, filed, landed, forwarded, blocked, waiting-user
+        /// the board phase the item moves to: queued, updating, gating, reviewing, fixing, ready-to-file, blocked, waiting-user
         #[arg(long, value_name = "phase")]
         to: String,
 

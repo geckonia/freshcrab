@@ -50,7 +50,7 @@ use crate::discovery::{
 };
 use crate::ident::package_of_target;
 use crate::notify::strip_newlines;
-use crate::observer::{BudgetSnapshot, Observer};
+use crate::observer::{BudgetSnapshot, Observer, TokenAttribution};
 use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, UnknownItemRecord, VerdictProof};
 use crate::review_queue::{
     action_cap_rows, enumerate_instances, format_cap, format_cap_with, instance_clients,
@@ -682,8 +682,12 @@ pub(crate) fn in_flight_entries(data: &StatusData, now: u64) -> Vec<InFlightEntr
 /// `open --json` shape (#632): the entry's freshcrab status, its
 /// board phase, the lock's step and holder, the escalation
 /// reason / ask / options when it waits on a human, whether it
-/// is stale, and the per-entry event journal.
+/// is stale, and the per-entry event journal. The ask and options
+/// read only while the entry waits on a human: a handoff record
+/// on another status is fix-work routing, not an open question,
+/// so a pending entry carrying one shows no ask here.
 fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
+    let waiting = entry.status == "escalated";
     serde_json::json!({
         "package": entry.package,
         "instance": entry.instance,
@@ -692,12 +696,20 @@ fn open_item_json(entry: &QueueEntry, now: u64) -> serde_json::Value {
         "step": entry.lock.as_ref().and_then(|lock| lock.step.clone()),
         "agent": entry.lock.as_ref().map(|lock| lock.locked_by.clone()),
         "blocker": entry.escalation_reason,
-        "ask": entry.handoff.as_ref().map(|handoff| handoff.unknown.clone()),
-        "options": entry
-            .handoff
-            .as_ref()
-            .map(|handoff| handoff.options.clone())
-            .unwrap_or_default(),
+        "ask": if waiting {
+            entry.handoff.as_ref().map(|handoff| handoff.unknown.clone())
+        } else {
+            None
+        },
+        "options": if waiting {
+            entry
+                .handoff
+                .as_ref()
+                .map(|handoff| handoff.options.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        },
         "stale": Queue::board_stale(entry, now),
         "updated_at": entry.updated_at,
         "events": entry.events,
@@ -1220,25 +1232,39 @@ fn render_budget_section(snapshot: &BudgetSnapshot, ledger_path: &str) -> String
         ));
     }
     // The metered-use breakdown by package and phase (#632):
-    // the month's attribution rows, fresh and cached tokens
-    // apart. Metered use, not ledger spend — see
-    // `TokenAttribution`.
+    // today's rows under today's total, the month's under the
+    // month's, fresh and cached tokens apart — the rendered
+    // breakdown covers the same scopes as the totals above it,
+    // like the `--json` document already does. Metered use, not
+    // ledger spend — see `TokenAttribution`.
+    if !snapshot.attribution_today.is_empty() {
+        out.push_str("by package and phase today (metered use):\n");
+        for row in &snapshot.attribution_today {
+            out.push_str(&attribution_row_line(row));
+        }
+    }
     if !snapshot.attribution_month.is_empty() {
         out.push_str("by package and phase (metered use):\n");
         for row in &snapshot.attribution_month {
-            out.push_str(&format!(
-                "  {} {} {}/{}: {} fresh + {} cached tokens ({})\n",
-                strip_newlines(&row.package),
-                strip_newlines(&row.step),
-                strip_newlines(&row.model),
-                strip_newlines(&row.backend),
-                row.input.saturating_add(row.output),
-                row.cache_read.saturating_add(row.cache_write),
-                format_micros(row.cost_micros)
-            ));
+            out.push_str(&attribution_row_line(row));
         }
     }
     out
+}
+
+/// One attribution row as a budget-section line: the package,
+/// step, model/backend, fresh and cached tokens, priced cost.
+fn attribution_row_line(row: &TokenAttribution) -> String {
+    format!(
+        "  {} {} {}/{}: {} fresh + {} cached tokens ({})\n",
+        strip_newlines(&row.package),
+        strip_newlines(&row.step),
+        strip_newlines(&row.model),
+        strip_newlines(&row.backend),
+        row.input.saturating_add(row.output),
+        row.cache_read.saturating_add(row.cache_write),
+        format_micros(row.cost_micros)
+    )
 }
 
 /// The budget section: the money control in the status view, read
@@ -4984,6 +5010,53 @@ mod tests {
     }
 
     #[test]
+    fn status_json_shows_no_ask_off_waiting_user() {
+        // The ask is the open question for a waiting-user entry:
+        // a pending entry carrying a handoff record (the hotfix
+        // fix-work router enqueues with one) shows no ask and no
+        // options — the handoff is routing data, not a question.
+        let (queue_path, config_path) = budget_paths();
+        {
+            let mut queue = Queue::open(&queue_path).unwrap();
+            let mut entry = QueueEntry::new(
+                "delta",
+                "1",
+                "2",
+                "event",
+                &crate::target::Target::Factory,
+                crate::queue::UpdateKind::Routine,
+            );
+            entry.handoff = Some(crate::queue::HandoffRecord::new(
+                crate::queue::HandoffKind::Human,
+                "fixing",
+                crate::queue::HandoffProgress::default(),
+                Vec::new(),
+                "which fix?",
+                "fix-work routing",
+                1,
+                "worker-1",
+                None,
+            ));
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &live())
+                .unwrap();
+            queue.save(&live()).unwrap();
+        }
+        std::fs::write(&config_path, "").unwrap();
+        let text = run_status_json(None, &queue_path, &config_path).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let open = doc["open"].as_array().unwrap();
+        assert_eq!(open.len(), 1, "doc was: {text}");
+        let delta = &open[0];
+        assert_eq!(delta["package"], "delta");
+        assert_eq!(delta["phase"], "queued");
+        assert!(delta["ask"].is_null(), "doc was: {text}");
+        assert_eq!(delta["options"], serde_json::json!([]), "doc was: {text}");
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
     fn in_flight_reports_busy_and_idle_with_the_gate_exit() {
         let (queue_path, config_path) = budget_paths();
         {
@@ -5302,6 +5375,49 @@ mod tests {
             "reservations line missing; rendered was: {rendered}"
         );
         let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+    }
+
+    #[test]
+    fn budget_section_renders_today_attribution_rows() {
+        // Each token total shown has its matching breakdown:
+        // today's rows under today's total, the month's under the
+        // month's — the rendered view covers the same scopes as
+        // the `--json` document already does.
+        let row = crate::observer::TokenAttribution {
+            package: "alpha".to_string(),
+            step: "build".to_string(),
+            model: "test-model".to_string(),
+            backend: "opencode".to_string(),
+            input: 100,
+            output: 50,
+            cache_read: 20,
+            cache_write: 5,
+            cost_micros: 225,
+        };
+        let snapshot = crate::observer::BudgetSnapshot {
+            month: "2026-12".to_string(),
+            spent_month: (1000, 2_000_000),
+            month_caps: (Some(100_000), Some(50_000_000)),
+            spent_today: (100, 200_000),
+            daily_allowances: (Some(10_000), Some(5_000_000)),
+            reserved: (0, 0),
+            pacing: (Some(99_000), Some(48_000_000), 20),
+            attribution_today: vec![row.clone()],
+            attribution_month: vec![row],
+        };
+        let rendered = render_budget_section(&snapshot, "budget.json");
+        assert!(
+            rendered.contains("by package and phase today (metered use):"),
+            "rendered was: {rendered}"
+        );
+        assert!(
+            rendered.contains("alpha build test-model/opencode: 150 fresh + 25 cached tokens"),
+            "rendered was: {rendered}"
+        );
+        assert!(
+            rendered.contains("by package and phase (metered use):"),
+            "rendered was: {rendered}"
+        );
     }
 
     #[test]

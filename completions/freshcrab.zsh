@@ -136,7 +136,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (event)
 _arguments "${_arguments_options[@]}" : \
-'--to=[the board phase the item moves to\: queued, updating, gating, reviewing, fixing, ready-to-file, filed, landed, forwarded, blocked, waiting-user]:phase:_default' \
+'--to=[the board phase the item moves to\: queued, updating, gating, reviewing, fixing, ready-to-file, blocked, waiting-user]:phase:_default' \
 '--agent=[the worker recording the event (default "external")]:id:_default' \
 '--event=[the event name printed in the board'\''s line (default "transition")]:name:_default' \
 '--blocker=[the blocker the event reports, if any]:text:_default' \
