@@ -71,6 +71,11 @@ jobs:
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
+      # The validated ORIGINAL tag (vX.Y.Z): the image steps tag and
+      # push this, so the published tag matches the documented pull
+      # commands. `version` stays the stripped form for the manifest
+      # comparison only.
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -125,6 +130,9 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          # The image steps use the original tag, not the stripped
+          # version: the documented pull commands are :vX.Y.Z.
+          echo "tag=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
 
   build:
     needs: validate
@@ -137,7 +145,7 @@ jobs:
       - name: Build image
         env:
           IMAGE_NAME: ghcr.io/geckonia/freshcrab
-          IMAGE_TAG: ${{ needs.validate.outputs.version }}
+          IMAGE_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
           # Always built with the local tag; a version-tag push also
@@ -155,7 +163,7 @@ jobs:
         if: github.event_name == 'push' && github.ref_type == 'tag'
         env:
           IMAGE_NAME: ghcr.io/geckonia/freshcrab
-          IMAGE_TAG: ${{ needs.validate.outputs.version }}
+          IMAGE_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
           test -n "$IMAGE_TAG" || { echo "no validated version; refusing to save" >&2; exit 1; }
@@ -172,7 +180,7 @@ jobs:
   # alone carries packages: write. The build job runs on pull
   # requests too and never holds it.
   publish:
-    if: github.event_name == 'push' && github.ref_type == 'tag'
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'geckonia/freshcrab'
     needs: [validate, build]
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -188,7 +196,7 @@ jobs:
       - name: Load image
         env:
           IMAGE_NAME: ghcr.io/geckonia/freshcrab
-          IMAGE_TAG: ${{ needs.validate.outputs.version }}
+          IMAGE_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
           test -n "$IMAGE_TAG" || { echo "no validated version; refusing to publish" >&2; exit 1; }
@@ -204,5 +212,5 @@ jobs:
       - name: Push image
         env:
           IMAGE_NAME: ghcr.io/geckonia/freshcrab
-          IMAGE_TAG: ${{ needs.validate.outputs.version }}
+          IMAGE_TAG: ${{ needs.validate.outputs.tag }}
         run: docker push "$IMAGE_NAME:$IMAGE_TAG"
