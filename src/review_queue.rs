@@ -256,7 +256,9 @@
 //! failed re-check leaves the record as it is.
 
 use crate::config::{Config, Priority};
-use crate::discovery::{expand_maintainer_logins, GroupDirectory, TeamMembershipCache};
+use crate::discovery::{
+    expand_maintainer_logins, GroupDirectory, GroupMembershipCache, TeamMembershipCache,
+};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardDecision;
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
@@ -7342,13 +7344,15 @@ pub struct SignalInstanceReport {
 /// membership can only be proven, never disproven, so a failed
 /// expansion reads unknown, never "not a maintainer". The group
 /// list comes from the arm's shared directory, read once on first
-/// need.
+/// need. The group members come from the arm's shared membership
+/// cache, read once per group per run.
 fn maintainer_logins(
     source: &dyn PullRequestSource,
     directory: &mut GroupDirectory<'_>,
     roles: Vec<NamedRole>,
     read_errors: &mut Vec<String>,
-) -> Option<Vec<String>> {
+    memberships: &GroupMembershipCache,
+) -> Option<BTreeSet<String>> {
     let groups = match directory.get() {
         Ok(groups) => groups,
         Err(reason) => {
@@ -7356,7 +7360,11 @@ fn maintainer_logins(
             return None;
         }
     };
-    match expand_maintainer_logins(roles, groups, |group| source.group_members(group)) {
+    match expand_maintainer_logins(roles, groups, |group| {
+        memberships
+            .members(source, group)
+            .map(|members| members.into_iter().collect())
+    }) {
         Ok(logins) => Some(logins),
         Err(e) => {
             read_errors.push(format!("maintainer group expansion: {e}"));
@@ -7372,6 +7380,7 @@ pub fn read_signals(
     own_filings: &[OwnFiling],
     freshness: &str,
     directory: &mut GroupDirectory<'_>,
+    memberships: &GroupMembershipCache,
 ) -> SignalSnapshot {
     let reference: PullRequestRef = match record.reference.parse() {
         Ok(reference) => reference,
@@ -7513,9 +7522,10 @@ pub fn read_signals(
                                 directory,
                                 maintainers,
                                 &mut read_errors,
+                                memberships,
                             ) {
                                 Some(logins) => {
-                                    if logins.iter().any(|login| login == &pr.author) {
+                                    if logins.contains(pr.author.as_str()) {
                                         Some(true)
                                     } else {
                                         None
@@ -8538,6 +8548,9 @@ fn refresh_on(
     // The group directory, read once on first need and shared by
     // every signal read on the arm, instead of re-read per record.
     let mut directory = GroupDirectory::new(source);
+    // The group memberships, read once per group per run and shared
+    // by every signal read on the arm, like the group directory.
+    let memberships = GroupMembershipCache::new();
     for mut record in targets {
         // A legacy record carries no instance URL: stamp the
         // arm's URL on the owned record so the own-filing check
@@ -8553,6 +8566,7 @@ fn refresh_on(
             own_filings,
             freshness,
             &mut directory,
+            &memberships,
         );
         if !snapshot.target_repository.is_empty() {
             if let Ok(reference) = record.reference.parse::<PullRequestRef>() {
@@ -12700,6 +12714,7 @@ fn holds_asked_review(
     backend: PullRequestBackend,
     login: &str,
     teams: &TeamMembershipCache,
+    groups: &GroupMembershipCache,
     fresh: &PullRequest,
 ) -> Result<bool, GeectlError> {
     let asked_reviewer = asked_reviewer_for(backend, login);
@@ -12732,11 +12747,7 @@ fn holds_asked_review(
                 .filter(|r| r.state == OpinionState::Asked)
             {
                 if let Some(group) = &review.group {
-                    if source
-                        .group_members(group)?
-                        .iter()
-                        .any(|member| member == login)
-                    {
+                    if groups.is_group_member(source, group, login)? {
                         return Ok(true);
                     }
                 }
@@ -13856,6 +13867,9 @@ pub fn request_changes_on(
     // The team memberships, read once per team per run and shared
     // by every authority check in the run.
     let teams = TeamMembershipCache::new();
+    // The group memberships, read once per group per run and shared
+    // by every authority check in the run, like the team cache.
+    let groups = GroupMembershipCache::new();
     let geectl_dry = geectl::obs::DryRun::new(dry_run.enabled());
     let Some(setup) = ArmSetup::prepare(
         source,
@@ -14003,7 +14017,7 @@ pub fn request_changes_on(
             report.skipped_other += 1;
             continue;
         };
-        match holds_asked_review(source, backend, login, &teams, &fresh) {
+        match holds_asked_review(source, backend, login, &teams, &groups, &fresh) {
             Ok(true) => {}
             Ok(false) => {
                 eprintln!(
@@ -14322,7 +14336,7 @@ fn grace_tier_unprovable(
     project_maintainers: &[NamedRole],
     groups: &BTreeSet<String>,
     members_by_group: &BTreeMap<String, Vec<String>>,
-    project_logins: &[String],
+    project_logins: &BTreeSet<String>,
 ) -> bool {
     // A login the tier could still hold under another reading:
     // the project logins plus the names of the colliding
@@ -23468,13 +23482,64 @@ mod tests {
         );
         pr.reviews = vec![opinion];
         let cache = TeamMembershipCache::new();
-        assert!(
-            holds_asked_review(&source, PullRequestBackend::Gitea, "carol", &cache, &pr).unwrap()
-        );
-        assert!(
-            holds_asked_review(&source, PullRequestBackend::Gitea, "carol", &cache, &pr).unwrap()
-        );
+        let groups = GroupMembershipCache::new();
+        assert!(holds_asked_review(
+            &source,
+            PullRequestBackend::Gitea,
+            "carol",
+            &cache,
+            &groups,
+            &pr
+        )
+        .unwrap());
+        assert!(holds_asked_review(
+            &source,
+            PullRequestBackend::Gitea,
+            "carol",
+            &cache,
+            &groups,
+            &pr
+        )
+        .unwrap());
         assert_eq!(source.team_member_calls(), 1);
+    }
+
+    #[test]
+    fn holds_asked_review_reads_group_membership_once() {
+        // The same group ask checked twice reads the membership
+        // once: the second check reuses the cached members.
+        let source =
+            FakeSource::new(vec![]).with_group_members("reviewers", Ok(vec!["carol".to_string()]));
+        let mut opinion = review_opinion("group reviewers", OpinionState::Asked);
+        opinion.group = Some("reviewers".to_string());
+        let mut pr = fake_pr(
+            PullRequestRef::Obs(123),
+            PullRequestStatus::Open,
+            "devel:foo/foo",
+            None,
+        );
+        pr.reviews = vec![opinion];
+        let teams = TeamMembershipCache::new();
+        let groups = GroupMembershipCache::new();
+        assert!(holds_asked_review(
+            &source,
+            PullRequestBackend::Obs,
+            "carol",
+            &teams,
+            &groups,
+            &pr
+        )
+        .unwrap());
+        assert!(holds_asked_review(
+            &source,
+            PullRequestBackend::Obs,
+            "carol",
+            &teams,
+            &groups,
+            &pr
+        )
+        .unwrap());
+        assert_eq!(source.group_members_calls(), 1);
     }
 
     /// The same opinion with a server timestamp: the approval the
@@ -25150,6 +25215,7 @@ mod tests {
             }],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert!(snapshot.read_errors.is_empty());
         assert_eq!(snapshot.build.status, "all_green");
@@ -25221,6 +25287,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&maintainer),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.author.is_package_maintainer, Some(true));
         // The author matches no name, but the list is non-empty:
@@ -25256,6 +25323,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&not_maintainer),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.author.is_package_maintainer, None);
         // An empty maintainers list proves there is no maintainer.
@@ -25289,6 +25357,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&nobody),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.author.is_package_maintainer, Some(false));
         // A failed maintainers read is unknown, never a false claim.
@@ -25322,6 +25391,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&failed),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.author.is_package_maintainer, None);
         assert!(snapshot
@@ -25344,6 +25414,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&group_member),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.author.is_package_maintainer, Some(true));
         // A failed group expansion is unknown, never a false claim.
@@ -25361,12 +25432,52 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&expansion_failed),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.author.is_package_maintainer, None);
         assert!(snapshot
             .read_errors
             .iter()
             .any(|e| e.starts_with("maintainer group expansion: ")));
+    }
+
+    #[test]
+    fn read_signals_reads_group_members_once_per_run() {
+        // Two signal reads on one arm sharing one membership
+        // cache read the group's members once: the second read
+        // reuses the cached members instead of re-reading the
+        // group.
+        let source = FakeSource::new(vec![])
+            .with_show("obs:123", Ok(obs_pr_with_reviews(vec![])))
+            .with_obs_request(123, Ok(obs_request_single_submit(123)))
+            .with_diff("obs:123", Ok(BUMP_DIFF.to_string()))
+            .with_maintainers("devel:foo", "foo", Ok(vec![named_role("team")]))
+            .with_group_list(vec!["team".to_string()])
+            .with_group_members("team", Ok(vec!["someone".to_string()]));
+        let record = signal_record("obs:123", "obs");
+        let mut directory = GroupDirectory::new(&source);
+        let memberships = GroupMembershipCache::new();
+        let first = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut directory,
+            &memberships,
+        );
+        assert_eq!(first.author.is_package_maintainer, Some(true));
+        let second = read_signals(
+            &source,
+            &record,
+            &test_config(),
+            &[],
+            "test-token",
+            &mut directory,
+            &memberships,
+        );
+        assert_eq!(second.author.is_package_maintainer, Some(true));
+        assert_eq!(source.group_members_calls(), 1);
     }
 
     #[test]
@@ -25396,6 +25507,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.package.is_excluded, Some(true));
         assert_eq!(snapshot.package.is_security, Some(true));
@@ -25453,6 +25565,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.package.cve_ids.len(), MAX_CVE_IDS);
         assert_eq!(snapshot.package.cve_ids.first().unwrap(), "CVE-2026-20000");
@@ -25471,6 +25584,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.build.status, "unknown");
         assert_eq!(snapshot.review.state, "unknown");
@@ -25511,6 +25625,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.build.status, "unknown");
         assert!(snapshot.build.reason.is_some());
@@ -25538,6 +25653,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.build.status, "unknown");
         assert_eq!(snapshot.review.state, "unknown");
@@ -25620,6 +25736,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         let inputs = snapshot.stamp_inputs.as_ref().expect("inputs held");
         assert_eq!(inputs.id, "123");
@@ -25687,6 +25804,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert!(snapshot.stamp_inputs.is_none());
     }
@@ -25716,6 +25834,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert!(snapshot.stamp_inputs.is_none());
     }
@@ -25750,6 +25869,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert!(snapshot.stamp_inputs.is_none());
     }
@@ -25772,6 +25892,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert!(snapshot.stamp_inputs.is_none());
     }
@@ -25796,6 +25917,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         let inputs = snapshot.stamp_inputs.as_ref().expect("inputs held");
         assert!(!inputs.target_exists);
@@ -25818,6 +25940,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert!(snapshot.stamp_inputs.is_none());
     }
@@ -25851,6 +25974,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert!(snapshot.stamp_inputs.is_none());
     }
@@ -25923,6 +26047,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(source),
+            &GroupMembershipCache::new(),
         )
     }
 
@@ -25941,6 +26066,7 @@ mod tests {
             own_filings,
             "test-token",
             &mut GroupDirectory::new(source),
+            &GroupMembershipCache::new(),
         )
     }
 
@@ -36496,6 +36622,7 @@ mod tests {
             &[],
             "test-token",
             &mut GroupDirectory::new(&source),
+            &GroupMembershipCache::new(),
         );
         assert_eq!(snapshot.build.target_status, "unknown");
         assert_eq!(snapshot.build.status, "all_green");

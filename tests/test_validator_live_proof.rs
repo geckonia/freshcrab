@@ -40,7 +40,7 @@
 //! the test output.
 
 use freshcrab::config::Config;
-use freshcrab::discovery::GroupDirectory;
+use freshcrab::discovery::{GroupDirectory, GroupMembershipCache};
 use freshcrab::dry_run::DryRun;
 use freshcrab::queue::Queue;
 use freshcrab::review_queue::{
@@ -173,6 +173,7 @@ fn validator_live_proof() {
                 &[],
                 &freshness,
                 &mut directory,
+                &GroupMembershipCache::new(),
             );
             let verdict = classify(&ruleset, &snapshot);
             eprintln!(
@@ -206,6 +207,7 @@ fn validator_live_proof() {
         &[],
         &freshness,
         &mut directory,
+        &GroupMembershipCache::new(),
     );
     eprintln!("--- bad SR obs:{bad_id} ---");
     eprintln!("validator status: {}", snapshot.validator.status);
@@ -264,6 +266,7 @@ fn validator_live_proof() {
             &[],
             &freshness,
             &mut directory,
+            &GroupMembershipCache::new(),
         );
         eprintln!("--- warnings SR obs:{warn_id} ---");
         eprintln!("validator status: {}", snapshot.validator.status);
@@ -300,6 +303,7 @@ fn validator_live_proof() {
         &[],
         &freshness,
         &mut directory,
+        &GroupMembershipCache::new(),
     );
     eprintln!("--- clean SR obs:{clean_id} ---");
     eprintln!("validator status: {}", snapshot.validator.status);

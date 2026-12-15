@@ -23,7 +23,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::discovery::ProjectMetaRead;
+use crate::discovery::{GroupMembershipCache, ProjectMetaRead};
 use crate::review_queue::PullRequestSource;
 use geectl::gitea::GiteaUser;
 use geectl::obs::{BuildResults, DirectoryListing, NamedRole};
@@ -1691,13 +1691,17 @@ impl PullRequestSource for FakeSource {
 /// defaults match the old discovery fake's unset keys: no
 /// maintainers, scmsync present, no reviewers.
 impl ProjectMetaRead for FakeSource {
-    fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError> {
+    fn project_maintainers(
+        &self,
+        project: &str,
+        _memberships: &GroupMembershipCache,
+    ) -> Result<std::collections::BTreeSet<String>, GeectlError> {
         for (stored, logins) in &self.project_maintainers_meta {
             if stored == project {
-                return Ok(logins.clone());
+                return Ok(logins.iter().cloned().collect());
             }
         }
-        Ok(Vec::new())
+        Ok(std::collections::BTreeSet::new())
     }
 
     fn project_has_scmsync(&self, _project: &str) -> Result<bool, GeectlError> {

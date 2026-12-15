@@ -178,11 +178,43 @@ impl<'de> Deserialize<'de> for LegOutcome {
 
 /// One item whose detail could not be read: the row reads UNKNOWN
 /// with its reason, while the leg still counts as known (only the
-/// initial search failing yields an UNKNOWN leg).
+/// initial search failing yields an UNKNOWN leg). `target` is the
+/// target repository as listed, for the human-review summary: the
+/// unparsable string itself when the target could not be split,
+/// the summary target when the detail read failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownItem {
     pub handle: String,
+    /// The target repository as listed.
+    pub target: String,
     pub reason: String,
+}
+
+impl UnknownItem {
+    /// True when the reason is stable: a property of the item's
+    /// own data that a fresh read cannot change, so the item is
+    /// exempt from the gate once listed — an unparsable target,
+    /// an unprovable maintainer grant, an ask shape the daemon
+    /// cannot evaluate, or a team ask that carries no verifiable
+    /// identity. Every other reason is transient: a read that may
+    /// succeed next run (the detail budget reached, a failed
+    /// fetch, a failed group/maintainer/team read), so the item
+    /// is never listed and keeps failing until it is
+    /// reclassified. The default is transient: a reason added
+    /// later fails closed until it is classified here.
+    pub fn reason_is_stable(reason: &str) -> bool {
+        reason == "target repository is not project/package"
+            || reason.starts_with("unprovable maintainer grant for ")
+            || reason.starts_with("unrecognized review target part: ")
+            || (reason.starts_with("team review ")
+                && reason.ends_with(": membership cannot be verified"))
+    }
+
+    /// True when this item's reason is stable (see
+    /// `reason_is_stable`).
+    pub fn is_stable(&self) -> bool {
+        Self::reason_is_stable(&self.reason)
+    }
 }
 
 // ---------------------------------------------------------------------
@@ -261,6 +293,11 @@ impl From<&SourceItem> for ReviewRow {
 pub(crate) trait DiscoveryRow {
     fn author(&self) -> &str;
     fn target_repository(&self) -> &str;
+    /// The row's queue handle: the summary reference on the
+    /// OBS/Gitea legs, the handle on the GitHub/GitLab legs — the
+    /// same spelling `UnknownItem::handle` carries, so the seen
+    /// set and the unknown items key on one namespace.
+    fn handle(&self) -> String;
 }
 
 impl DiscoveryRow for PullRequestSummary {
@@ -271,6 +308,10 @@ impl DiscoveryRow for PullRequestSummary {
     fn target_repository(&self) -> &str {
         &self.target.repository
     }
+
+    fn handle(&self) -> String {
+        self.reference.to_string()
+    }
 }
 
 impl DiscoveryRow for ReviewRow {
@@ -280,6 +321,10 @@ impl DiscoveryRow for ReviewRow {
 
     fn target_repository(&self) -> &str {
         &self.target
+    }
+
+    fn handle(&self) -> String {
+        self.handle.clone()
     }
 }
 
@@ -306,6 +351,14 @@ pub struct ReviewerDiscovery {
     /// Items whose detail fetch failed: rows with state "?" and a
     /// reason, while the leg still counts as known.
     pub unknown_items: Vec<UnknownItem>,
+    /// The handles every leg listed this run (kept rows only — a
+    /// row dropped at the row cap is not seen): the durable
+    /// unknown-items list prunes and retires against this set, so
+    /// a listed item the poll still lists is never retired on a
+    /// stale absence. A truncated leg's set is partial by
+    /// construction, so retirement never reads it (see
+    /// `Queue::merge_unknown_items`).
+    pub seen_handles: BTreeSet<String>,
     pub obs_leg: LegOutcome,
     pub gitea_leg: LegOutcome,
     pub github_leg: LegOutcome,
@@ -424,13 +477,19 @@ pub trait ProjectMetaRead {
     /// group grants expanded to
     /// their member logins (geectl's
     /// `ObsClient::project_owners`, persons and groups on separate
-    /// lists, plus `group_members`). Sorted, deduped. A person
-    /// sharing a group id keeps their own grant alongside the group
-    /// expansion. A failed read is an
+    /// lists, plus `group_members`). A set, so sorted and deduped
+    /// by construction; membership is a set lookup, never a scan.
+    /// A failed read is an
     /// error: the caller fails closed, never "not a maintainer".
     /// The owner search behind the read needs OBS credentials;
-    /// without them the read fails loudly.
-    fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError>;
+    /// without them the read fails loudly. The group members come
+    /// from the run's shared cache (`GroupMembershipCache`): a
+    /// group expanded for one project is not re-read for the next.
+    fn project_maintainers(
+        &self,
+        project: &str,
+        memberships: &GroupMembershipCache,
+    ) -> Result<BTreeSet<String>, GeectlError>;
     /// Whether the project meta carries a `<scmsync>` value.
     fn project_has_scmsync(&self, project: &str) -> Result<bool, GeectlError>;
     /// Logins holding role `reviewer` on `package` in `project`,
@@ -445,14 +504,18 @@ pub trait ProjectMetaRead {
 }
 
 impl ProjectMetaRead for ObsClient<'_> {
-    fn project_maintainers(&self, project: &str) -> Result<Vec<String>, GeectlError> {
+    fn project_maintainers(
+        &self,
+        project: &str,
+        memberships: &GroupMembershipCache,
+    ) -> Result<BTreeSet<String>, GeectlError> {
         // The owners arrive split into persons and groups, so a
         // person sharing a group id keeps their own grant while the
         // group still expands to its member logins: the
         // flattened leaf cannot tell the two apart, and its
         // read dropped the person grant. No group-directory read:
         // the split is already in the owners. Each group reads its
-        // members once.
+        // members once per run, through the shared cache.
         let mut logins = BTreeSet::new();
         let mut expanded: BTreeSet<String> = BTreeSet::new();
         for owner in self.project_owners(project)? {
@@ -463,13 +526,15 @@ impl ProjectMetaRead for ObsClient<'_> {
             }
             for group in owner.groups {
                 if group.role == "maintainer" && expanded.insert(group.name.clone()) {
-                    for member in self.group_members(&group.name)? {
+                    for member in
+                        memberships.members_via(&group.name, |group| self.group_members(group))?
+                    {
                         logins.insert(member);
                     }
                 }
             }
         }
-        Ok(logins.into_iter().collect())
+        Ok(logins)
     }
 
     fn project_has_scmsync(&self, project: &str) -> Result<bool, GeectlError> {
@@ -507,8 +572,9 @@ impl ProjectMetaRead for ObsClient<'_> {
 /// Expand a flattened maintainer list (persons and groups, as
 /// geectl's `ObsClient::maintainers` returns it) to the
 /// logins holding the role: person names pass through, each group
-/// name expands through `members` to its member logins. Sorted,
-/// deduped — the leaf repeats a name maintaining both the project
+/// name expands through `members` to its member logins. A set, so
+/// membership is a set lookup, never a linear scan over the
+/// expansion — the leaf repeats a name maintaining both the project
 /// and an ancestor project, and a group named twice reads once.
 /// A name in the group directory reads as a group — except a name
 /// the flattened list proves is a person: the owner search
@@ -529,7 +595,7 @@ pub(crate) fn expand_maintainer_logins<E>(
     roles: Vec<NamedRole>,
     groups: &BTreeSet<String>,
     members: impl Fn(&str) -> Result<Vec<String>, E>,
-) -> Result<Vec<String>, E> {
+) -> Result<BTreeSet<String>, E> {
     let mut logins = BTreeSet::new();
     let mut expanded: BTreeSet<String> = BTreeSet::new();
     for role in roles {
@@ -546,7 +612,7 @@ pub(crate) fn expand_maintainer_logins<E>(
             logins.insert(role.name);
         }
     }
-    Ok(logins.into_iter().collect())
+    Ok(logins)
 }
 
 /// Run reviewer discovery: the OBS and Gitea legs in one list, via
@@ -643,6 +709,9 @@ pub fn reviewer_discovery_split(
     // The team memberships, read once per team per run and shared
     // by every Gitea team ask in the run.
     let teams = TeamMembershipCache::new();
+    // The group memberships, read once per group per run and shared
+    // by every package-maintainer expansion in the run.
+    let memberships = GroupMembershipCache::new();
     discovery.obs_leg = discover_leg(
         || {
             obs_source
@@ -672,6 +741,7 @@ pub fn reviewer_discovery_split(
                 packages,
                 leg_discovery,
                 &mut directory,
+                &memberships,
             );
         },
     );
@@ -822,6 +892,15 @@ pub(crate) fn discover_leg<R: DiscoveryRow>(
     let (kept, truncated) = cap_leg(rows, row_limit, leg, host, packages, forge, discovery);
     let shown = kept.len();
     for row in kept {
+        // The seen set holds every kept row's handle, before
+        // classification: a row the classifier drops as
+        // out-of-scope was still listed, so a listed unknown for
+        // it is reclassified, never retired as closed — only a
+        // complete poll's absence retires (see
+        // `Queue::merge_unknown_items`). A row the cap dropped
+        // never lands here, so a truncated leg's set stays
+        // partial and retires nothing.
+        discovery.seen_handles.insert(row.handle());
         classify(user, &row, discovery);
     }
     if truncated {
@@ -941,16 +1020,20 @@ fn spend_lookup(lookups: &mut usize, max_detail_lookups: usize) -> bool {
 
 /// One per-item detail read, against the lookup budget. Past the
 /// budget the item reads UNKNOWN and the leg still counts as known.
+/// `target` is the list target: the summary target when the detail
+/// read failed, since no fresher target exists then.
 fn detail<T>(
     lookups: &mut usize,
     max_detail_lookups: usize,
     handle: &str,
+    target: &str,
     discovery: &mut ReviewerDiscovery,
     read: impl FnOnce() -> Result<T, GeectlError>,
 ) -> Option<T> {
     if !spend_lookup(lookups, max_detail_lookups) {
         discovery.unknown_items.push(UnknownItem {
             handle: handle.to_string(),
+            target: target.to_string(),
             reason: "detail budget reached".to_string(),
         });
         return None;
@@ -960,6 +1043,7 @@ fn detail<T>(
         Err(error) => {
             discovery.unknown_items.push(UnknownItem {
                 handle: handle.to_string(),
+                target: target.to_string(),
                 reason: format!("detail fetch failed: {error}"),
             });
             None
@@ -1054,6 +1138,81 @@ impl TeamMembershipCache {
     }
 }
 
+/// The OBS group memberships read this run, per group: a group
+/// ask re-verified on an earlier row costs no second geectl read.
+/// The mirror of `TeamMembershipCache` for OBS groups — the
+/// `PullRequestSource` the trait is implemented for is a geectl
+/// type, so the cache cannot live on the source; it lives per run
+/// next to the team cache instead. One cache serves one source:
+/// group names are per-host, so a cache shared across hosts
+/// would mix groups from different OBS instances. A failed read
+/// is not cached — it is retried next time, like the team cache.
+#[derive(Default)]
+pub struct GroupMembershipCache {
+    memberships: std::cell::RefCell<HashMap<String, BTreeSet<String>>>,
+}
+
+impl GroupMembershipCache {
+    pub fn new() -> Self {
+        GroupMembershipCache {
+            memberships: std::cell::RefCell::new(HashMap::new()),
+        }
+    }
+
+    /// Whether `login` is a member of OBS group `group`: the
+    /// cached members when present, else one read through the
+    /// source, stored on success. Membership is a set lookup,
+    /// never a scan of the member list.
+    pub fn is_group_member(
+        &self,
+        source: &dyn PullRequestSource,
+        group: &str,
+        login: &str,
+    ) -> Result<bool, GeectlError> {
+        if let Some(members) = self.memberships.borrow().get(group) {
+            return Ok(members.contains(login));
+        }
+        let members: BTreeSet<String> = source.group_members(group)?.into_iter().collect();
+        let member = members.contains(login);
+        self.memberships
+            .borrow_mut()
+            .insert(group.to_string(), members);
+        Ok(member)
+    }
+
+    /// The members of OBS group `group`: the cached members when
+    /// present, else one read through the source, stored on
+    /// success. The same per-run cache `is_group_member` reads:
+    /// a group expanded for one row is not re-read for the next.
+    pub fn members(
+        &self,
+        source: &dyn PullRequestSource,
+        group: &str,
+    ) -> Result<BTreeSet<String>, GeectlError> {
+        self.members_via(group, |group| source.group_members(group))
+    }
+
+    /// The members of OBS group `group`, read through `read` on a
+    /// cache miss: the cached members when present, else one read,
+    /// stored on success. `members` is this with the source's own
+    /// read; a caller that is not a `PullRequestSource` — geectl's
+    /// `ObsClient` — passes its own group read here.
+    pub fn members_via(
+        &self,
+        group: &str,
+        read: impl FnOnce(&str) -> Result<Vec<String>, GeectlError>,
+    ) -> Result<BTreeSet<String>, GeectlError> {
+        if let Some(members) = self.memberships.borrow().get(group) {
+            return Ok(members.clone());
+        }
+        let members: BTreeSet<String> = read(group)?.into_iter().collect();
+        self.memberships
+            .borrow_mut()
+            .insert(group.to_string(), members.clone());
+        Ok(members)
+    }
+}
+
 /// True when `user` is an explicit person `maintainer` of
 /// `project/package`, from the package maintainers. The read draws
 /// from the detail budget: past it the read is not attempted and
@@ -1066,13 +1225,17 @@ impl TeamMembershipCache {
 /// No.
 /// The group directory comes from the run's shared read
 /// (`GroupDirectory`): the first check that needs it reads it,
-/// later checks reuse it.
+/// later checks reuse it. The group members come from the run's
+/// shared cache (`GroupMembershipCache`): a group expanded for
+/// one row is not re-read for the next.
+#[allow(clippy::too_many_arguments)]
 fn user_maintains_package(
     source: &dyn PullRequestSource,
     user: &str,
     project: &str,
     package: &str,
     directory: &mut GroupDirectory<'_>,
+    memberships: &GroupMembershipCache,
     lookups: &mut usize,
     max_detail_lookups: usize,
 ) -> Result<bool, String> {
@@ -1124,10 +1287,13 @@ fn user_maintains_package(
             let unprovable = maintainers
                 .iter()
                 .any(|role| role.name == user && groups.contains(&role.name));
-            let logins =
-                expand_maintainer_logins(maintainers, groups, |group| source.group_members(group))
-                    .map_err(|error| format!("maintainer read failed: {error}"))?;
-            if logins.iter().any(|name| name == user) {
+            let logins = expand_maintainer_logins(maintainers, groups, |group| {
+                memberships
+                    .members(source, group)
+                    .map(|members| members.into_iter().collect())
+            })
+            .map_err(|error| format!("maintainer read failed: {error}"))?;
+            if logins.contains(user) {
                 return Ok(true);
             }
             if unprovable {
@@ -1153,11 +1319,17 @@ fn classify_obs(
     packages: Option<&BTreeSet<String>>,
     discovery: &mut ReviewerDiscovery,
     directory: &mut GroupDirectory<'_>,
+    memberships: &GroupMembershipCache,
 ) {
     let handle = summary.reference.to_string();
-    let Some(pull_request) = detail(lookups, max_detail_lookups, &handle, discovery, || {
-        source.show(&summary.reference)
-    }) else {
+    let Some(pull_request) = detail(
+        lookups,
+        max_detail_lookups,
+        &handle,
+        &summary.target.repository,
+        discovery,
+        || source.show(&summary.reference),
+    ) else {
         return;
     };
     // Scope is decided on the fetched detail target, not the
@@ -1186,6 +1358,7 @@ fn classify_obs(
         else {
             discovery.unknown_items.push(UnknownItem {
                 handle: handle.clone(),
+                target: pull_request.target.repository.clone(),
                 reason: "target repository is not project/package".to_string(),
             });
             return;
@@ -1196,6 +1369,7 @@ fn classify_obs(
             project,
             package,
             directory,
+            memberships,
             lookups,
             max_detail_lookups,
         ) {
@@ -1206,6 +1380,7 @@ fn classify_obs(
             Err(reason) => {
                 discovery.unknown_items.push(UnknownItem {
                     handle: handle.clone(),
+                    target: pull_request.target.repository.clone(),
                     reason,
                 });
             }
@@ -1228,6 +1403,7 @@ fn classify_obs(
             user,
             review,
             directory,
+            memberships,
             lookups,
             max_detail_lookups,
         ) {
@@ -1237,7 +1413,9 @@ fn classify_obs(
             }
             AskOutcome::No => {}
             AskOutcome::Unknown(reason) => {
-                unknown = Some(reason);
+                // The first ask the run could not evaluate
+                // supplies the recorded reason.
+                unknown.get_or_insert(reason);
             }
         }
     }
@@ -1246,6 +1424,7 @@ fn classify_obs(
     } else if let Some(reason) = unknown {
         discovery.unknown_items.push(UnknownItem {
             handle: handle.clone(),
+            target: pull_request.target.repository.clone(),
             reason,
         });
     }
@@ -1270,13 +1449,16 @@ enum AskOutcome {
 /// ("user carol, project devel:foo/package foo"). Every part is
 /// evaluated: a part naming the user buckets the item, a part whose
 /// maintainer read fails reads UNKNOWN, and only a full pass with
-/// neither buckets it nowhere.
+/// neither buckets it nowhere. The first part that cannot be
+/// evaluated supplies the UNKNOWN reason.
+#[allow(clippy::too_many_arguments)]
 fn review_asked_of_user(
     source: &dyn PullRequestSource,
     meta: &dyn ProjectMetaRead,
     user: &str,
     review: &geectl::pull_request::ReviewOpinion,
     directory: &mut GroupDirectory<'_>,
+    memberships: &GroupMembershipCache,
     lookups: &mut usize,
     max_detail_lookups: usize,
 ) -> AskOutcome {
@@ -1299,7 +1481,7 @@ fn review_asked_of_user(
         // never silently `No`: an ask the daemon cannot evaluate
         // must not drop.
         let Some((project, package)) = parse_review_target(part) else {
-            unknown = Some(format!("unrecognized review target part: {part:?}"));
+            unknown.get_or_insert_with(|| format!("unrecognized review target part: {part:?}"));
             continue;
         };
         match package {
@@ -1310,26 +1492,31 @@ fn review_asked_of_user(
                     project,
                     package,
                     directory,
+                    memberships,
                     lookups,
                     max_detail_lookups,
                 ) {
                     Ok(true) => return AskOutcome::Yes,
                     Ok(false) => {}
-                    Err(reason) => unknown = Some(reason),
+                    Err(reason) => {
+                        unknown.get_or_insert(reason);
+                    }
                 }
             }
             None => {
                 if !spend_lookup(lookups, max_detail_lookups) {
-                    unknown = Some("detail budget reached".to_string());
+                    unknown.get_or_insert_with(|| "detail budget reached".to_string());
                 } else {
-                    match meta.project_maintainers(project) {
+                    match meta.project_maintainers(project, memberships) {
                         Ok(maintainers) => {
-                            if maintainers.iter().any(|name| name == user) {
+                            if maintainers.contains(user) {
                                 return AskOutcome::Yes;
                             }
                         }
                         Err(error) => {
-                            unknown = Some(format!("project maintainer read failed: {error}"));
+                            unknown.get_or_insert_with(|| {
+                                format!("project maintainer read failed: {error}")
+                            });
                         }
                     }
                 }
@@ -1366,9 +1553,14 @@ fn classify_gitea(
     discovery: &mut ReviewerDiscovery,
 ) {
     let handle = summary.reference.to_string();
-    let Some(pull_request) = detail(lookups, max_detail_lookups, &handle, discovery, || {
-        source.show(&summary.reference)
-    }) else {
+    let Some(pull_request) = detail(
+        lookups,
+        max_detail_lookups,
+        &handle,
+        &summary.target.repository,
+        discovery,
+        || source.show(&summary.reference),
+    ) else {
         return;
     };
     // Scope is decided on the fetched detail target, not the
@@ -1413,7 +1605,7 @@ fn classify_gitea(
                 Some(false) => {}
                 None => {
                     if !spend_lookup(lookups, max_detail_lookups) {
-                        unknown = Some("detail budget reached".to_string());
+                        unknown.get_or_insert_with(|| "detail budget reached".to_string());
                         continue;
                     }
                     match teams.is_team_member(source, team_id, user) {
@@ -1423,21 +1615,28 @@ fn classify_gitea(
                         }
                         Ok(false) => {}
                         Err(error) => {
-                            unknown = Some(format!("team membership read failed: {error}"));
+                            unknown.get_or_insert_with(|| {
+                                format!("team membership read failed: {error}")
+                            });
                         }
                     }
                 }
             }
         } else if review.reviewer.starts_with('@') {
-            unknown = Some(format!(
-                "team review {} carries no team id: membership cannot be verified",
-                review.reviewer
-            ));
+            // The first unverifiable ask's reason is the
+            // recorded one: a later ask never overwrites it.
+            unknown.get_or_insert_with(|| {
+                format!(
+                    "team review {} carries no team id: membership cannot be verified",
+                    review.reviewer
+                )
+            });
         }
     }
     if let Some(reason) = unknown {
         discovery.unknown_items.push(UnknownItem {
             handle: handle.clone(),
+            target: pull_request.target.repository.clone(),
             reason,
         });
     }
@@ -1503,14 +1702,19 @@ pub(crate) fn classify_github(
     let mut unknown: Option<String> = None;
     for team in &row.asked_teams {
         let Some(org) = org else {
-            unknown = Some(format!(
-                "team review {team} carries no resolvable org: membership cannot be verified"
-            ));
+            // The first unverifiable ask's reason is the
+            // recorded one: a later ask never overwrites it.
+            unknown.get_or_insert_with(|| {
+                format!(
+                    "team review {team} carries no resolvable org: membership cannot be verified"
+                )
+            });
             continue;
         };
         if team.is_empty() {
-            unknown =
-                Some("team review carries no team slug: membership cannot be verified".to_string());
+            unknown.get_or_insert_with(|| {
+                "team review carries no team slug: membership cannot be verified".to_string()
+            });
             continue;
         }
         // A cached membership is free: the per-team cache is
@@ -1525,7 +1729,7 @@ pub(crate) fn classify_github(
             Some(false) => {}
             None => {
                 if !spend_lookup(lookups, max_detail_lookups) {
-                    unknown = Some("detail budget reached".to_string());
+                    unknown.get_or_insert_with(|| "detail budget reached".to_string());
                     continue;
                 }
                 match source.is_team_member(org, team, user) {
@@ -1535,7 +1739,8 @@ pub(crate) fn classify_github(
                     }
                     Ok(false) => {}
                     Err(error) => {
-                        unknown = Some(format!("team membership read failed: {error}"));
+                        unknown
+                            .get_or_insert_with(|| format!("team membership read failed: {error}"));
                     }
                 }
             }
@@ -1544,6 +1749,7 @@ pub(crate) fn classify_github(
     if let Some(reason) = unknown {
         discovery.unknown_items.push(UnknownItem {
             handle: row.handle.clone(),
+            target: row.target.clone(),
             reason,
         });
     }
@@ -3074,8 +3280,74 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ProjectMetaRead::project_maintainers(&obs, "devel:foo").unwrap(),
-            vec!["alice".to_string(), "carol".to_string(), "dave".to_string()]
+            ProjectMetaRead::project_maintainers(&obs, "devel:foo", &GroupMembershipCache::new())
+                .unwrap(),
+            ["alice".to_string(), "carol".to_string(), "dave".to_string()]
+                .into_iter()
+                .collect::<BTreeSet<String>>()
+        );
+    }
+
+    #[test]
+    fn project_maintainers_reads_group_members_once_per_cache() {
+        // Two reads sharing one membership cache fetch the
+        // group's members once: the second read reuses the
+        // cached members instead of re-reading the group.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/search/owner?project=devel%3Afoo",
+                "<collection matches=\"2\">\
+                <owner rootproject=\"\" project=\"devel:foo\">\
+                <person name=\"alice\" role=\"maintainer\"/>\
+                <group name=\"factory-maintainers\" role=\"maintainer\"/>\
+                <person name=\"mallory\" role=\"bugowner\"/>\
+                </owner>\
+                <owner rootproject=\"\" project=\"openSUSE\">\
+                <person name=\"alice\" role=\"maintainer\"/>\
+                </owner>\
+                </collection>",
+            )
+            .with(
+                "https://api.opensuse.org/person/alice",
+                "<person><login>alice</login><email>alice@example.com</email>\
+                <realname>Alice</realname><state>confirmed</state></person>",
+            )
+            .with(
+                "https://api.opensuse.org/person/mallory",
+                "<person><login>mallory</login><email>mallory@example.com</email>\
+                <state>confirmed</state></person>",
+            )
+            .with(
+                "https://api.opensuse.org/group/factory-maintainers",
+                "<group><title>Factory Maintainers</title>\
+                <person userid=\"carol\"/><person userid=\"dave\"/></group>",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let memberships = GroupMembershipCache::new();
+        let expected = ["alice".to_string(), "carol".to_string(), "dave".to_string()]
+            .into_iter()
+            .collect::<BTreeSet<String>>();
+        assert_eq!(
+            ProjectMetaRead::project_maintainers(&obs, "devel:foo", &memberships).unwrap(),
+            expected
+        );
+        assert_eq!(
+            ProjectMetaRead::project_maintainers(&obs, "devel:foo", &memberships).unwrap(),
+            expected
+        );
+        assert_eq!(
+            http.authed_gets()
+                .iter()
+                .filter(|url| url.contains("/group/factory-maintainers"))
+                .count(),
+            1
         );
     }
 
@@ -3115,8 +3387,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            ProjectMetaRead::project_maintainers(&obs, "devel:foo").unwrap(),
-            vec!["carol".to_string(), "team".to_string()]
+            ProjectMetaRead::project_maintainers(&obs, "devel:foo", &GroupMembershipCache::new())
+                .unwrap(),
+            ["carol".to_string(), "team".to_string()]
+                .into_iter()
+                .collect::<BTreeSet<String>>()
         );
     }
 
@@ -3146,7 +3421,12 @@ mod tests {
             },
         )
         .unwrap();
-        assert!(ProjectMetaRead::project_maintainers(&obs, "devel:foo").is_err());
+        assert!(ProjectMetaRead::project_maintainers(
+            &obs,
+            "devel:foo",
+            &GroupMembershipCache::new()
+        )
+        .is_err());
     }
 
     #[test]
@@ -3155,7 +3435,12 @@ mod tests {
         // without them the read fails before any request.
         let http = FakeHttpClient::new();
         let obs = ObsClient::new(&http);
-        assert!(ProjectMetaRead::project_maintainers(&obs, "devel:foo").is_err());
+        assert!(ProjectMetaRead::project_maintainers(
+            &obs,
+            "devel:foo",
+            &GroupMembershipCache::new()
+        )
+        .is_err());
     }
 
     #[test]
@@ -3188,7 +3473,9 @@ mod tests {
         .unwrap();
         assert_eq!(
             logins,
-            vec!["bob".to_string(), "carol".to_string(), "dave".to_string()]
+            ["bob".to_string(), "carol".to_string(), "dave".to_string()]
+                .into_iter()
+                .collect::<BTreeSet<String>>()
         );
     }
 
@@ -3244,7 +3531,12 @@ mod tests {
         })
         .unwrap();
         assert_eq!(calls.get(), 1);
-        assert_eq!(logins, vec!["carol".to_string()]);
+        assert_eq!(
+            logins,
+            ["carol".to_string()]
+                .into_iter()
+                .collect::<BTreeSet<String>>()
+        );
     }
 
     #[test]
@@ -3273,7 +3565,12 @@ mod tests {
             Ok::<Vec<String>, GeectlError>(vec!["carol".to_string()])
         })
         .unwrap();
-        assert_eq!(logins, vec!["carol".to_string(), "team".to_string()]);
+        assert_eq!(
+            logins,
+            ["carol".to_string(), "team".to_string()]
+                .into_iter()
+                .collect::<BTreeSet<String>>()
+        );
     }
 
     #[test]
@@ -3292,7 +3589,12 @@ mod tests {
             Ok::<Vec<String>, GeectlError>(vec!["carol".to_string()])
         })
         .unwrap();
-        assert_eq!(logins, vec!["carol".to_string()]);
+        assert_eq!(
+            logins,
+            ["carol".to_string()]
+                .into_iter()
+                .collect::<BTreeSet<String>>()
+        );
     }
 
     #[test]
@@ -3319,7 +3621,126 @@ mod tests {
             Ok(logins) => logins,
             Err(never) => match never {},
         };
-        assert_eq!(logins, vec!["carol".to_string()]);
+        assert_eq!(
+            logins,
+            ["carol".to_string()]
+                .into_iter()
+                .collect::<BTreeSet<String>>()
+        );
+    }
+
+    #[test]
+    fn unknown_reason_stability_classifies_stable_and_transient() {
+        // Stable reasons are properties of the item's own data:
+        // an unparsable target, an unprovable grant, an ask shape
+        // the daemon cannot evaluate, a team ask with no
+        // verifiable identity. Everything else is transient: a
+        // read that may succeed next run. The default is
+        // transient: a reason added later fails closed until it
+        // is classified here.
+        for reason in [
+            "target repository is not project/package",
+            "unprovable maintainer grant for carol: the entry collides with a group id and carries neither whois email nor realname",
+            "unrecognized review target part: \"group foo\"",
+            "team review @reviewers carries no team id: membership cannot be verified",
+            "team review reviewers carries no resolvable org: membership cannot be verified",
+            "team review carries no team slug: membership cannot be verified",
+        ] {
+            assert!(
+                UnknownItem::reason_is_stable(reason),
+                "{reason} is stable"
+            );
+        }
+        for reason in [
+            "detail budget reached",
+            "detail fetch failed: gone",
+            "maintainer read failed: gone",
+            "group list read failed: gone",
+            "team membership read failed: gone",
+            "project maintainer read failed: gone",
+            "some new reason nobody classified yet",
+        ] {
+            assert!(
+                !UnknownItem::reason_is_stable(reason),
+                "{reason} is transient"
+            );
+        }
+    }
+
+    #[test]
+    fn seen_handles_cover_kept_rows_not_cap_dropped_ones() {
+        // The durable unknown-items list prunes against the kept
+        // rows: a cap-dropped row never got a fresh detail read,
+        // so it must not prune a listed item. The unknown items
+        // carry the summary target for the human-review summary.
+        let source = FakeSource::new(vec![
+            summary(PullRequestRef::Obs(1), "bob", PullRequestStatus::Open),
+            summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open),
+            summary(PullRequestRef::Obs(3), "bob", PullRequestStatus::Open),
+        ])
+        .with_search(
+            PullRequestBackend::Gitea,
+            Ok(vec![
+                summary(
+                    PullRequestRef::Gitea {
+                        owner: "alice".to_string(),
+                        repo: "foo".to_string(),
+                        number: 1,
+                    },
+                    "bob",
+                    PullRequestStatus::Open,
+                ),
+                summary(
+                    PullRequestRef::Gitea {
+                        owner: "alice".to_string(),
+                        repo: "foo".to_string(),
+                        number: 2,
+                    },
+                    "bob",
+                    PullRequestStatus::Open,
+                ),
+                summary(
+                    PullRequestRef::Gitea {
+                        owner: "alice".to_string(),
+                        repo: "foo".to_string(),
+                        number: 3,
+                    },
+                    "bob",
+                    PullRequestStatus::Open,
+                ),
+            ]),
+        );
+        let mut lookups = 0usize;
+        let discovery = reviewer_discovery_split(
+            &source,
+            &source,
+            &source,
+            Some("carol"),
+            Some("carol"),
+            2,
+            10,
+            &mut lookups,
+            None,
+        );
+        assert!(matches!(
+            discovery.obs_leg,
+            LegOutcome::Truncated { shown: 2 }
+        ));
+        assert!(matches!(
+            discovery.gitea_leg,
+            LegOutcome::Truncated { shown: 2 }
+        ));
+        assert_eq!(discovery.seen_handles.len(), 4);
+        assert!(discovery.seen_handles.contains("obs:1"));
+        assert!(discovery.seen_handles.contains("obs:2"));
+        assert!(!discovery.seen_handles.contains("obs:3"));
+        assert!(discovery.seen_handles.contains("gitea:alice/foo#1"));
+        assert!(discovery.seen_handles.contains("gitea:alice/foo#2"));
+        assert!(!discovery.seen_handles.contains("gitea:alice/foo#3"));
+        assert_eq!(discovery.unknown_items.len(), 4);
+        for item in &discovery.unknown_items {
+            assert_eq!(item.target, "devel:foo/foo");
+        }
     }
 
     // -- Reviewer discovery ------------------------------------------
@@ -3414,6 +3835,7 @@ mod tests {
             "devel:foo",
             "foo",
             &mut directory,
+            &GroupMembershipCache::new(),
             &mut lookups,
             10
         )
@@ -3424,6 +3846,7 @@ mod tests {
             "devel:foo",
             "foo",
             &mut directory,
+            &GroupMembershipCache::new(),
             &mut lookups,
             10
         )
@@ -3466,6 +3889,7 @@ mod tests {
             "devel:foo",
             "foo",
             &mut directory,
+            &GroupMembershipCache::new(),
             &mut lookups,
             10
         )
@@ -3502,6 +3926,7 @@ mod tests {
             "devel:foo",
             "foo",
             &mut directory,
+            &GroupMembershipCache::new(),
             &mut lookups,
             10
         )
@@ -3512,6 +3937,7 @@ mod tests {
             "devel:foo",
             "foo",
             &mut directory,
+            &GroupMembershipCache::new(),
             &mut lookups,
             10
         )
@@ -3522,10 +3948,49 @@ mod tests {
             "devel:foo",
             "foo",
             &mut directory,
+            &GroupMembershipCache::new(),
             &mut lookups,
             10
         )
         .unwrap());
+    }
+
+    #[test]
+    fn reviewer_discovery_reads_group_members_once_per_run() {
+        // Two rows maintained through the same group read the
+        // group's members once: the second row reuses the
+        // per-run cache instead of re-reading the group.
+        let mut source = FakeSource::new(vec![]);
+        let obs_a = summary(PullRequestRef::Obs(1), "alice", PullRequestStatus::Open);
+        let obs_b = summary(PullRequestRef::Obs(2), "bob", PullRequestStatus::Open);
+        source = source.with_search(
+            PullRequestBackend::Obs,
+            Ok(vec![obs_a.clone(), obs_b.clone()]),
+        );
+        source = source.with_show(
+            "obs:1",
+            Ok(pull_request(PullRequestRef::Obs(1), "alice", vec![], None)),
+        );
+        source = source.with_show(
+            "obs:2",
+            Ok(pull_request(PullRequestRef::Obs(2), "bob", vec![], None)),
+        );
+        source = source.with_maintainers(
+            "devel:foo",
+            "foo",
+            Ok(vec![NamedRole {
+                name: "team".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }]),
+        );
+        source = source.with_group_list(vec!["team".to_string()]);
+        source = source.with_group_members("team", Ok(vec!["carol".to_string()]));
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(discovery.bucket_a.len(), 2);
+        assert!(discovery.unknown_items.is_empty());
+        assert_eq!(source.group_members_calls(), 1);
     }
 
     #[test]
@@ -4806,6 +5271,43 @@ mod tests {
     }
 
     #[test]
+    fn reviewer_gitea_multi_team_row_records_the_first_unknown_reason() {
+        // Two unverifiable team asks on one row record the first
+        // team's reason, not the last: the recorded reason names
+        // the first ask the run could not verify.
+        let mut source = FakeSource::new(vec![]);
+        let pr = summary(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            },
+            "alice",
+            PullRequestStatus::Open,
+        );
+        source = source.with_search(PullRequestBackend::Gitea, Ok(vec![pr.clone()]));
+        source = source.with_show(
+            "gitea:openSUSE/foo#1",
+            Ok(pull_request(
+                pr.reference.clone(),
+                "alice",
+                vec![
+                    opinion("@team-a", None, None),
+                    opinion("@team-b", None, None),
+                ],
+                None,
+            )),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert!(discovery.bucket_c.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(
+            discovery.unknown_items[0].reason,
+            "team review @team-a carries no team id: membership cannot be verified"
+        );
+    }
+
+    #[test]
     fn team_membership_cache_reads_once_per_team() {
         let mut source = FakeSource::new(vec![]);
         source = source.with_team_members(11, vec!["carol".to_string()]);
@@ -5234,6 +5736,30 @@ mod tests {
     }
 
     #[test]
+    fn classify_github_multi_team_row_records_the_first_unknown_reason() {
+        // Two unverifiable team asks on one row record the first
+        // team's reason, not the last.
+        let http = FakeHttpClient::new();
+        let source = github_source(&http);
+        let row = review_row(
+            "github:github.com:geckonia/freshcrab#12",
+            "alice",
+            "not-a-target",
+            "open",
+            &[],
+            &["team-a", "team-b"],
+            &[],
+        );
+        let (discovery, _) = classify_github_row(&source, &row, 10);
+        assert!(discovery.bucket_github.is_empty());
+        assert_eq!(discovery.unknown_items.len(), 1);
+        assert_eq!(
+            discovery.unknown_items[0].reason,
+            "team review team-a carries no resolvable org: membership cannot be verified"
+        );
+    }
+
+    #[test]
     fn classify_github_failed_membership_is_unknown() {
         // A failed membership read is UNKNOWN, never silently
         // skipped — and the direct and assignee arms still win
@@ -5622,6 +6148,7 @@ mod tests {
         let mut discovery = ReviewerDiscovery::default();
         discovery.unknown_items.push(UnknownItem {
             handle: "github:github.com:geckonia/freshcrab#12".to_string(),
+            target: "geckonia/freshcrab".to_string(),
             reason: "detail budget reached".to_string(),
         });
         assert!(!discovery.is_complete());
