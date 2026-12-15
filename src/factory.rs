@@ -1,8 +1,9 @@
 //! Factory client: the current version of a package on openSUSE Factory.
 //!
-//! The Factory reads are geectl's public reads: `ObsClient::cat` for the
-//! spec and `ObsClient::list_packages` for the package list, both over
-//! `/public/source/...`, which needs no credentials. freshcrab implements
+//! The Factory reads go through the credentialed client:
+//! `ObsClient::cat` for the spec and `ObsClient::list_packages` for
+//! the package list, both over `/source/...` with the client's
+//! credentials. freshcrab implements
 //! no OBS logic of its own here: endpoint construction, URL building,
 //! and directory XML parsing all live in geectl (see
 //! docs/architecture.md for the rule). The spec Version field is parsed
@@ -77,8 +78,8 @@ mod tests {
     use super::*;
     use crate::http::FakeHttpClient;
 
-    const SPEC_URL: &str = "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec";
-    const LIST_URL: &str = "https://api.opensuse.org/public/source/openSUSE:Factory";
+    const SPEC_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec";
+    const LIST_URL: &str = "https://api.opensuse.org/source/openSUSE:Factory";
 
     #[test]
     fn version_found() {
@@ -174,7 +175,8 @@ mod tests {
         // Geectl percent-encodes `+` in path segments; the server decodes
         // both forms to the same segment, so the canned URL carries the
         // encoded form.
-        let url = "https://api.opensuse.org/public/source/openSUSE:Factory/libdbus-c%2B%2B/libdbus-c%2B%2B.spec";
+        let url =
+            "https://api.opensuse.org/source/openSUSE:Factory/libdbus-c%2B%2B/libdbus-c%2B%2B.spec";
         let http = FakeHttpClient::new().with(url, "Name: libdbus-c++\nVersion: 0.9.0\n");
         let obs = crate::test_support::test_obs_client(&http);
         let factory = FactoryClient::new(&obs);

@@ -570,7 +570,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -584,7 +584,7 @@ mod tests {
     #[test]
     fn check_package_missing_spec_is_obs_not_found() {
         let http = FakeHttpClient::new().with_status(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             404,
             "not found",
         );
@@ -617,7 +617,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/libdbus-c%2B%2B/libdbus-c%2B%2B.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/libdbus-c%2B%2B/libdbus-c%2B%2B.spec",
                 "Name: libdbus-c++\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -644,7 +644,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -667,7 +667,7 @@ mod tests {
                 "<table><tr><td>foo</td><td>2.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -691,7 +691,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.0\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -718,7 +718,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -748,7 +748,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -773,7 +773,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -829,7 +829,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 2.0\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -880,7 +880,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -907,7 +907,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -933,7 +933,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -961,7 +961,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/good/good.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/good/good.spec",
                 "Name: good\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -1054,7 +1054,7 @@ mod tests {
         // checked). A missing spec is different: it 404s and takes
         // the Err arm, never this branch.
         let http = FakeHttpClient::new().with(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
             "Name: foo\nRelease: 1\n",
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -1112,7 +1112,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -1151,7 +1151,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -1200,7 +1200,7 @@ mod tests {
             "<table><tr><td>bar</td><td>1.0</td></tr></table>",
         )
         .with(
-            "https://api.opensuse.org/public/source/openSUSE:Factory/good/good.spec",
+            "https://api.opensuse.org/source/openSUSE:Factory/good/good.spec",
             "Name: good\nVersion: 1.9\n",
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -1254,7 +1254,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/flowgrind/flowgrind.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/flowgrind/flowgrind.spec",
                 "Name: flowgrind\nVersion: 0.8.2\n",
             )
             .with(
@@ -1283,7 +1283,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/flowgrind/flowgrind.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/flowgrind/flowgrind.spec",
                 "Name: flowgrind\nVersion: 0.8.2\n",
             )
             .with(
@@ -1316,7 +1316,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             )
             .with(
@@ -1347,7 +1347,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             )
             .with(
@@ -1377,7 +1377,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             )
             .with(
@@ -1408,7 +1408,7 @@ mod tests {
                 "<table><tr><td>bar</td><td>1.0</td></tr></table>",
             )
             .with(
-                "https://api.opensuse.org/public/source/openSUSE:Factory/foo/foo.spec",
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
                 "Name: foo\nVersion: 1.9\n",
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
