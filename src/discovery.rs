@@ -744,14 +744,15 @@ pub fn reviewer_discovery_split(
     // by every Gitea team ask in the run.
     let teams = TeamMembershipCache::new();
     // The group memberships, read once per group per run and shared
-    // by every package-maintainer expansion in the run.
+    // by every package-maintainer expansion in the run — and by the
+    // user-group resolution below, so one read serves both.
     let memberships = GroupMembershipCache::new();
     // The acting user's OBS groups, resolved once per run: the
     // OBS leg filters on them and the classifier buckets
     // `by_group` asks naming one. A failed resolution reads
     // the leg UNKNOWN (below) — never a user-only filter.
     let obs_groups: Result<Vec<String>, String> = match obs_user {
-        Some(user) => groups_of_user(obs_source, user, &mut directory),
+        Some(user) => groups_of_user(obs_source, user, &mut directory, &memberships),
         None => Ok(Vec::new()),
     };
     discovery.obs_leg = discover_leg(
@@ -1149,9 +1150,12 @@ impl<'a> GroupDirectory<'a> {
 /// members name the login. The read is listing cost, outside the
 /// detail budget — the leg filter and the classifier both need
 /// the set before any row is classified, the same way the
-/// maintainer checks share the directory read. The resolution
-/// fans out to one member read per group in the directory,
-/// bounded by the directory size, not by the row cap. A listed
+/// maintainer checks share the directory read. The member reads go
+/// through the run's `GroupMembershipCache`, shared with the
+/// package-maintainer expansions: a group read here is not re-read
+/// by the classifier, and vice versa — one member read per group per
+/// run. The fan-out is bounded by the directory size, not by the row
+/// cap. A listed
 /// group whose member read fails (404) contributes nothing only
 /// when a fresh directory read no longer lists it — the group
 /// vanished between the reads; a group still listed, or a
@@ -1162,6 +1166,7 @@ fn groups_of_user(
     source: &dyn PullRequestSource,
     user: &str,
     directory: &mut GroupDirectory<'_>,
+    memberships: &GroupMembershipCache,
 ) -> Result<Vec<String>, String> {
     let groups = match directory.get() {
         Ok(groups) => groups.clone(),
@@ -1169,12 +1174,9 @@ fn groups_of_user(
     };
     let mut member = Vec::new();
     for group in &groups {
-        match source.group_members(group) {
-            Ok(members) => {
-                if members.iter().any(|name| name == user) {
-                    member.push(group.clone());
-                }
-            }
+        match memberships.is_group_member(source, group, user) {
+            Ok(true) => member.push(group.clone()),
+            Ok(false) => {}
             Err(error) if error.kind() == geectl::error::ErrorKind::NotFound => {
                 // A listed group whose member read 404s may have
                 // vanished between the directory read and this
@@ -4416,7 +4418,13 @@ mod tests {
             )),
         );
         let mut directory = GroupDirectory::new(&source);
-        assert!(groups_of_user(&source, "carol", &mut directory).is_err());
+        assert!(groups_of_user(
+            &source,
+            "carol",
+            &mut directory,
+            &GroupMembershipCache::new()
+        )
+        .is_err());
     }
 
     #[test]
@@ -4435,7 +4443,13 @@ mod tests {
         );
         let mut directory = GroupDirectory::new(&source);
         assert_eq!(
-            groups_of_user(&source, "carol", &mut directory).unwrap(),
+            groups_of_user(
+                &source,
+                "carol",
+                &mut directory,
+                &GroupMembershipCache::new()
+            )
+            .unwrap(),
             Vec::<String>::new()
         );
     }
