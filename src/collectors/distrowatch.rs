@@ -438,6 +438,10 @@ fn parse_versions(html: &str) -> Result<Versions, HttpError> {
 pub(crate) struct DistrowatchSweep(Mutex<Option<Versions>>);
 
 impl DistrowatchSweep {
+    pub(crate) fn is_cached(&self) -> bool {
+        self.0.lock().unwrap().is_some()
+    }
+
     fn lookup(&self, http: &dyn HttpClient, package: &str) -> Result<Option<Candidate>, HttpError> {
         // Serialize the first fetch; a failed read leaves the next package free to retry.
         let mut page = self.0.lock().unwrap();

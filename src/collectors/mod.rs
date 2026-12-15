@@ -128,21 +128,28 @@ pub fn collect_outcomes(
     package: &str,
     collectors: &[Box<dyn Collector + '_>],
 ) -> (Vec<Candidate>, Vec<CollectorOutcome>) {
+    summarize(collectors.iter().map(|c| probe(c.as_ref(), package)))
+}
+
+type Probe = (&'static str, Result<Option<Candidate>, HttpError>);
+
+pub(crate) fn probe(collector: &dyn Collector, package: &str) -> Probe {
+    let result = collector.latest_version(package);
+    (collector.name(), result)
+}
+
+pub(crate) fn summarize(
+    results: impl IntoIterator<Item = Probe>,
+) -> (Vec<Candidate>, Vec<CollectorOutcome>) {
     let mut out = Vec::new();
     let mut outcomes = Vec::new();
-    for collector in collectors {
-        match collector.latest_version(package) {
+    for (name, result) in results {
+        let read = match result {
             Ok(Some(candidate)) => {
                 out.push(candidate);
-                outcomes.push(CollectorOutcome {
-                    name: collector.name(),
-                    read: CollectorRead::Ok,
-                });
+                CollectorRead::Ok
             }
-            Ok(None) => outcomes.push(CollectorOutcome {
-                name: collector.name(),
-                read: CollectorRead::NotFound,
-            }),
+            Ok(None) => CollectorRead::NotFound,
             // Every error reads Lost — including a 404. A 404 is a
             // fact about the source only where the collector says
             // so: Repology and PyPI map their own 404 to `Ok(None)`
@@ -152,13 +159,9 @@ pub fn collect_outcomes(
             // No warning line here: the caller reports lost sources
             // once per source (the watcher's deduped WARNING), so N
             // packages with one source down emit one line, not N+1.
-            Err(e) => {
-                outcomes.push(CollectorOutcome {
-                    name: collector.name(),
-                    read: CollectorRead::Lost(e),
-                });
-            }
-        }
+            Err(e) => CollectorRead::Lost(e),
+        };
+        outcomes.push(CollectorOutcome { name, read });
     }
     (out, outcomes)
 }

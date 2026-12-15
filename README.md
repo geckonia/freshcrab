@@ -45,6 +45,11 @@ data-source integration, and Leap SR filing are still open.
 3. **PyPI JSON API** — for Python packages only.
 4. **Distrowatch** — secondary signal only.
 
+The live watcher queries eligible collectors concurrently for one
+package at a time (up to four requests). Results retain the priority
+above. Repology requests start at least one second apart per watcher,
+so fast responses can still leave a sweep waiting on that limit.
+
 Freshmeat is excluded as a source. A
 candidate version is confirmed before queueing when it comes from
 Repology with status `newest` in at least two distinct repos, when at
