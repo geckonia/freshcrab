@@ -6753,7 +6753,7 @@ fn queued_repositories(
     filing_url: &str,
 ) -> (BTreeSet<String>, Vec<String>) {
     let mut repositories: BTreeSet<String> = BTreeSet::new();
-    let packages: Vec<String> = queue
+    let packages: BTreeSet<String> = queue
         .entries()
         .iter()
         .filter(|entry| entry.status == "pending" || entry.status == "in_progress")
@@ -23580,6 +23580,55 @@ mod tests {
             )
             .unwrap();
         store
+    }
+
+    #[test]
+    fn queued_repositories_looks_up_each_package_once_across_instances() {
+        let path = tmp_path("queued-repos-two-instances");
+        let mut store = Queue::open(&path).unwrap();
+        let scan = filing_url_scan();
+        for instance in &scan.instances {
+            let mut entry = QueueEntry::new(
+                "foo",
+                "",
+                "",
+                "obs:42",
+                &Target::Factory,
+                UpdateKind::Hotfix,
+            );
+            entry.instance = instance.alias.clone();
+            store
+                .add(entry, DedupChecks::none(), &live())
+                .unwrap()
+                .unwrap();
+        }
+        assert_eq!(store.entries().len(), 2);
+        let filing = "https://staging.obs.example";
+        let url = crate::test_support::obs_file_url(filing, "openSUSE:Factory", "foo", "_meta");
+        let url = url.as_str();
+        let http = FakeHttpClient::new().with(
+            url,
+            r#"<package name="foo" project="openSUSE:Factory"><devel project="devel:staging" package="bar"/></package>"#,
+        );
+        let (repos, unresolved) = queued_repositories(&http, &scan, &store, filing);
+        assert_eq!(http.authed_gets(), [url]);
+        assert_eq!(
+            repos,
+            BTreeSet::from([
+                "openSUSE:Factory/foo".to_string(),
+                "devel:staging/bar".to_string()
+            ])
+        );
+        assert!(unresolved.is_empty());
+
+        let http = FakeHttpClient::new().with_status(url, 500, "boom");
+        let (repos, unresolved) = queued_repositories(&http, &scan, &store, filing);
+        // A transient failure gets one retry budget across both instances.
+        assert_eq!(http.authed_gets(), [url; 3]);
+        assert_eq!(repos, BTreeSet::from(["openSUSE:Factory/foo".to_string()]));
+        assert_eq!(unresolved, ["foo"]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
