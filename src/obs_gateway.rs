@@ -1208,7 +1208,10 @@ mod tests {
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
+            (
+                geectl::obs::OBS_API_BASE.to_string(),
+                crate::test_support::test_obs_client(&http),
+            ),
         );
         clients.insert(
             "suse".to_string(),
@@ -1276,7 +1279,10 @@ mod tests {
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
+            (
+                geectl::obs::OBS_API_BASE.to_string(),
+                crate::test_support::test_obs_client(&http),
+            ),
         );
         clients.insert(
             "suse".to_string(),
@@ -1337,7 +1343,10 @@ mod tests {
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
+            (
+                geectl::obs::OBS_API_BASE.to_string(),
+                crate::test_support::test_obs_client(&http),
+            ),
         );
         clients.insert(
             "suse".to_string(),
@@ -1386,7 +1395,10 @@ mod tests {
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
+            (
+                geectl::obs::OBS_API_BASE.to_string(),
+                crate::test_support::test_obs_client(&http),
+            ),
         );
         clients.insert(
             "suse".to_string(),
@@ -1478,7 +1490,10 @@ mod tests {
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
+            (
+                geectl::obs::OBS_API_BASE.to_string(),
+                crate::test_support::test_obs_client(&http),
+            ),
         );
         clients.insert(
             "suse".to_string(),
@@ -1584,7 +1599,10 @@ mod tests {
         let mut clients = std::collections::HashMap::new();
         clients.insert(
             "default".to_string(),
-            (geectl::obs::OBS_API_BASE.to_string(), crate::test_support::test_obs_client(&http)),
+            (
+                geectl::obs::OBS_API_BASE.to_string(),
+                crate::test_support::test_obs_client(&http),
+            ),
         );
         let gateway = GeectlObsGateway::from_instance_clients(
             &default_obs,
