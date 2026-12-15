@@ -5551,6 +5551,39 @@ mod tests {
     }
 
     #[test]
+    fn reviewer_by_group_buckets_when_member_of_second_group() {
+        // Membership does not depend on position in the group
+        // list: the user belongs to the second group only, and
+        // an ask naming that group still buckets the item.
+        let mut source = FakeSource::new(vec![]);
+        source = source.with_group_list(vec![
+            "reviewers".to_string(),
+            "factory-reviewers".to_string(),
+        ]);
+        source = source.with_group_members("reviewers", Ok(vec!["dave".to_string()]));
+        source = source.with_group_members("factory-reviewers", Ok(vec!["carol".to_string()]));
+        let obs = summary(PullRequestRef::Obs(7), "alice", PullRequestStatus::Open);
+        source = source.with_search(PullRequestBackend::Obs, Ok(vec![obs.clone()]));
+        source = source.with_show(
+            "obs:7",
+            Ok(pull_request(
+                PullRequestRef::Obs(7),
+                "alice",
+                vec![opinion(
+                    "group factory-reviewers",
+                    Some("factory-reviewers"),
+                    None,
+                )],
+                None,
+            )),
+        );
+        let discovery = reviewer_discovery(&source, &source, "carol", 0, 10);
+        assert_eq!(discovery.bucket_b.len(), 1);
+        assert_eq!(discovery.bucket_b[0].reference, PullRequestRef::Obs(7));
+        assert!(discovery.unknown_items.is_empty());
+    }
+
+    #[test]
     fn reviewer_by_group_ignored_when_not_member() {
         // A by_group ask naming a group the user does not
         // belong to buckets nowhere and reads nothing UNKNOWN.
