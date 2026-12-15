@@ -62,7 +62,7 @@ use crate::config::{ModelPrice, ObserverSettings, MICROS_PER_MILLION};
 use crate::dry_run::DryRun;
 use crate::queue::{now_unix, GuardedSave, HEARTBEAT_SAVE_RETRY_DELAY};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -350,35 +350,28 @@ pub struct TokenAttribution {
 /// backend) key, summing tokens and cost, sorted by the key:
 /// the one merge rule for the snapshot breakdowns, so today
 /// and month rows read the same shape.
-fn merge_attribution_rows(
-    rows: impl IntoIterator<Item = TokenAttribution>,
+fn merge_attribution_rows<'a>(
+    rows: impl IntoIterator<Item = &'a TokenAttribution>,
 ) -> Vec<TokenAttribution> {
-    let mut merged: Vec<TokenAttribution> = Vec::new();
+    let mut merged = BTreeMap::new();
     for row in rows {
-        if let Some(existing) = merged.iter_mut().find(|r| {
-            r.package == row.package
-                && r.step == row.step
-                && r.model == row.model
-                && r.backend == row.backend
-        }) {
-            existing.input = existing.input.saturating_add(row.input);
-            existing.output = existing.output.saturating_add(row.output);
-            existing.cache_read = existing.cache_read.saturating_add(row.cache_read);
-            existing.cache_write = existing.cache_write.saturating_add(row.cache_write);
-            existing.cost_micros = existing.cost_micros.saturating_add(row.cost_micros);
-        } else {
-            merged.push(row);
-        }
+        let key = (&row.package, &row.step, &row.model, &row.backend);
+        merged
+            .entry(key)
+            .and_modify(|existing: &mut TokenAttribution| {
+                existing.input = existing.input.saturating_add(row.input);
+                existing.output = existing.output.saturating_add(row.output);
+                existing.cache_read = existing.cache_read.saturating_add(row.cache_read);
+                existing.cache_write = existing.cache_write.saturating_add(row.cache_write);
+                existing.cost_micros = existing.cost_micros.saturating_add(row.cost_micros);
+            })
+            .or_insert_with(|| row.clone());
     }
-    merged.sort_by(|a, b| {
-        (&a.package, &a.step, &a.model, &a.backend)
-            .cmp(&(&b.package, &b.step, &b.model, &b.backend))
-    });
-    merged
+    merged.into_values().collect()
 }
 
 /// One UTC day's spend, per client.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DaySpend {
     #[serde(default)]
     clients: BTreeMap<String, ClientSpend>,
@@ -388,7 +381,18 @@ struct DaySpend {
     /// attribution landed.
     #[serde(default)]
     pub attribution: Vec<TokenAttribution>,
+    // The append-only rows retain ledger order; rebuild on first write after load.
+    #[serde(skip)]
+    positions: HashMap<(String, String, String, String), usize>,
 }
+
+impl PartialEq for DaySpend {
+    fn eq(&self, other: &Self) -> bool {
+        self.clients == other.clients && self.attribution == other.attribution
+    }
+}
+
+impl Eq for DaySpend {}
 
 /// The persisted ledger: the month it covers and the per-day spend.
 /// Reservations are in-memory only and never persisted: a daemon
@@ -1208,7 +1212,7 @@ impl Observer {
         let Some(spend) = self.ledger.days.get(&day_key_from_civil(year, month, day)) else {
             return Vec::new();
         };
-        merge_attribution_rows(spend.attribution.iter().cloned())
+        merge_attribution_rows(&spend.attribution)
     }
 
     /// The current month's attribution rows, merged across days:
@@ -1225,7 +1229,7 @@ impl Observer {
                 .days
                 .iter()
                 .filter(|(day, _)| day.starts_with(&prefix))
-                .flat_map(|(_, spend)| spend.attribution.iter().cloned()),
+                .flat_map(|(_, spend)| &spend.attribution),
         )
     }
 
@@ -1852,12 +1856,25 @@ impl Observer {
         let key = day_key_from_civil(year, month, day);
         let cost = self.cost_of(model, split.to_token_usage())?;
         let day = self.ledger.days.entry(key).or_default();
-        if let Some(row) = day.attribution.iter_mut().find(|row| {
-            row.package == package
-                && row.step == step
-                && row.model == model
-                && row.backend == backend
-        }) {
+        if day.positions.is_empty() {
+            for (i, row) in day.attribution.iter().enumerate() {
+                let key = (
+                    row.package.clone(),
+                    row.step.clone(),
+                    row.model.clone(),
+                    row.backend.clone(),
+                );
+                day.positions.entry(key).or_insert(i);
+            }
+        }
+        let key = (
+            package.to_owned(),
+            step.to_owned(),
+            model.to_owned(),
+            backend.to_owned(),
+        );
+        let i = *day.positions.entry(key).or_insert(day.attribution.len());
+        if let Some(row) = day.attribution.get_mut(i) {
             row.input = row.input.saturating_add(split.input);
             row.output = row.output.saturating_add(split.output);
             row.cache_read = row.cache_read.saturating_add(split.cache_read);
@@ -2056,6 +2073,82 @@ mod tests {
 
     fn tmpdir() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    #[ignore = "release timing of in-memory ledger operations"]
+    fn perf_observer_ledger() {
+        use std::time::Instant;
+
+        let _clock = PinnedToday::pin_at((2026, 1, 10));
+        for n in [1_000_u64, 10_000, 100_000] {
+            let dir = tmpdir();
+            let mut cfg = settings(u64::MAX, u64::MAX);
+            cfg.model_prices
+                .get_mut("test-model")
+                .unwrap()
+                .input_per_million_micros = 333_333;
+            let mut obs = observer_in(dir.path(), cfg);
+            let split = TokenSplit {
+                input: 1,
+                output: 2,
+                cache_read: 3,
+                cache_write: 4,
+            };
+            let day = |i: u64| (2026, 1, (i % 10 + 1) as u32);
+            let start = Instant::now();
+            for i in 0..n {
+                obs.record_spend_inner_at(
+                    BudgetClient::Obs,
+                    "test-model",
+                    split.to_token_usage(),
+                    day(i),
+                )
+                .unwrap();
+            }
+            let spend = start.elapsed();
+            // Two days per package, then revisit every daily key.
+            let packages: Vec<_> = (0..n / 2).map(|i| format!("pkg-{i:06}")).collect();
+            let mut record_rows = || {
+                let start = Instant::now();
+                for i in 0..n {
+                    obs.record_attribution_inner_at(
+                        &packages[(i / 2) as usize],
+                        "build",
+                        "local",
+                        "test-model",
+                        split,
+                        day(i),
+                    )
+                    .unwrap();
+                }
+                start.elapsed()
+            };
+            let record = record_rows();
+            let update = record_rows();
+            let start = Instant::now();
+            let snapshot = obs.snapshot();
+            let snapshot_time = start.elapsed();
+            eprintln!("rows={n} spend={spend:?} record={record:?} update={update:?} snapshot={snapshot_time:?}");
+            let numerator = n * (8 * 333_333 + 4_000_000);
+            assert_eq!(snapshot.spent_month, (10 * n, numerator / 1_000_000));
+            assert_eq!(obs.ledger.carries["obs"], numerator % 1_000_000);
+            assert_eq!(snapshot.attribution_today.len(), n as usize / 10);
+            assert_eq!(snapshot.attribution_month.len(), packages.len());
+            for (row, package) in snapshot.attribution_month.iter().zip(packages) {
+                assert_eq!(row.package, package);
+                assert_eq!(
+                    (
+                        row.input,
+                        row.output,
+                        row.cache_read,
+                        row.cache_write,
+                        row.cost_micros
+                    ),
+                    (4, 8, 12, 16, 24)
+                );
+            }
+        }
     }
 
     #[test]
@@ -4733,6 +4826,54 @@ mod tests {
         // Cache tokens price at the input price: 800 + 20 + 5
         // @ $1.00, 100 @ $2.00.
         assert_eq!(rows[0].cost_micros, 1025);
+    }
+
+    #[test]
+    fn reloaded_duplicates_update_first_row_and_snapshot_saturates_in_key_order() {
+        let today = (2026, 1, 10);
+        let _clock = PinnedToday::pin_at(today);
+        let dir = tmpdir();
+        let mut obs = observer_in(dir.path(), settings(u64::MAX, u64::MAX));
+        let row = TokenAttribution {
+            package: "pkg".into(),
+            step: "build".into(),
+            model: "test-model".into(),
+            backend: "z".into(),
+            input: 1,
+            output: 1,
+            cache_read: 1,
+            cache_write: 1,
+            cost_micros: 5,
+        };
+        let mut other = row.clone();
+        other.backend = "a".into();
+        let mut max = row.clone();
+        max.input = u64::MAX;
+        max.output = u64::MAX;
+        max.cache_read = u64::MAX;
+        max.cache_write = u64::MAX;
+        max.cost_micros = u64::MAX;
+        let key = day_key_from_civil(2026, 1, 10);
+        obs.ledger.days.entry(key.clone()).or_default().attribution =
+            vec![row, other.clone(), max.clone()];
+        let live = DryRun::new(false);
+        obs.save(&live).unwrap();
+        obs.reload_ledger().unwrap();
+        let split = TokenSplit {
+            input: 2,
+            ..Default::default()
+        };
+        obs.record_attributed("pkg", "build", "z", "test-model", split, &live)
+            .unwrap();
+        obs.reload_ledger().unwrap();
+        let rows = &obs.ledger.days[&key].attribution;
+        assert_eq!(rows.len(), 3);
+        assert_eq!((rows[0].input, rows[0].cost_micros), (3, 7));
+        assert_eq!(rows[1], other);
+        assert_eq!(rows[2], max);
+        let snapshot = obs.snapshot();
+        assert_eq!(snapshot.attribution_today, vec![other, max]);
+        assert_eq!(snapshot.attribution_month, snapshot.attribution_today);
     }
 
     #[test]
