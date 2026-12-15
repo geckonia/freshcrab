@@ -51,7 +51,9 @@ use crate::discovery::{
 use crate::ident::package_of_target;
 use crate::notify::strip_newlines;
 use crate::observer::{BudgetSnapshot, Observer, TokenAttribution};
-use crate::queue::{ItemLock, PendingFiling, Queue, QueueEntry, UnknownItemRecord, VerdictProof};
+use crate::queue::{
+    ItemLock, PendingFiling, Queue, QueueEntry, StatusQueue, UnknownItemRecord, VerdictProof,
+};
 use crate::review_queue::{
     action_cap_rows, enumerate_instances, format_cap, format_cap_with, instance_clients,
     parked_follow_up_intent, today_action_usage, CredentialRef, Instance, InstanceScan,
@@ -88,7 +90,7 @@ impl SourceHead for NoHeads {
 /// store, the config, and the budget ledger are each read a single
 /// time, so every section renders the same generation of the store
 /// instead of re-reading it per section — a torn read, where the
-/// daemon saves per cycle while `open_read` reads lock-free, let
+/// daemon saves per cycle while status reads lock-free, let
 /// section N render generation G and section N+1 generation G+1.
 /// The web UI reads the same store (the daemon's in-memory queue
 /// and observer) and the same config file, but builds its own
@@ -103,7 +105,7 @@ pub(crate) struct StatusData {
     /// The queue store, or `None` when it could not be read: the
     /// sections render their unreadable warning from
     /// `queue_error` instead.
-    pub(crate) queue: Option<Queue>,
+    pub(crate) queue: Option<StatusQueue>,
     /// The queue-store read error, unstripped; the sections strip
     /// it when they render their warning.
     pub(crate) queue_error: Option<String>,
@@ -136,7 +138,7 @@ impl StatusData {
     /// read warns on stderr once, and the budget section warns
     /// in the view.
     pub(crate) fn load(queue_path: &str, config_path: &str) -> Self {
-        let (queue, queue_error) = match Queue::open_read(queue_path) {
+        let (queue, queue_error) = match StatusQueue::open(queue_path) {
             Ok(queue) => (Some(queue), None),
             Err(e) => {
                 eprintln!("status: cannot read queue store {queue_path}: {e}");
