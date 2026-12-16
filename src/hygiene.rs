@@ -36,6 +36,7 @@
 use crate::factory::FACTORY_PROJECT;
 use geectl::auth::Credentials;
 use geectl::error::{ErrorKind, GeectlError};
+use geectl::gitea::GiteaClient;
 use geectl::membership::{
     MembershipClient, MembershipKind, MembershipsByPerson, SkippedMembership,
 };
@@ -45,7 +46,7 @@ use geectl::obs::{
 };
 use geectl::person::PersonBackend;
 use serde::Serialize;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Days a package must fail everywhere that counts before it is
 /// long-broken.
@@ -815,18 +816,21 @@ fn skipped_maintained_package_line(skipped: &SkippedMembership) -> String {
 }
 
 /// The packages `login` maintains on OBS (role `maintainer`,
-/// including roles held through a group): the maintainer scope
-/// for the report-only feed (`--maintainer`, see
+/// including roles held through a group): the OBS leg of the
+/// maintainer scope for the report-only feed (`--maintainer`, see
 /// `docs/report-only-feed.md`). The membership search is the OBS
-/// side of maintainership — the same maintainer roles the git
-/// `_maintainership.json` index mirrors. A meta read that 404s
-/// skips the package instead of failing the list: the skip is
-/// reported, one stderr line each, like the project lookup — a
-/// vanished package must be visible, never silently missing from
-/// the scope. Any other failure fails the whole lookup: an
-/// unexpected response is an error, never a silently partial
-/// scope — a failed scope read must not scope the feed to
-/// nothing or to everything.
+/// side of maintainership only: a package developed in a scmsync
+/// devel project has a stub `_meta` without persons, so its
+/// maintainers live in the project git's `_maintainership.json`
+/// and never appear here — the git leg
+/// (`lookup_git_maintained_packages`) reads those, and the two
+/// legs union. A meta read that 404s skips the package instead
+/// of failing the list: the skip is reported, one stderr line
+/// each, like the project lookup — a vanished package must be
+/// visible, never silently missing from the scope. Any other
+/// failure fails the whole lookup: an unexpected response is an
+/// error, never a silently partial scope — a failed scope read
+/// must not scope the feed to nothing or to everything.
 pub fn lookup_maintained_packages(
     obs: &ObsClient,
     login: &str,
@@ -850,6 +854,673 @@ pub fn lookup_maintained_packages(
         .filter(|row| row.kind == MembershipKind::Package)
         .map(|row| row.name)
         .collect())
+}
+
+/// One failed git-maintainership read during maintainer-scope
+/// resolution: the devel project whose file could not be read,
+/// the Factory packages mapped to it (undetermined — the scope
+/// cannot say whether `login` maintains them), and the error.
+/// A leg-level failure (the devel-packages index, or no Gitea
+/// client at all) names the leg in `project` and carries no
+/// packages: the undetermined set is unknown, not empty.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitScopeFailure {
+    pub project: String,
+    pub packages: Vec<String>,
+    pub error: String,
+}
+
+/// The git-maintained scope leg: the packages the git
+/// `_maintainership.json` files name `login` for, and the reads
+/// that failed (scope partial, never empty).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitMaintainedScope {
+    pub packages: Vec<String>,
+    pub failures: Vec<GitScopeFailure>,
+}
+
+/// One stderr line for a failed git-maintainership read: the
+/// project (or leg) that failed and the error. Newlines are
+/// stripped, so a server-supplied reference or error cannot
+/// break the log line.
+pub(crate) fn git_scope_failure_line(failure: &GitScopeFailure) -> String {
+    format!(
+        "maintainer scope: git maintainership read failed for {}: {}",
+        crate::notify::strip_newlines(&failure.project),
+        crate::notify::strip_newlines(&failure.error)
+    )
+}
+
+/// One stderr line for a scmsync devel project skipped with no
+/// resolvable git repo: the project and the reason. The skip is
+/// reported, never silent — a project the index names but whose
+/// repo cannot be found contributes nothing to the git leg.
+fn git_scope_skipped_project_line(project: &str, reason: &str) -> String {
+    format!(
+        "maintainer scope: skipped git-maintained project {}: {}",
+        crate::notify::strip_newlines(project),
+        crate::notify::strip_newlines(reason)
+    )
+}
+
+/// The git-maintained packages for `login`: for each scmsync
+/// devel project in the Factory devel mapping, read the
+/// project's `_maintainership.json` once per pass and add the
+/// packages listing the login — persons, and members of listed
+/// `@`-groups (expanded through the OBS group read, cached per
+/// pass, so a group is read once). The project scope of the
+/// file does not bring packages into scope: like the OBS leg,
+/// this leg is package-direct — a project maintainer is not a
+/// package maintainer here, and the OBS leg reads project-level
+/// roles the same way.
+///
+/// The devel mapping is the Factory devel-packages index, read
+/// once per pass through geectl's memoized lookup: one index
+/// fetch, then an in-memory lookup per Factory package. The
+/// project's git repo resolves from the project meta's
+/// `<scmsync>` URL first, falling back to a representative
+/// package's scmsync URL (the forward gate's wiring); a
+/// project with no resolvable repo is skipped with a stderr
+/// note, not failed — there is no git file to read. A project
+/// with no `_maintainership.json` contributes nothing and is
+/// NOT a failure — the file is absent, not unreadable, like
+/// the forward gate's abstain. Any other failed read (or a
+/// failed group expansion) records the project in `failures`
+/// with its mapped packages: the scope is partial, never
+/// empty. `gitea` None (no Gitea token configured) records
+/// one leg-level failure and returns no packages: the scope
+/// cannot know the git half, and must say so instead of
+/// silently dropping it.
+/// When the caller could not build a client, pass the build
+/// error as `gitea_error`: the leg-level failure carries it
+/// instead of the no-token wording, so a configured token
+/// whose client failed to build is not misreported.
+pub fn lookup_git_maintained_packages(
+    obs: &ObsClient,
+    gitea: Option<&GiteaClient>,
+    gitea_error: Option<&str>,
+    factory_packages: &[String],
+    login: &str,
+) -> GitMaintainedScope {
+    let mut scope = GitMaintainedScope::default();
+    let Some(gitea) = gitea else {
+        // The leg-level failure names the real cause: when the
+        // caller could not build a client, the durable warning
+        // carries the build error — a configured token whose
+        // client failed to build must not read as "no Gitea
+        // token configured".
+        let error = gitea_error
+            .map(|error| error.to_string())
+            .unwrap_or_else(|| {
+                "no Gitea token configured (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE)"
+                    .to_string()
+            });
+        let failure = GitScopeFailure {
+            project: "git maintainership (no Gitea client)".to_string(),
+            packages: Vec::new(),
+            error,
+        };
+        eprintln!("{}", git_scope_failure_line(&failure));
+        scope.failures.push(failure);
+        return scope;
+    };
+    // The devel mapping: package -> devel project, from the
+    // memoized index (one fetch per pass). A failed index read
+    // fails the whole leg: no project can be enumerated, so no
+    // git package can be named — the scope is partial with an
+    // unknown undetermined set, never silently OBS-only.
+    let mut by_project: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for package in factory_packages {
+        match obs.devel_packages_lookup(package) {
+            Ok(Some((project, _))) => by_project.entry(project).or_default().push(package.clone()),
+            Ok(None) => {}
+            Err(e) => {
+                let failure = GitScopeFailure {
+                    project: "devel-packages index".to_string(),
+                    packages: Vec::new(),
+                    error: e.to_string(),
+                };
+                eprintln!("{}", git_scope_failure_line(&failure));
+                scope.failures.push(failure);
+                return scope;
+            }
+        }
+    }
+    // Group members, cached per pass: a group expanded for one
+    // project is not re-read for the next. Maintainership files,
+    // cached per endpoint and repo: one read per repo per pass
+    // even if two projects share one, and a file read through
+    // one instance never answers for another. Devel resolutions,
+    // cached per Factory package per pass: a matched file name
+    // is mapped back through the devel link at most once.
+    let mut caches = GitPassCaches {
+        group_members: HashMap::new(),
+        files: HashMap::new(),
+        devel: HashMap::new(),
+    };
+    for (project, packages) in &by_project {
+        match git_maintained_packages_for_project(obs, gitea, project, packages, login, &mut caches)
+        {
+            Ok(outcome) => {
+                scope.packages.extend(outcome.packages);
+                for failure in outcome.partial_failures {
+                    eprintln!("{}", git_scope_failure_line(&failure));
+                    scope.failures.push(failure);
+                }
+            }
+            Err(failure) => {
+                eprintln!("{}", git_scope_failure_line(&failure));
+                scope.failures.push(failure);
+            }
+        }
+    }
+    scope.packages.sort();
+    scope.packages.dedup();
+    scope
+}
+
+/// The git-maintained packages of one scmsync devel project,
+/// plus the reads that failed for only part of it: a failed
+/// group expansion, a foreign-host repo, a failed file read, or
+/// an unresolvable package repo names only the packages it
+/// affects, while the packages already matched are kept. The
+/// caller records the partial failures alongside the packages,
+/// so the scope stays partial, never empty.
+#[derive(Debug)]
+struct GitProjectMaintained {
+    packages: Vec<String>,
+    partial_failures: Vec<GitScopeFailure>,
+}
+
+/// One repo a project's packages sync from: the endpoint, the
+/// owner/repo, and the Factory packages whose sources live
+/// there. A project whose packages sync from two repos has two
+/// groups; a package's maintainership is read from its own
+/// group's file, never from the first package's repo.
+#[derive(Debug)]
+struct GitRepoGroup {
+    host: Option<String>,
+    owner: String,
+    repo: String,
+    packages: Vec<String>,
+}
+
+/// The resolved repo groups of a project, plus the packages
+/// whose repo could not be resolved and the first error
+/// remembered for them. The caller records the unresolved
+/// packages as a partial failure — their git scope is unknown,
+/// never silently absent.
+#[derive(Debug)]
+struct GitRepoGroups {
+    groups: Vec<GitRepoGroup>,
+    unresolved_packages: Vec<String>,
+    unresolved_error: Option<String>,
+}
+
+/// A Factory package's devel resolution: the (project,
+/// package) pair its devel link names, or None when it has no
+/// devel mapping — cached per pass so a matched file name is
+/// mapped back through the devel link at most once.
+type DevelNameCache = HashMap<String, Result<Option<(String, String)>, String>>;
+
+/// The per-pass caches the git leg threads through its project
+/// calls: group members, maintainership files, and devel-name
+/// resolutions. One struct keeps the call sites short and the
+/// caches together for the pass.
+struct GitPassCaches {
+    group_members: HashMap<String, Vec<String>>,
+    files: HashMap<(String, String, String), Option<geectl::maintainership::Maintainership>>,
+    devel: DevelNameCache,
+}
+
+/// The git-maintained packages for one scmsync devel project:
+/// the packages in its `_maintainership.json` files listing
+/// `login` (persons, and members of listed `@`-groups). The
+/// project's packages are grouped by the repo they actually
+/// sync from and each group's file is read once (cached per
+/// endpoint and repo); the matched file names are devel names,
+/// mapped back to Factory names through the devel link. A
+/// missing file reads as no git maintainers for the group
+/// (absent, not a failure); any other failed read, an
+/// unparsable repo URL, a foreign-host repo, or a failed group
+/// expansion fails only the packages it affects, as a partial
+/// failure — the packages already matched are kept. A project
+/// with no resolvable repo is skipped (empty, no failure).
+fn git_maintained_packages_for_project(
+    obs: &ObsClient,
+    gitea: &GiteaClient,
+    project: &str,
+    packages: &[String],
+    login: &str,
+    caches: &mut GitPassCaches,
+) -> Result<GitProjectMaintained, GitScopeFailure> {
+    let fail = |error: String| GitScopeFailure {
+        project: project.to_string(),
+        packages: packages.to_vec(),
+        error,
+    };
+    let resolved = match resolve_git_repo_groups(obs, project, packages) {
+        Ok(resolved) => resolved,
+        Err(error) => return Err(fail(error)),
+    };
+    if resolved.groups.is_empty() {
+        eprintln!(
+            "{}",
+            git_scope_skipped_project_line(project, "no scmsync URL resolves a git repo")
+        );
+        return Ok(GitProjectMaintained {
+            packages: Vec::new(),
+            partial_failures: Vec::new(),
+        });
+    }
+    let mut outcome = GitProjectMaintained {
+        packages: Vec::new(),
+        partial_failures: Vec::new(),
+    };
+    if !resolved.unresolved_packages.is_empty() {
+        if let Some(error) = resolved.unresolved_error {
+            let mut affected = resolved.unresolved_packages;
+            affected.sort();
+            affected.dedup();
+            outcome.partial_failures.push(GitScopeFailure {
+                project: project.to_string(),
+                packages: affected,
+                error,
+            });
+        }
+    }
+    for group in &resolved.groups {
+        let mut group_outcome =
+            git_maintained_packages_for_group(obs, gitea, project, group, login, caches);
+        outcome.packages.append(&mut group_outcome.packages);
+        outcome
+            .partial_failures
+            .append(&mut group_outcome.partial_failures);
+    }
+    outcome.packages.sort();
+    outcome.packages.dedup();
+    Ok(outcome)
+}
+
+/// The git-maintained packages of one repo group: the packages
+/// in the group's `_maintainership.json` listing `login`.
+/// The file's names are devel names; each matched name is
+/// mapped back to its Factory package through the devel link
+/// before it is reported. Failures are partial to the group:
+/// a foreign host, a failed file read, a failed group
+/// expansion, or an unmappable name fails only the packages
+/// it affects, never the whole project.
+fn git_maintained_packages_for_group(
+    obs: &ObsClient,
+    gitea: &GiteaClient,
+    project: &str,
+    group: &GitRepoGroup,
+    login: &str,
+    caches: &mut GitPassCaches,
+) -> GitProjectMaintained {
+    let mut outcome = GitProjectMaintained {
+        packages: Vec::new(),
+        partial_failures: Vec::new(),
+    };
+    let partial = |packages: Vec<String>, error: String| GitScopeFailure {
+        project: project.to_string(),
+        packages,
+        error,
+    };
+    let mut group_packages = group.packages.clone();
+    group_packages.sort();
+    group_packages.dedup();
+    // The repo must live on the Gitea instance this client talks
+    // to: a scmsync URL on another host would 404 here and read
+    // as "no file" (abstain), silently dropping the git leg. A
+    // URL naming no host cannot be checked and is read as-is.
+    if let (Some(url_host), Some(client_host)) = (
+        group.host.as_deref(),
+        crate::obs_gateway::scmsync_host(gitea.base_url()),
+    ) {
+        // DNS hosts are case-insensitive: `SRC.opensuse.org` is
+        // the same host as `src.opensuse.org`, so compare folded.
+        if !url_host.eq_ignore_ascii_case(client_host) {
+            outcome.partial_failures.push(partial(
+                group_packages.clone(),
+                format!(
+                    "scmsync URL host {url_host} does not match Gitea client host {client_host}"
+                ),
+            ));
+            return outcome;
+        }
+    }
+    // The endpoint is part of the cache key: two instances may
+    // serve the same owner/repo, and a file read through one
+    // must never answer for the other.
+    let key = (
+        group.host.clone().unwrap_or_default(),
+        group.owner.clone(),
+        group.repo.clone(),
+    );
+    let file = match caches.files.get(&key) {
+        Some(cached) => cached.clone(),
+        None => {
+            let read = match gitea.maintainership(&group.owner, &group.repo) {
+                Ok(file) => Some(file),
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                Err(e) => {
+                    outcome
+                        .partial_failures
+                        .push(partial(group_packages, e.to_string()));
+                    return outcome;
+                }
+            };
+            caches.files.insert(key, read.clone());
+            read
+        }
+    };
+    let Some(file) = file else {
+        return outcome;
+    };
+    // The matched names are devel names.
+    let mut matched: Vec<String> = Vec::new();
+    // Persons: the packages naming the login directly.
+    if let Ok(listed) = file.packages_for_user(login) {
+        matched.extend(listed);
+    }
+    // Groups: only the distinct `@`-groups on entries that can
+    // belong to this project. An entry whose name is a Factory
+    // package mapped to another devel project belongs there —
+    // its own iteration expands it. Any other entry may be a
+    // rename target of one of this group's packages, so its
+    // groups are expanded optimistically; the failure
+    // attribution below sorts out which project they belonged
+    // to. A group the login belongs to contributes its
+    // packages.
+    let mut groups: Vec<&str> = Vec::new();
+    for (name, info) in file.packages.iter() {
+        let belongs_elsewhere = match obs.devel_packages_lookup(name) {
+            Ok(Some((other_project, _))) => other_project != project,
+            _ => false,
+        };
+        if !belongs_elsewhere {
+            groups.extend(info.groups.iter().map(|group| group.as_str()));
+        }
+    }
+    groups.sort();
+    groups.dedup();
+    for group_name in groups {
+        let members = match caches.group_members.get(group_name) {
+            Some(members) => members.clone(),
+            None => match obs.group_members(group_name) {
+                Ok(members) => {
+                    caches
+                        .group_members
+                        .insert(group_name.to_string(), members.clone());
+                    members
+                }
+                Err(e) => {
+                    // A failed group lookup keeps the direct
+                    // matches already collected: only the packages
+                    // this group carried are reported partial.
+                    let affected = affected_factory_packages(
+                        obs,
+                        project,
+                        &file,
+                        group_name,
+                        &group_packages,
+                        &mut caches.devel,
+                    );
+                    if !affected.is_empty() {
+                        outcome
+                            .partial_failures
+                            .push(partial(affected, e.to_string()));
+                    }
+                    continue;
+                }
+            },
+        };
+        if members.iter().any(|member| member == login) {
+            if let Ok(listed) = file.packages_for_group(group_name) {
+                matched.extend(listed);
+            }
+        }
+    }
+    matched.sort();
+    matched.dedup();
+    // Map each matched devel name back to its Factory package:
+    // the file names the devel name, the scope names the
+    // Factory name. A name that maps nowhere belongs to another
+    // project (handled by its iteration) or left Factory, so it
+    // contributes nothing here; a name whose mapping cannot be
+    // determined fails the group closed, once.
+    let mut mapping_error: Option<String> = None;
+    for devel in matched {
+        match factory_name_for_devel(obs, project, &devel, &group_packages, &mut caches.devel) {
+            Ok(Some(factory)) => outcome.packages.push(factory),
+            Ok(None) => {}
+            Err(error) => {
+                if mapping_error.is_none() {
+                    mapping_error = Some(error);
+                }
+            }
+        }
+    }
+    if let Some(error) = mapping_error {
+        outcome
+            .partial_failures
+            .push(partial(group_packages, error));
+    }
+    outcome
+}
+
+/// The Factory packages a failed group expansion affects: the
+/// file's packages under the group, mapped back to this
+/// group's Factory packages. A name that maps nowhere belongs
+/// to another project — its own iteration reports it. A name
+/// whose mapping cannot be determined fails the whole group
+/// closed: the affected set cannot be enumerated.
+fn affected_factory_packages(
+    obs: &ObsClient,
+    project: &str,
+    file: &geectl::maintainership::Maintainership,
+    group: &str,
+    group_packages: &[String],
+    devel_cache: &mut DevelNameCache,
+) -> Vec<String> {
+    let Ok(listed) = file.packages_for_group(group) else {
+        let mut all = group_packages.to_vec();
+        all.sort();
+        all.dedup();
+        return all;
+    };
+    let mut affected: Vec<String> = Vec::new();
+    for devel in listed {
+        match factory_name_for_devel(obs, project, &devel, group_packages, devel_cache) {
+            Ok(Some(factory)) => affected.push(factory),
+            Ok(None) => {}
+            Err(_) => {
+                let mut all = group_packages.to_vec();
+                all.sort();
+                all.dedup();
+                return all;
+            }
+        }
+    }
+    affected.sort();
+    affected.dedup();
+    affected
+}
+
+/// Map a maintainership-file package name (a devel name) back
+/// to the Factory package it is the devel name of, within one
+/// devel project. The devel link is authoritative for renames:
+/// the index maps a Factory package to its devel project only
+/// and cannot carry the devel name, so only the pair carries
+/// it. Resolutions are cached per pass, so a Factory package's
+/// meta is read at most once per pass, and only for names the
+/// file actually lists for the login — the common unrenamed
+/// case costs one read per matched name, never one read per
+/// Factory package.
+///
+/// `Ok(None)` when no mapped Factory package devel-links to
+/// this name here; `Err` when a mapping cannot be determined
+/// because a resolution failed — the name may belong to a
+/// package whose meta could not be read, so it is unknown,
+/// never absent.
+fn factory_name_for_devel(
+    obs: &ObsClient,
+    project: &str,
+    devel: &str,
+    mapped: &[String],
+    cache: &mut DevelNameCache,
+) -> Result<Option<String>, String> {
+    // Candidates: the name itself first when it is one of the
+    // mapped Factory packages (the unrenamed case), then the
+    // rest in sorted order, so the scan is deterministic.
+    let mut candidates: Vec<&String> = mapped.iter().collect();
+    candidates.sort();
+    if let Some(pos) = candidates.iter().position(|candidate| *candidate == devel) {
+        let first = candidates.remove(pos);
+        candidates.insert(0, first);
+    }
+    let mut first_error: Option<String> = None;
+    for factory in candidates {
+        let resolved = match cache.get(factory) {
+            Some(cached) => cached.clone(),
+            None => {
+                let resolved = match crate::obs_gateway::retry_transient(|| {
+                    obs.devel_project(FACTORY_PROJECT, factory)
+                }) {
+                    Ok(Some(record)) => Ok(Some((record.project, record.package))),
+                    Ok(None) => Ok(None),
+                    Err(e) => Err(e.to_string()),
+                };
+                cache.insert(factory.clone(), resolved.clone());
+                resolved
+            }
+        };
+        match resolved {
+            Ok(Some((ref other_project, ref other_package)))
+                if other_project == project && other_package == devel =>
+            {
+                return Ok(Some(factory.clone()));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+            }
+        }
+    }
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
+}
+
+/// The repo groups of a scmsync devel project: the project
+/// meta's `<scmsync>` URL first — the canonical project-level
+/// signal, one group for the whole project — falling back to
+/// each package's own scmsync URL (the forward gate's wiring,
+/// via the package obsinfo), grouped by the repo it names.
+/// A package's maintainership is read from its own group's
+/// file, never from the first package's repo.
+///
+/// `Ok` with no groups when no URL exists anywhere: the
+/// project carries no git repo to read. `Err` when a read
+/// fails or a URL is present but unparsable — either way the
+/// project's git scope cannot be determined, so the caller
+/// fails it instead of silently skipping. A project-meta read
+/// failure fails at once: the canonical signal cannot be
+/// established, so a package URL must not silently stand in
+/// for it. A package read failure — and an unparsable package
+/// URL — is remembered while the remaining packages are
+/// tried; it only fails the project when no package resolves
+/// at all, and is otherwise reported as a partial failure for
+/// the packages it affects. No raw URL is ever carried in an
+/// error: a scmsync URL can hold userinfo and query data, and
+/// the failure is printed to stderr and into JSON warnings.
+fn resolve_git_repo_groups(
+    obs: &ObsClient,
+    project: &str,
+    packages: &[String],
+) -> Result<GitRepoGroups, String> {
+    match obs.project_meta(project) {
+        Ok(meta) => {
+            if let Some(url) = meta.scmsync.filter(|url| !url.trim().is_empty()) {
+                return match crate::obs_gateway::scmsync_owner_repo(&url) {
+                    Some((owner, repo)) => Ok(GitRepoGroups {
+                        groups: vec![GitRepoGroup {
+                            host: crate::obs_gateway::scmsync_host(&url).map(str::to_string),
+                            owner,
+                            repo,
+                            packages: packages.to_vec(),
+                        }],
+                        unresolved_packages: Vec::new(),
+                        unresolved_error: None,
+                    }),
+                    None => Err(format!("unparsable scmsync URL for project {project}")),
+                };
+            }
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    let mut first_error: Option<String> = None;
+    let mut unresolved_packages: Vec<String> = Vec::new();
+    let mut by_repo: BTreeMap<(String, String, String), GitRepoGroup> = BTreeMap::new();
+    for package in packages {
+        match obs.package_scmsync(None, project, package) {
+            Ok(Some(url)) => match crate::obs_gateway::scmsync_owner_repo(&url) {
+                Some((owner, repo)) => {
+                    let host = crate::obs_gateway::scmsync_host(&url).map(str::to_string);
+                    let key = (
+                        host.clone().unwrap_or_default(),
+                        owner.clone(),
+                        repo.clone(),
+                    );
+                    by_repo
+                        .entry(key)
+                        .or_insert_with(|| GitRepoGroup {
+                            host,
+                            owner,
+                            repo,
+                            packages: Vec::new(),
+                        })
+                        .packages
+                        .push(package.clone());
+                }
+                None => {
+                    if first_error.is_none() {
+                        first_error = Some(format!(
+                            "unparsable scmsync URL for package {project}/{package}"
+                        ));
+                    }
+                    unresolved_packages.push(package.clone());
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e.to_string());
+                }
+                unresolved_packages.push(package.clone());
+            }
+        }
+    }
+    let groups: Vec<GitRepoGroup> = by_repo.into_values().collect();
+    if groups.is_empty() {
+        return match first_error {
+            Some(error) => Err(error),
+            None => Ok(GitRepoGroups {
+                groups: Vec::new(),
+                unresolved_packages: Vec::new(),
+                unresolved_error: None,
+            }),
+        };
+    }
+    Ok(GitRepoGroups {
+        groups,
+        unresolved_packages,
+        unresolved_error: first_error,
+    })
 }
 
 /// Resolve the projects a hygiene run sweeps: the
@@ -1552,5 +2223,233 @@ mod tests {
         // only source once the CLI is empty.
         let cfg = load_config_text("home_project: home:bob\n").unwrap();
         assert!(resolve_hygiene_projects(&cfg, &[], None, &never_called).is_err());
+    }
+    /// A package read failure is remembered while the remaining
+    /// packages are tried: when none resolves, the project fails
+    /// with the FIRST package's error, not a later one.
+    #[test]
+    fn resolve_git_repo_groups_remembers_first_package_error() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
+                500,
+                "first boom",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/devel:bar/bar2/_scmsync.obsinfo",
+                500,
+                "second boom",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let err =
+            resolve_git_repo_groups(&obs, "devel:bar", &["bar1".to_string(), "bar2".to_string()])
+                .unwrap_err();
+        assert!(
+            err.contains("bar1"),
+            "first package's error is remembered: {err}"
+        );
+        assert!(
+            !err.contains("bar2"),
+            "later package's error does not replace it: {err}"
+        );
+    }
+
+    /// The remembered error does not fail the project when a later
+    /// package resolves: the obsinfo fallback returns `url#revision`
+    /// and the repo parses without the fragment. The resolving
+    /// package's group is returned, and the failed package is
+    /// reported as unresolved with the remembered error.
+    #[test]
+    fn resolve_git_repo_groups_later_package_resolving_beats_remembered_error() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
+                500,
+                "boom",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar2/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/devel:bar/bar2\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let resolved =
+            resolve_git_repo_groups(&obs, "devel:bar", &["bar1".to_string(), "bar2".to_string()])
+                .unwrap();
+        assert_eq!(resolved.groups.len(), 1);
+        assert_eq!(resolved.groups[0].owner, "devel:bar");
+        assert_eq!(resolved.groups[0].repo, "bar2");
+        assert_eq!(resolved.groups[0].packages, vec!["bar2".to_string()]);
+        assert_eq!(resolved.unresolved_packages, vec!["bar1".to_string()]);
+        assert!(
+            resolved
+                .unresolved_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("bar1"),
+            "remembered error names the failed package: {:?}",
+            resolved.unresolved_error
+        );
+    }
+
+    /// An unparsable package URL is remembered like a read
+    /// error: a later package that resolves still wins, and the
+    /// remembered unparsable URL is reported for its package,
+    /// not failed at once — and without the raw URL.
+    #[test]
+    fn resolve_git_repo_groups_unparsable_package_url_tried_next() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/onlyone\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar2/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/devel:bar/bar2\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let resolved =
+            resolve_git_repo_groups(&obs, "devel:bar", &["bar1".to_string(), "bar2".to_string()])
+                .unwrap();
+        assert_eq!(resolved.groups.len(), 1);
+        assert_eq!(resolved.groups[0].repo, "bar2");
+        assert_eq!(resolved.unresolved_packages, vec!["bar1".to_string()]);
+        let error = resolved.unresolved_error.unwrap();
+        assert!(
+            error.contains("bar1") && error.contains("unparsable"),
+            "first package's unparsable URL is remembered: {error}"
+        );
+        assert!(
+            !error.contains("bar2"),
+            "later package's error does not replace it: {error}"
+        );
+        assert!(
+            !error.contains("src.opensuse.org/onlyone"),
+            "error must not carry the raw URL: {error}"
+        );
+    }
+
+    /// When no package resolves, the remembered error is the
+    /// FIRST package's unparsable URL, not a later one.
+    #[test]
+    fn resolve_git_repo_groups_unparsable_package_urls_fail_with_first() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/onlyone\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar2/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/alsone\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let err =
+            resolve_git_repo_groups(&obs, "devel:bar", &["bar1".to_string(), "bar2".to_string()])
+                .unwrap_err();
+        assert!(
+            err.contains("bar1") && err.contains("unparsable"),
+            "first package's unparsable URL is remembered: {err}"
+        );
+        assert!(
+            !err.contains("bar2"),
+            "later package's error does not replace it: {err}"
+        );
+    }
+
+    /// Two package-level repos in one project group separately:
+    /// each package's repo is its own group, with its own
+    /// packages — never the first package's repo for the whole
+    /// project.
+    #[test]
+    fn resolve_git_repo_groups_split_two_package_repos() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/devel:bar/one\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar2/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/devel:bar/two\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let resolved =
+            resolve_git_repo_groups(&obs, "devel:bar", &["bar1".to_string(), "bar2".to_string()])
+                .unwrap();
+        assert_eq!(resolved.groups.len(), 2);
+        assert_eq!(resolved.groups[0].repo, "one");
+        assert_eq!(resolved.groups[0].packages, vec!["bar1".to_string()]);
+        assert_eq!(resolved.groups[1].repo, "two");
+        assert_eq!(resolved.groups[1].packages, vec!["bar2".to_string()]);
+        assert!(resolved.unresolved_packages.is_empty());
+        assert!(resolved.unresolved_error.is_none());
     }
 }

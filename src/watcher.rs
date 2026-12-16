@@ -204,6 +204,55 @@ pub struct WatchCoverage {
     pub notes: Vec<WatcherNote>,
 }
 
+impl WatchCoverage {
+    /// Merge failed git-maintainership reads into the coverage:
+    /// one warning per failure, the git-maintainership source
+    /// named lost, and the verdict degraded to Partial with the
+    /// failed packages undetermined. A package the OBS leg also
+    /// maintains was checked anyway, so only failures for
+    /// packages the sweep never checked land in undetermined —
+    /// the scope cannot say whether `login` maintains them, and
+    /// no source determined them. A leg-level failure names no
+    /// packages: the undetermined set is unknown, not empty, so
+    /// nothing is added for it. A verdict already Partial keeps
+    /// its lost sources and undetermined packages, with the git
+    /// leg merged in. No failures is a no-op: the scope resolved
+    /// cleanly and the verdict stands.
+    pub fn merge_git_scope_failures(&mut self, failures: &[crate::hygiene::GitScopeFailure]) {
+        if failures.is_empty() {
+            return;
+        }
+        for failure in failures {
+            self.warnings.push(format!(
+                "WARNING: {}",
+                crate::hygiene::git_scope_failure_line(failure)
+            ));
+        }
+        let checked: std::collections::HashSet<&str> =
+            self.packages.iter().map(|p| p.package.as_str()).collect();
+        let mut undetermined: Vec<String> = match &self.verdict {
+            CoverageVerdict::Partial { undetermined, .. } => undetermined.clone(),
+            _ => Vec::new(),
+        };
+        for failure in failures {
+            for package in &failure.packages {
+                if !checked.contains(package.as_str()) && !undetermined.iter().any(|p| p == package)
+                {
+                    undetermined.push(package.clone());
+                }
+            }
+        }
+        let mut lost: Vec<String> = match &self.verdict {
+            CoverageVerdict::Partial { lost, .. } => lost.clone(),
+            _ => Vec::new(),
+        };
+        if !lost.iter().any(|s| s == "git-maintainership") {
+            lost.push("git-maintainership".to_string());
+        }
+        self.verdict = CoverageVerdict::Partial { lost, undetermined };
+    }
+}
+
 pub struct Watcher<'a> {
     http: &'a dyn HttpClient,
     repology: RepologyCollector<'a>,
@@ -1648,6 +1697,102 @@ mod tests {
         assert!(entries.is_empty());
         assert_eq!(coverage.checked, 0);
         assert!(coverage.failed.is_empty());
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+    }
+
+    fn coverage_with(verdict: CoverageVerdict) -> WatchCoverage {
+        WatchCoverage {
+            checked: 0,
+            packages: vec![],
+            warnings: vec![],
+            failed: vec![],
+            verdict,
+            notes: vec![],
+        }
+    }
+
+    fn git_failure(project: &str, packages: &[&str]) -> crate::hygiene::GitScopeFailure {
+        crate::hygiene::GitScopeFailure {
+            project: project.to_string(),
+            packages: packages.iter().map(|p| p.to_string()).collect(),
+            error: "boom".to_string(),
+        }
+    }
+
+    #[test]
+    fn merge_git_scope_failures_degrades_complete_to_partial() {
+        // A clean sweep with a failed git read is Partial, not
+        // Complete: the git-maintainership source is lost and
+        // the unread package is undetermined, with one warning
+        // naming the failure.
+        let mut coverage = coverage_with(CoverageVerdict::Complete);
+        coverage.merge_git_scope_failures(&[git_failure("devel:bar", &["bar"])]);
+        assert_eq!(coverage.warnings.len(), 1);
+        assert!(
+            coverage.warnings[0].contains("devel:bar"),
+            "warning names no project: {}",
+            coverage.warnings[0]
+        );
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec!["git-maintainership".to_string()],
+                undetermined: vec!["bar".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn merge_git_scope_failures_skips_packages_the_sweep_checked() {
+        // A package the OBS leg also maintains was checked
+        // anyway: the git failure does not make it undetermined
+        // — its coverage is already recorded. Only the unchecked
+        // package lands in undetermined.
+        let mut coverage = coverage_with(CoverageVerdict::Complete);
+        coverage.packages.push(crate::discovery::PackageCoverage {
+            package: "foo".to_string(),
+            sources: vec![],
+            lost: vec![],
+        });
+        coverage.merge_git_scope_failures(&[git_failure("devel:bar", &["foo", "bar"])]);
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec!["git-maintainership".to_string()],
+                undetermined: vec!["bar".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn merge_git_scope_failures_merges_into_an_existing_partial() {
+        // An already-Partial verdict keeps its lost sources and
+        // undetermined packages, with the git leg merged in —
+        // and a leg-level failure (no packages) degrades the
+        // verdict without naming undetermined packages.
+        let mut coverage = coverage_with(CoverageVerdict::Partial {
+            lost: vec!["repology".to_string()],
+            undetermined: vec!["qux".to_string()],
+        });
+        coverage.merge_git_scope_failures(&[git_failure("devel:bar", &["bar"])]);
+        coverage.merge_git_scope_failures(&[git_failure("no Gitea client", &[])]);
+        assert_eq!(coverage.warnings.len(), 2);
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec!["repology".to_string(), "git-maintainership".to_string(),],
+                undetermined: vec!["qux".to_string(), "bar".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn merge_git_scope_failures_is_a_noop_without_failures() {
+        // A clean git leg changes nothing: the verdict stands
+        // and no warning appears.
+        let mut coverage = coverage_with(CoverageVerdict::Complete);
+        coverage.merge_git_scope_failures(&[]);
+        assert!(coverage.warnings.is_empty());
         assert_eq!(coverage.verdict, CoverageVerdict::Complete);
     }
 

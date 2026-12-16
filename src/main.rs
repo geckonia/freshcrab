@@ -1857,9 +1857,63 @@ fn main() -> ExitCode {
     // resolution fails the run loudly — never an empty or broad
     // scope by accident. Like `--packages` and `--packages-file`,
     // the scope takes no final save and records no last-cycle dispatch.
+    // The git leg reads through the default instance's Gitea
+    // client: no bearer resolves, no client — and the leg records
+    // its leg-level failure instead of failing the run. The
+    // failures ride into the run so the coverage degrades with
+    // them (see `run_pipeline_once`).
+    let mut scope_git_failures: Vec<freshcrab::hygiene::GitScopeFailure> = Vec::new();
     if let Some(login) = &maintainer {
-        match freshcrab::feed::resolve_maintainer_scope(&factory, &obs, login) {
-            Ok(list) => packages = Some(list),
+        // A misconfigured Gitea setup degrades the git leg
+        // instead of failing the run: no client is built and
+        // the scope resolves with the leg-level failure (see
+        // `resolve_maintainer_scope` with `gitea: None`).
+        // The client-build error rides with the client: when the
+        // build fails, the durable leg-level failure names the
+        // build error instead of reading as a missing token.
+        let mut gitea_error: Option<String> = None;
+        let gitea = match gitea_credentials_for_default() {
+            Ok((gitea_url, gitea_creds)) => match gitea_creds.as_ref() {
+                Some(creds) => {
+                    match geectl::gitea::GiteaClient::with_base(
+                        &geectl_http,
+                        &gitea_url,
+                        creds.clone(),
+                    ) {
+                        Ok(client) => Some(client),
+                        Err(e) => {
+                            // A failed client build must not read as
+                            // "no Gitea token configured" downstream:
+                            // the token was configured, the build
+                            // itself failed — log the real cause here,
+                            // where it is still visible, and thread
+                            // it into the scope so the durable
+                            // leg-level failure names it too.
+                            eprintln!("cannot build the Gitea client: {e}");
+                            gitea_error = Some(format!("cannot build the Gitea client: {e}"));
+                            None
+                        }
+                    }
+                }
+                None => None,
+            },
+            Err(e) => {
+                eprintln!("cannot resolve the default Gitea credentials: {e}");
+                gitea_error = Some(format!("cannot resolve the default Gitea credentials: {e}"));
+                None
+            }
+        };
+        match freshcrab::feed::resolve_maintainer_scope(
+            &factory,
+            &obs,
+            gitea.as_ref(),
+            gitea_error.as_deref(),
+            login,
+        ) {
+            Ok((scope, _)) => {
+                scope_git_failures = scope.git_failures;
+                packages = Some(scope.packages);
+            }
             Err(e) => {
                 eprintln!("{e}");
                 return ExitCode::from(1);
@@ -1927,6 +1981,7 @@ fn main() -> ExitCode {
         None,
         DownSet::default(),
         &metrics,
+        &scope_git_failures,
     ) {
         Ok(report) => {
             println!("{}", report.stdout_json);
@@ -2111,6 +2166,33 @@ fn obs_credentials_for_default() -> Result<(String, Option<Credentials>), Geectl
     )? {
         Credentials::None => Ok((obs_default.to_string(), None)),
         creds => Ok((obs_default.to_string(), Some(creds))),
+    }
+}
+
+/// The default instance's Gitea credentials, resolved the way the
+/// review queue resolves them: geectl's per-URL bearer resolver
+/// over the config file's `[instances]` table and the environment,
+/// against the effective configured Gitea URL (falling back to
+/// geectl's default), so the alias variables and `_FILE` variants
+/// work here exactly as they do on the queue side. When the geectl
+/// resolver finds nothing, there are no credentials: no other
+/// source is consulted. A bearer resolves to `Credentials::Bearer`,
+/// never a username/password pair.
+fn gitea_credentials_for_default() -> Result<(String, Option<Credentials>), GeectlError> {
+    let file_config = geectl::config::load_config()?;
+    let effective = geectl::config::effective_config(&file_config)?;
+    let gitea_default = effective
+        .config
+        .gitea_url
+        .as_deref()
+        .unwrap_or(geectl::config::DEFAULT_GITEA_URL);
+    match geectl::auth::EnvGiteaAuth::credentials_for_url(
+        gitea_default,
+        gitea_default,
+        &file_config.instances,
+    )? {
+        Credentials::None => Ok((gitea_default.to_string(), None)),
+        creds => Ok((gitea_default.to_string(), Some(creds))),
     }
 }
 

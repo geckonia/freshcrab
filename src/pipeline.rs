@@ -2571,14 +2571,46 @@ pub fn run_pipeline_once(
     mut observer: Option<&mut Observer>,
     down_set: DownSet,
     metrics: &Metrics,
+    // `scope_git_failures` carries the `--maintainer` scope's
+    // failed git-maintainership reads (the main path resolves
+    // that scope before the run); the daemon passes none.
+    // Merged into the coverage after the sweep, with the poll
+    // scope's own failures.
+    scope_git_failures: &[crate::hygiene::GitScopeFailure],
 ) -> Result<PipelineReport, String> {
+    // The Gitea client for the maintenance Gitea arm is built
+    // here, before the maintained resolution and discovery: the
+    // maintained scope reads `_maintainership.json` through it,
+    // and own filings are keyed by the instance they were filed
+    // to, so the Gitea URL must be known before the filings are
+    // computed. "" when no client is configured — the Gitea arm
+    // then stays unavailable, and an own Gitea filing keyed to
+    // "" matches nothing.
+    let pool_host = (!config.maintenance_gitea_host.is_empty())
+        .then_some(config.maintenance_gitea_host.as_str());
+    let (maintenance_gitea_alias, gitea_client) =
+        match maintenance_gitea_client(geectl_http, pool_host) {
+            Some((alias, client)) => (Some(alias), Some(client)),
+            None => (None, None),
+        };
+    let gitea_url = gitea_client
+        .as_ref()
+        .map(|c| c.base_url().to_string())
+        .unwrap_or_default();
     // The maintained-only default resolves once per pass, before
     // any candidate list is built: one membership list, never one
     // read per package. `None` keeps the explicit scopes and the
     // broad default exactly as they were.
-    let maintained = resolve_poll_maintained_packages_for_obs(obs, config, packages)?;
+    let scope = resolve_poll_maintained_packages_for_obs(
+        factory,
+        obs,
+        gitea_client.as_ref(),
+        config,
+        packages,
+    )?;
+    let maintained = scope.maintained.as_ref();
 
-    let (entries, coverage) = match packages {
+    let (entries, mut coverage) = match packages {
         Some(list) => {
             let in_scope: Vec<&str> = list
                 .iter()
@@ -2603,9 +2635,22 @@ pub fn run_pipeline_once(
                 // `watch_all_packages` restores the broad default
                 // (then `maintained` is `None` and the filter is a
                 // no-op). The Factory list still decides the order.
-                let all = match factory.list_packages() {
-                    Ok(all) => all,
-                    Err(e) => return Err(format!("cannot list Factory packages: {e}")),
+                // It is the list the scope resolution already
+                // fetched when the pass is maintained-scoped — one
+                // Factory read per pass. The broad default resolves
+                // no scope, so it fetches here, as before.
+                let fetched;
+                let all = match &scope.factory_packages {
+                    Some(all) => all,
+                    None => {
+                        fetched = match factory.list_packages() {
+                            Ok(all) => all,
+                            Err(e) => {
+                                return Err(format!("cannot list Factory packages: {e}"));
+                            }
+                        };
+                        &fetched
+                    }
                 };
                 let candidates: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
                 let in_scope = poll_in_scope(&candidates, config, maintained.as_ref());
@@ -2614,6 +2659,15 @@ pub fn run_pipeline_once(
         }
     };
 
+    // The git leg's failures degrade the coverage: the scope is
+    // partial, never empty — the OBS packages still resolved, so
+    // the sweep ran; the verdict only says the git leg did not.
+    // The `--maintainer` scope's own failures ride in
+    // `scope_git_failures` (the main path resolves that scope
+    // before the run); the daemon passes none.
+    coverage.merge_git_scope_failures(&scope.git_failures);
+    coverage.merge_git_scope_failures(scope_git_failures);
+
     // The exclusions apply even to the full-Factory list, and the
     // maintained-only default applies to the entries too: the
     // watcher must not hand the queue a package the scope pass
@@ -2621,7 +2675,7 @@ pub fn run_pipeline_once(
     let entries: Vec<_> = entries
         .into_iter()
         .filter(|e| config.watched(&e.package))
-        .filter(|e| maintained.as_ref().is_none_or(|m| m.contains(&e.package)))
+        .filter(|e| maintained.is_none_or(|m| m.contains(&e.package)))
         .collect();
 
     // Feed the watcher entries into the queue. In dry-run the queue
@@ -2756,23 +2810,6 @@ pub fn run_pipeline_once(
     // at open, but
     // a discovery failure or a malformed geectl config must not
     // break the update pipeline or its stdout JSON.
-    // The Gitea client for the maintenance Gitea arm is built here,
-    // before discovery: own filings are keyed by the instance they
-    // were filed to, so the Gitea URL must be known before the
-    // filings are computed. "" when no client is configured — the
-    // Gitea arm then stays unavailable, and an own Gitea filing
-    // keyed to "" matches nothing.
-    let pool_host = (!config.maintenance_gitea_host.is_empty())
-        .then_some(config.maintenance_gitea_host.as_str());
-    let (maintenance_gitea_alias, gitea_client) =
-        match maintenance_gitea_client(geectl_http, pool_host) {
-            Some((alias, client)) => (Some(alias), Some(client)),
-            None => (None, None),
-        };
-    let gitea_url = gitea_client
-        .as_ref()
-        .map(|c| c.base_url().to_string())
-        .unwrap_or_default();
     // The filing URL and the instance-URL map load together,
     // so the map can never disagree with the URL across two
     // reads; a failed load keys nothing (see `own_filings`).
@@ -6119,26 +6156,23 @@ fn username_of_obs_client(client: &geectl::obs::ObsClient<'_>) -> Option<String>
 /// OBS search URL it carries — never surfaces in a log.
 const MAINTAINED_PACKAGES_LOOKUP_FAILED: &str = "cannot list maintained packages";
 
-/// The maintained-only poll scope for one pass: `Some` set of
-/// package names the acting user maintains, or `None` when the
-/// pass is not maintained-scoped. The explicit scopes win: a
-/// CLI package list, a non-empty configured `packages` list,
-/// and `watch_all_packages` (the broad Factory default) all
-/// resolve to `None` without touching OBS. Otherwise the set
-/// comes from `lookup` once — one membership list per pass,
-/// never one read per package — and a failed lookup fails the
-/// pass: a failed scope read must not scope the poll to
-/// nothing or to everything. `login` is the acting OBS
-/// username (`None` when the client carries no Basic
-/// credentials); it is validated against the server login
-/// shape and never goes into an error — a credential, and
-/// the error is logged.
-fn resolve_poll_maintained_packages(
+/// The login for the maintained-only poll scope, or `None`
+/// when the pass is not maintained-scoped: the shared gate
+/// for the maintained resolution, so the OBS-only and the
+/// OBS+git resolutions validate the same way. An explicit
+/// scope (a CLI package list, a non-empty configured
+/// `packages` list) or `watch_all_packages` (the broad
+/// Factory default) resolves to `None` without touching OBS.
+/// A missing or invalid login fails the pass: a failed scope
+/// read must not scope the poll to nothing or to everything.
+/// The login is validated against the server login shape and
+/// never goes into an error — a credential, and the error is
+/// logged.
+fn poll_maintained_login(
     config: &Config,
     packages: Option<&[String]>,
     login: Option<&str>,
-    lookup: &dyn Fn(&str) -> Result<Vec<String>, String>,
-) -> Result<Option<BTreeSet<String>>, String> {
+) -> Result<Option<String>, String> {
     if packages.is_some() || !config.packages.is_empty() || config.watch_all_packages {
         return Ok(None);
     }
@@ -6152,32 +6186,74 @@ fn resolve_poll_maintained_packages(
     if !geectl::obs_name::valid_obs_login(login) {
         return Err("invalid GEECTL_OBS_USERNAME: expected a valid OBS username".to_string());
     }
-    let maintained = lookup(login)?;
-    Ok(Some(maintained.into_iter().collect()))
+    Ok(Some(login.to_string()))
 }
 
-/// The same resolution with the maintained packages listed from
-/// OBS for the authenticated user: the login comes from the OBS
-/// client's credentials, never from the environment, so the
-/// resolution stays hermetic — the daemon and the CLI commands
-/// pass the client they already built. A lookup failure resolves
-/// to the static [`MAINTAINED_PACKAGES_LOOKUP_FAILED`]: the
-/// lookup's own error can name the login (the OBS search URL
-/// carries it) and the error is logged, so it never surfaces.
+/// The maintained-only poll scope for one pass, with the git
+/// leg: the maintained set, the failed git-maintainership
+/// reads, and the Factory list the scope fetched. `None` for
+/// the set means the pass is not maintained-scoped: then the
+/// failures are empty and no Factory list was fetched. A
+/// failed OBS lookup resolves to the static
+/// [`MAINTAINED_PACKAGES_LOOKUP_FAILED`]: the lookup's own
+/// error can name the login (the OBS search URL carries it)
+/// and the error is logged, so it never surfaces. A failed
+/// Factory list passes through — it names no login. The git
+/// leg never fails the resolution: its failures ride in
+/// `git_failures` for the coverage merge (see
+/// `WatchCoverage::merge_git_scope_failures`).
+#[derive(Debug)]
+struct PollMaintainedScope {
+    maintained: Option<BTreeSet<String>>,
+    git_failures: Vec<crate::hygiene::GitScopeFailure>,
+    factory_packages: Option<Vec<String>>,
+}
+
+/// The same resolution with the maintained packages listed
+/// from OBS ∪ git for the authenticated user: the login comes
+/// from the OBS client's credentials, never from the
+/// environment, so the resolution stays hermetic — the daemon
+/// and the CLI commands pass the client they already built.
+/// The Factory list the scope fetched is returned so the
+/// candidate build reuses it — one Factory read per pass.
+/// `gitea` None (no Gitea client) records one leg-level git
+/// failure the same way.
 fn resolve_poll_maintained_packages_for_obs(
+    factory: &FactoryClient<'_>,
     obs: &geectl::obs::ObsClient<'_>,
+    gitea: Option<&geectl::gitea::GiteaClient<'_>>,
     config: &Config,
     packages: Option<&[String]>,
-) -> Result<Option<BTreeSet<String>>, String> {
-    resolve_poll_maintained_packages(
-        config,
-        packages,
-        username_of_obs_client(obs).as_deref(),
-        &|login| {
-            crate::hygiene::lookup_maintained_packages(obs, login)
-                .map_err(|_| MAINTAINED_PACKAGES_LOOKUP_FAILED.to_string())
-        },
-    )
+) -> Result<PollMaintainedScope, String> {
+    let Some(login) =
+        poll_maintained_login(config, packages, username_of_obs_client(obs).as_deref())?
+    else {
+        return Ok(PollMaintainedScope {
+            maintained: None,
+            git_failures: vec![],
+            factory_packages: None,
+        });
+    };
+    // The scope is OBS ∪ git, intersected with Factory (see
+    // `crate::feed::resolve_maintainer_scope`). A failed OBS
+    // lookup maps to the static failure; a failed Factory list
+    // passes through (it names no login).
+    // The daemon path wires the client at startup and carries
+    // no build error here: a genuinely absent client keeps the
+    // no-token wording.
+    let (scope, all) = crate::feed::resolve_maintainer_scope(factory, obs, gitea, None, &login)
+        .map_err(|e| {
+            if e == "maintainer scope lookup failed" {
+                MAINTAINED_PACKAGES_LOOKUP_FAILED.to_string()
+            } else {
+                e
+            }
+        })?;
+    Ok(PollMaintainedScope {
+        maintained: Some(scope.packages.into_iter().collect()),
+        git_failures: scope.git_failures,
+        factory_packages: Some(all),
+    })
 }
 
 /// The candidate packages for one poll pass, in list order:
@@ -22778,21 +22854,11 @@ mod tests {
         assert_eq!(report.cap_stopped, 1);
     }
 
-    fn never_called_lookup(_: &str) -> Result<Vec<String>, String> {
-        Err("lookup must not run".to_string())
-    }
-
     #[test]
     fn poll_maintained_scope_explicit_cli_list_needs_no_lookup() {
         let config = Config::default();
         assert_eq!(
-            resolve_poll_maintained_packages(
-                &config,
-                Some(&["foo".to_string()]),
-                Some("alice"),
-                &never_called_lookup
-            )
-            .unwrap(),
+            poll_maintained_login(&config, Some(&["foo".to_string()]), Some("alice")).unwrap(),
             None
         );
     }
@@ -22804,8 +22870,7 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            resolve_poll_maintained_packages(&config, None, Some("alice"), &never_called_lookup)
-                .unwrap(),
+            poll_maintained_login(&config, None, Some("alice")).unwrap(),
             None
         );
     }
@@ -22817,8 +22882,7 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            resolve_poll_maintained_packages(&config, None, Some("alice"), &never_called_lookup)
-                .unwrap(),
+            poll_maintained_login(&config, None, Some("alice")).unwrap(),
             None
         );
     }
@@ -22826,26 +22890,25 @@ mod tests {
     #[test]
     fn poll_maintained_scope_resolves_once_for_the_default() {
         let config = Config::default();
-        let lookup = |login: &str| {
-            assert_eq!(login, "alice");
-            Ok(vec!["foo".to_string(), "bar".to_string()])
-        };
         assert_eq!(
-            resolve_poll_maintained_packages(&config, None, Some("alice"), &lookup).unwrap(),
-            Some(BTreeSet::from(["bar".to_string(), "foo".to_string()]))
+            poll_maintained_login(&config, None, Some("alice")).unwrap(),
+            Some("alice".to_string())
+        );
+        // A padded login resolves trimmed: the scope never
+        // queries with the padding.
+        assert_eq!(
+            poll_maintained_login(&config, None, Some("  alice  ")).unwrap(),
+            Some("alice".to_string())
         );
     }
 
     #[test]
     fn poll_maintained_scope_missing_login_fails_closed() {
         let config = Config::default();
-        let err = resolve_poll_maintained_packages(&config, None, None, &never_called_lookup)
-            .unwrap_err();
+        let err = poll_maintained_login(&config, None, None).unwrap_err();
         assert!(err.contains("missing OBS credentials"), "{err}");
         assert!(err.contains("watch_all_packages"), "{err}");
-        let err =
-            resolve_poll_maintained_packages(&config, None, Some("   "), &never_called_lookup)
-                .unwrap_err();
+        let err = poll_maintained_login(&config, None, Some("   ")).unwrap_err();
         assert!(err.contains("missing OBS credentials"), "{err}");
     }
 
@@ -22853,9 +22916,7 @@ mod tests {
     fn poll_maintained_scope_rejects_an_invalid_login_without_leaking_it() {
         let config = Config::default();
         for bad in ["foo/bar", "foo:bar"] {
-            let err =
-                resolve_poll_maintained_packages(&config, None, Some(bad), &never_called_lookup)
-                    .unwrap_err();
+            let err = poll_maintained_login(&config, None, Some(bad)).unwrap_err();
             assert_eq!(
                 err,
                 "invalid GEECTL_OBS_USERNAME: expected a valid OBS username"
@@ -22865,26 +22926,67 @@ mod tests {
     }
 
     #[test]
-    fn poll_maintained_scope_lookup_failure_fails_the_pass() {
-        let config = Config::default();
-        let lookup = |_: &str| -> Result<Vec<String>, String> { Err("lookup failed".to_string()) };
-        // The injected lookup's own error passes through here; the
-        // OBS-backed wrapper maps it to the static
-        // MAINTAINED_PACKAGES_LOOKUP_FAILED instead, so the login
-        // never reaches a log (pinned by
-        // `poll_maintained_scope_for_obs_maps_a_failed_lookup_to_the_static_failure`).
-        let err =
-            resolve_poll_maintained_packages(&config, None, Some("alice"), &lookup).unwrap_err();
-        assert_eq!(err, "lookup failed");
-    }
-
-    #[test]
     fn poll_maintained_scope_for_obs_maps_a_failed_lookup_to_the_static_failure() {
         let http = crate::http::FakeHttpClient::new();
         let obs = crate::test_support::test_obs_client(&http);
+        let factory = crate::factory::FactoryClient::new(&obs);
         let config = Config::default();
-        let err = resolve_poll_maintained_packages_for_obs(&obs, &config, None).unwrap_err();
+        let err = resolve_poll_maintained_packages_for_obs(&factory, &obs, None, &config, None)
+            .unwrap_err();
         assert_eq!(err, MAINTAINED_PACKAGES_LOOKUP_FAILED);
+    }
+
+    #[test]
+    fn poll_maintained_scope_for_obs_returns_git_failures_and_the_factory_list() {
+        // The maintained scope is OBS ∪ git, and the Factory
+        // list the scope fetched rides along so the candidate
+        // build does not fetch it twice. A failed git read
+        // records a partial failure instead of failing the pass.
+        // `test_obs_client` carries Basic username "test".
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27test%27&limit=1000&offset=0",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory",
+                "<directory><entry name=\"bar\"/></directory>",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "bar devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org/devel:bar/bar</scmsync></project>",
+            )
+            .with_status(
+                "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
+                500,
+                "boom",
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let factory = crate::factory::FactoryClient::new(&obs);
+        let gitea = geectl::gitea::GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            geectl::auth::Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let config = Config::default();
+        let scope =
+            resolve_poll_maintained_packages_for_obs(&factory, &obs, Some(&gitea), &config, None)
+                .unwrap();
+        assert!(scope.maintained.unwrap().is_empty());
+        assert_eq!(scope.git_failures.len(), 1);
+        assert_eq!(scope.git_failures[0].project, "devel:bar");
+        assert_eq!(scope.factory_packages, Some(vec!["bar".to_string()]));
     }
 
     #[test]

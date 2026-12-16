@@ -502,7 +502,7 @@ pub struct Config {
     /// with an empty `packages` list the poll admits only the
     /// packages the acting user maintains on OBS (direct or
     /// through a group); see
-    /// `crate::pipeline::resolve_poll_maintained_packages`.
+    /// `crate::pipeline::resolve_poll_maintained_packages_for_obs`.
     pub watch_all_packages: bool,
     /// Distributions to watch. Only Factory runs; a Leap
     /// target parses but the pipeline refuses to run it
