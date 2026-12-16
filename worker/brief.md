@@ -354,7 +354,7 @@ You work in a fresh clone on the configured worker host; run cargo, `gh`, `geect
 - `geectl` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
 - `bugwarden` — the Bugzilla helper. It is not on the host: for bug-involved items, run it inside the worker-image container (`podman run --rm localhost/freshcrab-worker:latest bugwarden ...`); until that image exists, escalate the bug-reading part instead of improvising it.
 - opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
-- Heartbeat via the worktree (no `freshcrab` binary on the host): `CARGO_PROFILE_DEV_DEBUG=0 cargo run --quiet --manifest-path <worktree>/Cargo.toml --target-dir <worktree>/target --bin freshcrab -- --queue <data-dir>/queue.json --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — compile once per run.
+- Heartbeat via the worktree (no `freshcrab` binary on the host): `CARGO_PROFILE_DEV_DEBUG=0 cargo run --quiet --manifest-path '<worktree-quoted>/Cargo.toml' --target-dir '<worktree-quoted>/target' --bin freshcrab -- --queue '<queue-path-quoted>' --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — compile once per run.
 - Push only via the operator-configured lease-guarded push helper, as the operator's configured git identity; never file (step 7 rewritten: report `--step file --pending-filing` and carry the filing refs in the completion file; the submitter files).
 - On completion, write `completion.json` into the workdir (via SSH) and report the final handoff to the watcher turn; never write `verdict.json` (the OCR delegate owns it).
 
@@ -401,7 +401,7 @@ You work inside the watcher container; run cargo, `gh`, `geectl`, `rpmcrab`, and
 - `geectl` — the OBS client. Branch, build, and commit with it (see below). You never file a submit request in this run — a separate submitter agent run files (step 7).
 - `bugwarden` — the Bugzilla helper. Use it to read bugs and post comments when a bug is involved.
 - opensuse-packaging-skill docs — the packaging skill. Follow it for OBS and spec conventions.
-- Heartbeat via the `freshcrab` binary on PATH: `freshcrab --config <config-path> --queue <queue-path> --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — the config and queue paths are the daemon's, mounted into the container at those paths.
+- Heartbeat via the `freshcrab` binary on PATH: `freshcrab --config '<config-path-quoted>' --queue '<queue-path-quoted>' --live heartbeat <package> --step <step> [--branch-project …] [--gate-stamp-tree …] [--pending-filing]` — the config and queue paths are the daemon's, mounted into the container at those paths.
 - Push only via the operator-configured lease-guarded push helper, as the operator's configured git identity; never file (step 7 rewritten: report `--step file --pending-filing` and carry the filing refs in the completion file; the submitter files).
 - On completion, write `completion.json` into the workdir and report the final handoff to the watcher turn; never write `verdict.json` (the review agent owns it).
 
