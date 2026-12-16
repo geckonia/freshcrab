@@ -30,9 +30,10 @@ use crate::ident::split_repository;
 use crate::sources::{
     github_handle, parse_failure_description, parse_list_rows, reject_schemed_host,
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError,
-    SourceHealth, SourceItem, MAX_POLL_PAGES,
+    SourceHealth, SourceItem, SourceReview, MAX_POLL_PAGES,
 };
 use crate::validate::no_whitespace;
+use geectl::pull_request::OpinionState;
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -44,6 +45,13 @@ const GITHUB_CLOUD_BASE: &str = "https://api.github.com";
 /// The default host: the cloud host, served by the plain `GITHUB_TOKEN`.
 pub(crate) const DEFAULT_HOST: &str = "github.com";
 
+/// The most review pages one detail read fetches. Reviews
+/// arrive oldest first, so the collapse needs the tail: pages run
+/// until a short page, capped here — past it the read reports
+/// truncated and the item's review state stays unread, instead of
+/// collapsing a prefix as the latest state.
+const GITHUB_MAX_REVIEW_PAGES: u32 = 3;
+
 /// The most pull requests one list page asks for. GitHub caps
 /// `per_page` at 100 and silently serves 100 for a larger value,
 /// so asking for more would read a full page as the last one: the
@@ -51,18 +59,67 @@ pub(crate) const DEFAULT_HOST: &str = "github.com";
 /// next page whenever a page arrives full.
 const GITHUB_MAX_PER_PAGE: u32 = 100;
 
-/// The acting user: the `login` from `GET /user`. Required: a
-/// response without it is malformed.
+/// A GitHub user from an answer: the `login` identifies the
+/// user wherever one is needed. A user object without one —
+/// `"user": {}` — parses with an empty login instead of failing
+/// the row that carries it: the row is kept and the empty login
+/// reads as no author, like a null user. The one place a login
+/// is required is `GET /user` (`fetch_identity` refuses an
+/// empty login), where there is no row to keep.
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubUser {
+    #[serde(default)]
     login: String,
 }
 
 /// One team from a pull request's `requested_teams`: the list
 /// carries the slug, which is what the membership read takes.
+/// A team object without one parses with an empty slug instead
+/// of failing the row, and the empty slug is dropped from the
+/// ask list — the same leniency as a loginless user.
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubTeam {
+    #[serde(default)]
     slug: String,
+}
+
+/// The head of a pull request from the list answer: only the
+/// SHA is read. A row without a head carries no head SHA — the
+/// poll leaves the item's head empty instead of failing the row.
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubHead {
+    #[serde(default)]
+    sha: String,
+}
+
+/// One review from the reviews answer (`GET
+/// /repos/{owner}/{repo}/pulls/{number}/reviews`). Unknown fields
+/// are ignored. `state` is the GitHub wire spelling
+/// (`APPROVED` | `CHANGES_REQUESTED` | `COMMENTED` |
+/// `DISMISSED` | `PENDING`); `submitted_at` is the server
+/// timestamp, `id` the review-event id, `commit_id` the head the
+/// review was submitted against. A review without a user — a
+/// review by a deleted user carries `"user": null` — parses with
+/// no author: it carries no verdict to attribute, so the
+/// collapse skips it instead of discarding the page, and a
+/// present-but-loginless user (`"user": {}`) parses the same
+/// way: an empty login carries no verdict to attribute, so the
+/// collapse skips it too. A review
+/// without a `commit_id` parses, but its verdict cannot be
+/// attributed to any head — the collapse reads it as stale,
+/// never current.
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubReview {
+    #[serde(default)]
+    user: Option<GitHubUser>,
+    #[serde(default)]
+    state: String,
+    #[serde(default)]
+    submitted_at: Option<String>,
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    commit_id: Option<String>,
 }
 
 /// One pull request from the list answer. Unknown fields are
@@ -80,7 +137,13 @@ struct GitHubPullRequest {
     title: String,
     #[serde(default)]
     state: String,
-    user: GitHubUser,
+    #[serde(default)]
+    head: Option<GitHubHead>,
+    /// The pull request's author; null for a pull request by a
+    /// deleted user. A null author is not malformed: the row is
+    /// discovered with an empty author instead of being dropped.
+    #[serde(default)]
+    user: Option<GitHubUser>,
     assignees: Vec<GitHubUser>,
     requested_reviewers: Vec<GitHubUser>,
     requested_teams: Vec<GitHubTeam>,
@@ -233,6 +296,14 @@ impl<'a> GitHubSource<'a> {
         let user: GitHubUser = serde_json::from_str(&body).map_err(|error| {
             SourceError::WrongResponse(parse_failure_description(&error, "github user response"))
         })?;
+        // `GET /user` is the one read where a login is required:
+        // a user object without one is malformed, not an empty
+        // identity.
+        if user.login.is_empty() {
+            return Err(SourceError::WrongResponse(
+                "github user response has no login".to_string(),
+            ));
+        }
         self.identity.borrow_mut().replace(user.login.clone());
         Ok(user.login)
     }
@@ -347,6 +418,162 @@ impl<'a> GitHubSource<'a> {
         };
         self.memberships.borrow_mut().insert(key, member);
         Ok(member)
+    }
+
+    /// The reviews of one pull request, oldest first, across
+    /// pages until a short page. Page 1 omits the `page`
+    /// parameter, like the list fetch. A full page at the cap
+    /// reports truncated: the tail may hold a newer verdict, so
+    /// a prefix never collapses as the latest state. Path
+    /// segments are percent-encoded, like the list fetch.
+    fn fetch_reviews(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        number: u64,
+    ) -> Result<Vec<GitHubReview>, SourceError> {
+        let mut reviews = Vec::new();
+        let mut page: u32 = 1;
+        loop {
+            let mut url = format!(
+                "{}/repos/{}/{}/pulls/{}/reviews?per_page={}",
+                self.api_base(),
+                encode_path(owner),
+                encode_path(repo),
+                number,
+                GITHUB_MAX_PER_PAGE,
+            );
+            if page > 1 {
+                url.push_str(&format!("&page={page}"));
+            }
+            let body = self.http.get_bearer(&url, token).map_err(|error| {
+                map_keyed_error(
+                    error,
+                    "github rate limit reached",
+                    "github token rejected",
+                    "github request failed",
+                )
+            })?;
+            let (rows, skipped, raw_rows) =
+                parse_list_rows(&body, "github", "github reviews response")?;
+            if skipped {
+                // A skipped row is a malformed review: the history
+                // is a prefix, so the collapse below would read a
+                // partial history as the latest state — report
+                // truncated instead.
+                return Err(SourceError::WrongResponse(
+                    "github reviews response truncated".to_string(),
+                ));
+            }
+            let full = raw_rows >= GITHUB_MAX_PER_PAGE as usize;
+            reviews.extend(rows);
+            if !full {
+                break;
+            }
+            if page >= GITHUB_MAX_REVIEW_PAGES {
+                return Err(SourceError::WrongResponse(
+                    "github reviews response truncated".to_string(),
+                ));
+            }
+            page = page.saturating_add(1);
+        }
+        Ok(reviews)
+    }
+
+    /// The collapsed review state of one pull request: the latest
+    /// submitted verdict per reviewer and the dominance state over
+    /// them, in the `ReviewSignal` vocabulary. Reviews arrive
+    /// oldest first, so the last verdict-bearing review per
+    /// reviewer wins: an approval supersedes an earlier changes
+    /// request and vice versa. A dismissal clears the reviewer's
+    /// standing verdict; a comment or a pending review carries no
+    /// verdict and leaves it. A verdict counts for `head` only
+    /// when it was submitted against it — the review's `commit_id`
+    /// is the attribution, and a verdict for an older head, or one
+    /// without a commit id, never reads as the state of this head:
+    /// verdicts exist but none for `head` reads `stale`, with the
+    /// entries kept (they carry their reviewed SHAs). An
+    /// outstanding ask dominates an approval, including a
+    /// re-request: a reviewer still listed as asked after
+    /// approving — or a team still listed as asked — owes a
+    /// review, so the state reads `asked_pending` rather than
+    /// `approved`. The same dominance `review_state` applies to
+    /// the geectl pull requests.
+    fn collapse_reviews(
+        reviews: &[GitHubReview],
+        asked: &[String],
+        asked_teams: &[String],
+        head: &str,
+    ) -> (String, Vec<SourceReview>) {
+        let mut entries: Vec<SourceReview> = Vec::new();
+        for review in reviews {
+            // A review without a user — or with a user object
+            // that carries no login — has no reviewer to
+            // attribute a verdict to: it contributes nothing —
+            // no approval is retained for anyone — and it must
+            // not discard the page, including a later dismissal.
+            let Some(user) = &review.user else {
+                continue;
+            };
+            if user.login.is_empty() {
+                continue;
+            }
+            let state = match review.state.as_str() {
+                "APPROVED" => OpinionState::Approved,
+                "CHANGES_REQUESTED" => OpinionState::ChangesRequested,
+                "DISMISSED" => {
+                    entries.retain(|entry| {
+                        !ForgeKind::GitHub.logins_equal(&entry.reviewer, &user.login)
+                    });
+                    continue;
+                }
+                _ => continue,
+            };
+            let entry = SourceReview {
+                reviewer: user.login.clone(),
+                state: state.as_str().to_string(),
+                when: review.submitted_at.clone(),
+                event_id: review.id,
+                commit_id: review.commit_id.clone(),
+            };
+            match entries
+                .iter_mut()
+                .find(|entry| ForgeKind::GitHub.logins_equal(&entry.reviewer, &user.login))
+            {
+                Some(existing) => *existing = entry,
+                None => entries.push(entry),
+            }
+        }
+        // A verdict counts for this head only when it was
+        // submitted against it: the reviewed SHA is the
+        // attribution, and a verdict for an older head — or one
+        // without a commit id — never reads as the state of this
+        // head. A missing head attributes nothing.
+        let current =
+            |entry: &SourceReview| !head.is_empty() && entry.commit_id.as_deref() == Some(head);
+        let state = if entries
+            .iter()
+            .any(|entry| current(entry) && entry.state == OpinionState::ChangesRequested.as_str())
+        {
+            "changes_requested"
+        } else if !asked.is_empty() || !asked_teams.is_empty() {
+            "asked_pending"
+        } else if entries
+            .iter()
+            .any(|entry| current(entry) && entry.state == OpinionState::Approved.as_str())
+        {
+            "approved"
+        } else if !entries.is_empty() {
+            // Verdicts exist, but none for this head: the approval
+            // (or other verdict) belongs to an older head. It stays
+            // visible in the entries, with its reviewed SHA — the
+            // state only says it is not this head's.
+            "stale"
+        } else {
+            "none"
+        };
+        (state.to_string(), entries)
     }
 }
 
@@ -542,17 +769,78 @@ impl ForgeSource for GitHubSource<'_> {
                     // the limit may truncate, and the next cycle
                     // re-polls — never a silent loss.
                     if !identity.as_deref().is_some_and(|id| {
-                        ForgeKind::GitHub.logins_equal(id, pull.user.login.as_str())
+                        pull.user.as_ref().is_some_and(|user| {
+                            ForgeKind::GitHub.logins_equal(id, user.login.as_str())
+                        })
                     }) {
                         foreign += 1;
                     }
+                    // The head rides on the list row; the reviews
+                    // need one detail read per listed pull request —
+                    // the list's page budget bounds how many pull
+                    // requests that is, including ones the foreign
+                    // limit later drops. The read is best-effort,
+                    // like the identity read: a failed read leaves
+                    // the review state unread (empty) instead of
+                    // failing the poll — the record keeps its
+                    // last-known state at ingest and the next cycle
+                    // retries. A failed read never invents a state.
+                    let asked: Vec<String> = pull
+                        .requested_reviewers
+                        .iter()
+                        .map(|reviewer| reviewer.login.clone())
+                        .collect();
+                    let asked_teams: Vec<String> = pull
+                        .requested_teams
+                        .iter()
+                        .map(|team| team.slug.clone())
+                        .collect();
+                    let head = pull
+                        .head
+                        .as_ref()
+                        .map(|head| head.sha.clone())
+                        .unwrap_or_default();
+                    // The state was read at this poll's head —
+                    // whether current or stale, the determination
+                    // happened against it — so the item carries
+                    // that head as the SHA the state belongs to.
+                    // A failed read carries no SHA: the record
+                    // keeps its last-known state at ingest.
+                    let (review_state, reviews, review_sha) = match self.fetch_reviews(
+                        token,
+                        owner,
+                        name,
+                        pull.number,
+                    ) {
+                        Ok(reviews) => {
+                            let (review_state, reviews) =
+                                Self::collapse_reviews(&reviews, &asked, &asked_teams, &head);
+                            (review_state, reviews, head.clone())
+                        }
+                        Err(error) => {
+                            eprintln!(
+                                    "github: reviews read failed for {owner}/{name}#{} ({error}): leaving the review state unread",
+                                    pull.number
+                                );
+                            (String::new(), Vec::new(), String::new())
+                        }
+                    };
+                    // The check runs ride on the head the list row
+                    // carries — the next commit on this branch reads
+                    // them; until then the check state stays unread.
+                    let (check_state, checks, check_sha) =
+                        (String::new(), Vec::new(), String::new());
                     items.push(SourceItem {
                         handle: github_handle(&self.host, owner, name, pull.number),
                         forge: ForgeKind::GitHub,
                         instance: self.host.clone(),
                         instance_url: String::new(),
                         title: pull.title,
-                        author: pull.user.login,
+                        author: pull
+                            .user
+                            .as_ref()
+                            .map(|user| user.login.clone())
+                            .unwrap_or_default(),
                         kind: ItemKind::Submission,
                         status: if pull.state.is_empty() {
                             "open".to_string()
@@ -564,17 +852,27 @@ impl ForgeSource for GitHubSource<'_> {
                             .assignees
                             .into_iter()
                             .map(|assignee| assignee.login)
+                            .filter(|login| !login.is_empty())
                             .collect(),
                         asked_reviewers: pull
                             .requested_reviewers
                             .into_iter()
                             .map(|reviewer| reviewer.login)
+                            .filter(|login| !login.is_empty())
                             .collect(),
                         asked_teams: pull
                             .requested_teams
                             .into_iter()
                             .map(|team| team.slug)
+                            .filter(|slug| !slug.is_empty())
                             .collect(),
+                        head,
+                        review_state,
+                        reviews,
+                        review_sha,
+                        check_state,
+                        checks,
+                        check_sha,
                     });
                 }
                 if foreign > limit as usize {
@@ -640,9 +938,80 @@ mod tests {
 
     fn pulls_json() -> &'static str {
         r#"[
-            {"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": [{"login": "octocat"}, {"login": "bob"}], "requested_reviewers": [{"login": "carol"}], "requested_teams": [{"slug": "reviewers"}]},
-            {"number": 13, "title": "another", "state": "open", "user": {"login": "dave"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}
+            {"number": 12, "title": "fix the thing", "state": "open", "head": {"sha": "aaa1111"}, "user": {"login": "alice"}, "assignees": [{"login": "octocat"}, {"login": "bob"}], "requested_reviewers": [{"login": "carol"}], "requested_teams": [{"slug": "reviewers"}]},
+            {"number": 13, "title": "another", "state": "open", "head": {"sha": "bbb2222"}, "user": {"login": "dave"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}
         ]"#
+    }
+
+    fn reviews_url(owner: &str, repo: &str, number: u64) -> String {
+        format!("https://api.github.com/repos/{owner}/{repo}/pulls/{number}/reviews?per_page=100")
+    }
+
+    fn reviews_url_page(owner: &str, repo: &str, number: u64, page: u32) -> String {
+        format!("{}&page={page}", reviews_url(owner, repo, number))
+    }
+
+    fn reviews_json() -> &'static str {
+        r#"[
+            {"user": {"login": "carol"}, "state": "APPROVED", "submitted_at": "2026-12-16T09:00:00Z", "id": 11, "commit_id": "aaa1111"},
+            {"user": {"login": "dave"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-16T10:00:00Z", "id": 12, "commit_id": "aaa1111"},
+            {"user": {"login": "carol"}, "state": "COMMENTED", "submitted_at": "2026-12-16T11:00:00Z", "id": 13, "commit_id": "aaa1111"}
+        ]"#
+    }
+
+    fn approved_reviews_json() -> &'static str {
+        r#"[{"user": {"login": "erin"}, "state": "APPROVED", "submitted_at": "2026-12-16T09:30:00Z", "id": 21, "commit_id": "bbb2222"}]"#
+    }
+
+    fn review(login: &str, state: &str) -> GitHubReview {
+        GitHubReview {
+            user: Some(GitHubUser {
+                login: login.to_string(),
+            }),
+            state: state.to_string(),
+            submitted_at: None,
+            id: None,
+            commit_id: None,
+        }
+    }
+
+    fn review_at(login: &str, state: &str, sha: &str) -> GitHubReview {
+        GitHubReview {
+            user: Some(GitHubUser {
+                login: login.to_string(),
+            }),
+            state: state.to_string(),
+            submitted_at: None,
+            id: None,
+            commit_id: Some(sha.to_string()),
+        }
+    }
+
+    fn many_reviews_json(count: u64) -> String {
+        let rows: Vec<String> = (1..=count)
+            .map(|n| {
+                format!(
+                    r#"{{"user": {{"login": "reviewer{n}"}}, "state": "COMMENTED", "submitted_at": "2026-12-16T09:00:00Z", "id": {n}}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", rows.join(","))
+    }
+
+    fn paged_reviews() -> (String, String) {
+        // 101 reviews: alice approves first, ninety-nine comments
+        // follow, then alice requests changes on review 101 — the
+        // collapse must read the tail page to see her latest verdict.
+        let mut first = vec![
+            r#"{"user": {"login": "alice"}, "state": "APPROVED", "submitted_at": "2026-12-16T09:00:00Z", "id": 1, "commit_id": "aaa1111"}"#.to_string(),
+        ];
+        for n in 2..=100 {
+            first.push(format!(
+                r#"{{"user": {{"login": "reviewer{n}"}}, "state": "COMMENTED", "submitted_at": "2026-12-16T09:00:00Z", "id": {n}}}"#
+            ));
+        }
+        let second = r#"[{"user": {"login": "alice"}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-16T10:00:00Z", "id": 101, "commit_id": "aaa1111"}]"#.to_string();
+        (format!("[{}]", first.join(",")), second)
     }
 
     fn new_source<'a>(http: &'a FakeHttpClient, repos: &[String]) -> GitHubSource<'a> {
@@ -697,6 +1066,446 @@ mod tests {
         assert_eq!(source.identity_login().as_deref(), Some("octocat"));
         assert!(http.gets().is_empty());
         assert!(http.bearer_gets().contains(&user_url()));
+    }
+
+    #[test]
+    fn collapse_reviews_latest_per_reviewer() {
+        // The last verdict-bearing review per reviewer wins; a
+        // dismissal clears the standing verdict; a comment or a
+        // pending review carries no verdict.
+        let (state, entries) = GitHubSource::collapse_reviews(
+            &[
+                review_at("alice", "APPROVED", "aaa1111"),
+                review_at("bob", "CHANGES_REQUESTED", "aaa1111"),
+                review_at("alice", "CHANGES_REQUESTED", "aaa1111"),
+            ],
+            &[],
+            &[],
+            "aaa1111",
+        );
+        assert_eq!(state, "changes_requested");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].reviewer, "alice");
+        assert_eq!(entries[0].state, "changes_requested");
+        assert_eq!(entries[1].reviewer, "bob");
+
+        let (state, entries) = GitHubSource::collapse_reviews(
+            &[
+                review_at("alice", "APPROVED", "aaa1111"),
+                review("alice", "DISMISSED"),
+            ],
+            &[],
+            &[],
+            "aaa1111",
+        );
+        assert_eq!(state, "none");
+        assert!(entries.is_empty());
+
+        // A comment leaves the standing verdict; a pending review
+        // carries none.
+        let (state, entries) = GitHubSource::collapse_reviews(
+            &[
+                review_at("alice", "APPROVED", "aaa1111"),
+                review("alice", "COMMENTED"),
+                review("bob", "PENDING"),
+            ],
+            &[],
+            &[],
+            "aaa1111",
+        );
+        assert_eq!(state, "approved");
+        assert_eq!(entries.len(), 1);
+
+        // An outstanding ask dominates an approval; a changes
+        // request dominates an ask.
+        let (state, _) = GitHubSource::collapse_reviews(
+            &[review_at("bob", "APPROVED", "aaa1111")],
+            &["carol".to_string()],
+            &[],
+            "aaa1111",
+        );
+        assert_eq!(state, "asked_pending");
+        let (state, _) = GitHubSource::collapse_reviews(
+            &[review_at("bob", "CHANGES_REQUESTED", "aaa1111")],
+            &["carol".to_string()],
+            &[],
+            "aaa1111",
+        );
+        assert_eq!(state, "changes_requested");
+
+        // No reviews and no asks reads `none`, never unknown.
+        let (state, entries) = GitHubSource::collapse_reviews(&[], &[], &[], "aaa1111");
+        assert_eq!(state, "none");
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn collapse_reviews_stale_when_verdicts_for_older_head() {
+        // An approval submitted against an older head reads
+        // `stale` for the current head, never `approved`: the
+        // verdict stays visible in the entries, with the head it
+        // was given for.
+        let (state, entries) = GitHubSource::collapse_reviews(
+            &[review_at("alice", "APPROVED", "aaa1111")],
+            &[],
+            &[],
+            "bbb2222",
+        );
+        assert_eq!(state, "stale");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].reviewer, "alice");
+        assert_eq!(entries[0].commit_id.as_deref(), Some("aaa1111"));
+    }
+
+    #[test]
+    fn collapse_reviews_missing_commit_id_is_stale() {
+        // A verdict row without a commit id cannot be attributed
+        // to any head, so it reads stale, never current.
+        let (state, entries) =
+            GitHubSource::collapse_reviews(&[review("alice", "APPROVED")], &[], &[], "aaa1111");
+        assert_eq!(state, "stale");
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].commit_id.is_none());
+    }
+
+    #[test]
+    fn collapse_reviews_rerequested_approver_keeps_pending() {
+        // An earlier approver asked again — or a team still
+        // asked — owes a review: the state stays pending rather
+        // than approved.
+        let (state, _) = GitHubSource::collapse_reviews(
+            &[review_at("alice", "APPROVED", "aaa1111")],
+            &["alice".to_string()],
+            &[],
+            "aaa1111",
+        );
+        assert_eq!(state, "asked_pending");
+        let (state, _) = GitHubSource::collapse_reviews(
+            &[review_at("alice", "APPROVED", "aaa1111")],
+            &[],
+            &["reviewers".to_string()],
+            "aaa1111",
+        );
+        assert_eq!(state, "asked_pending");
+    }
+
+    #[test]
+    fn collapse_reviews_current_changes_requested_dominates_stale_approval() {
+        // A changes request for this head dominates an approval
+        // for an older head.
+        let (state, entries) = GitHubSource::collapse_reviews(
+            &[
+                review_at("alice", "APPROVED", "aaa1111"),
+                review_at("bob", "CHANGES_REQUESTED", "bbb2222"),
+            ],
+            &[],
+            &[],
+            "bbb2222",
+        );
+        assert_eq!(state, "changes_requested");
+        assert_eq!(entries.len(), 2);
+    }
+
+    #[test]
+    fn collapse_reviews_dismissal_clears_stale_verdict() {
+        // A dismissal clears the standing verdict whatever head
+        // it was given for, so a dismissed stale approval reads
+        // `none`, not `stale`.
+        let (state, entries) = GitHubSource::collapse_reviews(
+            &[
+                review_at("alice", "APPROVED", "aaa1111"),
+                review("alice", "DISMISSED"),
+            ],
+            &[],
+            &[],
+            "bbb2222",
+        );
+        assert_eq!(state, "none");
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn poll_carries_head_and_review_state() {
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with(
+                &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with(&reviews_url("geckonia", "freshcrab", 12), reviews_json())
+            .with(
+                &reviews_url("geckonia", "freshcrab", 13),
+                approved_reviews_json(),
+            )
+            .with(&reviews_url("geckonia", "geectl", 12), reviews_json())
+            .with(
+                &reviews_url("geckonia", "geectl", 13),
+                approved_reviews_json(),
+            );
+        let source = new_source(&http, &repos());
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 4);
+        let item = &page.items[0];
+        assert_eq!(item.head, "aaa1111");
+        assert_eq!(item.review_state, "changes_requested");
+        assert_eq!(item.reviews.len(), 2);
+        assert_eq!(item.reviews[0].reviewer, "carol");
+        assert_eq!(item.reviews[0].state, "approved");
+        assert_eq!(item.reviews[0].event_id, Some(11));
+        assert_eq!(item.reviews[1].reviewer, "dave");
+        assert_eq!(item.reviews[1].state, "changes_requested");
+        let item = &page.items[1];
+        assert_eq!(item.head, "bbb2222");
+        assert_eq!(item.review_state, "approved");
+        assert_eq!(item.reviews.len(), 1);
+        assert_eq!(item.reviews[0].reviewer, "erin");
+        // The reads went over the bearer path.
+        assert!(http
+            .bearer_gets()
+            .contains(&reviews_url("geckonia", "freshcrab", 12)));
+    }
+
+    #[test]
+    fn poll_discovers_pull_with_loginless_user() {
+        // A pull request whose user object carries no login —
+        // and whose assignee, requested reviewer and requested
+        // team are loginless too — is still a pull request: it
+        // is discovered with an empty author and empty asks
+        // instead of being dropped as a malformed row.
+        let pulls = r#"[
+            {"number": 12, "title": "fix the thing", "state": "open", "head": {"sha": "aaa1111"}, "user": {}, "assignees": [{}], "requested_reviewers": [{}], "requested_teams": [{}]},
+            {"number": 13, "title": "another", "state": "open", "head": {"sha": "bbb2222"}, "user": {"login": "dave"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}
+        ]"#;
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            pulls,
+        );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(!page.truncated);
+        let loginless = page
+            .items
+            .iter()
+            .find(|item| item.title == "fix the thing")
+            .unwrap();
+        assert_eq!(loginless.author, "");
+        assert!(loginless.assignees.is_empty());
+        assert!(loginless.asked_reviewers.is_empty());
+        assert!(loginless.asked_teams.is_empty());
+        let named = page
+            .items
+            .iter()
+            .find(|item| item.title == "another")
+            .unwrap();
+        assert_eq!(named.author, "dave");
+    }
+
+    #[test]
+    fn poll_leaves_review_state_empty_when_reviews_unread() {
+        // No canned reviews response: the detail read fails, the
+        // poll still succeeds, and the items carry the head from
+        // the list row with an unread (empty) review state — the
+        // record keeps its last-known state at ingest.
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            pulls_json(),
+        );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].head, "aaa1111");
+        assert_eq!(page.items[0].review_state, "");
+        assert!(page.items[0].reviews.is_empty());
+    }
+
+    #[test]
+    fn fetch_reviews_pages_through_full_pages() {
+        let (first, second) = paged_reviews();
+        let http = FakeHttpClient::new()
+            .with(&reviews_url("geckonia", "freshcrab", 12), &first)
+            .with(&reviews_url_page("geckonia", "freshcrab", 12, 2), &second);
+        let source = new_source(&http, &repos());
+        let reviews = source
+            .fetch_reviews(TOKEN, "geckonia", "freshcrab", 12)
+            .unwrap();
+        assert_eq!(reviews.len(), 101);
+        assert!(http
+            .bearer_gets()
+            .contains(&reviews_url_page("geckonia", "freshcrab", 12, 2)));
+        let (state, entries) = GitHubSource::collapse_reviews(&reviews, &[], &[], "aaa1111");
+        assert_eq!(state, "changes_requested");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].reviewer, "alice");
+        assert_eq!(entries[0].state, "changes_requested");
+        assert_eq!(entries[0].commit_id.as_deref(), Some("aaa1111"));
+    }
+
+    #[test]
+    fn fetch_reviews_parses_null_user_rows() {
+        // A review by a deleted user (`"user": null`) is not a
+        // malformed row: the fetch must parse the page instead
+        // of reporting it truncated.
+        let body = r#"[
+            {"user": null, "state": "COMMENTED", "submitted_at": "2026-12-16T09:00:00Z", "id": 1, "commit_id": "aaa1111"},
+            {"user": {"login": "alice"}, "state": "APPROVED", "submitted_at": "2026-12-16T09:00:00Z", "id": 2, "commit_id": "aaa1111"}
+        ]"#;
+        let http = FakeHttpClient::new().with(&reviews_url("geckonia", "freshcrab", 12), body);
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let reviews = source
+            .fetch_reviews(TOKEN, "geckonia", "freshcrab", 12, &mut pages)
+            .unwrap();
+        assert_eq!(reviews.len(), 2);
+        assert!(reviews[0].user.is_none());
+        assert_eq!(reviews[1].user.as_ref().unwrap().login, "alice");
+    }
+
+    #[test]
+    fn fetch_reviews_parses_loginless_user_rows() {
+        // A review whose user object carries no login
+        // (`"user": {}`) is not a malformed row either: the
+        // fetch must parse the page instead of reporting it
+        // truncated, and the collapse skips it like a null user.
+        let body = r#"[
+            {"user": {}, "state": "CHANGES_REQUESTED", "submitted_at": "2026-12-16T09:00:00Z", "id": 1, "commit_id": "aaa1111"},
+            {"user": {"login": "alice"}, "state": "APPROVED", "submitted_at": "2026-12-16T09:00:00Z", "id": 2, "commit_id": "aaa1111"}
+        ]"#;
+        let http = FakeHttpClient::new().with(&reviews_url("geckonia", "freshcrab", 12), body);
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let reviews = source
+            .fetch_reviews(TOKEN, "geckonia", "freshcrab", 12, &mut pages)
+            .unwrap();
+        assert_eq!(reviews.len(), 2);
+        assert!(reviews[0].user.as_ref().unwrap().login.is_empty());
+        assert_eq!(reviews[1].user.as_ref().unwrap().login, "alice");
+    }
+
+    #[test]
+    fn collapse_reviews_skips_null_user_rows_without_discarding_the_page() {
+        // A review by a deleted user carries `"user": null`: it
+        // has no reviewer to attribute a verdict to, so the
+        // collapse skips it — but the page still collapses,
+        // including a later dismissal by a named reviewer. A
+        // null-user approval must not be retained as anyone's
+        // approval.
+        let reviews = vec![
+            review_at("alice", "APPROVED", "aaa1111"),
+            GitHubReview {
+                user: None,
+                state: "COMMENTED".to_string(),
+                submitted_at: Some("2026-12-16T09:00:00Z".to_string()),
+                id: Some(2),
+                commit_id: Some("aaa1111".to_string()),
+            },
+            GitHubReview {
+                user: None,
+                state: "APPROVED".to_string(),
+                submitted_at: Some("2026-12-16T09:30:00Z".to_string()),
+                id: Some(3),
+                commit_id: Some("aaa1111".to_string()),
+            },
+            review_at("alice", "DISMISSED", "aaa1111"),
+        ];
+        let (state, entries) = GitHubSource::collapse_reviews(&reviews, &[], &[], "aaa1111");
+        assert_eq!(state, "none");
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn collapse_reviews_keeps_named_verdicts_beside_null_user_rows() {
+        // The same skip, with a standing verdict: a null-user
+        // row beside a named changes request leaves the named
+        // verdict — and only the named verdict — in place.
+        let reviews = vec![
+            GitHubReview {
+                user: None,
+                state: "APPROVED".to_string(),
+                submitted_at: Some("2026-12-16T09:00:00Z".to_string()),
+                id: Some(1),
+                commit_id: Some("aaa1111".to_string()),
+            },
+            review_at("alice", "CHANGES_REQUESTED", "aaa1111"),
+        ];
+        let (state, entries) = GitHubSource::collapse_reviews(&reviews, &[], &[], "aaa1111");
+        assert_eq!(state, "changes_requested");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].reviewer, "alice");
+        assert_eq!(entries[0].state, "changes_requested");
+    }
+
+    #[test]
+    fn collapse_reviews_skips_loginless_user_rows() {
+        // The same skip for a present-but-loginless user: a
+        // `"user": {}` changes request beside a named approval
+        // contributes no verdict of its own, so the approval
+        // stands — and a loginless dismissal must not clear
+        // the named reviewer's verdict.
+        let reviews = vec![
+            GitHubReview {
+                user: Some(GitHubUser {
+                    login: String::new(),
+                }),
+                state: "CHANGES_REQUESTED".to_string(),
+                submitted_at: Some("2026-12-16T09:00:00Z".to_string()),
+                id: Some(1),
+                commit_id: Some("aaa1111".to_string()),
+            },
+            review_at("alice", "APPROVED", "aaa1111"),
+        ];
+        let (state, entries) = GitHubSource::collapse_reviews(&reviews, &[], &[], "aaa1111");
+        assert_eq!(state, "approved");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].reviewer, "alice");
+        assert_eq!(entries[0].state, "approved");
+        let reviews = vec![
+            review_at("alice", "APPROVED", "aaa1111"),
+            GitHubReview {
+                user: Some(GitHubUser {
+                    login: String::new(),
+                }),
+                state: "DISMISSED".to_string(),
+                submitted_at: Some("2026-12-16T09:30:00Z".to_string()),
+                id: Some(3),
+                commit_id: Some("aaa1111".to_string()),
+            },
+        ];
+        let (state, entries) = GitHubSource::collapse_reviews(&reviews, &[], &[], "aaa1111");
+        assert_eq!(state, "approved");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].reviewer, "alice");
+    }
+
+    #[test]
+    fn fetch_reviews_reports_truncated_after_page_cap() {
+        // Three full pages and still no short page: the tail may
+        // hold a newer verdict, so the read fails instead of
+        // collapsing a prefix as the latest state.
+        let http = FakeHttpClient::new()
+            .with(
+                &reviews_url("geckonia", "freshcrab", 12),
+                &many_reviews_json(100),
+            )
+            .with(
+                &reviews_url_page("geckonia", "freshcrab", 12, 2),
+                &many_reviews_json(100),
+            )
+            .with(
+                &reviews_url_page("geckonia", "freshcrab", 12, 3),
+                &many_reviews_json(100),
+            );
+        let source = new_source(&http, &repos());
+        let error = source
+            .fetch_reviews(TOKEN, "geckonia", "freshcrab", 12)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::WrongResponse(_)));
     }
 
     #[test]
@@ -1313,11 +2122,13 @@ mod tests {
         // the poll reports truncated.
         assert!(page.truncated);
         // The first repo was read for its fair share only (five
-        // of the ten pages), never the whole budget.
+        // of the ten pages), never the whole budget. List reads
+        // only: the per-PR reviews reads share the `/pulls`
+        // prefix but are detail reads, not list pages.
         assert_eq!(
             http.bearer_gets()
                 .iter()
-                .filter(|url| url.contains("repos/geckonia/freshcrab/pulls"))
+                .filter(|url| url.contains("repos/geckonia/freshcrab/pulls?state=open"))
                 .count(),
             (MAX_POLL_PAGES / 2) as usize
         );
@@ -1374,7 +2185,9 @@ mod tests {
         for index in 0..4 {
             assert_eq!(
                 gets.iter()
-                    .filter(|url| url.contains(&format!("repos/geckonia/repo{index}/pulls")))
+                    .filter(
+                        |url| url.contains(&format!("repos/geckonia/repo{index}/pulls?state=open"))
+                    )
                     .count(),
                 2
             );
@@ -1382,13 +2195,15 @@ mod tests {
         for repo in ["repo4", "geectl"] {
             assert_eq!(
                 gets.iter()
-                    .filter(|url| url.contains(&format!("repos/geckonia/{repo}/pulls")))
+                    .filter(|url| url.contains(&format!("repos/geckonia/{repo}/pulls?state=open")))
                     .count(),
                 1
             );
         }
         assert_eq!(
-            gets.iter().filter(|url| url.contains("/pulls")).count(),
+            gets.iter()
+                .filter(|url| url.contains("/pulls?state=open"))
+                .count(),
             MAX_POLL_PAGES as usize
         );
     }
@@ -1437,19 +2252,19 @@ mod tests {
         let gets = http.bearer_gets();
         assert_eq!(
             gets.iter()
-                .filter(|url| url.contains("repos/geckonia/freshcrab/pulls"))
+                .filter(|url| url.contains("repos/geckonia/freshcrab/pulls?state=open"))
                 .count(),
             5
         );
         assert_eq!(
             gets.iter()
-                .filter(|url| url.contains("repos/geckonia/geectl/pulls"))
+                .filter(|url| url.contains("repos/geckonia/geectl/pulls?state=open"))
                 .count(),
             0
         );
         assert_eq!(
             gets.iter()
-                .filter(|url| url.contains("repos/geckonia/other/pulls"))
+                .filter(|url| url.contains("repos/geckonia/other/pulls?state=open"))
                 .count(),
             0
         );
@@ -1498,14 +2313,14 @@ mod tests {
         for repo in ["freshcrab", "geectl"] {
             assert_eq!(
                 gets.iter()
-                    .filter(|url| url.contains(&format!("repos/geckonia/{repo}/pulls")))
+                    .filter(|url| url.contains(&format!("repos/geckonia/{repo}/pulls?state=open")))
                     .count(),
                 5
             );
         }
         assert_eq!(
             gets.iter()
-                .filter(|url| url.contains("repos/geckonia/other/pulls"))
+                .filter(|url| url.contains("repos/geckonia/other/pulls?state=open"))
                 .count(),
             0
         );
@@ -1549,7 +2364,7 @@ mod tests {
         assert_eq!(
             http.bearer_gets()
                 .iter()
-                .filter(|url| url.contains("repos/geckonia/geectl/pulls"))
+                .filter(|url| url.contains("repos/geckonia/geectl/pulls?state=open"))
                 .count(),
             9
         );
@@ -1637,7 +2452,9 @@ mod tests {
         let page = source.poll(&PollScope::default()).unwrap();
         assert!(!page.truncated);
         assert_eq!(page.items.len(), 2);
-        assert_eq!(http.bearer_gets().last().unwrap(), url);
+        // The list read is among the bearer reads; the per-PR
+        // reviews reads follow it and do not disturb the encoding.
+        assert!(http.bearer_gets().contains(&url.to_string()));
     }
 
     #[test]

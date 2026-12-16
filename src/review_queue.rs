@@ -558,6 +558,82 @@ pub struct ReviewRecord {
     /// `terminal`).
     #[serde(default)]
     pub bugzilla_status: String,
+    /// The head commit SHA of the pull request, when the poll
+    /// carries it (GitHub list `head.sha`); empty for non-GitHub
+    /// records and for records written before the field existed.
+    /// Set at ingest from the polled head and refreshed on
+    /// re-poll; it rides beside the queue `status` like the
+    /// Bugzilla status. A head move does not reset the
+    /// classification: the review state is read at the same poll,
+    /// so the two never disagree by more than one cycle; a state
+    /// read at an older head reads `stale` once the head moves
+    /// past it (see `refresh_polled_review_state`), and the
+    /// follow-up stage re-checks the approval live before
+    /// writing.
+    #[serde(default)]
+    pub head: String,
+    /// The collapsed review state of the pull request:
+    /// `approved` | `changes_requested` | `asked_pending` |
+    /// `none` | `stale`; empty when the reviews were not read.
+    /// `stale` means verdicts exist but none for the current
+    /// head — the approval (or other verdict) belongs to an
+    /// older head. Set at ingest and refreshed on re-poll
+    /// alongside `reviews`.
+    #[serde(default)]
+    pub review_state: String,
+    /// One entry per reviewer holding a submitted verdict, latest
+    /// verdict each, in first-seen order; empty when the reviews
+    /// were not read or no reviewer holds a verdict. Set at
+    /// ingest and refreshed on re-poll alongside `review_state`:
+    /// a read that happened replaces the list wholesale, even
+    /// with an empty one — a dismissed verdict must not linger.
+    #[serde(default)]
+    pub reviews: Vec<ReviewEntry>,
+    /// The head SHA the `review_state` was read at; empty when the
+    /// reviews were never read at a known head (or the record was
+    /// written before the field existed). The upsert marks the
+    /// state `stale` when this SHA differs from a re-polled head
+    /// and the refresh failed — the stored verdicts belong to the
+    /// old head, not the current one — and the same when this SHA
+    /// is empty, since a state with no SHA cannot be attributed
+    /// to any head.
+    #[serde(default)]
+    pub review_sha: String,
+    /// The reviewers the listing still asks for a review from
+    /// (GitHub `requested_reviewers`), at the latest poll; empty
+    /// for non-GitHub records and when nobody is asked. The
+    /// refresh reads them off the incoming record: a failed or
+    /// skipped review read still carries the listing's asks, and
+    /// an outstanding ask dominates a stored approval on the same
+    /// head (see `refresh_polled_review_state`).
+    #[serde(default)]
+    pub asked_reviewers: Vec<String>,
+    /// The teams the listing still asks for a review from (GitHub
+    /// `requested_teams`), at the latest poll; same rule as
+    /// `asked_reviewers`.
+    #[serde(default)]
+    pub asked_teams: Vec<String>,
+    /// The collapsed check state of the pull request: `failed` |
+    /// `pending` | `success` | `none` | `stale`; empty when the
+    /// check runs were not read. `stale` means the runs were read
+    /// at an older head. Set at ingest and refreshed on re-poll
+    /// alongside `checks`.
+    #[serde(default)]
+    pub check_state: String,
+    /// One entry per (check name, app), latest run each, in
+    /// first-seen order; empty when the check runs were not read
+    /// or no check ran. Set at ingest and refreshed on re-poll
+    /// alongside `check_state`: a read that happened replaces
+    /// the list wholesale, even with an empty one — a cleared
+    /// check must not linger.
+    #[serde(default)]
+    pub checks: Vec<CheckEntry>,
+    /// The head SHA the `check_state` was read at; empty when the
+    /// check runs were never read at a known head (or the record
+    /// was written before the field existed). Same staleness rule
+    /// as `review_sha`.
+    #[serde(default)]
+    pub check_sha: String,
     /// The triage tier: empty means unclassified (steps 2-3 set it);
     /// `auto` | `mid` | `human` once classified.
     #[serde(default)]
@@ -1251,6 +1327,15 @@ impl ReviewRecord {
             author: author.to_string(),
             status: "open".to_string(),
             bugzilla_status: String::new(),
+            head: String::new(),
+            review_state: String::new(),
+            reviews: Vec::new(),
+            review_sha: String::new(),
+            asked_reviewers: Vec::new(),
+            asked_teams: Vec::new(),
+            check_state: String::new(),
+            checks: Vec::new(),
+            check_sha: String::new(),
             tier: String::new(),
             signal_snapshot: None,
             ruleset_version: None,
@@ -1307,6 +1392,85 @@ impl ReviewRecord {
             action_history: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
+        }
+    }
+
+    /// Refresh the server-derived head, review state, and check
+    /// state from a re-polled record, in both upsert branches:
+    /// the head moves whenever the poll carries one, and each
+    /// state moves only when its read happened (a non-empty
+    /// incoming state), carrying the SHA it was read at. A read
+    /// that did not happen leaves the stored state alone —
+    /// except when the head moved past the SHA the stored state
+    /// was read at: then the stored verdicts belong to the old
+    /// head, not the current one, and the state reads `stale`
+    /// instead of passing the old head's approval off as the
+    /// current head's. A stored state with no SHA — read before
+    /// the field existed — cannot be attributed to any head, so
+    /// a known incoming head marks it `stale` the same way: an
+    /// unknown provenance never reads as the current head's.
+    /// And except when the listing still asks for a review on the
+    /// same head: an outstanding ask dominates a stored approval
+    /// (or `none`), so the state reads `asked_pending` — the ask
+    /// is newer information than the stored verdict, and a failed
+    /// or skipped read must not lose it. The entries stay: they
+    /// carry their reviewed SHAs, so the stale verdict is visible,
+    /// not silently dropped. A missing incoming head cannot prove
+    /// a move, so it never marks anything stale. An incoming state
+    /// without a SHA falls back to the incoming head — the poll
+    /// reads both in the same cycle. Call this before any field is
+    /// moved out of `incoming`: it borrows the whole record.
+    fn refresh_polled_review_state(&mut self, incoming: &ReviewRecord) {
+        if !incoming.head.is_empty() {
+            self.head = incoming.head.clone();
+        }
+        // The asks ride with the head: the incoming listing's asks
+        // are the current ones, so a re-poll replaces them
+        // wholesale — a cleared ask never lingers.
+        self.asked_reviewers = incoming.asked_reviewers.clone();
+        self.asked_teams = incoming.asked_teams.clone();
+        if !incoming.review_state.is_empty() {
+            self.review_state = incoming.review_state.clone();
+            self.reviews = incoming.reviews.clone();
+            self.review_sha = if incoming.review_sha.is_empty() {
+                incoming.head.clone()
+            } else {
+                incoming.review_sha.clone()
+            };
+        } else if !self.review_state.is_empty()
+            && self.review_state != "stale"
+            && !incoming.head.is_empty()
+        {
+            if self.review_sha != incoming.head {
+                self.review_state = "stale".to_string();
+            } else if (self.review_state == "approved" || self.review_state == "none")
+                && (!incoming.asked_reviewers.is_empty() || !incoming.asked_teams.is_empty())
+            {
+                // The review read failed or was skipped, but the
+                // listing still asks for a review: the ask is newer
+                // information than the stored verdict, and an
+                // outstanding ask dominates an approval (see
+                // `collapse_reviews`), so the state reads
+                // `asked_pending` instead of passing the old
+                // approval off as current. The entries stay: they
+                // carry the approval with its reviewed SHA.
+                self.review_state = "asked_pending".to_string();
+            }
+        }
+        if !incoming.check_state.is_empty() {
+            self.check_state = incoming.check_state.clone();
+            self.checks = incoming.checks.clone();
+            self.check_sha = if incoming.check_sha.is_empty() {
+                incoming.head.clone()
+            } else {
+                incoming.check_sha.clone()
+            };
+        } else if !self.check_state.is_empty()
+            && self.check_state != "stale"
+            && !incoming.head.is_empty()
+            && self.check_sha != incoming.head
+        {
+            self.check_state = "stale".to_string();
         }
     }
 
@@ -2949,6 +3113,41 @@ pub struct ReviewEntry {
     /// id, and for snapshots written before the field existed.
     #[serde(default)]
     pub event_id: Option<i64>,
+    /// The head the verdict was submitted against, when the
+    /// source carries it (GitHub `commit_id`). None when the
+    /// server sent none, or for snapshots written before the
+    /// field existed. Absent fields stay absent on the wire: a
+    /// legacy snapshot without the key must serialize without it,
+    /// or the first re-serialization flips its fingerprint (see
+    /// `classification_fingerprint`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_id: Option<String>,
+}
+
+/// One check's latest run on a record: the check name, the
+/// publishing app, the collapsed per-run state, when it finished,
+/// and the server-side run id. The mirror of `ReviewEntry` for
+/// checks — a check is not a reviewer, so it carries its own
+/// entry shape instead of reusing the reviewer field. The entry
+/// is keyed by (name, app): the same name from two publishers
+/// is two entries, never one hiding the other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckEntry {
+    pub name: String,
+    /// The publishing app's slug (`github-actions`); empty for
+    /// runs that carried no app, and for snapshots written
+    /// before the field existed.
+    #[serde(default)]
+    pub app: String,
+    pub state: String,
+    /// When the run finished (the server timestamp). None for a
+    /// run that has not finished, or when the server carries none.
+    #[serde(default)]
+    pub when: Option<String>,
+    /// The server-side check-run id. None for snapshots written
+    /// before the field existed.
+    #[serde(default)]
+    pub event_id: Option<i64>,
 }
 
 /// The diff-scope signal: what the submission changes, parsed from
@@ -3864,6 +4063,17 @@ impl<'a> ReviewQueue<'a> {
                 // The classification, the queue status, and the
                 // decision itself never move here.
                 if existing.human_decision.is_some() {
+                    // The head, review state, and check state
+                    // refresh together from the re-polled record
+                    // (see `refresh_polled_review_state`): they
+                    // are server-derived display state, not
+                    // triage, so a re-polled record still
+                    // carries its current head and reviews — and
+                    // a state read at an older head reads stale
+                    // once the head moves past it. The refresh
+                    // runs first, before any field is moved out
+                    // of the incoming record.
+                    existing.refresh_polled_review_state(&record);
                     if !record.bugzilla_status.is_empty() {
                         existing.bugzilla_status = record.bugzilla_status;
                     }
@@ -4062,6 +4272,13 @@ impl<'a> ReviewQueue<'a> {
                         }
                     }
                 }
+                // The head, review state, and check state
+                // refresh together from the re-polled record (see
+                // `refresh_polled_review_state`): they are
+                // server-derived display state, not triage. The
+                // refresh runs here, before any field is moved
+                // out of the incoming record below.
+                existing.refresh_polled_review_state(&record);
                 existing.title = record.title;
                 existing.author = record.author;
                 existing.binding = incoming_binding;
@@ -8177,6 +8394,7 @@ fn review_state(pr: &PullRequest) -> ReviewSignal {
             state: r.state.as_str().to_string(),
             when: r.when.clone(),
             event_id: r.event_id,
+            commit_id: None,
         })
         .collect();
     let state = if reviews
@@ -10415,18 +10633,19 @@ pub fn classification_fingerprint(
     binding: &Option<ReviewBinding>,
 ) -> String {
     let mut snapshot = scrubbed_snapshot(snapshot);
-    // `when` and `event_id` on each review are the same class:
-    // the server timestamp and id of a review event, not the
-    // content it classified. They must be blanked too, or the
-    // first serialization after a field was introduced flips
-    // every fingerprint at once (old files lack the key; new
-    // ones emit `"when":null`) and reposts every comment. This
-    // fingerprint is the comment and escalation identity, not
-    // the grace identity (see `content_fingerprint`), so the
-    // blanking never restarts a grace.
+    // `when`, `event_id`, and `commit_id` on each review are the
+    // same class: the server timestamp, id, and reviewed head of
+    // a review event, not the content it classified. They must be
+    // blanked too, or the first serialization after a field was
+    // introduced flips every fingerprint at once (old files lack
+    // the key; new ones emit `"when":null`) and reposts every
+    // comment. This fingerprint is the comment and escalation
+    // identity, not the grace identity (see `content_fingerprint`),
+    // so the blanking never restarts a grace.
     snapshot.review.reviews.iter_mut().for_each(|review| {
         review.when = None;
         review.event_id = None;
+        review.commit_id = None;
     });
     hash_fingerprint(ruleset_version, &snapshot, binding)
 }
@@ -20544,6 +20763,336 @@ mod tests {
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
+    #[test]
+    fn upsert_marks_states_stale_when_head_moves_and_sha_unknown() {
+        // A stored approval and green checks read before the SHA
+        // fields existed carry no SHA: their provenance is
+        // unknown, so a head move past them with both reads
+        // failed marks both states `stale` instead of passing
+        // the old head's verdicts off as the current head's.
+        // The entries stay — they carry the head they were given
+        // for — and the SHAs stay empty: no read happened.
+        let path = tmp_path("upsert-stale-legacy");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "approved".to_string();
+        record.reviews = vec![ReviewEntry {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        record.check_state = "success".to_string();
+        record.checks = vec![CheckEntry {
+            name: "ci".to_string(),
+            app: "github-actions".to_string(),
+            state: "success".to_string(),
+            when: None,
+            event_id: Some(1),
+        }];
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "bbb2222".to_string();
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "stale");
+        assert_eq!(stored.review_sha, "");
+        assert_eq!(stored.reviews.len(), 1);
+        assert_eq!(stored.check_state, "stale");
+        assert_eq!(stored.check_sha, "");
+        assert_eq!(stored.checks.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_marks_states_stale_when_head_moves_and_sha_unknown_for_human_decided_record() {
+        // The human-decided branch marks stale the same way as
+        // the normal branch: a decided record whose approval and
+        // checks carry no SHA reads `stale` once the head moves
+        // past them with both reads failed.
+        let path = tmp_path("upsert-stale-legacy-decided");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "approved".to_string();
+        record.check_state = "success".to_string();
+        assert!(q.upsert(record));
+        assert!(q
+            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+            .unwrap());
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "bbb2222".to_string();
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "stale");
+        assert_eq!(stored.check_state, "stale");
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
+        assert_eq!(stored.status, "terminal");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_marks_none_states_stale_when_head_moves_and_read_fails() {
+        // `none` is a determination for the old head, not a
+        // standing fact: a head move with both reads failed
+        // marks both states `stale` instead of claiming the new
+        // head has no verdicts and no checks.
+        let path = tmp_path("upsert-stale-none");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "none".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.check_state = "none".to_string();
+        record.check_sha = "aaa1111".to_string();
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "bbb2222".to_string();
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "stale");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.check_state, "stale");
+        assert_eq!(stored.check_sha, "aaa1111");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_marks_none_states_stale_when_head_moves_and_read_fails_for_human_decided_record() {
+        // The human-decided branch marks `none` stale the same
+        // way as the normal branch.
+        let path = tmp_path("upsert-stale-none-decided");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "none".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.check_state = "none".to_string();
+        record.check_sha = "aaa1111".to_string();
+        assert!(q.upsert(record));
+        assert!(q
+            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+            .unwrap());
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "bbb2222".to_string();
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "stale");
+        assert_eq!(stored.check_state, "stale");
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_demotes_approved_to_asked_pending_when_read_fails_and_listing_reasks() {
+        // A failed review read loses the re-request the listing
+        // carries: the stored approval is for the same head, so the
+        // stale arm does not fire — but the listing shows the
+        // approver asked again, and an outstanding ask dominates an
+        // approval, so the state reads `asked_pending` instead of
+        // passing the approval off as current. The entries stay:
+        // they carry the approval with its reviewed SHA.
+        let path = tmp_path("upsert-demote-reask");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "approved".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.reviews = vec![ReviewEntry {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "aaa1111".to_string();
+        fresh.asked_reviewers = vec!["plusky".to_string()];
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "asked_pending");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.reviews.len(), 1);
+        assert_eq!(stored.asked_reviewers, vec!["plusky".to_string()]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_demotes_approved_to_asked_pending_when_read_fails_and_listing_reasks_for_human_decided_record(
+    ) {
+        // The human-decided branch demotes the same way as the
+        // normal branch: a team still listed as asked after the
+        // approval reads `asked_pending` on a failed read.
+        let path = tmp_path("upsert-demote-reask-decided");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "approved".to_string();
+        record.review_sha = "aaa1111".to_string();
+        assert!(q.upsert(record));
+        assert!(q
+            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+            .unwrap());
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "aaa1111".to_string();
+        fresh.asked_teams = vec!["reviewers".to_string()];
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "asked_pending");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.asked_teams, vec!["reviewers".to_string()]);
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_demotes_none_to_asked_pending_when_read_fails_and_listing_reasks() {
+        // Same demotion for a stored `none`: the last read found
+        // no verdicts, but the listing now asks — the ask is newer
+        // information than the stored absence of verdicts, so the
+        // state reads `asked_pending` instead of passing the old
+        // `none` off as current.
+        let path = tmp_path("upsert-demote-reask-none");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "none".to_string();
+        record.review_sha = "aaa1111".to_string();
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "aaa1111".to_string();
+        fresh.asked_reviewers = vec!["plusky".to_string()];
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "asked_pending");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.reviews.len(), 0);
+        assert_eq!(stored.asked_reviewers, vec!["plusky".to_string()]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
     fn test_notifier() -> (Notifier, Arc<FakeHttpClient>) {
         // Canned 200s, so the posts succeed and the event is marked
         // sent (without them the fake fails the post and the next
@@ -25060,6 +25609,7 @@ mod tests {
                     state: "approved".to_string(),
                     when: None,
                     event_id: None,
+                    commit_id: None,
                 }],
                 head_commit: Some("srcmd5".to_string()),
                 reason: None,
@@ -32058,6 +32608,7 @@ mod tests {
             state: "approved".to_string(),
             when: Some("2025-12-25T00:58:20Z".to_string()),
             event_id: None,
+            commit_id: None,
         }];
         let mut without_when = with_when.clone();
         without_when.review.reviews[0].when = None;
@@ -32091,6 +32642,7 @@ mod tests {
             state: "approved".to_string(),
             when: None,
             event_id: Some(987654),
+            commit_id: None,
         }];
         let mut without_id = with_id.clone();
         without_id.review.reviews[0].event_id = None;
@@ -32104,6 +32656,69 @@ mod tests {
         let new_file = serialized.replace("\"event_id\":987654", "\"event_id\":null");
         let from_new: SignalSnapshot = serde_json::from_str(&new_file).unwrap();
         assert_eq!(base, classification_fingerprint("1", &from_new, &None));
+    }
+
+    #[test]
+    fn classification_fingerprint_ignores_review_commit_id() {
+        // `commit_id` is the head a verdict was submitted against:
+        // event attribution, like `when` and `event_id` — not
+        // classified content. A snapshot with a commit id, the same
+        // snapshot without one, and the two serializations an
+        // upgrade produces (the old file without the key, the new
+        // one with `"commit_id":null`) all hash identically, or the
+        // upgrade reposts every comment at once.
+        let mut with_id = trivial_snapshot();
+        with_id.review.reviews = vec![ReviewEntry {
+            reviewer: "alice".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        let mut without_id = with_id.clone();
+        without_id.review.reviews[0].commit_id = None;
+        let base = classification_fingerprint("1", &with_id, &None);
+        assert_eq!(base, classification_fingerprint("1", &without_id, &None));
+        // The old file has no `commit_id` key at all; the new one
+        // emits `"commit_id":null`. Both must hash like the snapshot
+        // above.
+        let serialized = serde_json::to_string(&with_id).unwrap();
+        let old_file = serialized.replace(",\"commit_id\":\"aaa1111\"", "");
+        assert_ne!(old_file, serialized);
+        let from_old: SignalSnapshot = serde_json::from_str(&old_file).unwrap();
+        assert_eq!(base, classification_fingerprint("1", &from_old, &None));
+        let new_file = serialized.replace("\"commit_id\":\"aaa1111\"", "\"commit_id\":null");
+        let from_new: SignalSnapshot = serde_json::from_str(&new_file).unwrap();
+        assert_eq!(base, classification_fingerprint("1", &from_new, &None));
+    }
+
+    #[test]
+    fn classification_fingerprint_pins_legacy_snapshot_without_commit_id() {
+        // The fingerprint of a snapshot written before `commit_id`
+        // existed is pinned: a review-entry field added after the
+        // snapshot was written must never move it, or every stored
+        // fingerprint stops matching and the comment and escalation
+        // dedup reposts at once. The snapshot below carries one
+        // approval and no `commit_id` key anywhere — the legacy
+        // file, by construction.
+        let mut snapshot = trivial_snapshot();
+        snapshot.review.reviews = vec![ReviewEntry {
+            reviewer: "alice".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: None,
+        }];
+        let serialized = serde_json::to_string(&snapshot).unwrap();
+        assert!(!serialized.contains("commit_id"));
+        let legacy: SignalSnapshot = serde_json::from_str(&serialized).unwrap();
+        let pinned = classification_fingerprint("1", &legacy, &None);
+        assert_eq!(pinned, "5b36212e2e1e8477");
+        // A fresh snapshot carrying the commit id hashes the same:
+        // the field is event attribution, not classified content.
+        let mut with_id = snapshot;
+        with_id.review.reviews[0].commit_id = Some("aaa1111".to_string());
+        assert_eq!(classification_fingerprint("1", &with_id, &None), pinned);
     }
 
     #[test]
@@ -32430,6 +33045,7 @@ mod tests {
             state: "approved".to_string(),
             when: Some("2025-12-25T00:58:20Z".to_string()),
             event_id: None,
+            commit_id: None,
         }];
         assert_eq!(
             content_fingerprint("1", &before, &None),
@@ -39886,6 +40502,7 @@ mod tests {
             state: "approved".to_string(),
             when: Some(FOLLOW_UP_APPROVED_AT.to_string()),
             event_id: None,
+            commit_id: None,
         }];
         queue.set_signal_snapshot(
             "default",
@@ -41898,6 +42515,7 @@ mod tests {
             state: "approved".to_string(),
             when: Some("2025-12-25T00:58:20Z".to_string()),
             event_id: None,
+            commit_id: None,
         }];
         queue.set_signal_snapshot(
             "default",

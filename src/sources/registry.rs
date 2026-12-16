@@ -152,6 +152,13 @@ fn summary_to_item(
         assignees: Vec::new(),
         asked_reviewers: Vec::new(),
         asked_teams: Vec::new(),
+        head: String::new(),
+        review_state: String::new(),
+        reviews: Vec::new(),
+        review_sha: String::new(),
+        check_state: String::new(),
+        checks: Vec::new(),
+        check_sha: String::new(),
     })
 }
 
