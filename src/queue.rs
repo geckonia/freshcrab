@@ -1948,16 +1948,20 @@ impl QueueEntry {
         self.package == package && self.instance == instance
     }
 
-    /// True when this entry's handover run finished: its
-    /// handover file shows a completion. Reclaim and
-    /// content-silence escalation both leave such a run parked
-    /// for collect, which owns it — reclaiming or escalating it
-    /// would drop the run collect is about to finish.
+    /// True when this entry's handover run finished with a
+    /// watcher-attested completion for this run: the watcher
+    /// marked the pair `completed` (or `collected`) and the
+    /// file names this run. A completion sidecar alone proves
+    /// nothing, and a file naming another run proves nothing
+    /// about this one. Reclaim and content-silence escalation
+    /// both leave such a run parked for collect, which owns
+    /// it — reclaiming or escalating it would drop the run
+    /// collect is about to finish.
     pub(crate) fn muse_spawn_finished(&self) -> bool {
         self.spawn_record.as_ref().is_some_and(|spawn| {
             spawn.backend.is_handover()
                 && spawn.handover_path.as_deref().is_some_and(|path| {
-                    crate::handover::handover_completion_present(Path::new(path))
+                    crate::handover::handover_completion_present_for(Path::new(path), &spawn.run_id)
                 })
         })
     }
@@ -7242,10 +7246,12 @@ impl Queue {
     ) -> Result<ReclaimReport, QueueError> {
         let reclaimable: Vec<(String, String, Option<String>, Option<AgentBackend>)> = self
             .reclaimable_entries(now)
-            // A finished Muse run stays parked for collect: the worker
-            // wrote its completion, so the
+            // A finished Muse run stays parked for collect: the watcher
+            // attested its completion for this run, so the
             // next cycle collects it instead of reclaiming the
-            // spawn and the handover away from under it.
+            // spawn and the handover away from under it. An
+            // unattested completion sidecar is not a finish:
+            // the run is reclaimed like any other stale run.
             .filter(|e| !e.muse_spawn_finished())
             .map(|e| {
                 (
@@ -7496,10 +7502,12 @@ impl Queue {
             .iter()
             .filter(|e| e.status == "in_progress" || e.status == "pending")
             // A finished Muse run is not content-silent (Low 2):
-            // its worker is done, so frozen content is the verdict
-            // pending, not a hung worker — collect owns it, and
-            // escalating would park it out of collect's reach
-            // until human triage.
+            // its worker is done — the watcher attested the
+            // completion for this run — so frozen content is the
+            // verdict pending, not a hung worker — collect owns
+            // it, and escalating would park it out of collect's
+            // reach until human triage. An unattested sidecar
+            // is not a finish, so such a run still escalates.
             .filter(|e| !e.muse_spawn_finished())
             .filter_map(|e| {
                 e.lock
@@ -15647,6 +15655,156 @@ mod tests {
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(&handover_path);
+    }
+
+    fn write_muse_handover_for_test(
+        path: &std::path::Path,
+        workdir: &std::path::Path,
+        state: &str,
+        run_id: &str,
+    ) {
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "run_id": run_id,
+                "backend": "muse",
+                "package": "foo",
+                "instance": "",
+                "factory_version": "1.9",
+                "upstream_version": "2.0",
+                "target": "factory",
+                "kind": "routine",
+                "brief_text": "brief",
+                "plan": {
+                    "package": "foo",
+                    "instance": "",
+                    "factory_version": "1.9",
+                    "upstream_version": "2.0",
+                    "source": "repology",
+                    "devel_project": null,
+                    "devel_package": null,
+                    "branch_project": null,
+                    "kind": "routine",
+                    "target": "factory",
+                    "changes_entry": "- Update to 2.0.",
+                    "description": "Update foo to 2.0.",
+                    "cves": [],
+                    "cve_regression_test": null
+                },
+                "workdir": workdir.display().to_string(),
+                "completion_path": workdir.join("completion.json").display().to_string(),
+                "verdict_path": workdir.join("verdict.json").display().to_string(),
+                "log_path": workdir.join("agent-log.txt").display().to_string(),
+                "heartbeat": {"package": "foo", "instance": ""},
+                "max_run_secs": 21600,
+                "state": state,
+                "created_at": "2026-12-12T09:58:29Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn muse_spawn_finished_needs_attested_completion_for_this_run() {
+        // The finished predicate is the watcher-attested pair
+        // for this run only: an unattested sidecar, and a
+        // completed file naming another run, both read as
+        // unfinished — reclaim, content-silence escalation,
+        // and stale takeover act on them instead of parking
+        // them for a collect that can never finish them.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let workdir = dir.path().join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let handover_path = dir.path().join("run-1.json");
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.spawn_record = Some(SpawnRecord::new_muse(
+            "run-1",
+            handover_path.to_str().unwrap(),
+            workdir.to_str().unwrap(),
+        ));
+        // Requested with no sidecar: unfinished.
+        write_muse_handover_for_test(&handover_path, &workdir, "requested", "run-1");
+        assert!(!entry.muse_spawn_finished());
+        // Requested with a sidecar: still unfinished — the
+        // sidecar alone never attests the run.
+        std::fs::write(workdir.join("completion.json"), "{}").unwrap();
+        assert!(!entry.muse_spawn_finished());
+        // Completed for this run: finished.
+        write_muse_handover_for_test(&handover_path, &workdir, "completed", "run-1");
+        assert!(entry.muse_spawn_finished());
+        // Completed for another run: unfinished for this one.
+        write_muse_handover_for_test(&handover_path, &workdir, "completed", "run-2");
+        assert!(!entry.muse_spawn_finished());
+        // Collected for this run: finished.
+        write_muse_handover_for_test(&handover_path, &workdir, "collected", "run-1");
+        assert!(entry.muse_spawn_finished());
+        // No spawn record: unfinished.
+        entry.spawn_record = None;
+        assert!(!entry.muse_spawn_finished());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_stale_reclaims_unattested_sidecar_run() {
+        // A stale Muse run whose completion sidecar is present
+        // but the watcher never marked `completed` is not
+        // finished: reclaim revokes it and requeues a fresh
+        // run instead of parking it for a collect that can
+        // never finish it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let workdir = dir.path().join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        std::fs::write(workdir.join("completion.json"), "{}").unwrap();
+        let handover_path = dir.path().join("run-1.json");
+        write_muse_handover_for_test(&handover_path, &workdir, "requested", "run-1");
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse(
+                "run-1",
+                handover_path.to_str().unwrap(),
+                workdir.to_str().unwrap(),
+            ),
+            &live(),
+        )
+        .unwrap();
+        let report = q.reclaim_stale(4600, &live()).unwrap();
+        assert_eq!(report.requeued, 1);
+        assert_eq!(report.parked, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.spawn_record.is_none());
+        // The requested handover was removed by the revoke, so
+        // no attested completion is left behind for collect.
+        assert!(!handover_path.exists());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

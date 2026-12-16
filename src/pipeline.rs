@@ -1259,24 +1259,25 @@ fn collect_handover_entry(
         return Ok(false);
     }
     // `revoked` is reclaim's mark: the run was stale when the
-    // revoke ran. Without a completion the run has not finished:
-    // park without a heartbeat, like the absent arm above, so
-    // reclaim clears the spawn and requeues a fresh run. With a
-    // completion present the run finished but the pair is
-    // unattested — the watcher never marked it `completed` — so
-    // collect cannot trust the verdict sidecar, and parking it
-    // would pin the entry forever: reclaim and content-silence
-    // escalation both leave finished runs for collect, which
-    // owns them, and collect would never finish this one. It
-    // escalates for triage instead (see
-    // `escalate_revoked_finished_run`) — unless a fresh read
-    // shows the watcher marked the pair `completed` since the
-    // `read_live` above, in which case the pair is attested
-    // and the normal path below files it.
+    // revoke ran. Without a watcher-attested completion the run
+    // has not finished: park without a heartbeat, like the
+    // absent arm above, so reclaim clears the spawn and
+    // requeues a fresh run. A completion sidecar alone proves
+    // nothing — the watcher never marked the pair `completed`,
+    // so collect cannot trust the verdict sidecar — and parking
+    // no longer pins the entry: reclaim and content-silence
+    // escalation leave only attested-finished runs for collect,
+    // so the next reclaim cycle picks this one up. Only a
+    // fresh read showing the watcher marked the pair
+    // `completed` since the `read_live` above files it: the
+    // pair is attested and the normal path below files it. A
+    // fresh read that no longer shows the attested pair the
+    // presence check just saw is a race, and it escalates for
+    // triage instead (see `escalate_revoked_finished_run`).
     if handover.state == HANDOVER_STATE_REVOKED {
         if !crate::handover::handover_completion_present(std::path::Path::new(handover_path)) {
             eprintln!(
-                "collect: {}: handover revoked and no completion present, leaving parked without a heartbeat",
+                "collect: {}: handover revoked and no attested completion, leaving parked without a heartbeat",
                 entry.package
             );
             return Ok(false);
@@ -1638,7 +1639,7 @@ fn collect_handover_entry(
         // between the read and the write refuses the guarded
         // write and maps to `NotCompleted`, so it is left in
         // place the same way.
-        match mark_handover_collected(std::path::Path::new(handover_path)) {
+        match mark_handover_collected(std::path::Path::new(handover_path), &spawn.run_id) {
             Ok(MarkCollectedOutcome::Marked) | Ok(MarkCollectedOutcome::Gone) => {}
             Ok(MarkCollectedOutcome::NotCompleted) => {
                 eprintln!(
@@ -15789,15 +15790,16 @@ mod tests {
     }
 
     #[test]
-    fn collect_muse_revoked_finished_run_escalates() {
+    fn collect_muse_revoked_unattested_sidecar_parks() {
         // A revoked handover whose run finished anyway: the
         // completion is present but the watcher never marked the
         // pair `completed`, so the verdict sidecar is unattested
         // — even a perfectly formed delegate GO must not file.
-        // The entry escalates for triage instead of pinning
-        // forever: reclaim and content-silence both leave
-        // finished runs for collect, and collect would never
-        // finish this one.
+        // The run parks without a heartbeat instead of
+        // escalating: reclaim and content-silence escalation
+        // leave only attested-finished runs for collect, so the
+        // next reclaim cycle clears the spawn and requeues a
+        // fresh run instead of pinning the entry forever.
         let (dir, mut queue, dry, workdir, completion, verdict) =
             muse_valid_setup("muse-revoked-finished", "revoked", false);
         write_muse_completion(&workdir, &completion);
@@ -15805,19 +15807,9 @@ mod tests {
         let report = muse_collect(&mut queue, &dry, &mut None);
         assert_eq!(report.stuck, 0);
         assert_eq!(report.filed, 0);
-        assert_eq!(report.escalated, 1);
+        assert_eq!(report.escalated, 0);
         let stored = queue.find("foo").unwrap();
-        assert_eq!(stored.status, "escalated");
-        assert!(stored.spawn_record.is_none());
-        assert!(
-            stored
-                .escalation_reason
-                .as_deref()
-                .unwrap()
-                .contains("watcher never attested"),
-            "{:?}",
-            stored.escalation_reason
-        );
+        assert!(stored.spawn_record.is_some());
         // The handover stays revoked: no collect mark, and the
         // verdict was never trusted.
         let handover = read_muse_handover(&dir.join("handover").join("run-1.json"));
@@ -15826,21 +15818,20 @@ mod tests {
     }
 
     #[test]
-    fn collect_muse_revoked_finished_run_escalates_without_a_verdict() {
+    fn collect_muse_revoked_unattested_completion_parks() {
         // Same disposition with no verdict sidecar at all: the
         // watcher never attested the pair either way, so the run
-        // escalates for triage instead of parking on a delegate
-        // that may never be spawned.
+        // parks without a heartbeat for reclaim to requeue
+        // instead of escalating for triage.
         let (dir, mut queue, dry, workdir, completion, _verdict) =
             muse_valid_setup("muse-revoked-finished-no-verdict", "revoked", false);
         write_muse_completion(&workdir, &completion);
         let report = muse_collect(&mut queue, &dry, &mut None);
         assert_eq!(report.stuck, 0);
         assert_eq!(report.filed, 0);
-        assert_eq!(report.escalated, 1);
+        assert_eq!(report.escalated, 0);
         let stored = queue.find("foo").unwrap();
-        assert_eq!(stored.status, "escalated");
-        assert!(stored.spawn_record.is_none());
+        assert!(stored.spawn_record.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
