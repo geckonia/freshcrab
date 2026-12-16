@@ -67,9 +67,10 @@ impl From<QueueError> for ReviewQueueError {
 /// on the error (`with_status(429)`) so the 429 distinction
 /// survives the hop as structured data instead of text: a caller
 /// that needs it reads [`is_rate_limited_geectl`], never the
-/// message. Any other failure is a network error, with the
-/// original message kept. The mapping keys on the variant, never
-/// on the error text.
+/// message. A timeout is geectl's `Timeout` kind, so the timeout
+/// distinction survives the hop the same way. Any other failure is
+/// a network error, with the original message kept. The mapping
+/// keys on the variant, never on the error text.
 pub(crate) fn http_to_geectl(e: &HttpError) -> geectl::error::GeectlError {
     use geectl::error::{ErrorKind, GeectlError};
     match e {
@@ -79,6 +80,7 @@ pub(crate) fn http_to_geectl(e: &HttpError) -> geectl::error::GeectlError {
         HttpError::RateLimited(msg) => {
             GeectlError::new(ErrorKind::ServerError, msg.clone()).with_status(429)
         }
+        HttpError::Timeout(msg) => GeectlError::new(ErrorKind::Timeout, msg.clone()),
         HttpError::Other(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
     }
 }
@@ -226,6 +228,16 @@ mod tests {
         let other = http_to_geectl(&HttpError::Other("timeout".to_string()));
         assert_eq!(other.kind(), GeectlErrorKind::NetworkError);
         assert!(!is_rate_limited_geectl(&other));
+    }
+
+    #[test]
+    fn http_to_geectl_maps_timeout_to_the_timeout_kind() {
+        // A timeout crosses the hop as geectl's Timeout kind, not
+        // NetworkError: a caller that retries on timeouts keys on
+        // the kind, never on the message text.
+        let mapped = http_to_geectl(&HttpError::Timeout("timed out".to_string()));
+        assert_eq!(mapped.kind(), GeectlErrorKind::Timeout);
+        assert!(!is_rate_limited_geectl(&mapped));
     }
 
     #[test]

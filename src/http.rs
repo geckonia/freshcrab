@@ -47,8 +47,13 @@ pub enum HttpError {
     /// The server rate-limited the call (HTTP 429). Carries the
     /// underlying error text (e.g. `http status: 429`).
     RateLimited(String),
-    /// Any other HTTP or transport failure (other statuses, timeouts,
-    /// DNS, unreadable bodies). Carries the underlying error text.
+    /// The call timed out. Carries the underlying error text. A
+    /// caller that needs the distinction — a timeout is transient
+    /// and worth retrying, unlike a bad request — reads this
+    /// variant, not the error text.
+    Timeout(String),
+    /// Any other HTTP or transport failure (other statuses, DNS,
+    /// unreadable bodies). Carries the underlying error text.
     Other(String),
 }
 
@@ -72,6 +77,11 @@ impl HttpError {
     pub fn is_rate_limited(&self) -> bool {
         matches!(self, HttpError::RateLimited(_))
     }
+
+    /// True when the call timed out.
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, HttpError::Timeout(_))
+    }
 }
 
 impl fmt::Display for HttpError {
@@ -81,6 +91,7 @@ impl fmt::Display for HttpError {
             HttpError::BadRequest(msg) => write!(f, "http error (bad request): {msg}"),
             HttpError::NotFound(msg) => write!(f, "http error (not found): {msg}"),
             HttpError::RateLimited(msg) => write!(f, "http error (rate limited): {msg}"),
+            HttpError::Timeout(msg) => write!(f, "http error (timed out): {msg}"),
             HttpError::Other(msg) => write!(f, "http error: {msg}"),
         }
     }
@@ -90,13 +101,15 @@ impl std::error::Error for HttpError {}
 
 /// Map a ureq error to [`HttpError`] for an unauthenticated read:
 /// every failure is a plain failure, 401/403 included. A 429 is
-/// still its own variant: the status decides it here, so a caller
-/// that keys on the variant never reads the error text.
+/// still its own variant, and so is a timeout: the status — or the
+/// error kind — decides it here, so a caller that keys on the
+/// variant never reads the error text.
 fn map_ureq_error(e: ureq::Error) -> HttpError {
     match e {
         ureq::Error::StatusCode(400) => HttpError::BadRequest(e.to_string()),
         ureq::Error::StatusCode(404) => HttpError::NotFound(e.to_string()),
         ureq::Error::StatusCode(429) => HttpError::RateLimited(e.to_string()),
+        ureq::Error::Timeout(_) => HttpError::Timeout(e.to_string()),
         other => HttpError::Other(other.to_string()),
     }
 }
@@ -125,7 +138,8 @@ pub(crate) fn scrub_webhook_url(url: &str, msg: &str) -> String {
 /// message never carries the URL; the channel (named by the caller)
 /// is the only identifier a send failure gets. A 429 is a rate
 /// limit, like on the other mappers: the status decides it, and
-/// the text is scrubbed like any other error.
+/// the text is scrubbed like any other error. A timeout is its own
+/// variant too: the error kind decides it, scrubbed the same way.
 fn map_ureq_webhook_error(url: &str, e: ureq::Error) -> HttpError {
     let text = e.to_string();
     match e {
@@ -133,13 +147,15 @@ fn map_ureq_webhook_error(url: &str, e: ureq::Error) -> HttpError {
         ureq::Error::StatusCode(400) => HttpError::BadRequest(scrub_webhook_url(url, &text)),
         ureq::Error::StatusCode(404) => HttpError::NotFound(scrub_webhook_url(url, &text)),
         ureq::Error::StatusCode(429) => HttpError::RateLimited(scrub_webhook_url(url, &text)),
+        ureq::Error::Timeout(_) => HttpError::Timeout(scrub_webhook_url(url, &text)),
         _ => HttpError::Other(scrub_webhook_url(url, &text)),
     }
 }
 
 /// Map a ureq error to [`HttpError`] for a credentialed call
 /// (`get_auth`, `post` with credentials): 401/403 is an auth rejection, 429
-/// is a rate limit, everything else is a plain failure. ureq reports
+/// is a rate limit, a timeout is its own variant, everything else
+/// is a plain failure. ureq reports
 /// non-2xx statuses as `Error::StatusCode` (its `http_status_as_error`
 /// default is on), so the status is available here without inspecting
 /// a response — and the rate-limit check keys on that status, never
@@ -152,6 +168,7 @@ fn map_ureq_auth_error(e: ureq::Error) -> HttpError {
         }
         ureq::Error::StatusCode(404) => HttpError::NotFound(e.to_string()),
         ureq::Error::StatusCode(429) => HttpError::RateLimited(e.to_string()),
+        ureq::Error::Timeout(_) => HttpError::Timeout(e.to_string()),
         other => HttpError::Other(other.to_string()),
     }
 }
@@ -2135,6 +2152,28 @@ mod tests {
         assert!(err.is_rate_limited());
         assert!(!err.is_auth_rejected());
         assert!(!err.is_not_found());
+    }
+
+    #[test]
+    fn ureq_mappers_map_timeout_to_the_timeout_variant() {
+        // A ureq timeout maps to the Timeout variant on every
+        // mapper — the timeout check keys on the variant, never on
+        // the error text — and a timeout is neither a rate limit
+        // nor an auth rejection nor a 404.
+        for err in [
+            map_ureq_error(ureq::Error::Timeout(ureq::Timeout::Global)),
+            map_ureq_auth_error(ureq::Error::Timeout(ureq::Timeout::Global)),
+            map_ureq_webhook_error(
+                "https://discord.example/hook/SECRET-TOKEN",
+                ureq::Error::Timeout(ureq::Timeout::Global),
+            ),
+        ] {
+            assert!(err.is_timeout());
+            assert!(!err.is_rate_limited());
+            assert!(!err.is_auth_rejected());
+            assert!(!err.is_not_found());
+            assert!(!err.to_string().contains("SECRET-TOKEN"));
+        }
     }
 
     #[test]
