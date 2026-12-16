@@ -2385,7 +2385,8 @@ mod tests {
         assert!(brief.contains("never write `verdict.json`"));
         assert!(brief.contains("- Package: foo (instance default)"));
         assert!(brief.contains("/srv/freshcrab"));
-        assert!(brief.contains("/srv/freshcrab/worktrees/freshcrab-muse-run-1"));
+        assert!(brief.contains("CARGO_PROFILE_DEV_DEBUG=0 cargo run"));
+        assert!(brief.contains("--target-dir /srv/freshcrab/worktrees/freshcrab-muse-run-1/target"));
         // Steps 1-6 survive verbatim.
         assert!(brief.contains("1. **Branch from the devel project.**"));
         assert!(brief.contains("6. **Adversarial audit.**"));
