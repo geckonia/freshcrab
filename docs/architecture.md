@@ -1044,8 +1044,11 @@ every value is labelled store-read.
   a configured `ui_bind` moves the server: a specific address is
   reachable at that address, while a wildcard (`0.0.0.0` or `::`)
   listens on all interfaces and is reached at a host address with
-  the configured `ui_port`. A published port (`-p`) cannot reach it: the forward
-  lands on the container's own address, where nothing listens.
+  the configured `ui_port`. A published port (`-p`) cannot reach a
+  loopback-bound server: the forward lands on the container's own
+  address, where nothing listens. On a bridge network instead, a
+  wildcard bind listens on the container interface and needs the
+  published port for host access.
 - Routes: `GET /` (the dashboard page), `GET /api/queue` (the same
   list as JSON), `GET /item?...` and `GET /api/item?...` (one item
   as HTML or JSON), `GET /api/budget` (the budget panel as JSON),
