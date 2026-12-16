@@ -6229,6 +6229,13 @@ mod tests {
             assignees: vec!["octocat".to_string()],
             asked_reviewers: vec!["carol".to_string()],
             asked_teams: vec!["reviewers".to_string()],
+            head: String::new(),
+            review_state: String::new(),
+            reviews: Vec::new(),
+            review_sha: String::new(),
+            check_state: String::new(),
+            checks: Vec::new(),
+            check_sha: String::new(),
         };
         let row = ReviewRow::from(&github);
         assert_eq!(row.handle, "github:github.com:geckonia/freshcrab#12");

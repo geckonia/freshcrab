@@ -256,6 +256,50 @@ pub enum ItemKind {
     Bug,
 }
 
+/// One reviewer's latest submitted verdict on a polled item, in
+/// the `ReviewSignal` vocabulary (`approved` |
+/// `changes_requested`): the carrier from the poll to the ingest,
+/// which maps it onto `ReviewEntry` on the record. A reviewer
+/// whose latest review carries no verdict (a comment, a pending
+/// review, a dismissed verdict) holds no entry here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceReview {
+    /// The reviewer's login.
+    pub reviewer: String,
+    /// The latest submitted verdict's state spelling.
+    pub state: String,
+    /// When the verdict was given (the server timestamp).
+    pub when: Option<String>,
+    /// The server-side review-event id.
+    pub event_id: Option<i64>,
+    /// The head the verdict was submitted against (the review's
+    /// `commit_id`). None when the server sent none: such a verdict
+    /// cannot be attributed to any head, so it reads stale, never
+    /// current (see `collapse_reviews`).
+    pub commit_id: Option<String>,
+}
+
+/// One check's latest run on a polled item, in the check-state
+/// vocabulary (`success` | `failure` | `pending` | `neutral` |
+/// `skipped`): the carrier from the poll to the ingest, which maps
+/// it onto `CheckEntry` on the record. A check whose latest run
+/// carries no verdict (a neutral or skipped conclusion) holds an
+/// entry here — unlike a review, a neutral check is still a run
+/// that happened, and the entry is what proves the aggregate was
+/// read, not assumed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceCheck {
+    /// The check's name.
+    pub name: String,
+    /// The latest run's state spelling.
+    pub state: String,
+    /// When the run finished (the server timestamp). None for a
+    /// run that has not finished, or when the server carries none.
+    pub when: Option<String>,
+    /// The server-side check-run id.
+    pub event_id: Option<i64>,
+}
+
 /// One item a forge source polled. The `handle` is the queue key:
 /// `obs:<instance>:<id>`, `gitea:<instance>:<owner>/<repo>#<number>`,
 /// `bugzilla:<instance>:<id>`, `jira:<instance>:<key>` — one record
@@ -305,6 +349,41 @@ pub struct SourceItem {
     /// them; empty when the poll does not carry team asks. GitLab
     /// has no team review-request, so its poll leaves this empty.
     pub asked_teams: Vec<String>,
+    /// The head commit SHA of the pull request, when the poll
+    /// carries it (GitHub list `head.sha`); empty when the poll
+    /// does not carry a head. Only GitHub carries it today.
+    pub head: String,
+    /// The collapsed review state of the pull request:
+    /// `approved` | `changes_requested` | `asked_pending` |
+    /// `none`; empty when the reviews were not read. Only GitHub
+    /// carries it today.
+    pub review_state: String,
+    /// One entry per reviewer holding a submitted verdict, latest
+    /// verdict each, in first-seen order; empty when the reviews
+    /// were not read or no reviewer holds a verdict. Only GitHub
+    /// carries it today.
+    pub reviews: Vec<SourceReview>,
+    /// The head SHA the `review_state` was read at (the poll's
+    /// head when the read happened); empty when the reviews were
+    /// not read. A state whose SHA differs from `head` is stale
+    /// for that head — it was read before the push that moved it
+    /// — and the upsert marks it so instead of passing the old
+    /// head's verdicts off as the current head's. Only GitHub
+    /// carries it today.
+    pub review_sha: String,
+    /// The collapsed check state of the pull request: `failed` |
+    /// `pending` | `success` | `none`; empty when the check runs
+    /// were not read. Only GitHub carries it today.
+    pub check_state: String,
+    /// One entry per check name, latest run each, in first-seen
+    /// order; empty when the check runs were not read or no check
+    /// ran. Only GitHub carries it today.
+    pub checks: Vec<SourceCheck>,
+    /// The head SHA the `check_state` was read at (the poll's
+    /// head when the read happened); empty when the check runs
+    /// were not read. Same staleness rule as `review_sha`. Only
+    /// GitHub carries it today.
+    pub check_sha: String,
 }
 
 /// A poll failure. A down forge is a skip (the registry records it

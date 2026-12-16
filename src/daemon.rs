@@ -51,7 +51,8 @@ use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, Token
 use crate::pipeline::{reclaim_for_cycle, run_pipeline_once};
 use crate::queue::{now_unix, HygieneFirstSeen, Queue, ReclaimSummary};
 use crate::review_queue::{
-    credential_ref_for, enumerate_instances, Instance, ReviewQueue, ReviewQueueError, ReviewRecord,
+    credential_ref_for, enumerate_instances, CheckEntry, Instance, ReviewEntry, ReviewQueue,
+    ReviewQueueError, ReviewRecord,
 };
 use crate::sources::registry::{build_registry, DownSet, ForgePoll, PollOutcome};
 use crate::sources::{env_token, tokens_for_hosts, ForgeKind, HostTokens, PollScope, SourceItem};
@@ -446,6 +447,41 @@ fn ingest_poll_items_with_vars(
         // carry one; every other forge leaves it empty.
         if item.forge == ForgeKind::Bugwarden {
             record.bugzilla_status = item.status.clone();
+        }
+        // The GitHub head and review state ride on the record
+        // beside the queue status the same way: a catch-up loop
+        // that cannot show the head a review state was read at
+        // cannot judge it. Only GitHub items carry them; every
+        // other forge leaves them empty.
+        if item.forge == ForgeKind::GitHub {
+            record.head = item.head.clone();
+            record.asked_reviewers = item.asked_reviewers.clone();
+            record.asked_teams = item.asked_teams.clone();
+            record.review_state = item.review_state.clone();
+            record.review_sha = item.review_sha.clone();
+            record.reviews = item
+                .reviews
+                .iter()
+                .map(|review| ReviewEntry {
+                    reviewer: review.reviewer.clone(),
+                    state: review.state.clone(),
+                    when: review.when.clone(),
+                    event_id: review.event_id,
+                    commit_id: review.commit_id.clone(),
+                })
+                .collect();
+            record.check_state = item.check_state.clone();
+            record.check_sha = item.check_sha.clone();
+            record.checks = item
+                .checks
+                .iter()
+                .map(|check| CheckEntry {
+                    name: check.name.clone(),
+                    state: check.state.clone(),
+                    when: check.when.clone(),
+                    event_id: check.event_id,
+                })
+                .collect();
         }
         // The instance base rides on the item: the source that
         // polled it stamps its own base URL (Jira: its
@@ -2194,6 +2230,13 @@ mod tests {
             assignees: Vec::new(),
             asked_reviewers: Vec::new(),
             asked_teams: Vec::new(),
+            head: String::new(),
+            review_state: String::new(),
+            reviews: Vec::new(),
+            review_sha: String::new(),
+            check_state: String::new(),
+            checks: Vec::new(),
+            check_sha: String::new(),
         }
     }
 
@@ -2211,6 +2254,13 @@ mod tests {
             assignees: Vec::new(),
             asked_reviewers: Vec::new(),
             asked_teams: Vec::new(),
+            head: String::new(),
+            review_state: String::new(),
+            reviews: Vec::new(),
+            review_sha: String::new(),
+            check_state: String::new(),
+            checks: Vec::new(),
+            check_sha: String::new(),
         }
     }
 
@@ -2228,6 +2278,13 @@ mod tests {
             assignees: Vec::new(),
             asked_reviewers: Vec::new(),
             asked_teams: Vec::new(),
+            head: String::new(),
+            review_state: String::new(),
+            reviews: Vec::new(),
+            review_sha: String::new(),
+            check_state: String::new(),
+            checks: Vec::new(),
+            check_sha: String::new(),
         }
     }
 
@@ -2750,6 +2807,670 @@ mod tests {
     }
 
     #[test]
+    fn ingest_carries_github_head_and_review_state() {
+        // A GitHub item carrying a head SHA and a collapsed
+        // review state lands both on the record at ingest; the
+        // per-reviewer entries ride with the state.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "abc1234".to_string();
+        github.review_state = "changes_requested".to_string();
+        github.review_sha = "abc1234".to_string();
+        github.reviews = vec![crate::sources::SourceReview {
+            reviewer: "plusky".to_string(),
+            state: "changes_requested".to_string(),
+            when: Some("2026-12-16T10:46:08Z".to_string()),
+            event_id: Some(99),
+            commit_id: Some("abc1234".to_string()),
+        }];
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "abc1234");
+        assert_eq!(stored.review_state, "changes_requested");
+        assert_eq!(stored.review_sha, "abc1234");
+        assert_eq!(stored.reviews.len(), 1);
+        assert_eq!(stored.reviews[0].reviewer, "plusky");
+        assert_eq!(stored.reviews[0].state, "changes_requested");
+        assert_eq!(stored.reviews[0].event_id, Some(99));
+        assert_eq!(stored.reviews[0].commit_id.as_deref(), Some("abc1234"));
+    }
+
+    #[test]
+    fn ingest_refreshes_github_head_and_review_state_without_resetting_classification() {
+        // A head move and a review-state change on re-poll update
+        // the record in place; the classification the record
+        // already carries (tier, action, rule) survives the
+        // refresh, like the Bugzilla status refresh.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.review_state = "asked_pending".to_string();
+        github.review_sha = "aaa1111".to_string();
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(review.set_classification(
+            "default",
+            "github:geckonia/freshcrab#12",
+            "human",
+            "escalate-human",
+            Some("needs-human"),
+            "1",
+        ));
+        github.head = "bbb2222".to_string();
+        github.review_state = "approved".to_string();
+        github.review_sha = "bbb2222".to_string();
+        github.reviews = vec![crate::sources::SourceReview {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: Some("2026-12-16T11:00:00Z".to_string()),
+            event_id: Some(100),
+            commit_id: Some("bbb2222".to_string()),
+        }];
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "approved");
+        assert_eq!(stored.review_sha, "bbb2222");
+        assert_eq!(stored.reviews.len(), 1);
+        assert_eq!(stored.reviews[0].reviewer, "plusky");
+        assert_eq!(stored.reviews[0].commit_id.as_deref(), Some("bbb2222"));
+        assert_eq!(stored.tier, "human");
+        assert_eq!(stored.action.as_deref(), Some("escalate-human"));
+        assert_eq!(stored.matched_rule.as_deref(), Some("needs-human"));
+        assert_eq!(stored.ruleset_version.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn ingest_keeps_known_github_review_state_when_read_failed() {
+        // A re-poll whose reviews read failed carries an empty
+        // review state: the record keeps its known head and
+        // reviews instead of clearing them on a read gap.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.review_state = "approved".to_string();
+        github.review_sha = "aaa1111".to_string();
+        github.reviews = vec![crate::sources::SourceReview {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        github.head = String::new();
+        github.review_state = String::new();
+        github.reviews = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "approved");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.reviews.len(), 1);
+    }
+
+    #[test]
+    fn ingest_keeps_known_github_review_state_for_human_decided_record_when_read_failed() {
+        // The human-decided branch refreshes the head and review
+        // state the same way as the normal branch: a re-poll whose
+        // reviews read failed carries an empty review state, and
+        // the decided record keeps its known head and reviews
+        // instead of clearing them on a read gap.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.review_state = "approved".to_string();
+        github.review_sha = "aaa1111".to_string();
+        github.reviews = vec![crate::sources::SourceReview {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(review
+            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+            .unwrap());
+        github.head = String::new();
+        github.review_state = String::new();
+        github.reviews = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "approved");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.reviews.len(), 1);
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
+        assert_eq!(stored.status, "terminal");
+    }
+
+    #[test]
+    fn ingest_demotes_approved_to_asked_pending_when_repolled_with_fresh_ask_and_read_failed() {
+        // A re-poll whose reviews read failed but whose listing
+        // re-asks the approver carries the ask on the item: the
+        // record demotes from `approved` to `asked_pending`
+        // instead of keeping the approval as current.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.review_state = "approved".to_string();
+        github.review_sha = "aaa1111".to_string();
+        github.reviews = vec![crate::sources::SourceReview {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        github.review_state = String::new();
+        github.review_sha = String::new();
+        github.reviews = Vec::new();
+        github.asked_reviewers = vec!["plusky".to_string()];
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "asked_pending");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.reviews.len(), 1);
+        assert_eq!(stored.asked_reviewers, vec!["plusky".to_string()]);
+    }
+
+    #[test]
+    fn ingest_marks_review_state_stale_when_head_moves_and_read_fails() {
+        // A head move past the SHA the stored review state was
+        // read at, with the refresh read failed, marks the state
+        // `stale`: the approval belongs to the old head, not the
+        // current one. The entries stay — they carry the head
+        // they were given for — and the next successful read
+        // re-determines the state.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.review_state = "approved".to_string();
+        github.review_sha = "aaa1111".to_string();
+        github.reviews = vec![crate::sources::SourceReview {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        github.head = "bbb2222".to_string();
+        github.review_state = String::new();
+        github.review_sha = String::new();
+        github.reviews = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "stale");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.reviews.len(), 1);
+        assert_eq!(stored.reviews[0].commit_id.as_deref(), Some("aaa1111"));
+    }
+
+    #[test]
+    fn ingest_marks_review_state_stale_when_head_moves_and_read_fails_for_human_decided_record() {
+        // The human-decided branch marks stale the same way as
+        // the normal branch: a decided record whose head moved
+        // past its approval's head, with the refresh read failed,
+        // reads `stale`, not `approved`.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.review_state = "approved".to_string();
+        github.review_sha = "aaa1111".to_string();
+        github.reviews = vec![crate::sources::SourceReview {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(review
+            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+            .unwrap());
+        github.head = "bbb2222".to_string();
+        github.review_state = String::new();
+        github.review_sha = String::new();
+        github.reviews = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "stale");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
+    }
+
+    #[test]
+    fn ingest_keeps_review_state_when_head_unchanged_and_read_fails() {
+        // Staleness is about the head moving, not the read
+        // failing: the same head with a failed refresh keeps its
+        // known approval.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.review_state = "approved".to_string();
+        github.review_sha = "aaa1111".to_string();
+        github.reviews = vec![crate::sources::SourceReview {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        github.head = "aaa1111".to_string();
+        github.review_state = String::new();
+        github.review_sha = String::new();
+        github.reviews = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "approved");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.reviews.len(), 1);
+    }
+
+    #[test]
+    fn ingest_keeps_review_state_when_head_unchanged_and_read_fails_for_human_decided_record() {
+        // Same-head failed refresh on the human-decided branch
+        // keeps the known approval, like the normal branch.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.review_state = "approved".to_string();
+        github.review_sha = "aaa1111".to_string();
+        github.reviews = vec![crate::sources::SourceReview {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(review
+            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+            .unwrap());
+        github.head = "aaa1111".to_string();
+        github.review_state = String::new();
+        github.review_sha = String::new();
+        github.reviews = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "approved");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
+    }
+
+    #[test]
+    fn ingest_clears_github_reviews_when_read_reports_none() {
+        // A read that happened and found no standing verdict —
+        // state `none`, empty list — clears the stored reviews: a
+        // dismissed verdict must not linger past the read that saw
+        // it dismissed.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.review_state = "approved".to_string();
+        github.review_sha = "aaa1111".to_string();
+        github.reviews = vec![crate::sources::SourceReview {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        github.head = "bbb2222".to_string();
+        github.review_state = "none".to_string();
+        github.review_sha = "bbb2222".to_string();
+        github.reviews = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "none");
+        assert_eq!(stored.review_sha, "bbb2222");
+        assert!(stored.reviews.is_empty());
+    }
+
+    #[test]
+    fn ingest_refreshes_github_head_for_human_decided_record() {
+        // A human decision freezes the triage state, never the
+        // server-derived head and review state: a record decided
+        // while its head was `aaa1111` still carries its current
+        // head when a re-poll finds `bbb2222`.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.review_state = "asked_pending".to_string();
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(review
+            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+            .unwrap());
+        github.head = "bbb2222".to_string();
+        github.review_state = "approved".to_string();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "approved");
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
+        assert_eq!(stored.status, "terminal");
+    }
+
+    #[test]
     fn ingest_preserves_binding_and_classification() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
@@ -2784,6 +3505,13 @@ mod tests {
             assignees: Vec::new(),
             asked_reviewers: Vec::new(),
             asked_teams: Vec::new(),
+            head: String::new(),
+            review_state: String::new(),
+            reviews: Vec::new(),
+            review_sha: String::new(),
+            check_state: String::new(),
+            checks: Vec::new(),
+            check_sha: String::new(),
         }];
         let report = ingest_poll_items(
             &mut review,
@@ -4319,6 +5047,13 @@ mod tests {
             assignees: Vec::new(),
             asked_reviewers: Vec::new(),
             asked_teams: Vec::new(),
+            head: String::new(),
+            review_state: String::new(),
+            reviews: Vec::new(),
+            review_sha: String::new(),
+            check_state: String::new(),
+            checks: Vec::new(),
+            check_sha: String::new(),
         };
         let items = vec![
             submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs),
