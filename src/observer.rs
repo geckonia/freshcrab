@@ -2129,7 +2129,7 @@ mod tests {
         Observer::initialize(&settings, queue.to_str().unwrap(), &dry).unwrap()
     }
 
-    fn tmpdir() -> tempfile::TempDir {
+    fn tmpdir() -> crate::test_support::TestTempDir {
         crate::test_support::test_tempdir().unwrap()
     }
 
@@ -5052,7 +5052,10 @@ mod tests {
         assert!(observer.snapshot().attribution_month.is_empty());
     }
 
-    fn observer_with_estimate(input: u64, output: u64) -> (tempfile::TempDir, Observer) {
+    fn observer_with_estimate(
+        input: u64,
+        output: u64,
+    ) -> (crate::test_support::TestTempDir, Observer) {
         let mut s = settings(u64::MAX / 2, u64::MAX / 2);
         s.action_unit_estimate_input_tokens = input;
         s.action_unit_estimate_output_tokens = output;

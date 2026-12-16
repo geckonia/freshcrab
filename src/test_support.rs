@@ -108,8 +108,8 @@ pub(crate) fn token_map(host: &str, token: &str) -> HostTokens {
 /// met — so one run's files do not pile up across runs. Only the
 /// verified worktree root is swept — never the shared system-temp
 /// fallback, and never a root with a symlinked component. The sweep
-/// only ever removes a directory freshcrab itself marked when it
-/// created it (see `TEST_TMP_OWNERSHIP_MARKER`), and never one whose
+/// only ever removes a directory freshcrab itself marked
+/// (see `TEST_TMP_OWNERSHIP_MARKER`), and never one whose
 /// lock is still held, however old it is: a marked directory with no
 /// lock file is never reaped either — the lock is created before the
 /// marker is published, so a visible marker without a lock means a
@@ -321,13 +321,22 @@ pub(crate) fn is_test_tmp_ownership_entry(name: &str) -> bool {
     name == TEST_TMP_OWNERSHIP_MARKER || name == TEST_TMP_OWNERSHIP_LOCK
 }
 
+/// A registered ownership lock: the `Arc` is the registration's
+/// identity. Two registrations of the same path — a directory
+/// removed and recreated, then marked again — hold different
+/// `Arc`s, so a handle that marked the old directory can never be
+/// confused with the registration of the new one: cleanup and
+/// lock release are bound to the `Arc` the handle acquired, never
+/// to whatever entry the path names now.
+type HeldTestTmpLock = std::sync::Arc<std::fs::File>;
+
 /// Locks held for this process's own test-temp dirs, with the dir
 /// they belong to: the files stay open — and the locks held — while
 /// the dir exists, so a sweep in another process can never acquire
 /// one while this run lives. Entries whose dir is gone are pruned on
 /// insert, so a test binary creating many temp dirs does not hold a
 /// descriptor per dir until it exits.
-static HELD_TEST_TMP_LOCKS: std::sync::Mutex<Vec<(std::path::PathBuf, std::fs::File)>> =
+static HELD_TEST_TMP_LOCKS: std::sync::Mutex<Vec<(std::path::PathBuf, HeldTestTmpLock)>> =
     std::sync::Mutex::new(Vec::new());
 
 /// Mark `dir` as a freshcrab-owned test-temp dir, holding its
@@ -338,14 +347,14 @@ static HELD_TEST_TMP_LOCKS: std::sync::Mutex<Vec<(std::path::PathBuf, std::fs::F
 /// already exists, the lock cannot be taken, or the marker cannot
 /// be created; the caller drops the dir instead of handing out one
 /// the sweep cannot prove dead.
-fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<()> {
+fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<HeldTestTmpLock> {
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create_new(true)
         .open(dir.join(TEST_TMP_OWNERSHIP_LOCK))?;
     file.try_lock_exclusive()?;
-    hold_test_tmp_lock(dir, file)?;
+    let lock = hold_test_tmp_lock(dir, file)?;
     let outcome = match std::fs::File::create_new(dir.join(TEST_TMP_OWNERSHIP_MARKER)) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -365,37 +374,76 @@ fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<()> {
         Err(e) => Err(e),
     };
     if outcome.is_err() {
-        release_test_tmp_lock(dir);
+        release_test_tmp_lock(dir, &lock);
     }
-    outcome
+    outcome.map(|()| lock)
 }
 
 /// Keep a flocked ownership lock for the process: the held lock is
 /// the liveness proof the stale sweep trusts, and a directory whose
-/// lock is held is never reaped while the owner runs. Entries for
-/// directories that no longer exist are pruned, so the set stays
-/// bounded by the live dirs.
+/// lock is held is never reaped while the owner runs. Entries whose
+/// lock file is unlinked are pruned, so the set stays bounded by the
+/// live dirs; an entry whose lock file still exists is never pruned
+/// on path-existence alone — a directory renamed away and back is
+/// still live.
 /// Drop the held lock for `dir`, releasing its flock: used when
 /// marking fails after the lock was taken, so a retry sees the real
-/// failure instead of a directory owned by a live process.
-fn release_test_tmp_lock(dir: &Path) {
+/// failure instead of a directory owned by a live process. Only
+/// this registration's entry is dropped: a directory removed and
+/// recreated at the path is re-marked under a new identity, and
+/// releasing by path would drop the new fixture's lock and let a
+/// sweep reap it while its owner still runs.
+fn release_test_tmp_lock(dir: &Path, lock: &HeldTestTmpLock) {
     if let Ok(mut held) = HELD_TEST_TMP_LOCKS.lock() {
-        held.retain(|(path, _)| path != dir);
+        held.retain(|(path, held_lock)| path != dir || !std::sync::Arc::ptr_eq(held_lock, lock));
     }
 }
 
-fn hold_test_tmp_lock(dir: &Path, file: std::fs::File) -> std::io::Result<()> {
+/// Whether the lock file `file` names is still linked: a lock file
+/// removed with its directory holds a flock on a dead inode, so its
+/// registry entry is dead weight; a lock file that still exists
+/// somewhere — its directory renamed away and back — still guards a
+/// live directory, so its entry must stay. Unknown metadata fails
+/// closed to linked: dropping an entry on an error would release a
+/// flock that may still be live.
+#[cfg(unix)]
+fn held_lock_file_still_linked(file: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().map(|m| m.nlink() > 0).unwrap_or(true)
+}
+
+/// Whether the lock file `file` names is still linked: no link count
+/// to compare without Unix metadata, so only same-dir entries are
+/// ever pruned.
+#[cfg(not(unix))]
+fn held_lock_file_still_linked(_file: &std::fs::File) -> bool {
+    true
+}
+
+/// Register the flocked ownership lock for `dir` and return the
+/// registration: the caller keeps the returned `Arc` as the
+/// identity of this marking, so a later drop can tell it apart
+/// from a re-marking of the same path.
+fn hold_test_tmp_lock(dir: &Path, file: std::fs::File) -> std::io::Result<HeldTestTmpLock> {
     match HELD_TEST_TMP_LOCKS.lock() {
         Ok(mut held) => {
-            // Prune locks for dirs that are gone: the dir was
-            // removed on drop, so nothing can reap it and the
-            // descriptor is dead weight. Also drop any entry for
-            // this dir: a recreated directory must not leave a stale
-            // lock beside the live one, or the fast path could pick
-            // the stale identity first.
-            held.retain(|(path, _)| path.exists() && path != dir);
-            held.push((dir.to_path_buf(), file));
-            Ok(())
+            // Prune only locks that can no longer guard anything:
+            // an entry whose lock file is unlinked — its directory
+            // was removed on drop, or its ownership files were
+            // taken away — holds a flock on a dead inode, so
+            // dropping it releases nothing a sweep could acquire.
+            // An entry whose lock file is still linked stays, even
+            // when its path does not exist right now: a directory
+            // renamed away and back is still live, and dropping its
+            // entry would release the live flock and let a sweep
+            // reap it. Also drop any entry for this dir: a recreated
+            // directory must not leave a stale lock beside the live
+            // one, or the fast path could pick the stale identity
+            // first.
+            held.retain(|(path, held_file)| path != dir && held_lock_file_still_linked(held_file));
+            let lock = std::sync::Arc::new(file);
+            held.push((dir.to_path_buf(), std::sync::Arc::clone(&lock)));
+            Ok(lock)
         }
         Err(_) => Err(std::io::Error::other(
             "test temp ownership lock registry is poisoned",
@@ -428,6 +476,52 @@ fn retained_lock_is_current(dir: &Path, held: &std::fs::File) -> bool {
     }
 }
 
+/// Clone this process's held ownership-lock registration for
+/// `dir`, if one is held: the clone shares identity with the
+/// registered entry, so a handle can tell its own registration
+/// apart from a re-marking of the same path. The teardown identity
+/// check — a directory this process never locked has no teardown
+/// to perform.
+fn held_test_tmp_lock_file(dir: &Path) -> Option<HeldTestTmpLock> {
+    match HELD_TEST_TMP_LOCKS.lock() {
+        Ok(held) => held
+            .iter()
+            .find(|(path, _)| path == dir)
+            .map(|(_, lock)| std::sync::Arc::clone(lock)),
+        Err(_) => None,
+    }
+}
+
+/// Whether the lock file reached through the verified directory
+/// handle `dirfd` is the one `held` names: device and inode must
+/// match, so a directory swapped in at the name — with another
+/// fixture's marker and lock — fails the check instead of being
+/// torn down. A symlink at the lock name fails too: NOFOLLOW stats
+/// the link itself, whose inode is never the held file's.
+#[cfg(unix)]
+// The `as u64` cast in the comparison below is a no-op on Linux
+// but required on macOS, where rustix st_dev is i32.
+#[allow(clippy::unnecessary_cast)]
+fn lock_file_at_matches_held(dirfd: &rustix::fd::OwnedFd, held: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(held_meta) = held.metadata() else {
+        return false;
+    };
+    let Ok(name) = std::ffi::CString::new(TEST_TMP_OWNERSHIP_LOCK) else {
+        return false;
+    };
+    let Ok(meta) = rustix::fs::statat(
+        dirfd,
+        name.as_c_str(),
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    ) else {
+        return false;
+    };
+    // st_dev is the platform dev_t (i32 on macOS); std dev() is u64
+    // on every platform, so compare as u64.
+    meta.st_dev as u64 == held_meta.dev() && meta.st_ino == held_meta.ino()
+}
+
 /// Mark `dir` as a freshcrab-owned test temp dir, holding its
 /// ownership lock for the process: the marker plus a flocked lock
 /// is what lets the stale sweep reap the dir later. Fixture dirs
@@ -446,7 +540,7 @@ pub fn test_tmp_mark_owned(dir: &Path) -> std::io::Result<()> {
         Ok(held) => held
             .iter()
             .find(|(path, _)| path == dir)
-            .and_then(|(_, file)| file.try_clone().ok()),
+            .map(|(_, lock)| std::sync::Arc::clone(lock)),
         Err(_) => {
             return Err(std::io::Error::other(
                 "test temp ownership lock registry is poisoned",
@@ -466,8 +560,10 @@ pub fn test_tmp_mark_owned(dir: &Path) -> std::io::Result<()> {
         }
     }
     match mark_test_tmp_dir_owned_locked(dir) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => complete_leftover_marking(dir),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            complete_leftover_marking(dir).map(|_| ())
+        }
         Err(e) => Err(e),
     }
 }
@@ -479,28 +575,50 @@ pub fn test_tmp_mark_owned(dir: &Path) -> std::io::Result<()> {
 /// and the lock. Best-effort: a missing file is not an error. The
 /// held lock stays held for the process (the directory is being
 /// removed anyway) and is pruned when the next directory is marked.
+///
+/// Teardown is tied to the held lock: only a directory this process
+/// holds the ownership lock for is unmarked, and on Unix only
+/// through a verified handle whose lock file is the one this process
+/// holds. A failed verified open, or a lock that is not this
+/// process's, leaves both files in place — fail closed — so a
+/// directory swapped in at the name cannot lose another fixture's
+/// ownership files.
 pub fn test_tmp_unmark_owned(dir: &Path) {
+    // No held lock for this dir, no teardown: the caller never owned
+    // it, so its marker and lock are not ours to remove.
+    let Some(held) = held_test_tmp_lock_file(dir) else {
+        return;
+    };
     #[cfg(unix)]
     {
-        // Remove through an opened handle, not by path: a directory
-        // swapped in at the name between the call and the removal
-        // must not lose its own marker and lock.
-        if let Some(dirfd) = open_verified_dir(dir) {
-            let _ = rustix::fs::unlinkat(
-                &dirfd,
-                TEST_TMP_OWNERSHIP_MARKER,
-                rustix::fs::AtFlags::empty(),
-            );
-            let _ = rustix::fs::unlinkat(
-                &dirfd,
-                TEST_TMP_OWNERSHIP_LOCK,
-                rustix::fs::AtFlags::empty(),
-            );
+        // Remove through an opened handle, not by path, and only
+        // when the lock reached through the handle is the one this
+        // process holds: a directory swapped in at the name between
+        // the call and the removal must not lose its own marker and
+        // lock.
+        let Some(dirfd) = open_verified_dir(dir) else {
+            return;
+        };
+        if !lock_file_at_matches_held(&dirfd, &held) {
             return;
         }
+        let _ = rustix::fs::unlinkat(
+            &dirfd,
+            TEST_TMP_OWNERSHIP_MARKER,
+            rustix::fs::AtFlags::empty(),
+        );
+        let _ = rustix::fs::unlinkat(
+            &dirfd,
+            TEST_TMP_OWNERSHIP_LOCK,
+            rustix::fs::AtFlags::empty(),
+        );
     }
-    let _ = std::fs::remove_file(dir.join(TEST_TMP_OWNERSHIP_MARKER));
-    let _ = std::fs::remove_file(dir.join(TEST_TMP_OWNERSHIP_LOCK));
+    #[cfg(not(unix))]
+    {
+        let _ = &held;
+        let _ = std::fs::remove_file(dir.join(TEST_TMP_OWNERSHIP_MARKER));
+        let _ = std::fs::remove_file(dir.join(TEST_TMP_OWNERSHIP_LOCK));
+    }
 }
 
 /// Complete the marking of a leftover directory whose lock file
@@ -509,7 +627,7 @@ pub fn test_tmp_unmark_owned(dir: &Path) {
 /// without following a link and works through the handle, so a
 /// swapped ancestor cannot redirect the lock or the marker.
 #[cfg(unix)]
-fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
+fn complete_leftover_marking(dir: &Path) -> std::io::Result<HeldTestTmpLock> {
     // Open through the verified walk, not a single NOFOLLOW open:
     // NOFOLLOW covers only the final component, so a swapped
     // intermediate ancestor would redirect the lock and the marker.
@@ -519,7 +637,12 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
             "test temp directory is not a verified directory",
         ));
     };
-    let file = match acquire_test_tmp_ownership_lock_at(&dirfd) {
+    // Explicit cleanup of one directory: ride out a transient
+    // fork-to-exec hold with the brief retry — failing the marking
+    // outright on a hold that clears a moment later would fail
+    // the caller's test-temp creation, unlike the sweep, which
+    // simply skips a busy entry.
+    let file = match acquire_test_tmp_ownership_lock_at_with_retry(&dirfd) {
         TestTmpLock::Acquired(file) => file,
         TestTmpLock::Absent => {
             // No lock file: create it through the handle and take
@@ -546,7 +669,7 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
             ));
         }
     };
-    hold_test_tmp_lock(dir, file)?;
+    let lock = hold_test_tmp_lock(dir, file)?;
     let outcome = match rustix::fs::openat(
         &dirfd,
         TEST_TMP_OWNERSHIP_MARKER,
@@ -570,9 +693,9 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
         Err(e) => Err(e.into()),
     };
     if outcome.is_err() {
-        release_test_tmp_lock(dir);
+        release_test_tmp_lock(dir, &lock);
     }
-    outcome
+    outcome.map(|()| lock)
 }
 
 /// Complete the marking of a leftover directory whose lock file
@@ -581,7 +704,7 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
 /// unavailable here, so the lock and the marker are checked by
 /// name; the lock is proven a regular file before opening.
 #[cfg(not(unix))]
-fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
+fn complete_leftover_marking(dir: &Path) -> std::io::Result<HeldTestTmpLock> {
     let file = match acquire_test_tmp_ownership_lock(dir) {
         TestTmpLock::Acquired(file) => file,
         TestTmpLock::Absent => {
@@ -601,7 +724,7 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
             ));
         }
     };
-    hold_test_tmp_lock(dir, file)?;
+    let lock = hold_test_tmp_lock(dir, file)?;
     let outcome = match std::fs::File::create_new(dir.join(TEST_TMP_OWNERSHIP_MARKER)) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -617,9 +740,9 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
         Err(e) => Err(e),
     };
     if outcome.is_err() {
-        release_test_tmp_lock(dir);
+        release_test_tmp_lock(dir, &lock);
     }
-    outcome
+    outcome.map(|()| lock)
 }
 
 /// Whether `dir` carries the ownership marker as a regular file:
@@ -687,13 +810,28 @@ fn acquire_test_tmp_ownership_lock(dir: &Path) -> TestTmpLock {
 /// without following a link and proven a regular file: a symlink at
 /// the name would redirect the flock to an unrelated inode, and
 /// the acquired "ownership" would prove nothing about this
-/// directory.
+/// directory. A single nonblocking attempt: a held lock is reported
+/// at once, never retried — the sweep calls this once per live
+/// sibling, so a retry budget here would be paid once per live
+/// directory before age is even checked. A hold that clears a
+/// moment later (a forked child in its fork-to-exec window) is
+/// simply skipped and left for a later sweep; explicit cleanup
+/// that must not miss it uses
+/// `acquire_test_tmp_ownership_lock_at_with_retry` instead.
 #[cfg(unix)]
 fn acquire_test_tmp_ownership_lock_at(dirfd: &rustix::fd::OwnedFd) -> TestTmpLock {
+    // CLOEXEC: the acquired file is retained — held across the
+    // removal, or stored in the registry by complete_leftover_marking
+    // — so it must not leak into a child process, where it would
+    // keep the flock alive past this process. CLOEXEC closes the
+    // descriptor at exec, but a child forked by a parallel test
+    // inherits it for the fork-to-exec window (measured ~1ms for
+    // unshare, longer under load) and keeps the flock alive past
+    // the owner's drop until it execs.
     let file = match rustix::fs::openat(
         dirfd,
         TEST_TMP_OWNERSHIP_LOCK,
-        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
     ) {
         Ok(fd) => std::fs::File::from(fd),
@@ -704,10 +842,36 @@ fn acquire_test_tmp_ownership_lock_at(dirfd: &rustix::fd::OwnedFd) -> TestTmpLoc
         Ok(meta) if meta.is_file() => {}
         _ => return TestTmpLock::Held,
     }
+    // One attempt only: a held lock may be a transient fork-to-exec
+    // hold rather than a live owner, but the callers decide whether
+    // that matters — the sweep skips the entry and a later sweep
+    // retries it, so no sleep is paid here.
     match file.try_lock_exclusive() {
         Ok(()) => TestTmpLock::Acquired(file),
         Err(_) => TestTmpLock::Held,
     }
+}
+
+/// Take the ownership lock as `acquire_test_tmp_ownership_lock_at`
+/// does, but retry a failed attempt briefly: a forked child
+/// inherits the lock file until it execs, so a try_lock that fails
+/// may be a transient hold, not a live owner — retry briefly
+/// (100ms budget, 1ms apart — the measured fork-to-exec window is
+/// ~1ms, longer under load) and only then report Held. For explicit
+/// cleanup of one directory, where a transient hold must not fail
+/// the operation outright; the best-effort sweep uses the single
+/// attempt instead, so the budget is never paid per live sibling.
+/// The budget matches the old loop: 100 sleeps around 101 attempts.
+#[cfg(unix)]
+fn acquire_test_tmp_ownership_lock_at_with_retry(dirfd: &rustix::fd::OwnedFd) -> TestTmpLock {
+    for _ in 0..100 {
+        match acquire_test_tmp_ownership_lock_at(dirfd) {
+            TestTmpLock::Acquired(file) => return TestTmpLock::Acquired(file),
+            TestTmpLock::Held => std::thread::sleep(std::time::Duration::from_millis(1)),
+            TestTmpLock::Absent => return TestTmpLock::Absent,
+        }
+    }
+    acquire_test_tmp_ownership_lock_at(dirfd)
 }
 
 /// Split `path` into its base handle and its components: an
@@ -910,7 +1074,7 @@ const TEST_TMP_PID_DIR_MAX_AGE: std::time::Duration =
 const TEST_TMP_REAP_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Remove stale test-temp subdirs from the test temp root: only
-/// directories freshcrab itself marked at creation are ever removed,
+/// directories freshcrab itself marked are ever removed,
 /// and only once their owner is proven gone — the ownership lock is
 /// acquirable — and the age bound is met. An aged directory whose
 /// lock is still held stays: age never overrides a live owner. A
@@ -990,15 +1154,7 @@ fn sweep_stale_test_tmp_at(
         }
         // Open the entry through the verified root handle: from
         // here on, nothing is re-resolved by path.
-        let Ok(entry_fd) = rustix::fs::openat(
-            &root_fd,
-            name.as_c_str(),
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        ) else {
+        let Ok(entry_fd) = open_child_dir_no_xdev(&root_fd, name.as_c_str()) else {
             continue;
         };
         // Positive ownership first: a name or an age alone never
@@ -1017,6 +1173,9 @@ fn sweep_stale_test_tmp_at(
         // is not a legacy dir — the lock is created before the
         // marker is published — so it is left alone too. The
         // acquired lock stays open until after the removal below.
+        // Single nonblocking attempt: a held lock is skipped at
+        // once, never retried — paying the fork/exec budget here
+        // would stall the sweep once per live sibling.
         let _lock = match acquire_test_tmp_ownership_lock_at(&entry_fd) {
             TestTmpLock::Acquired(file) => Some(file),
             TestTmpLock::Held | TestTmpLock::Absent => continue,
@@ -1052,6 +1211,7 @@ fn sweep_stale_test_tmp_at(
             // contents removed before the post-check sees it.
             if marker_is_regular_file_at(&entry_fd)
                 && dir_fd_matches_name_at(&root_fd, name.as_c_str(), &entry_fd)
+                && dir_fds_share_device(&root_fd, &entry_fd)
                 && remove_tree_contents_at(&entry_fd)
                 && dir_fd_matches_name_at(&root_fd, name.as_c_str(), &entry_fd)
             {
@@ -1087,6 +1247,9 @@ fn marker_is_regular_file_at(dirfd: &rustix::fd::OwnedFd) -> bool {
 /// swapped in at the same name between the check and the removal
 /// is seen, not removed.
 #[cfg(unix)]
+// The `as u64` cast in the comparison below is a no-op on Linux
+// but required on macOS, where rustix st_dev is i32.
+#[allow(clippy::unnecessary_cast)]
 fn dir_fd_matches_name_at(
     parent_fd: &rustix::fd::OwnedFd,
     name: &std::ffi::CStr,
@@ -1103,7 +1266,161 @@ fn dir_fd_matches_name_at(
     let Ok(fmeta) = std::fs::File::from(clone).metadata() else {
         return false;
     };
-    meta.st_dev == fmeta.dev() && meta.st_ino == fmeta.ino()
+    // st_dev is the platform dev_t (i32 on macOS); std dev() is u64
+    // on every platform, so compare as u64.
+    meta.st_dev as u64 == fmeta.dev() && meta.st_ino == fmeta.ino()
+}
+
+/// Open a child directory of `dirfd` by name without crossing a
+/// mount point: on Linux the open itself refuses a mount point —
+/// including a same-filesystem bind mount, which shares the
+/// parent's device and so passes the device check — so a mount
+/// planted inside a fixture is never descended into. Where the
+/// kernel does not offer the check (`openat2` returns `ENOSYS`),
+/// the plain open stands, but the child is only kept when its
+/// mount identity matches the parent's (see `fd_mount_id`): a
+/// same-device bind mount is refused there, and a mount identity
+/// that cannot be read refuses the descent too — the device check
+/// alone cannot see either case.
+#[cfg(unix)]
+fn open_child_dir_no_xdev(
+    dirfd: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+) -> Result<rustix::fd::OwnedFd, rustix::io::Errno> {
+    let flags = rustix::fs::OFlags::RDONLY
+        | rustix::fs::OFlags::DIRECTORY
+        | rustix::fs::OFlags::NOFOLLOW
+        | rustix::fs::OFlags::CLOEXEC;
+    #[cfg(target_os = "linux")]
+    {
+        open_child_dir_no_xdev_linux(dirfd, name, flags)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        rustix::fs::openat(dirfd, name, flags, rustix::fs::Mode::empty())
+    }
+}
+
+/// The Linux half of `open_child_dir_no_xdev`: `openat2` with
+/// `NO_XDEV` where the kernel offers it, the mount-aware fallback
+/// (`open_child_dir_same_mount`) where it does not.
+#[cfg(target_os = "linux")]
+fn open_child_dir_no_xdev_linux(
+    dirfd: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+    flags: rustix::fs::OFlags,
+) -> Result<rustix::fd::OwnedFd, rustix::io::Errno> {
+    #[cfg(test)]
+    let force_unavailable = FORCE_OPENAT2_UNAVAILABLE.load(std::sync::atomic::Ordering::SeqCst);
+    #[cfg(not(test))]
+    let force_unavailable = false;
+    if !force_unavailable {
+        match rustix::fs::openat2(
+            dirfd,
+            name,
+            flags,
+            rustix::fs::Mode::empty(),
+            rustix::fs::ResolveFlags::NO_XDEV,
+        ) {
+            Ok(fd) => return Ok(fd),
+            Err(e) if e == rustix::io::Errno::NOSYS => {
+                // A kernel too old for openat2: fall through to
+                // the mount-aware fallback below.
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    open_child_dir_same_mount(dirfd, name, flags)
+}
+
+/// Open a child directory on a kernel without `openat2` (or with
+/// the syscall forced unavailable in a test): open plainly, then
+/// prove the child is on the same mount as its parent — a bind
+/// mount carries its own mount id, so the device check would pass
+/// it. An unreadable mount id refuses the descent: without mount
+/// identity there is no proof the child is not a mount.
+#[cfg(target_os = "linux")]
+fn open_child_dir_same_mount(
+    dirfd: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+    flags: rustix::fs::OFlags,
+) -> Result<rustix::fd::OwnedFd, rustix::io::Errno> {
+    let child = rustix::fs::openat(dirfd, name, flags, rustix::fs::Mode::empty())?;
+    let same_mount = match (fd_mount_id(dirfd), fd_mount_id(&child)) {
+        (Some(parent), Some(child)) => parent == child,
+        _ => false,
+    };
+    if same_mount {
+        Ok(child)
+    } else {
+        Err(rustix::io::Errno::XDEV)
+    }
+}
+
+/// Forcing the `openat2`-unavailable path in a test: the flag makes
+/// the next `open_child_dir_no_xdev` on Linux skip `openat2` and
+/// take the mount-aware fallback, so the fallback is pinned without
+/// an old kernel. The flag is process global, so only child-process
+/// tests ever set it — a test in the suite process would retarget
+/// every concurrent sweep in the same binary.
+#[cfg(all(test, target_os = "linux"))]
+static FORCE_OPENAT2_UNAVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Force the `openat2`-unavailable path (see above). Test-only,
+/// and only ever called in a child process.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn force_openat2_unavailable_for_tests() {
+    FORCE_OPENAT2_UNAVAILABLE.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// The mount id of the mount the open file `fd` sits on, read from
+/// `/proc/self/fdinfo`: a bind mount carries its own id, so two
+/// directories on the same mount compare equal and a bind-mounted
+/// child does not. `None` when the id cannot be read — no procfs,
+/// or an unreadable entry — so the caller refuses the descent
+/// instead of trusting an unverified mount.
+#[cfg(target_os = "linux")]
+fn fd_mount_id(fd: &rustix::fd::OwnedFd) -> Option<u64> {
+    use std::os::unix::io::AsRawFd;
+    let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
+    fdinfo
+        .lines()
+        .find_map(|line| line.strip_prefix("mnt_id:")?.trim().parse::<u64>().ok())
+}
+
+/// Whether the two directory handles name directories on the same
+/// device: the sweep must never descend across a mounted subtree —
+/// a mount planted inside a fixture directory would make it delete
+/// from another filesystem. Compared through the handles, never by
+/// path, so a swap between the check and the descent cannot
+/// redirect it. A same-filesystem bind mount shares the device and
+/// passes this check, so the open-time mount-point refusal
+/// (`open_child_dir_no_xdev`) — or its mount-id fallback where
+/// `openat2` is unavailable — is the guard for those; this check
+/// is the guard where neither is available.
+#[cfg(unix)]
+fn dir_fds_share_device(a: &rustix::fd::OwnedFd, b: &rustix::fd::OwnedFd) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Some(a_dev) = a
+        .try_clone()
+        .ok()
+        .map(std::fs::File::from)
+        .and_then(|f| f.metadata().ok())
+        .map(|m| m.dev())
+    else {
+        return false;
+    };
+    let Some(b_dev) = b
+        .try_clone()
+        .ok()
+        .map(std::fs::File::from)
+        .and_then(|f| f.metadata().ok())
+        .map(|m| m.dev())
+    else {
+        return false;
+    };
+    a_dev == b_dev
 }
 
 /// Whether the directory `dirfd` names is reapable right now, once
@@ -1178,15 +1495,7 @@ fn remove_tree_entry_at(dirfd: &rustix::fd::OwnedFd, name: &std::ffi::CString) -
         rustix::fs::FileType::from_raw_mode(meta.st_mode),
         rustix::fs::FileType::Directory
     ) {
-        let Ok(child) = rustix::fs::openat(
-            dirfd,
-            name.as_c_str(),
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
-        ) else {
+        let Ok(child) = open_child_dir_no_xdev(dirfd, name.as_c_str()) else {
             return false;
         };
         // Verify the identity before emptying, as well as after: a
@@ -1196,6 +1505,33 @@ fn remove_tree_entry_at(dirfd: &rustix::fd::OwnedFd, name: &std::ffi::CString) -
         if !dir_fd_matches_name_at(dirfd, name.as_c_str(), &child) {
             return false;
         }
+        // Never descend across a mounted subtree: a mount planted
+        // inside a fixture directory would make the sweep delete
+        // from another filesystem. A child on another device is left
+        // in place, so the caller keeps the marker and the lock for
+        // a later sweep to retry.
+        if !dir_fds_share_device(dirfd, &child) {
+            return false;
+        }
+        // A marked child is a fixture directory in its own right,
+        // not ordinary content: the name check above passes for a
+        // directory swapped in at the name, so its lock must prove
+        // its owner gone before its contents are touched. A lock
+        // held by a live owner — including this process, which may
+        // hold a nested fixture of its own — refuses the removal,
+        // and a marked child with no lock file is never emptied
+        // either. The acquired lock is held across the emptying, so
+        // no creator can take it and mark the child live meanwhile.
+        // An unmarked child is ordinary content of a directory
+        // already proven dead or owned, so it needs no such proof.
+        let _nested_lock = if marker_is_regular_file_at(&child) {
+            match acquire_test_tmp_ownership_lock_at(&child) {
+                TestTmpLock::Acquired(file) => Some(file),
+                TestTmpLock::Held | TestTmpLock::Absent => return false,
+            }
+        } else {
+            None
+        };
         if !remove_tree_contents_at(&child) {
             return false;
         }
@@ -1335,9 +1671,12 @@ fn pid_is_alive(pid: u32) -> bool {
 
 /// The cargo target dir for this checkout: `CARGO_TARGET_DIR` when
 /// cargo builds elsewhere, else `target/` under the crate root. A
-/// relative value is resolved against the crate root, and an
-/// existing dir is canonicalized, so the root is always named by
-/// an absolute path with no symlinked component.
+/// relative value is resolved against the crate root. The value is
+/// returned as given — never canonicalized — so a symlinked
+/// component survives to trust validation: `resolve_test_tmp_root`
+/// refuses a symlinked root and falls back instead of sweeping
+/// another tree. Canonicalizing here once erased the link and let
+/// the sweep list a shared build directory.
 fn cargo_target_dir() -> std::path::PathBuf {
     cargo_target_dir_from(std::env::var_os("CARGO_TARGET_DIR"))
 }
@@ -1347,12 +1686,11 @@ fn cargo_target_dir_from(value: Option<std::ffi::OsString>) -> std::path::PathBu
     match value.filter(|v| !v.is_empty()) {
         Some(v) => {
             let path = std::path::PathBuf::from(v);
-            let absolute = if path.is_absolute() {
+            if path.is_absolute() {
                 path
             } else {
                 manifest.join(path)
-            };
-            std::fs::canonicalize(&absolute).unwrap_or(absolute)
+            }
         }
         None => manifest.join("target"),
     }
@@ -1454,10 +1792,216 @@ pub(crate) fn run_child_test_with_env(
 /// and its ownership lock is held for the run — lock first, then
 /// marker — so the sweep can prove a surviving dir's owner is gone
 /// before reaping it.
-pub fn test_tempdir() -> std::io::Result<tempfile::TempDir> {
-    let dir = tempfile::TempDir::new_in(test_tmp_root())?;
-    mark_test_tmp_dir_owned_locked(dir.path())?;
-    Ok(dir)
+///
+/// The drop removes only the directory this process marked: a
+/// directory swapped in at the path keeps its contents instead of
+/// being deleted wholesale by a path-based remove. The handle keeps
+/// the lock registration it acquired at creation, so a directory
+/// removed and recreated at the path, then marked again, is a
+/// different registration and survives the old handle's drop.
+#[derive(Debug)]
+pub struct TestTempDir {
+    inner: Option<tempfile::TempDir>,
+    /// The ownership-lock registration this handle acquired at
+    /// creation: cleanup and lock release are bound to this
+    /// identity, not to whatever entry the path names now.
+    lock: HeldTestTmpLock,
+}
+
+impl TestTempDir {
+    /// The directory's path.
+    pub fn path(&self) -> &Path {
+        self.inner
+            .as_ref()
+            .expect("test temp dir used after its drop")
+            .path()
+    }
+}
+
+impl AsRef<Path> for TestTempDir {
+    fn as_ref(&self) -> &Path {
+        self.path()
+    }
+}
+
+impl Drop for TestTempDir {
+    fn drop(&mut self) {
+        let Some(inner) = self.inner.take() else {
+            return;
+        };
+        let path = inner.path().to_path_buf();
+        if !test_tmp_dir_still_owned(&path, &self.lock) {
+            // Not ours anymore — swapped away, or never marked:
+            // leave whatever is at the path in place. Release
+            // this registration all the same: the lock file may
+            // still be linked, so the registry would otherwise
+            // hold this handle's descriptor and flock for the
+            // process lifetime. The release is bound to this
+            // registration's Arc, so a re-marked replacement's
+            // lock survives it.
+            release_test_tmp_lock(&path, &self.lock);
+            std::mem::forget(inner);
+            return;
+        }
+        match remove_test_tempdir(&path, &self.lock) {
+            Some(true) => {
+                // Removed through the verified handle; the held
+                // lock is released now that the directory is gone.
+                // Forget the handle instead of dropping it: the
+                // `TempDir` is disarmed, but dropping it would still
+                // be a path-based removal — a directory recreated at
+                // the path since the verified unlink would be
+                // deleted. Only the verified removal owns deletion.
+                release_test_tmp_lock(&path, &self.lock);
+                std::mem::forget(inner);
+            }
+            Some(false) => {
+                // Refused — identity, lock, or device check failed
+                // after the first check: leave the directory for a
+                // later sweep instead of removing by path. Release
+                // this registration's lock all the same: the
+                // directory is orphaned once its handle is gone,
+                // and holding the registration forever would leak
+                // one descriptor per refused tempdir. The release
+                // is bound to this registration's Arc, so a
+                // replacement's lock survives it.
+                release_test_tmp_lock(&path, &self.lock);
+                std::mem::forget(inner);
+            }
+            None => {
+                // Handle-anchored removal is unavailable (the
+                // shared fallback root, or a platform without
+                // handles): the identity check above proved this
+                // was our directory at check time only, and a
+                // path-based removal could delete a directory
+                // swapped in since. Leave the directory in place
+                // instead — the sweep never sweeps the fallback
+                // root, so the operator removes it. Release this
+                // registration's lock all the same: the directory
+                // is orphaned once its handle is gone, and holding
+                // the registration forever would leak one
+                // descriptor per tempdir where cleanup is disabled
+                // — on non-Unix every drop takes this arm.
+                release_test_tmp_lock(&path, &self.lock);
+                std::mem::forget(inner);
+            }
+        }
+    }
+}
+
+/// Whether the directory at `path` is still the one this handle
+/// marked: the registry entry for the path must be this same
+/// registration — a directory removed and recreated at the path is
+/// re-marked under a new identity, and the old handle must not
+/// trust the new entry — the lock file at the path must be a
+/// regular file, and it must be the held lock's file. A directory
+/// swapped in at the name carries another fixture's lock and fails
+/// the check. Non-Unix: no inode to compare, so the registration
+/// identity is the whole proof, as elsewhere.
+fn test_tmp_dir_still_owned(path: &Path, lock: &HeldTestTmpLock) -> bool {
+    let Some(held) = held_test_tmp_lock_file(path) else {
+        return false;
+    };
+    if !std::sync::Arc::ptr_eq(&held, lock) {
+        return false;
+    }
+    let lock_is_file = std::fs::symlink_metadata(path.join(TEST_TMP_OWNERSHIP_LOCK))
+        .map(|m| m.is_file())
+        .unwrap_or(false);
+    lock_is_file && retained_lock_is_current(path, lock)
+}
+
+/// Remove the test temp dir at `path` through the verified root
+/// handle, and report whether it is gone: the entry is opened
+/// without following a link, proven through the opened handle to
+/// be the directory the registration `lock` holds the ownership
+/// lock for, emptied through that same handle, proven still that
+/// directory afterwards, and only then unlinked — never descending
+/// across a mount. A directory swapped in at the name after the
+/// drop's ownership check carries another fixture's lock and fails
+/// the handle check, so its contents are never touched: the
+/// name-versus-handle check alone cannot see the swap, because
+/// both then refer to the replacement. Returns `None` where
+/// handle-anchored removal is unavailable (a platform without
+/// handles, or the shared fallback root, which is never verified):
+/// the caller leaves the directory in place. Returns `Some(false)`
+/// when the removal was refused — including when the registry
+/// entry for the path is no longer this registration: the caller
+/// must not fall back to a path-based removal then.
+#[cfg(unix)]
+fn remove_test_tempdir(path: &Path, lock: &HeldTestTmpLock) -> Option<bool> {
+    use std::os::unix::ffi::OsStrExt;
+    let root = test_tmp_root();
+    if path.parent() != Some(root.as_path()) {
+        return None;
+    }
+    let name = path.file_name()?;
+    let Ok(name) = std::ffi::CString::new(name.as_bytes()) else {
+        return None;
+    };
+    // The registry entry for the path must still be this same
+    // registration: another thread re-marking the path between the
+    // drop's ownership check and this removal must not let the old
+    // handle empty the new fixture.
+    let Some(held) = held_test_tmp_lock_file(path) else {
+        return Some(false);
+    };
+    if !std::sync::Arc::ptr_eq(&held, lock) {
+        return Some(false);
+    }
+    let rootfd = open_verified_dir(&root)?;
+    let Ok(child) = open_child_dir_no_xdev(&rootfd, name.as_c_str()) else {
+        return Some(false);
+    };
+    // Prove the opened directory is ours, through the handle —
+    // never by path: the marker and the lock reached through the
+    // handle must be the ones this process holds, and the handle
+    // must still be the entry at the name.
+    if !dir_fd_matches_name_at(&rootfd, name.as_c_str(), &child)
+        || !marker_is_regular_file_at(&child)
+        || !lock_file_at_matches_held(&child, lock)
+        || !dir_fds_share_device(&rootfd, &child)
+    {
+        return Some(false);
+    }
+    if !remove_tree_contents_at(&child) {
+        return Some(false);
+    }
+    // Re-prove it after the emptying, through the same handle: a
+    // swap during the emptying must not let the unlink take a
+    // directory that is no longer ours. Identity only here — the
+    // lock file is gone by now, removed with the rest of the
+    // contents, so there is no lock left to match; the lock check
+    // before the emptying is the ownership proof, and this check
+    // gates only the unlink.
+    if !dir_fd_matches_name_at(&rootfd, name.as_c_str(), &child) {
+        return Some(false);
+    }
+    Some(rustix::fs::unlinkat(&rootfd, name.as_c_str(), rustix::fs::AtFlags::REMOVEDIR).is_ok())
+}
+
+/// Remove the test temp dir at `path`: handle-anchored removal is
+/// unavailable without directory handles, so the caller leaves the
+/// directory in place.
+#[cfg(not(unix))]
+fn remove_test_tempdir(_path: &Path, _lock: &HeldTestTmpLock) -> Option<bool> {
+    None
+}
+
+pub fn test_tempdir() -> std::io::Result<TestTempDir> {
+    let mut dir = tempfile::TempDir::new_in(test_tmp_root())?;
+    // Disarm the `TempDir` before marking: on a marking failure the
+    // handle is dropped while still armed, and its `Drop` removes
+    // the directory by path — a directory swapped in for a live
+    // fixture would be deleted wholesale. With cleanup disabled,
+    // dropping the handle removes nothing, and only the verified
+    // removal in `TestTempDir::drop` ever deletes the directory.
+    dir.disable_cleanup(true);
+    let lock = mark_test_tmp_dir_owned_locked(dir.path())?;
+    Ok(TestTempDir {
+        inner: Some(dir),
+        lock,
+    })
 }
 
 /// Create a fresh, exclusively-created fixture directory under the
@@ -1478,16 +2022,17 @@ pub fn test_tmp_fixture_dir(prefix: &str) -> std::io::Result<std::path::PathBuf>
         match std::fs::create_dir(&dir) {
             Ok(()) => match test_tmp_mark_owned(&dir) {
                 Ok(()) => return Ok(dir),
-                Err(e) => {
-                    // The marking may have created the marker and the
-                    // lock before failing: remove both first, or the
-                    // dir is non-empty and remove_dir silently leaves
-                    // a half-marked dir behind.
-                    let _ = std::fs::remove_file(dir.join(TEST_TMP_OWNERSHIP_MARKER));
-                    let _ = std::fs::remove_file(dir.join(TEST_TMP_OWNERSHIP_LOCK));
-                    let _ = std::fs::remove_dir(&dir);
-                    return Err(e);
-                }
+                // Do not remove anything by path on a marking
+                // failure: the directory may have been swapped
+                // for a live fixture between the create and the
+                // mark, and removing the marker, the lock or the
+                // directory by path would strip that fixture's
+                // ownership files out from under its owner.
+                // Leave the directory alone — a later sweep reaps
+                // it once its lock is acquirable and the age rules
+                // are met, and a live fixture's held lock vetoes
+                // the reap.
+                Err(e) => return Err(e),
             },
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
@@ -3393,6 +3938,23 @@ mod tests {
     /// Marker the driver test below sets on the child process so
     /// the probe asserts the fallback instead of the target root.
     const FALLBACK_PROBE_ENV: &str = "FRESHCRAB_TEST_TMP_ROOT_FALLBACK_PROBE";
+    /// Marker the driver test below sets on the child process so
+    /// it runs the fallback-root drop instead of the standalone
+    /// root check.
+    const DROP_FALLBACK_PROBE_ENV: &str = "FRESHCRAB_TEST_TMP_DROP_FALLBACK_PROBE";
+
+    /// Marker the driver test below sets on the child process so
+    /// the probe asserts the fallback instead of the target root.
+    const SYMLINK_PROBE_ENV: &str = "FRESHCRAB_TEST_TMP_ROOT_SYMLINK_PROBE";
+
+    /// Marker the driver test below sets on the child process so
+    /// it mounts the tmpfs and runs the sweep instead of no-op'ing.
+    const MOUNT_PROBE_ENV: &str = "FRESHCRAB_TEST_TMP_MOUNT_PROBE";
+
+    /// Marker the probe child sets when re-executing itself under
+    /// `unshare -rm`, so the inner run mounts instead of re-execing
+    /// again.
+    const MOUNT_NS_READY_ENV: &str = "FRESHCRAB_TEST_TMP_MOUNT_NS_READY";
 
     #[test]
     fn test_tmp_root_falls_back_when_target_root_is_read_only() {
@@ -3469,6 +4031,85 @@ mod tests {
         run_fallback_probe_child(ext.path());
     }
 
+    /// Dropping a test temp dir whose root is not verifiable
+    /// leaves the directory in place: no verified handle exists
+    /// there, so a path-based removal could delete a directory
+    /// swapped in after the identity check. Runs as a child of
+    /// the driver test below, with CARGO_TARGET_DIR pointed at a
+    /// dir whose test-tmp is a file and TMPDIR pointed under a
+    /// symlink, so the root is the (untrusted) system temp dir.
+    /// Standalone it pins the same root the lives-under-target
+    /// test pins.
+    #[test]
+    fn test_tempdir_drop_leaves_the_directory_under_an_unverified_root() {
+        let root = super::test_tmp_root();
+        let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
+        let system_temp = std::env::temp_dir();
+        if std::env::var_os(DROP_FALLBACK_PROBE_ENV).is_some() {
+            // The fallback is untrusted (a symlinked ancestor),
+            // so the root is the system temp dir itself.
+            assert_eq!(
+                root, system_temp,
+                "drop probe did not run under the unverified system temp root"
+            );
+            // The drop must not remove the directory: with no
+            // verified handle it cannot prove the path still
+            // names our directory at removal time.
+            let dir = super::test_tempdir().unwrap();
+            let path = dir.path().to_path_buf();
+            drop(dir);
+            assert!(
+                path.is_dir(),
+                "dropping a temp dir under an unverified root removed it"
+            );
+            assert!(
+                path.join(super::TEST_TMP_OWNERSHIP_MARKER).is_file(),
+                "dropping a temp dir under an unverified root removed its marker"
+            );
+            assert!(
+                super::held_test_tmp_lock_file(&path).is_none(),
+                "dropping a temp dir under an unverified root leaked its lock registration"
+            );
+            // Teardown: the drop left our own directory behind;
+            // remove it (and its ownership files) by path.
+            std::fs::remove_dir_all(&path).unwrap();
+            return;
+        }
+        let worktree = super::cargo_target_dir().join("test-tmp");
+        assert!(
+            root == worktree || root == fallback || root == system_temp,
+            "test temp root is neither the target dir, the fallback, nor the system temp dir: {}",
+            root.display()
+        );
+    }
+
+    /// The unverified-root half, pinned end to end: the worktree
+    /// target root is writable in this process, so the drop runs
+    /// in a child process (the test binary itself) with
+    /// CARGO_TARGET_DIR pointed at a dir whose test-tmp is a file
+    /// (forcing the fallback) and TMPDIR pointed under a symlink
+    /// (so the fallback root is unverified). A file and a symlink
+    /// force the state deterministically, on every user and
+    /// platform — no permission flip involved.
+    #[test]
+    #[cfg(unix)]
+    fn test_tempdir_drop_is_fail_closed_under_an_unverified_root() {
+        let ext = super::test_tempdir().unwrap();
+        let real = ext.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = ext.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(ext.path().join("test-tmp"), b"not a directory").unwrap();
+        run_child_test_with_env(
+            "test_support::tests::test_tempdir_drop_leaves_the_directory_under_an_unverified_root",
+            &[
+                ("CARGO_TARGET_DIR", ext.path()),
+                ("TMPDIR", link.as_path()),
+                (DROP_FALLBACK_PROBE_ENV, std::path::Path::new("1")),
+            ],
+        );
+    }
+
     /// Run the fallback probe test in a child process (the test
     /// binary itself) with CARGO_TARGET_DIR pointed at `target_dir`,
     /// asserting it passes exactly once; the child's output is
@@ -3494,6 +4135,58 @@ mod tests {
         assert!(
             stdout.contains("1 passed"),
             "child ran no test\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+    }
+
+    #[test]
+    fn test_tmp_root_falls_back_when_target_root_is_symlinked() {
+        // Runs as a child of the driver test below, with
+        // CARGO_TARGET_DIR pointed at a symlink to an external dir;
+        // the root must be the fallback, never the linked tree.
+        // Standalone it pins the same root the lives-under-target
+        // test pins.
+        let root = super::test_tmp_root();
+        let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
+        // Last resort: the system temp dir itself, when the
+        // fallback's ancestors are symlinked (macOS /var).
+        let system_temp = std::env::temp_dir();
+        if std::env::var_os(SYMLINK_PROBE_ENV).is_some() {
+            assert!(
+                root == fallback || root == system_temp,
+                "symlinked target root was trusted instead of the fallback: {}",
+                root.display()
+            );
+            return;
+        }
+        let worktree = super::cargo_target_dir().join("test-tmp");
+        assert!(
+            root == worktree || root == fallback || root == system_temp,
+            "test temp root is neither the target dir, the fallback, nor the system temp dir: {}",
+            root.display()
+        );
+    }
+
+    /// The symlink half, pinned end to end: the worktree target
+    /// root is a real directory in this process, so the symlinked
+    /// override runs in a child process (the test binary itself)
+    /// with CARGO_TARGET_DIR pointed at a symlink to an external
+    /// dir. Before the fix the resolver canonicalized the link away
+    /// and trusted the linked tree; now the link fails trust
+    /// validation and the child falls back.
+    #[cfg(unix)]
+    #[test]
+    fn test_tmp_root_falls_back_for_symlinked_target_root() {
+        let ext = super::test_tempdir().unwrap();
+        let real = ext.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = ext.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        run_child_test_with_env(
+            "test_support::tests::test_tmp_root_falls_back_when_target_root_is_symlinked",
+            &[
+                ("CARGO_TARGET_DIR", link.as_path()),
+                (SYMLINK_PROBE_ENV, std::path::Path::new("1")),
+            ],
         );
     }
 
@@ -4716,10 +5409,748 @@ mod tests {
         assert!(!paused.exists(), "released creator dir was not reaped");
     }
 
+    /// Unmarking refuses a directory replaced at the name: the
+    /// other fixture's marker and lock survive, and the removal the
+    /// caller wanted fails closed instead of stripping them.
+    #[test]
+    #[cfg(unix)]
+    fn test_tmp_unmark_owned_refuses_a_replaced_directory() {
+        let a = super::test_tempdir().unwrap();
+        let b = super::test_tempdir().unwrap();
+        let a_path = a.path().to_path_buf();
+        let a_old = a.path().with_file_name(format!(
+            "{}-old",
+            a.path().file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::rename(&a_path, &a_old).unwrap();
+        std::fs::rename(b.path(), &a_path).unwrap();
+        super::test_tmp_unmark_owned(&a_path);
+        assert!(
+            a_path.join(super::TEST_TMP_OWNERSHIP_MARKER).is_file(),
+            "replaced fixture lost its marker to the unmark"
+        );
+        assert!(
+            a_path.join(super::TEST_TMP_OWNERSHIP_LOCK).is_file(),
+            "replaced fixture lost its lock to the unmark"
+        );
+        assert!(
+            a_old.join(super::TEST_TMP_OWNERSHIP_MARKER).is_file(),
+            "moved-aside fixture lost its marker"
+        );
+        // Teardown: put both fixtures back where the registry
+        // expects them, so each unmarks through its own held lock.
+        std::fs::rename(&a_path, b.path()).unwrap();
+        std::fs::rename(&a_old, &a_path).unwrap();
+        super::test_tmp_unmark_owned(&a_path);
+        std::fs::remove_dir(&a_path).unwrap();
+        super::test_tmp_unmark_owned(b.path());
+        std::fs::remove_dir(b.path()).unwrap();
+    }
+
+    /// A directory renamed away and back keeps its held lock: the
+    /// registry prune on a concurrent mark must not drop a lock
+    /// whose path only transiently does not exist — dropping it
+    /// releases the live flock, and unmark then silently no-ops
+    /// while another process's sweep can reap the live directory.
+    #[test]
+    #[cfg(unix)]
+    fn held_lock_survives_a_rename_away_and_concurrent_mark() {
+        let b = super::test_tmp_fixture_dir("held-lock-rename").unwrap();
+        let b_away = b.with_file_name(format!("{}-away", b.file_name().unwrap().to_string_lossy()));
+        std::fs::rename(&b, &b_away).unwrap();
+        // A concurrent mark prunes the registry: this is the
+        // interleaving that used to drop B's entry (its path does
+        // not exist right now) and release its flock.
+        let _other = super::test_tempdir().unwrap();
+        std::fs::rename(&b_away, &b).unwrap();
+        // The lock is still held: a sweep-style acquire must fail.
+        let dirfd = super::open_verified_dir(&b).expect("fixture dir did not open verified");
+        assert!(
+            matches!(
+                super::acquire_test_tmp_ownership_lock_at(&dirfd),
+                super::TestTmpLock::Held
+            ),
+            "a renamed-away directory lost its held lock to the registry prune"
+        );
+        // Teardown still works: unmark removes both ownership files.
+        super::test_tmp_unmark_owned(&b);
+        assert!(
+            !b.join(super::TEST_TMP_OWNERSHIP_MARKER).exists(),
+            "unmark left the marker behind"
+        );
+        assert!(
+            !b.join(super::TEST_TMP_OWNERSHIP_LOCK).exists(),
+            "unmark left the lock behind"
+        );
+        std::fs::remove_dir(&b).unwrap();
+    }
+
+    /// Dropping a test temp dir whose path was swapped for a foreign
+    /// directory keeps the foreign directory: the drop removes only
+    /// the directory this process marked, never whatever happens to
+    /// sit at the path.
+    #[test]
+    #[cfg(unix)]
+    fn test_tempdir_drop_keeps_a_swapped_in_directory() {
+        let dir = super::test_tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let orig = path.with_file_name(format!(
+            "{}-orig",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::rename(&path, &orig).unwrap();
+        let foreign = super::test_tmp_fixture_dir("swapped-in").unwrap();
+        std::fs::write(foreign.join("sentinel.txt"), "foreign").unwrap();
+        std::fs::rename(&foreign, &path).unwrap();
+        drop(dir);
+        assert!(
+            path.join("sentinel.txt").is_file(),
+            "dropping the temp dir deleted the swapped-in foreign directory"
+        );
+        assert!(
+            orig.exists(),
+            "dropping the temp dir removed the moved-aside original"
+        );
+        // Teardown: both dirs are removed directly. Unmark cannot
+        // release the foreign dir — its registry entry is keyed by
+        // its pre-rename path, and the entry at this path belongs to
+        // the original — so the test removes its own fixture itself.
+        std::fs::remove_dir_all(&orig).unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// Dropping a test temp dir whose directory was removed,
+    /// recreated and marked again in the same process must not
+    /// delete the replacement: the re-marking replaces the
+    /// registry entry for the path, so a drop that checks the
+    /// current entry by path would empty and unlink the new
+    /// fixture. The replacement and its lock must survive the
+    /// old handle's drop.
+    #[test]
+    #[cfg(unix)]
+    fn test_tempdir_drop_keeps_a_directory_removed_recreated_and_remarked() {
+        let dir = super::test_tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        // Remove the original, recreate at the same path, and mark
+        // the replacement in this process: the re-marking replaces
+        // the registry entry for the path.
+        std::fs::remove_dir_all(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        super::test_tmp_mark_owned(&path).unwrap();
+        std::fs::write(path.join("sentinel.txt"), "replacement").unwrap();
+        drop(dir);
+        assert!(
+            path.join("sentinel.txt").is_file(),
+            "dropping the old temp dir deleted the recreated replacement"
+        );
+        assert!(
+            path.join(super::TEST_TMP_OWNERSHIP_MARKER).is_file(),
+            "dropping the old temp dir unmarked the replacement"
+        );
+        // The replacement's lock must still be held: opening the
+        // lock file again and trying to take it must fail while
+        // this process holds the replacement's lock.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join(super::TEST_TMP_OWNERSHIP_LOCK))
+            .unwrap();
+        assert!(
+            lock.try_lock_exclusive().is_err(),
+            "dropping the old temp dir released the replacement's lock"
+        );
+        // Teardown: unmark the replacement and remove it directly.
+        super::test_tmp_unmark_owned(&path);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// Dropping a test temp dir whose directory was swapped after
+    /// the ownership check keeps the replacement: the drop checks
+    /// ownership by path, then reopens the name to remove it, and
+    /// a directory swapped in between those steps must not lose
+    /// its contents — the removal proves the opened directory is
+    /// the one this process holds the lock for, through the
+    /// handle, before emptying it. Replays the drop's two steps
+    /// with the swap injected between them, so the window is
+    /// pinned instead of merely the swap-before-drop case.
+    #[test]
+    #[cfg(unix)]
+    fn remove_test_tempdir_refuses_a_directory_swapped_after_the_ownership_check() {
+        let dir = super::test_tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        // The drop's first step: the ownership check passes while
+        // the original is still at the path.
+        assert!(
+            super::test_tmp_dir_still_owned(&path, &dir.lock),
+            "fresh test temp dir failed its own ownership check"
+        );
+        // The swap: the original moves aside and a live
+        // replacement — another fixture, with its own marker and
+        // lock — takes the name.
+        let orig = path.with_file_name(format!(
+            "{}-orig",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::rename(&path, &orig).unwrap();
+        let replacement = super::test_tmp_fixture_dir("swapped-in-after-check").unwrap();
+        std::fs::write(replacement.join("sentinel.txt"), "replacement").unwrap();
+        std::fs::rename(&replacement, &path).unwrap();
+        // The drop's second step, replayed: the removal must
+        // refuse, and the replacement's sentinel must survive.
+        assert_eq!(super::remove_test_tempdir(&path, &dir.lock), Some(false));
+        assert!(
+            path.join("sentinel.txt").is_file(),
+            "removal after the ownership check deleted the replacement's sentinel"
+        );
+        assert!(
+            orig.exists(),
+            "removal after the ownership check removed the moved-aside original"
+        );
+        // Teardown: both dirs are removed directly. Unmark cannot
+        // release the replacement — its registry entry is keyed by
+        // its pre-rename path, and the entry at this path belongs
+        // to the original — so the test removes its own fixtures
+        // itself, as the swap-before-drop test does.
+        std::fs::remove_dir_all(&orig).unwrap();
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// A refused cleanup releases only its own lock: dropping a
+    /// temp dir whose marker was replaced by a symlink refuses the
+    /// removal — the marker is no longer a regular file — but the
+    /// drop must still release this handle's registration, and
+    /// only that one. The marker disappearing while the lock stays
+    /// linked used to leave the registry holding the descriptor
+    /// and flock for the process lifetime.
+    #[test]
+    #[cfg(unix)]
+    fn test_tempdir_drop_releases_only_its_own_lock_on_refused_cleanup() {
+        use fs2::FileExt;
+        let dir = super::test_tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        // Break the marker without touching the lock: the
+        // ownership check still passes — it never looks at the
+        // marker — but the handle-anchored removal refuses on the
+        // non-regular marker.
+        std::fs::remove_file(path.join(super::TEST_TMP_OWNERSHIP_MARKER)).unwrap();
+        std::os::unix::fs::symlink("/nonexistent", path.join(super::TEST_TMP_OWNERSHIP_MARKER))
+            .unwrap();
+        // A second, live fixture keeps its own lock: the release
+        // must not touch any registration but this handle's.
+        let other = super::test_tempdir().unwrap();
+        let other_path = other.path().to_path_buf();
+        drop(dir);
+        // The refused directory is left in place for a later sweep.
+        assert!(path.is_dir(), "refused cleanup removed the directory");
+        // This handle's lock is released: taking it again succeeds.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path.join(super::TEST_TMP_OWNERSHIP_LOCK))
+            .unwrap();
+        assert!(
+            lock.try_lock_exclusive().is_ok(),
+            "refused cleanup kept its own lock held"
+        );
+        // The other fixture's lock is untouched.
+        let other_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(other_path.join(super::TEST_TMP_OWNERSHIP_LOCK))
+            .unwrap();
+        assert!(
+            other_lock.try_lock_exclusive().is_err(),
+            "refused cleanup released another fixture's lock"
+        );
+        // Teardown: remove the refused directory directly; the
+        // other fixture drops normally at the end of the test.
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// A drop that finds its directory gone still releases its
+    /// own lock: removing the directory leaves the registration in
+    /// place — the lock file is unlinked, so the entry is pruned
+    /// only on the next mark — and the drop must not rely on that
+    /// pruning to free the descriptor and flock.
+    #[test]
+    fn test_tempdir_drop_releases_its_lock_when_the_directory_is_gone() {
+        let dir = super::test_tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        std::fs::remove_dir_all(&path).unwrap();
+        drop(dir);
+        assert!(
+            super::held_test_tmp_lock_file(&path).is_none(),
+            "drop of a removed directory kept its lock registration"
+        );
+    }
+
+    /// Dropping the `TempDir` a `TestTempDir` wraps must never remove
+    /// a directory by path: `test_tempdir()` disarms the `TempDir`
+    /// before marking, so a marking failure drops a disarmed handle
+    /// and the verified-removal success path drops a disarmed handle
+    /// too. This pins the disarm directly — the inner `TempDir` is
+    /// taken out and dropped on its own, bypassing `TestTempDir::drop`,
+    /// and the directory must still be there.
+    #[test]
+    fn test_tempdir_inner_drop_removes_nothing() {
+        let mut dir = super::test_tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let inner = dir.inner.take().expect("TestTempDir holds a TempDir");
+        drop(inner);
+        assert!(
+            path.is_dir(),
+            "dropping the disarmed TempDir removed the directory"
+        );
+        // Teardown: the dir is still marked and locked; unmark it
+        // and remove it directly (the wrapper now holds no handle).
+        super::test_tmp_unmark_owned(&path);
+        std::fs::remove_dir_all(&path).unwrap();
+    }
+
+    /// A directory recreated at a `TestTempDir`'s path after the
+    /// verified removal must survive the handle's drop: the verified
+    /// removal owns deletion, and the disarmed `TempDir` drop must
+    /// not remove by path. This replays the success path's sequence
+    /// — verified removal, recreation, inner drop — with the
+    /// recreation injected by the test, so the window the drop
+    /// closes is pinned.
+    #[test]
+    #[cfg(unix)]
+    fn test_tempdir_drop_leaves_a_directory_recreated_after_verified_removal() {
+        let mut dir = super::test_tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        // The verified removal the drop performs, replayed here so
+        // the test can recreate a directory at the path before the
+        // inner handle is dropped.
+        assert_eq!(super::remove_test_tempdir(&path, &dir.lock), Some(true));
+        let recreated = path.clone();
+        std::fs::create_dir(&recreated).unwrap();
+        std::fs::write(recreated.join("sentinel.txt"), "recreated").unwrap();
+        // Release the lock the verified removal left behind, as the
+        // drop does on its success path.
+        super::release_test_tmp_lock(&path, &dir.lock);
+        let inner = dir.inner.take().expect("TestTempDir holds a TempDir");
+        drop(inner);
+        assert!(
+            recreated.join("sentinel.txt").is_file(),
+            "dropping the TempDir after verified removal deleted the recreated directory"
+        );
+        // Teardown: the recreated dir is the test's own, unmarked.
+        std::fs::remove_dir_all(&recreated).unwrap();
+    }
+
+    /// The device check pins same-device and cross-device pairs:
+    /// fixture dirs share a device, a tmpfs dir does not.
+    #[test]
+    #[cfg(unix)]
+    fn dir_fds_share_device_pins_same_and_other_devices() {
+        use std::os::unix::fs::MetadataExt;
+        let a = super::test_tempdir().unwrap();
+        let b = super::test_tempdir().unwrap();
+        let open = |p: &std::path::Path| {
+            rustix::fs::open(
+                p,
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap()
+        };
+        let a_fd = open(a.path());
+        let b_fd = open(b.path());
+        assert!(
+            super::dir_fds_share_device(&a_fd, &b_fd),
+            "same-device fixture dirs were reported on different devices"
+        );
+        assert!(
+            super::dir_fds_share_device(&a_fd, &a_fd),
+            "a directory was not on the same device as itself"
+        );
+        // A directory on another device (tmpfs /dev/shm vs the
+        // worktree) is refused — skipped where the box has no
+        // second device to compare against.
+        let shm = std::path::PathBuf::from(format!(
+            "/dev/shm/freshcrab-device-probe-{}",
+            std::process::id()
+        ));
+        if std::fs::create_dir(&shm).is_ok() {
+            struct Remove(std::path::PathBuf);
+            impl Drop for Remove {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir(&self.0);
+                }
+            }
+            let _remove = Remove(shm.clone());
+            let shm_fd = open(&shm);
+            let shm_dev = std::fs::metadata(&shm).unwrap().dev();
+            let a_dev = std::fs::metadata(a.path()).unwrap().dev();
+            if shm_dev != a_dev {
+                assert!(
+                    !super::dir_fds_share_device(&a_fd, &shm_fd),
+                    "cross-device directory was reported on the same device"
+                );
+            }
+        }
+    }
+
+    /// The lock acquired through a directory handle is retained
+    /// with close-on-exec: a child process must not inherit it and
+    /// keep the flock alive past this process.
+    #[test]
+    #[cfg(unix)]
+    fn acquired_ownership_lock_at_is_close_on_exec() {
+        let parent = super::test_tempdir().unwrap();
+        let dir = parent.path().join("lock-target");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::File::create_new(dir.join(super::TEST_TMP_OWNERSHIP_LOCK)).unwrap();
+        let dirfd = super::open_verified_dir(&dir).expect("fixture dir did not open verified");
+        let file = match super::acquire_test_tmp_ownership_lock_at(&dirfd) {
+            super::TestTmpLock::Acquired(file) => file,
+            _ => panic!("unheld lock file was not acquirable"),
+        };
+        let flags = rustix::io::fcntl_getfd(&file).expect("fcntl F_GETFD failed");
+        assert!(
+            flags.contains(rustix::io::FdFlags::CLOEXEC),
+            "retained lock descriptor lacks CLOEXEC and would leak into children"
+        );
+    }
+
+    /// Marker the driver test below sets on the child process so
+    /// it forces the `openat2`-unavailable path instead of using
+    /// the syscall.
+    const FORCE_NO_OPENAT2_ENV: &str = "FRESHCRAB_TEST_TMP_FORCE_NO_OPENAT2";
+
+    /// Whether `unshare -rm` can create a user and mount namespace
+    /// on this host: a probe that runs nothing but `true` inside
+    /// the namespace, so a failure proves the setup is unavailable
+    /// — not that the mount test failed. On hosts where unprivileged
+    /// user namespaces are disabled, `unshare` fails writing
+    /// uid_map before the child test starts.
+    #[cfg(unix)]
+    fn user_mount_namespaces_available() -> bool {
+        std::process::Command::new("unshare")
+            .arg("-rm")
+            .arg("true")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    /// The sweep never descends into a mounted subtree: a tmpfs
+    /// mounted inside a stale fixture is left in place, and the
+    /// fixture is left marked for a later sweep to retry. Runs as
+    /// a child of the driver test below. The first level re-executes
+    /// the test binary under `unshare -rm`, so the mount lives in
+    /// a private namespace and dies with the inner process; the
+    /// mount itself goes through the `mount` binary, so no unsafe
+    /// code is needed anywhere. Standalone this is a no-op —
+    /// mounting in the suite process would disturb every other
+    /// test.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_does_not_descend_across_a_mount() {
+        if std::env::var_os(MOUNT_PROBE_ENV).is_none() {
+            return;
+        }
+        if std::env::var_os(MOUNT_NS_READY_ENV).is_none() {
+            // Probe namespace support separately from the mount
+            // test: where user namespaces are unavailable, `unshare`
+            // fails writing uid_map before the child test starts,
+            // and that is a skip — not a failure of the sweep. Once
+            // the test runs inside a namespace, its failure is a
+            // real failure.
+            if !user_mount_namespaces_available() {
+                eprintln!("skipping: user namespaces are unavailable here");
+                return;
+            }
+            let exe = std::env::current_exe().unwrap();
+            let mut cmd = std::process::Command::new("unshare");
+            cmd.arg("-rm")
+                .arg(&exe)
+                .arg("--exact")
+                .arg("test_support::tests::sweep_does_not_descend_across_a_mount")
+                .arg("--nocapture")
+                .env(MOUNT_PROBE_ENV, "1")
+                .env(MOUNT_NS_READY_ENV, "1")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            // Forward the forced-unavailable flag into the
+            // namespace, so the driver that sets it pins the
+            // fallback in the run that actually mounts.
+            if std::env::var_os(FORCE_NO_OPENAT2_ENV).is_some() {
+                cmd.env(FORCE_NO_OPENAT2_ENV, "1");
+            }
+            let out = cmd.output();
+            let Ok(out) = out else {
+                eprintln!("skipping: cannot run unshare here");
+                return;
+            };
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "mount probe failed in child\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            return;
+        }
+        // Forcing the unavailable-syscall path: the driver below
+        // sets this when it wants the mount-aware fallback instead
+        // of `openat2`. Linux only — the flag does not exist
+        // elsewhere.
+        #[cfg(target_os = "linux")]
+        if std::env::var_os(FORCE_NO_OPENAT2_ENV).is_some() {
+            super::force_openat2_unavailable_for_tests();
+        }
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let stale = owned_dir_under(root, "stale-with-mount");
+        let sub = stale.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        // A second stale fixture carrying a same-filesystem bind
+        // mount: the bind target shares the fixture's device, so the
+        // device check passes it — only the open-time mount-point
+        // refusal keeps the sweep out of the bound tree.
+        let stale_bind = owned_dir_under(root, "stale-with-bind");
+        let bind_src = root.join("bind-src");
+        std::fs::create_dir(&bind_src).unwrap();
+        std::fs::write(bind_src.join("sentinel.txt"), "bound").unwrap();
+        let bind = stale_bind.join("bind");
+        std::fs::create_dir(&bind).unwrap();
+        // Keep mounts private first: without this, the tmpfs would
+        // propagate to the parent namespace.
+        let private = std::process::Command::new("mount")
+            .arg("--make-rprivate")
+            .arg("/")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let mounted = private
+            && std::process::Command::new("mount")
+                .arg("-t")
+                .arg("tmpfs")
+                .arg("tmpfs")
+                .arg(&sub)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        let bound = private
+            && std::process::Command::new("mount")
+                .arg("--bind")
+                .arg(&bind_src)
+                .arg(&bind)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+        if !mounted && !bound {
+            eprintln!("skipping: cannot mount a tmpfs or a bind mount here");
+            return;
+        }
+        if mounted {
+            let planted = sub.join("planted");
+            std::fs::write(&planted, "x").unwrap();
+        }
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        if mounted {
+            assert!(stale.exists(), "fixture with a mounted subtree was reaped");
+            assert!(
+                sub.join("planted").exists(),
+                "sweep deleted from the mounted subtree"
+            );
+        }
+        if bound {
+            assert!(
+                stale_bind.exists(),
+                "fixture with a bind-mounted subtree was reaped"
+            );
+            assert!(
+                bind.join("sentinel.txt").is_file(),
+                "sweep deleted from the bind-mounted subtree"
+            );
+            assert!(
+                bind_src.join("sentinel.txt").is_file(),
+                "sweep deleted the bind mount's source tree"
+            );
+        }
+        // Unmount before teardown, or the fixture cannot be removed.
+        if mounted {
+            let _ = std::process::Command::new("umount")
+                .arg(&sub)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        if bound {
+            let _ = std::process::Command::new("umount")
+                .arg(&bind)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    /// Driver for the mount test above: the child runs the sweep
+    /// in its own mount namespace.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_does_not_descend_across_a_mount_driver() {
+        run_child_test_with_env(
+            "test_support::tests::sweep_does_not_descend_across_a_mount",
+            &[(MOUNT_PROBE_ENV, std::path::Path::new("1"))],
+        );
+    }
+
+    /// The mount test above, with `openat2` forced unavailable:
+    /// the same tmpfs and bind mounts must still be refused, this
+    /// time by the mount-id fallback instead of the syscall.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_does_not_descend_across_a_mount_without_openat2_driver() {
+        run_child_test_with_env(
+            "test_support::tests::sweep_does_not_descend_across_a_mount",
+            &[
+                (MOUNT_PROBE_ENV, std::path::Path::new("1")),
+                (FORCE_NO_OPENAT2_ENV, std::path::Path::new("1")),
+            ],
+        );
+    }
+
+    /// The `openat2`-unavailable fallback still descends on the
+    /// same mount: a stale fixture with no mount inside it is
+    /// reaped, so old kernels keep the sweep working. Runs as a
+    /// child of the driver below, so the process-global force flag
+    /// never leaks into the suite process.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn sweep_reaps_a_stale_fixture_without_openat2() {
+        if std::env::var_os(FORCE_NO_OPENAT2_ENV).is_none() {
+            return;
+        }
+        super::force_openat2_unavailable_for_tests();
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let stale = owned_dir_under(root, &i32::MAX.to_string());
+        std::fs::write(stale.join("sentinel.txt"), "stale").unwrap();
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(
+            !stale.exists(),
+            "fallback without openat2 left a same-mount stale fixture behind"
+        );
+    }
+
+    /// Driver for the fallback test above: the child forces the
+    /// unavailable-syscall path in its own process.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn sweep_reaps_a_stale_fixture_without_openat2_driver() {
+        run_child_test_with_env(
+            "test_support::tests::sweep_reaps_a_stale_fixture_without_openat2",
+            &[(FORCE_NO_OPENAT2_ENV, std::path::Path::new("1"))],
+        );
+    }
+
+    /// The mount test skips when user namespaces are unavailable:
+    /// where `unshare` runs but its setup fails — the locked-down
+    /// runner refusing the uid_map write — the namespace probe sees
+    /// the failed setup and the test skips instead of failing on
+    /// the child. A shim `unshare` that fails exactly like the
+    /// runner proves the skip path.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_does_not_descend_across_a_mount_skips_when_namespace_setup_fails() {
+        let shim_dir = super::test_tmp_fixture_dir("unshare-shim").unwrap();
+        let shim = shim_dir.join("unshare");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\necho 'unshare: write failed /proc/self/uid_map: Operation not permitted' >&2\nexit 1\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut paths = vec![shim_dir.clone()];
+        if let Some(path) = std::env::var_os("PATH") {
+            paths.extend(std::env::split_paths(&path));
+        }
+        let path = std::env::join_paths(paths).expect("PATH join for the unshare shim");
+        let path_buf = std::path::PathBuf::from(path);
+        run_child_test_with_env(
+            "test_support::tests::sweep_does_not_descend_across_a_mount",
+            &[
+                (MOUNT_PROBE_ENV, std::path::Path::new("1")),
+                ("PATH", path_buf.as_path()),
+            ],
+        );
+        // Teardown: remove the shim dir so repeated runs do not
+        // leave a marked dir for the 7-day sweep backstop.
+        super::test_tmp_unmark_owned(&shim_dir);
+        std::fs::remove_dir_all(&shim_dir).unwrap();
+    }
+
+    /// The sweep never empties a live marked directory nested
+    /// inside a stale fixture: the name check passes for a
+    /// directory swapped in at the name, so a nested fixture is
+    /// only emptied when its lock proves its owner gone. A nested
+    /// fixture whose lock is held keeps its contents, and the
+    /// stale fixture around it is kept for a later sweep.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_leaves_a_live_marked_directory_nested_in_a_stale_fixture() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let stale = owned_dir_under(root, &i32::MAX.to_string());
+        let nested = stale.join("nested-live");
+        std::fs::create_dir(&nested).unwrap();
+        super::test_tmp_mark_owned(&nested).unwrap();
+        std::fs::write(nested.join("sentinel.txt"), "live").unwrap();
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(
+            nested.join("sentinel.txt").is_file(),
+            "sweep deleted the contents of a live nested fixture"
+        );
+        assert!(
+            stale.exists(),
+            "sweep reaped a stale fixture it could not empty"
+        );
+        // Teardown: unmark the nested fixture, then remove the
+        // stale fixture directly, so the outer temp dir drops
+        // cleanly.
+        super::test_tmp_unmark_owned(&nested);
+        std::fs::remove_dir_all(&stale).unwrap();
+    }
+
     /// A relative CARGO_TARGET_DIR is resolved against the crate
-    /// root, and an existing dir is canonicalized, so the test-temp
-    /// root is always named by an absolute path with no symlinked
-    /// component.
+    /// root, and the value is returned as given — never
+    /// canonicalized — so a symlinked component survives to trust
+    /// validation instead of being erased before the resolver sees
+    /// it.
     #[test]
     fn cargo_target_dir_from_absolutizes_a_relative_value() {
         let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -4732,8 +6163,8 @@ mod tests {
         let absolute = super::cargo_target_dir_from(Some(manifest.to_path_buf().into()));
         assert_eq!(
             absolute,
-            std::fs::canonicalize(manifest).unwrap(),
-            "absolute target dir was not canonicalized"
+            manifest.to_path_buf(),
+            "absolute target dir was canonicalized instead of returned as given"
         );
         assert_eq!(
             super::cargo_target_dir_from(None),
@@ -4744,6 +6175,23 @@ mod tests {
             super::cargo_target_dir_from(Some("".into())),
             manifest.join("target"),
             "empty CARGO_TARGET_DIR did not fall back to target/"
+        );
+    }
+
+    /// A symlinked CARGO_TARGET_DIR survives to the resolver
+    /// uncanonicalized: the link is the path the trust check sees.
+    #[test]
+    #[cfg(unix)]
+    fn cargo_target_dir_from_keeps_a_symlinked_value() {
+        let dir = super::test_tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert_eq!(
+            super::cargo_target_dir_from(Some(link.clone().into())),
+            link,
+            "symlinked target dir was canonicalized away"
         );
     }
 
@@ -4859,5 +6307,51 @@ mod tests {
             !live.join(super::TEST_TMP_OWNERSHIP_MARKER).exists(),
             "marking a live directory published the marker"
         );
+    }
+
+    /// Marking a directory swapped for a live fixture fails
+    /// and leaves the live fixture intact: the marking-failure
+    /// path in `test_tmp_fixture_dir` only returns the error and
+    /// leaves the directory for a later sweep — it never strips
+    /// the ownership files of whatever sits at the path.
+    #[test]
+    #[cfg(unix)]
+    fn test_tmp_mark_owned_refuses_a_swapped_in_live_fixture() {
+        let live = super::test_tmp_fixture_dir("mark-swap-live").unwrap();
+        std::fs::write(live.join("sentinel.txt"), b"live").unwrap();
+        // A fresh directory at the name the fixture function
+        // would create, then swapped for the live fixture: the
+        // interleaving where the old marking-failure cleanup
+        // removed the marker, the lock and the directory by path.
+        let fresh = super::test_tmp_fixture_dir("mark-swap-fresh").unwrap();
+        let fresh_away = fresh.with_file_name(format!(
+            "{}-away",
+            fresh.file_name().unwrap().to_string_lossy()
+        ));
+        std::fs::rename(&fresh, &fresh_away).unwrap();
+        std::fs::rename(&live, &fresh).unwrap();
+        let err = super::test_tmp_mark_owned(&fresh).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            fresh.join("sentinel.txt").is_file(),
+            "swapped-in live fixture lost its contents to the marking failure"
+        );
+        assert!(
+            fresh.join(super::TEST_TMP_OWNERSHIP_MARKER).is_file(),
+            "swapped-in live fixture lost its marker to the marking failure"
+        );
+        assert!(
+            fresh.join(super::TEST_TMP_OWNERSHIP_LOCK).is_file(),
+            "swapped-in live fixture lost its lock to the marking failure"
+        );
+        // Teardown: put both fixtures back where the registry
+        // expects them, so each unmarks through its own held lock.
+        std::fs::remove_file(fresh.join("sentinel.txt")).unwrap();
+        std::fs::rename(&fresh, &live).unwrap();
+        std::fs::rename(&fresh_away, &fresh).unwrap();
+        super::test_tmp_unmark_owned(&live);
+        std::fs::remove_dir(&live).unwrap();
+        super::test_tmp_unmark_owned(&fresh);
+        std::fs::remove_dir(&fresh).unwrap();
     }
 }
