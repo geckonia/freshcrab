@@ -10,6 +10,8 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Mutex;
+use ureq::http::HeaderMap;
+use ureq::ResponseExt;
 
 pub const USER_AGENT: &str = "freshcrab/0.1 (https://github.com/scarabeusiv/freshcrab)";
 
@@ -219,19 +221,164 @@ pub trait HttpClient {
     }
 }
 
+fn public_pypi(url: &str) -> bool {
+    let Some(name) = url
+        .strip_prefix(crate::collectors::pypi::PYPI_API)
+        .and_then(|s| s.strip_prefix('/'))
+        .and_then(|s| s.strip_suffix("/json"))
+    else {
+        return false;
+    };
+    (1..=200).contains(&name.len())
+        && name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+struct ValidatedBody {
+    header: &'static str,
+    validator: String,
+    body: String,
+}
+
+impl ValidatedBody {
+    fn matches(&self, headers: &HeaderMap) -> bool {
+        fixed_variant(headers)
+            && ((!headers.contains_key("etag") && !headers.contains_key("last-modified"))
+                || validator(headers) == Some((self.header, &self.validator)))
+    }
+}
+
+fn fixed_variant(headers: &HeaderMap) -> bool {
+    // Only these negotiation headers stay fixed across this agent's public GETs.
+    headers.get_all("vary").iter().all(|v| {
+        v.to_str().is_ok_and(|s| {
+            s.split(',').all(|field| {
+                matches!(
+                    field.trim().to_ascii_lowercase().as_str(),
+                    "accept" | "accept-encoding"
+                )
+            })
+        })
+    })
+}
+
+fn storable(headers: &HeaderMap) -> bool {
+    headers.get_all("cache-control").iter().all(|v| {
+        v.to_str().is_ok_and(|s| {
+            let s = s.to_ascii_lowercase();
+            !s.contains("no-store") && !s.contains("private")
+        })
+    }) && !headers.contains_key("set-cookie")
+}
+
+fn validator(headers: &HeaderMap) -> Option<(&'static str, &str)> {
+    if let Some(tag) = headers.get("etag") {
+        let tag = tag.to_str().ok()?;
+        let opaque = tag
+            .strip_prefix("W/")
+            .unwrap_or(tag)
+            .strip_prefix('"')?
+            .strip_suffix('"')?;
+        return (tag.len() <= 256
+            && opaque.bytes().all(|b| b > b' ' && b != b'"')
+            && headers.get_all("etag").iter().count() == 1)
+            .then_some(("if-none-match", tag));
+    }
+    let date = headers.get("last-modified")?.to_str().ok()?;
+    (date.len() == 29
+        && date.ends_with(" GMT")
+        && headers.get_all("last-modified").iter().count() == 1
+        && time::OffsetDateTime::parse(date, &time::format_description::well_known::Rfc2822)
+            .is_ok())
+    .then_some(("if-modified-since", date))
+}
+
 /// The real client, backed by ureq. Holds one agent (built once, with a
 /// 30s global timeout) so connections are reused across requests.
 pub struct UreqClient {
     agent: ureq::Agent,
+    pypi: Mutex<HashMap<String, ValidatedBody>>,
 }
 
 impl UreqClient {
     pub fn new() -> Self {
         UreqClient {
+            pypi: Mutex::default(),
             agent: ureq::Agent::config_builder()
                 .timeout_global(Some(std::time::Duration::from_secs(30)))
                 .build()
                 .into(),
+        }
+    }
+
+    fn get_pypi(&self, url: &str) -> Result<String, HttpError> {
+        let request = || self.agent.get(url).header("User-Agent", USER_AGENT);
+        let unconditional = || {
+            request()
+                .config()
+                .save_redirect_history(true)
+                .build()
+                .call()
+                .map_err(map_ureq_error)
+        };
+        let cached = self.pypi.lock().unwrap().remove(url);
+        let mut response = if let Some(entry) = cached {
+            // ureq forwards custom headers across redirects. Restart bare instead.
+            match request()
+                .header(entry.header, entry.validator.as_str())
+                .config()
+                .max_redirects(0)
+                .build()
+                .call()
+            {
+                Ok(r) if r.status() == 304 && entry.matches(r.headers()) => {
+                    if !storable(r.headers()) {
+                        return Ok(entry.body);
+                    }
+                    let body = entry.body.clone();
+                    self.remember(url, entry);
+                    return Ok(body);
+                }
+                Ok(r) if !r.status().is_redirection() => r,
+                Ok(_) | Err(ureq::Error::StatusCode(412)) => unconditional()?,
+                Err(e) => return Err(map_ureq_error(e)),
+            }
+        } else {
+            unconditional()?
+        };
+        if response.status() == 304 {
+            return Err(HttpError::Other("unexpected 304".into()));
+        }
+        let body = response
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| HttpError::Other(e.to_string()))?;
+        if response.status() == 200
+            && body.len() <= 128 * 1024
+            && response.get_redirect_history().is_none_or(|h| h.len() == 1)
+            && fixed_variant(response.headers())
+            && storable(response.headers())
+        {
+            if let Some((header, value)) = validator(response.headers()) {
+                self.remember(
+                    url,
+                    ValidatedBody {
+                        header,
+                        validator: value.to_owned(),
+                        body: body.clone(),
+                    },
+                );
+            }
+        }
+        Ok(body)
+    }
+
+    fn remember(&self, url: &str, entry: ValidatedBody) {
+        let mut cache = self.pypi.lock().unwrap();
+        if cache.len() < 128 {
+            cache.insert(url.to_owned(), entry);
         }
     }
 }
@@ -248,6 +395,9 @@ impl HttpClient for UreqClient {
     }
 
     fn get(&self, url: &str) -> Result<String, HttpError> {
+        if public_pypi(url) {
+            return self.get_pypi(url);
+        }
         let mut resp = self
             .agent
             .get(url)
@@ -889,6 +1039,162 @@ impl geectl::http::HttpClient for FakeHttpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn scripted_gets(replies: &[&str], run: impl FnOnce(&UreqClient, &str)) -> Vec<String> {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/pkg", listener.local_addr().unwrap());
+        std::thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let start = std::time::Instant::now();
+                replies
+                    .iter()
+                    .map(|reply| {
+                        let (mut socket, _) = loop {
+                            match listener.accept() {
+                                Ok(pair) => break pair,
+                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                    assert!(start.elapsed().as_secs() < 10, "missing test request");
+                                    std::thread::sleep(std::time::Duration::from_millis(1));
+                                }
+                                Err(e) => panic!("{e}"),
+                            }
+                        };
+                        let request = BufReader::new(&socket)
+                            .lines()
+                            .map(Result::unwrap)
+                            .take_while(|line| !line.is_empty())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let (status, rest) = reply.split_once("\r\n").unwrap();
+                        write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\n{rest}").unwrap();
+                        request.to_ascii_lowercase()
+                    })
+                    .collect()
+            });
+            let client = UreqClient {
+                agent: ureq::Agent::config_builder().proxy(None).build().into(),
+                ..UreqClient::new()
+            };
+            run(&client, &url);
+            server.join().unwrap()
+        })
+    }
+
+    #[test]
+    fn revalidates_only_public_package_json() {
+        assert!(public_pypi("https://pypi.org/pypi/foo-1.0/json"));
+        for url in [
+            "https://u@pypi.org/pypi/foo/json",
+            "https://pypi.org/pypi/foo/json?token=x",
+            "https://pypi.org/pypi/../foo/json",
+            "https://pypi.org.example/pypi/foo/json",
+        ] {
+            assert!(!public_pypi(url));
+        }
+        let requests = scripted_gets(
+            &[
+                "200 OK\r\nETag: \"a\"\r\nVary: Accept-Encoding\r\n\r\none",
+                "304 Not Modified\r\nETag: \"a\"\r\n\r\n",
+                "200 OK\r\nLast-Modified: Sun, 06 Nov 1994 08:49:37 GMT\r\n\r\ntwo",
+                "304 Not Modified\r\nCache-Control: public\r\nCache-Control: NO-STORE\r\n\r\n",
+                "200 OK\r\nETag: \"b\"\r\nVary: *\r\n\r\nthree",
+                "200 OK\r\nETag: \"c\"\r\n\r\nfour",
+                "429 Too Many Requests\r\n\r\n",
+            ],
+            |client, url| {
+                for body in ["one", "one", "two", "two", "three", "four"] {
+                    assert_eq!(client.get_pypi(url).unwrap(), body);
+                }
+                assert!(client.get_pypi(url).unwrap_err().is_rate_limited());
+            },
+        );
+        assert!(requests[1].contains("if-none-match: \"a\""));
+        assert!(requests[2].contains("if-none-match: \"a\""));
+        assert!(requests[3].contains("if-modified-since: sun, 06 nov 1994 08:49:37 gmt"));
+        assert!(!requests[4].contains("if-"));
+        assert!(!requests[5].contains("if-"));
+    }
+
+    #[test]
+    fn cache_limits_do_not_truncate_or_refuse_fresh_responses() {
+        let large = "x".repeat(128 * 1024 + 1);
+        let reply = format!(
+            "200 OK\r\nETag: \"big\"\r\nContent-Length: {}\r\n\r\n{large}",
+            large.len()
+        );
+        scripted_gets(
+            &[
+                &reply,
+                "200 OK\r\nETag: \"small\"\r\nContent-Length: 2\r\n\r\nok",
+            ],
+            |client, url| {
+                assert_eq!(client.get_pypi(url).unwrap(), large);
+                assert!(client.pypi.lock().unwrap().is_empty());
+                for i in 0..128 {
+                    client.remember(
+                        &format!("{url}/{i}"),
+                        ValidatedBody {
+                            header: "if-none-match",
+                            validator: "\"old\"".into(),
+                            body: "old".into(),
+                        },
+                    );
+                }
+                assert_eq!(client.get_pypi(url).unwrap(), "ok");
+                assert_eq!(client.pypi.lock().unwrap().len(), 128);
+            },
+        );
+    }
+
+    #[test]
+    fn incompatible_304_retries_once_without_reusing_another_package() {
+        let requests = scripted_gets(
+            &[
+                "200 OK\r\nETag: \"a\"\r\n\r\none",
+                "200 OK\r\nETag: \"a\"\r\nCache-Control: no-store\r\n\r\ntwo",
+                "304 Not Modified\r\nETag: \"b\"\r\n\r\n",
+                "200 OK\r\nETag: \"b\"\r\n\r\nthree",
+                "412 Precondition Failed\r\n\r\n",
+                "304 Not Modified\r\n\r\n",
+            ],
+            |client, url| {
+                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                assert_eq!(client.get_pypi(&format!("{url}2")).unwrap(), "two");
+                assert_eq!(client.pypi.lock().unwrap().len(), 1);
+                assert_eq!(client.get_pypi(url).unwrap(), "three");
+                assert!(client.get_pypi(url).is_err());
+            },
+        );
+        assert!(!requests[1].contains("if-"));
+        assert!(requests[2].contains("if-none-match: \"a\""));
+        assert!(!requests[3].contains("if-"));
+        assert!(requests[4].contains("if-none-match: \"b\""));
+        assert!(!requests[5].contains("if-"));
+    }
+
+    #[test]
+    fn conditional_redirect_restarts_without_validators() {
+        let requests = scripted_gets(
+            &[
+                "200 OK\r\nETag: \"a\"\r\n\r\none",
+                "302 Found\r\nLocation: /other\r\n\r\n",
+                "302 Found\r\nLocation: /other\r\n\r\n",
+                "200 OK\r\nETag: \"a\"\r\n\r\nother",
+                "304 Not Modified\r\n\r\n",
+            ],
+            |client, url| {
+                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                assert_eq!(client.get_pypi(url).unwrap(), "other");
+                assert!(client.get_pypi(url).is_err());
+            },
+        );
+        assert!(requests[1].contains("if-none-match"));
+        assert!(requests[2].starts_with("get /pkg "));
+        assert!(requests[3].starts_with("get /other "));
+        assert!(requests[2..].iter().all(|r| !r.contains("if-")));
+    }
 
     #[test]
     fn basic_auth_header_format() {
