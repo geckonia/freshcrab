@@ -736,11 +736,16 @@ const EXTERNAL_DELEGATE_TEMPLATE_MD: &str = include_str!("../worker/external-del
 /// templates write it verbatim instead of spelling the identity
 /// themselves, so the handover file is the one place that names
 /// it. Each daemon path comes twice: raw for the literal lines,
-/// `_quoted` (single-quote escaped) for the shell commands.
-const DELEGATE_PLACEHOLDERS: [&str; 12] = [
+/// `_quoted` (single-quote escaped) for the shell commands — and
+/// so do the branch project and package, which come from the
+/// worker-written completion file and are interpolated into the
+/// same shell commands (`package-meta`, `checkout`, `diff`).
+const DELEGATE_PLACEHOLDERS: [&str; 14] = [
     "run_id",
     "package",
+    "package_quoted",
     "branch_project",
+    "branch_project_quoted",
     "gate_stamp_tree",
     "workdir",
     "completion_path",
@@ -954,10 +959,15 @@ fn render_ocr_delegate_brief_template(
     template: &str,
     brief: &OcrDelegateBrief,
 ) -> Result<String, String> {
-    let values: [(&str, String); 12] = [
+    let values: [(&str, String); 14] = [
         ("run_id", brief.run_id.clone()),
         ("package", brief.package.clone()),
+        ("package_quoted", escape_shell_single_quotes(&brief.package)),
         ("branch_project", brief.branch_project.clone()),
+        (
+            "branch_project_quoted",
+            escape_shell_single_quotes(&brief.branch_project),
+        ),
         ("gate_stamp_tree", brief.gate_stamp_tree.clone()),
         ("workdir", brief.workdir.clone()),
         ("completion_path", brief.completion_path.clone()),
@@ -966,12 +976,16 @@ fn render_ocr_delegate_brief_template(
         ("data_dir", brief.data_dir.clone()),
         ("expected_grader", brief.expected_grader.clone()),
         // One token per context, as in the spawn render: the
-        // plain names are the raw paths for the literal lines;
+        // plain names are the raw values for the literal lines;
         // the `_quoted` names are the single-quote escaping
-        // for the shell commands (`mkdir`/`cd`/`diff`, `mv`/`ln`).
-        // The double quotes the templates used to carry do not
-        // stop `$` or backtick expansion — a literal dollar in
-        // the data dir would change the destination.
+        // for the shell commands (`mkdir`/`cd`/`diff`, `mv`/`ln`,
+        // `package-meta`, `checkout`). The double quotes the
+        // templates used to carry do not stop `$` or backtick
+        // expansion — a literal dollar in the data dir, or a
+        // metacharacter in a completion value, would change the
+        // command. The branch project and package come from the
+        // worker-written completion file, so they get the same
+        // `_quoted` treatment as the daemon paths.
         (
             "verdict_path_quoted",
             escape_shell_single_quotes(&brief.verdict_path),
@@ -3023,6 +3037,66 @@ mod tests {
                 !rendered.contains(&format!("ln <temp> \"{raw_verdict}\"")),
                 "{rendered}"
             );
+        }
+    }
+
+    #[test]
+    fn render_delegate_briefs_quote_completion_values_in_shell_commands() {
+        // The branch project and package come from the
+        // worker-written completion file, so the shell commands
+        // (`package-meta`, `checkout`, `diff`) must name the
+        // single-quote-escaped form, never the raw values in
+        // double quotes: a `$`, backtick or apostrophe in either
+        // would otherwise expand or break out of the argument.
+        // The literal lines keep the raw values.
+        let mut brief = delegate_fixture();
+        brief.branch_project = "home:evil'$(id)".to_string();
+        brief.package = "foo'bar $x `y`".to_string();
+        let raw_branch = "home:evil'$(id)";
+        let raw_package = "foo'bar $x `y`";
+        let quoted_branch = "home:evil'\\''$(id)";
+        let quoted_package = "foo'\\''bar $x `y`";
+        for rendered in [
+            render_ocr_delegate_brief(&brief).unwrap(),
+            render_external_delegate_brief(&brief).unwrap(),
+        ] {
+            // Literal lines: the raw values.
+            assert!(
+                rendered.contains(&format!("Package: {raw_package}")),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("Branch project: {raw_branch}")),
+                "{rendered}"
+            );
+            // Shell commands: the single-quote-escaped form.
+            assert!(
+                rendered.contains(&format!(
+                    "geectl remote package-meta '{quoted_branch}' '{quoted_package}'"
+                )),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "geectl checkout '{quoted_branch}' '{quoted_package}'"
+                )),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("<devel project, : as %3A>/{quoted_package}'")),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("<branch project, : as %3A>/{quoted_package}'")),
+                "{rendered}"
+            );
+            // The old double-quoted form is gone: a dollar or
+            // backtick inside it would have expanded.
+            assert!(
+                !rendered.contains("geectl remote package-meta \""),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("geectl checkout \""), "{rendered}");
         }
     }
 
