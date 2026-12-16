@@ -458,12 +458,26 @@ fn escape_shell_single_quotes(value: &str) -> String {
 /// expanded again, the failure the chained `.replace()` calls
 /// had. Unknown `<...>` text is left alone: the tools section
 /// legitimately carries worker-filled placeholders such as
-/// `<package>` and `<step>`.
+/// `<package>` and `<step>`. A `<` before the next `>` is literal
+/// text, not the start of a token: `Use < 2 jobs and clone into
+/// <worktree>` substitutes `<worktree>` instead of swallowing the
+/// whole span as one unknown token -- the scan resumes at the
+/// nested opening delimiter.
 fn substitute_brief_tokens_once(text: &str, values: &[(&str, &str)]) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find('<') {
         let after_open = &rest[start + 1..];
+        // A `<` before the next `>` is literal text, not the start
+        // of a token: resume scanning at the nested delimiter so
+        // a literal `<` cannot swallow the token after it.
+        if let (Some(nested), Some(close)) = (after_open.find('<'), after_open.find('>')) {
+            if nested < close {
+                out.push_str(&rest[..=start]);
+                rest = after_open;
+                continue;
+            }
+        }
         let Some(end) = after_open.find('>') else {
             break;
         };
@@ -2861,6 +2875,92 @@ mod tests {
         assert!(brief.contains("6. **Adversarial audit.**"));
     }
 
+    #[test]
+    fn substitute_brief_tokens_once_resumes_at_a_nested_opening_delimiter() {
+        // #721: a literal `<` before the next `>` is literal text,
+        // not the start of a token -- the scan resumes at the
+        // nested opening delimiter.
+        let values = [("worktree", "/srv/wt"), ("queue-path", "/srv/q.json")];
+        assert_eq!(
+            substitute_brief_tokens_once("Use < 2 jobs and clone into <worktree>", &values),
+            "Use < 2 jobs and clone into /srv/wt"
+        );
+        assert_eq!(
+            substitute_brief_tokens_once("a <<worktree> b", &values),
+            "a </srv/wt b"
+        );
+        assert_eq!(
+            substitute_brief_tokens_once("a < b <worktree>", &values),
+            "a < b /srv/wt"
+        );
+        // Unknown tokens stay, a `<` with no `>` is literal, and
+        // a substituted value is never rescanned.
+        assert_eq!(
+            substitute_brief_tokens_once("a <step> b", &values),
+            "a <step> b"
+        );
+        assert_eq!(substitute_brief_tokens_once("a < b", &values), "a < b");
+        assert_eq!(
+            substitute_brief_tokens_once("<worktree>", &[("worktree", "<queue-path>")]),
+            "<queue-path>"
+        );
+    }
+
+    #[test]
+    fn render_muse_brief_keeps_a_literal_less_than_before_a_token() {
+        // #721, the Muse renderer contract: a literal `<` in the
+        // tools section must not swallow the token after it.
+        // `Use < 2 jobs and clone into <worktree>` keeps the
+        // literal comparison and substitutes `<worktree>`.
+        let brief_md = r#"# Worker brief
+
+## Tools in the container
+
+Old tools.
+
+## Steps (in order)
+
+1. **Branch from the devel project.**
+2. **Step two.**
+3. **Step three.**
+4. **Step four.**
+5. **Step five.**
+6. **Adversarial audit.**
+7. **File the SR.**
+
+## Completion file
+
+Old completion.
+
+## Muse variant (Muse backend only)
+
+### Tools via SSH
+
+Use < 2 jobs and clone into <worktree>.
+
+### Step 7 (Muse)
+
+7. **Hand the filing over -- you never file in this run.**
+
+### Completion file (Muse)
+
+always `null`
+"#;
+        let brief = render_muse_brief(
+            brief_md,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(brief.contains(
+            "Use < 2 jobs and clone into /srv/freshcrab/worktrees/freshcrab-muse-run-1."
+        ));
+        assert!(!brief.contains("<worktree>"));
+    }
+
     fn spawn_fixture() -> HandoverFile {
         let brief = render_muse_brief(
             WORKER_BRIEF_MD,
@@ -3621,14 +3721,13 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(back.config_path, cwd.join("config.yaml").to_str().unwrap());
         assert_eq!(back.queue_path, cwd.join("queue.json").to_str().unwrap());
-        // The heartbeat line carries the single-quote-escaped
-        // form: an apostrophe in the checkout path must stay one
-        // shell argument there, while the handover file's own
-        // fields above stay the raw paths.
+        // The heartbeat line carries the absolute paths: the
+        // relative CLI defaults were absolutized to the daemon's
+        // cwd. The quoting itself is pinned through the renderer
+        // tests, not the escaping helper.
         assert!(back.brief_text.contains(&format!(
             "freshcrab --config '{}' --queue '{}' --live heartbeat",
-            escape_shell_single_quotes(&cwd.join("config.yaml").to_string_lossy()),
-            escape_shell_single_quotes(&cwd.join("queue.json").to_string_lossy()),
+            back.config_path, back.queue_path,
         )));
     }
 
