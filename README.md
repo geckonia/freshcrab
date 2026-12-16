@@ -43,7 +43,9 @@ data-source integration, and Leap SR filing are still open.
 2. **Anitya / release-monitoring.org** — tracks upstream releases
    (GitHub, GitLab, PyPI, ...), JSON API.
 3. **PyPI JSON API** — for Python packages only.
-4. **Distrowatch** — secondary signal only.
+4. **npm registry** — for packages whose `Source0:` names an npm tarball.
+5. **crates.io** — for packages whose `Source0:` names a crates.io crate.
+6. **Distrowatch** — secondary signal only.
 
 The live watcher queries eligible collectors concurrently for one
 package at a time (up to four requests). Results retain the priority
@@ -53,8 +55,9 @@ so fast responses can still leave a sweep waiting on that limit.
 Freshmeat is excluded as a source. A
 candidate version is confirmed before queueing when it comes from
 Repology with status `newest` in at least two distinct repos, when at
-least two collectors agree, or when a direct upstream check confirms
-it. See `docs/architecture.md`.
+least two collectors agree, when a direct upstream check confirms
+it, or when it is the `Source0:` registry's latest version. See
+`docs/architecture.md`.
 
 ## Run it (container)
 
@@ -268,7 +271,7 @@ src/
   http.rs              HTTP client trait (ureq) + fake for tests
   dry_run.rs           global dry-run mode + the single guard every
                        mutation consults (CLI > env > config)
-  collectors/          Repology, Anitya, PyPI, Distrowatch, upstream check
+  collectors/          Repology, Anitya, PyPI, npm, crates.io, Distrowatch, upstream check
   factory.rs           Factory version via geectl's authenticated reads
                        (`cat` for the spec, `list_packages` for the list)
   target.rs            distribution targets (Factory / Leap) + the
@@ -313,8 +316,9 @@ docs/
 cargo test
 ```
 
-No live network is used in the tests; fixtures stand in for Repology,
-Anitya, PyPI, Distrowatch, and the OBS API.
+No live network is used in the tests; canned responses stand in for
+Repology, Anitya, PyPI, npm, crates.io, Distrowatch, GitHub, GitLab, and
+the OBS API.
 
 Stable CI runs the offline performance fixtures serially after the main
 suite. For comparable timings, run both revisions on the same host with

@@ -366,7 +366,7 @@ flowchart TD
 - Clients that exist: the forge clients — OBS and Gitea through
   geectl's library, GitHub and GitLab as separate forges, each with
   its own token and budget — and the collectors (Repology, Anitya,
-  PyPI, Distrowatch) that the updater polls. Credentials for all of
+  PyPI, npm, crates.io, Distrowatch) that the updater polls. Credentials for all of
   them live outside the repo (environment variables / mounted
   secrets). The observer budgets the forge clients and the
   collectors.
@@ -626,17 +626,17 @@ processes or machines.
    ├─────────────┤  │  comparison     │  └──────────────────┘
    │  PyPI       │  └────────┬────────┘
    ├─────────────┤           │ queue entry per package behind
-   │ Distrowatch │           ▼
-   │  (signal)   │  ┌──────────────────┐
-   └─────────────┘  │      Queue       │
-   ┌─────────────┐  │  single store +  │
-   │  Upstream   │  │  deduplication   │  ┌──────────────────┐
-   │  (confirm)  │  └────────┬────────┘  │    Dispatcher    │
+   │  npm        │           ▼
+   ├─────────────┤  ┌──────────────────┐
+   │  crates.io  │  │      Queue       │
+   ├─────────────┤  │  single store +  │
+   │ Distrowatch │  │  deduplication   │  ┌──────────────────┐
+   │  (signal)   │  └────────┬────────┘  │    Dispatcher    │
    └─────────────┘           │           │  picks entries,   │
-                             ▼           │  drives a worker  │
-                    ┌──────────────────┐ └────────┬─────────┘
-                    │  one queue store │          │
-                    │  (pending / in   │          ▼
+   ┌─────────────┐           ▼           │  drives a worker  │
+   │  Upstream   │  ┌──────────────────┐ └────────┬─────────┘
+   │  (confirm)  │  │  one queue store │          │
+   └─────────────┘  │  (pending / in   │          ▼
                     │   progress / done)│  ┌──────────────────┐
                     └──────────────────┘  │      Worker      │
                                             │  plan + payload  │
@@ -827,14 +827,45 @@ in-progress items, and the reconciliation state for parked items.
 |---|---|---|
 | 1 (primary) | **Repology** (repology.org) | Newest version across hundreds of distros and upstreams, JSON API (`GET /api/v1/project/<name>`). Statuses: newest, devel, unique, outdated, legacy, rolling, noscheme, incorrect, untrusted, ignored. Rate limit 1 request/second, 500 requests/day (our own margin under the ~1000/day block threshold third-party configs report — the official terms state no daily number), 429 blocks the API for the rest of the day; all enforced by a shared limiter in the client, never by callers. When the API is unavailable, capped, or blocked, the daily database dump answers instead: `repology-database-dump-latest.sql.zst` from dumps.repology.org, streamed and parsed (never restored to PostgreSQL), one download and one scan per day. A 400 (bad request) never falls back: the request itself is refused, so the error propagates. |
 | 2 | **Anitya / release-monitoring.org** | Upstream releases (GitHub, GitLab, PyPI, ...), JSON API (`GET /api/v2/projects/?name=<name>`). |
-| 3 | **PyPI JSON API** | `https://pypi.org/pypi/<name>/json`, for Python packages only. |
-| 4 (signal) | **Distrowatch** | A secondary signal only — it confirms a version only with another source. |
+| 3 | **PyPI JSON API** | `https://pypi.org/pypi/<name>/json`, for Python packages only — by the PyPI name from `Source0:` when the spec names one, else by the package-name prefix. The latest stable version (`info.version`, or the newest dated stable release when it is a pre-release). |
+| 4 | **npm registry** | `https://registry.npmjs.org/<name>`, for packages whose `Source0:` names an npm tarball. The `dist-tags.latest` version, or the newest dated stable release when latest is a pre-release. |
+| 5 | **crates.io** | `https://crates.io/api/v1/crates/<name>`, for packages whose `Source0:` names a crates.io crate. The `max_stable_version`, or the newest dated stable release when it is a pre-release, yanked, or absent from the versions list. |
+| 6 (signal) | **Distrowatch** | A secondary signal only — it confirms a version only with another source. |
 
 **Freshmeat is excluded as a source.**
 
-**Direct upstream checks** (the package's source URL / GitHub releases)
-confirm a candidate when the collectors disagree or when a version
-needs a second source.
+**The `Source0:` registry decides.** When the spec's `Source0:`
+names a registry (PyPI, npm, crates.io), that registry's latest
+version is the candidate: it is the version the package can consume,
+so a newer forge tag does not override it and the candidate needs no
+further confirmation. A registry that answers 404 (no such package
+there) is an answer, not a loss — the normal confirmation flow
+runs. A registry that does not answer at all (transport failure) is
+a loss: the package is undetermined, no candidate is queued from
+other sources, and coverage reports `Partial` with the package in
+`undetermined`. A registry that answers with no stable release (a
+prerelease-only npm packument, a fully-yanked PyPI release set, a
+crates.io crate with no live stable version) vetoes the fallback
+like a loss: no candidate is queued from other sources — a newer
+version elsewhere is not a release this package can consume.
+Unlike a loss, the package is determined, not undetermined: the
+authority answered, so coverage does not report `Partial` for it,
+and the suppression is named by a `registry` note. A per-package `track: {registry: ...}` overrides the
+deciding registry: the deciding candidate is searched only among the
+kept (tracked) candidates, so a track naming another registry
+partitions the Source0 candidate away — and a lost deciding registry
+no longer blocks the package when the track routes around it. A track
+tag filter (`tag_prefix`/`tag_regex`) does not gate a
+registry-decided candidate: the registry's latest stable is the
+consumable release, so no tag stream applies.
+
+**Direct upstream checks** confirm a candidate when the collectors
+disagree or when a version needs a second source. The forge is
+resolved per package from `URL:` / `Source0:` (the `_service`
+`obs_scm` URL for a pinned snapshot whose `Source0:` is a bare
+local file, when neither names a forge), and the check is wired
+into the production watcher — GitHub releases and GitLab tags, each
+with a release-date veto.
 
 ### Confirmation rule
 
@@ -845,7 +876,13 @@ A candidate version is queued only when it is confirmed:
   confirms only with another source), or
 - at least two collectors agree on the same version (RPM version
   equality), or
-- a direct upstream check confirms the version.
+- a direct upstream check confirms the version, or
+- the `Source0:` registry's latest version (registry authority —
+  no further confirmation needed).
+
+A `Source0:` registry answering present-but-no-stable vetoes the
+fallback: while the registry has no stable release to download, no
+other collector's candidate confirms.
 
 A Distrowatch-only candidate confirms only with another source. A pre-release
 (`1.0~rc1`, `2.0~beta`) stays below the released version.
@@ -1172,7 +1209,7 @@ src/
                        HTTP client)
   dry_run.rs           global dry-run mode + the single guard every
                        mutation consults (CLI > env > config)
-  collectors/          Repology, Anitya, PyPI, Distrowatch, upstream check
+  collectors/          Repology, Anitya, PyPI, npm, crates.io, Distrowatch, upstream check
   factory.rs           Factory version via geectl's authenticated reads
                        (`cat` for the spec, `list_packages` for the list)
   hygiene.rs           project-hygiene sweeps (report-only): obsolete

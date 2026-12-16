@@ -9,6 +9,11 @@
 //! for a tag whose version (leading `v` stripped) equals the candidate
 //! (by RPM comparison). The repository (owner/repo) is supplied per
 //! package by the caller; the package name plays no part in it.
+//!
+//! [`GitlabTagsChecker`] is the GitLab counterpart: it lists the
+//! repository tags via the GitLab API and dates them by their commit
+//! date. The host and the project path are supplied per package by the
+//! caller.
 
 use crate::http::{HttpClient, HttpError};
 use crate::validate::is_owner_repo;
@@ -309,6 +314,217 @@ impl<'a> UpstreamChecker for GithubReleasesChecker<'a> {
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct GitlabTag {
+    #[serde(default)]
+    name: String,
+    /// The tag's commit, carrying the commit date. Absent on a tag
+    /// the API returns without commit data.
+    #[serde(default)]
+    commit: Option<GitlabCommit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GitlabCommit {
+    /// When the commit was made (RFC 3339).
+    #[serde(default)]
+    committed_date: Option<String>,
+}
+
+/// The tag whose name matches `version` (leading `v` stripped,
+/// compared with RPM comparison), if any.
+fn matching_tag<'a>(tags: &'a [GitlabTag], version: &str) -> Option<&'a GitlabTag> {
+    tags.iter().find(|tag| {
+        let name = tag.name.strip_prefix('v').unwrap_or(&tag.name);
+        rpmvercmp(name, version) == Ordering::Equal
+    })
+}
+
+/// The tag whose name is on `filter`'s stream and names `version`,
+/// if any.
+fn matching_tagged_tag<'a>(
+    tags: &'a [GitlabTag],
+    version: &str,
+    filter: &TagFilter,
+) -> Option<&'a GitlabTag> {
+    tags.iter()
+        .find(|tag| filter.version_on_stream(&tag.name, version))
+}
+
+/// Parse a GitLab tags list and check whether any tag matches
+/// `version` (leading `v` stripped, compared with RPM comparison).
+/// A body that fails to parse is an error, never a non-match: a
+/// 200-with-garbage must fail the confirm, not read as "no release".
+pub fn gitlab_has_release(body: &str, version: &str) -> Result<bool, HttpError> {
+    let tags: Vec<GitlabTag> = serde_json::from_str(body)
+        .map_err(|e| HttpError::Other(format!("invalid GitLab tags response: {e}")))?;
+    Ok(matching_tag(&tags, version).is_some())
+}
+
+/// The commit date (`committed_date`) of the tag matching `version`,
+/// or None when there is no such tag or it carries no date. A body
+/// that fails to parse is an error, never a missing date.
+pub fn gitlab_release_date(body: &str, version: &str) -> Result<Option<String>, HttpError> {
+    let tags: Vec<GitlabTag> = serde_json::from_str(body)
+        .map_err(|e| HttpError::Other(format!("invalid GitLab tags response: {e}")))?;
+    Ok(matching_tag(&tags, version)
+        .and_then(|tag| tag.commit.as_ref())
+        .and_then(|commit| commit.committed_date.clone()))
+}
+
+/// Parse a GitLab tags list and check whether any tag on
+/// `filter`'s stream names `version`. A body that fails to parse
+/// is an error, never a non-match: a 200-with-garbage must fail
+/// the confirm, not read as "no release".
+pub fn gitlab_has_tagged_release(
+    body: &str,
+    version: &str,
+    filter: &TagFilter,
+) -> Result<bool, HttpError> {
+    let tags: Vec<GitlabTag> = serde_json::from_str(body)
+        .map_err(|e| HttpError::Other(format!("invalid GitLab tags response: {e}")))?;
+    Ok(matching_tagged_tag(&tags, version, filter).is_some())
+}
+
+/// The commit date (`committed_date`) of the tag on `filter`'s
+/// stream naming `version`, or None when there is no such tag or
+/// it carries no date. The tagged twin of `gitlab_release_date`:
+/// the untagged lookup strips only a leading `v`, so it never
+/// finds a prefixed tag like `rust-v2.0`.
+pub fn gitlab_release_date_tagged(
+    body: &str,
+    version: &str,
+    filter: &TagFilter,
+) -> Result<Option<String>, HttpError> {
+    let tags: Vec<GitlabTag> = serde_json::from_str(body)
+        .map_err(|e| HttpError::Other(format!("invalid GitLab tags response: {e}")))?;
+    Ok(matching_tagged_tag(&tags, version, filter)
+        .and_then(|tag| tag.commit.as_ref())
+        .and_then(|commit| commit.committed_date.clone()))
+}
+
+/// The upstream check for projects hosted on GitLab: it lists the
+/// repository tags via the GitLab API and looks for a tag whose
+/// version (leading `v` stripped) equals the candidate (by RPM
+/// comparison). The host (`gitlab.com`, or a self-hosted instance)
+/// and the project path (`group/project`, subgroups included) are
+/// supplied per package by the caller.
+pub struct GitlabTagsChecker<'a> {
+    http: &'a dyn HttpClient,
+    host: String,
+    project: String,
+}
+
+impl<'a> GitlabTagsChecker<'a> {
+    pub fn new(http: &'a dyn HttpClient, host: &str, project: &str) -> Self {
+        GitlabTagsChecker {
+            http,
+            host: host.to_string(),
+            project: project.to_string(),
+        }
+    }
+}
+
+impl<'a> GitlabTagsChecker<'a> {
+    /// The tags-list URL, after the host/project-shape validation:
+    /// both are caller-supplied config, so validate them before
+    /// interpolating them into the URL (a `?` or `/` in the host
+    /// would rewrite the request; the project path is encoded
+    /// segment by segment). Dot-only segments (`.`, `..`) are
+    /// rejected too.
+    fn tags_url(&self) -> Result<String, HttpError> {
+        // An optional `:port` may follow the host.
+        let (host, port) = match self.host.split_once(':') {
+            Some((host, port)) => (host, Some(port)),
+            None => (self.host.as_str(), None),
+        };
+        let port_valid = match port {
+            None => true,
+            Some(port) => !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()),
+        };
+        let host_valid = port_valid
+            && !host.is_empty()
+            && host
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '.')
+            && host
+                .split('.')
+                .all(|seg| !seg.is_empty() && !seg.chars().all(|ch| ch == '.'));
+        let project_valid = !self.project.is_empty()
+            && self.project.split('/').all(|seg| {
+                !seg.is_empty()
+                    && !seg.chars().all(|ch| ch == '.')
+                    && seg
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+            });
+        if !host_valid || !project_valid {
+            return Err(HttpError::Other(format!(
+                "invalid GitLab project: {:?} on {:?}",
+                self.project, self.host
+            )));
+        }
+        Ok(format!(
+            "https://{}/api/v4/projects/{}/repository/tags?per_page=100",
+            self.host,
+            crate::collectors::encode_path(&self.project)
+        ))
+    }
+}
+
+impl<'a> UpstreamChecker for GitlabTagsChecker<'a> {
+    fn confirm(&self, _package: &str, version: &str) -> Result<bool, HttpError> {
+        let url = self.tags_url()?;
+        let body = self.http.get(&url)?;
+        gitlab_has_release(&body, version)
+    }
+
+    fn newer_by_date(
+        &self,
+        _package: &str,
+        candidate: &str,
+        current: &str,
+    ) -> Result<Option<bool>, HttpError> {
+        // One fetch serves both dates: the list holds every tag with
+        // its commit date.
+        let url = self.tags_url()?;
+        let body = self.http.get(&url)?;
+        let candidate_date = gitlab_release_date(&body, candidate)?;
+        let current_date = gitlab_release_date(&body, current)?;
+        Ok(newer_by_dates(candidate_date, current_date))
+    }
+
+    fn confirm_tagged(
+        &self,
+        _package: &str,
+        version: &str,
+        filter: &TagFilter,
+    ) -> Result<bool, HttpError> {
+        let url = self.tags_url()?;
+        let body = self.http.get(&url)?;
+        gitlab_has_tagged_release(&body, version, filter)
+    }
+
+    fn newer_by_date_tagged(
+        &self,
+        _package: &str,
+        candidate: &str,
+        current: &str,
+        filter: &TagFilter,
+    ) -> Result<Option<bool>, HttpError> {
+        // Same one-fetch shape, but both dates come from the
+        // tagged stream: the untagged lookup strips only a leading
+        // `v`, so it never finds a prefixed tag like `rust-v2.0`
+        // and the date veto silently never fired for tag-tracked
+        // packages.
+        let url = self.tags_url()?;
+        let body = self.http.get(&url)?;
+        let candidate_date = gitlab_release_date_tagged(&body, candidate, filter)?;
+        let current_date = gitlab_release_date_tagged(&body, current, filter)?;
+        Ok(newer_by_dates(candidate_date, current_date))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -592,6 +808,57 @@ mod tests {
         );
     }
 
+    const GITLAB_TAGS_FIXTURE: &str = r#"[
+        {"name": "v2.0", "commit": {"committed_date": "2024-01-15T10:30:00Z"}},
+        {"name": "v1.9", "commit": {"committed_date": "2023-05-01T00:00:00Z"}},
+        {"name": "2.0.1"}
+    ]"#;
+
+    const GITLAB_TAGS_URL: &str =
+        "https://gitlab.com/api/v4/projects/group%2Ffoo/repository/tags?per_page=100";
+
+    #[test]
+    fn gitlab_tag_with_v_prefix_matches() {
+        assert!(gitlab_has_release(GITLAB_TAGS_FIXTURE, "2.0").unwrap());
+    }
+
+    #[test]
+    fn gitlab_tag_without_v_prefix_matches() {
+        assert!(gitlab_has_release(GITLAB_TAGS_FIXTURE, "2.0.1").unwrap());
+    }
+
+    #[test]
+    fn gitlab_missing_version_does_not_match() {
+        assert!(!gitlab_has_release(GITLAB_TAGS_FIXTURE, "3.0").unwrap());
+    }
+
+    #[test]
+    fn gitlab_invalid_json_is_an_error() {
+        assert!(gitlab_has_release("not json", "2.0").is_err());
+        assert!(gitlab_release_date("not json", "2.0").is_err());
+    }
+
+    #[test]
+    fn gitlab_release_date_returns_commit_date_for_matching_tag() {
+        assert_eq!(
+            gitlab_release_date(GITLAB_TAGS_FIXTURE, "2.0").unwrap(),
+            Some("2024-01-15T10:30:00Z".to_string())
+        );
+        assert_eq!(
+            gitlab_release_date(GITLAB_TAGS_FIXTURE, "1.9").unwrap(),
+            Some("2023-05-01T00:00:00Z".to_string())
+        );
+        // 2.0.1 exists as a tag but carries no commit date.
+        assert_eq!(
+            gitlab_release_date(GITLAB_TAGS_FIXTURE, "2.0.1").unwrap(),
+            None
+        );
+        assert_eq!(
+            gitlab_release_date(GITLAB_TAGS_FIXTURE, "3.0").unwrap(),
+            None
+        );
+    }
+
     #[test]
     fn regex_filter_match_must_start_at_the_tag() {
         // An unanchored pattern behaves as if anchored: it never
@@ -600,5 +867,152 @@ mod tests {
         let filter = TagFilter::Regex(regex::Regex::new("rust-v").unwrap());
         assert!(filter.version_on_stream("rust-v2.0", "2.0"));
         assert!(!filter.version_on_stream("my-rust-v2.0", "2.0"));
+    }
+
+    #[test]
+    fn gitlab_invalid_host_or_project_is_an_error_not_a_request() {
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new();
+        // A `?` in the host would rewrite the request URL.
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com?x=1", "group/foo");
+        assert!(checker.confirm("foo", "2.0").is_err());
+        // A `..` segment is not a project path.
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/../foo");
+        assert!(checker.confirm("foo", "2.0").is_err());
+        // Neither invalid shape issued a request: the error is
+        // the validation, not a failed fetch.
+        assert!(http.gets().is_empty());
+        // A well-formed host/project builds the expected URL: the
+        // project path encodes `/` as `%2F`.
+        let http = FakeHttpClient::new().with(GITLAB_TAGS_URL, GITLAB_TAGS_FIXTURE);
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        assert!(checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(http.gets(), vec![GITLAB_TAGS_URL.to_string()]);
+        // An explicit `:port` is part of the host, not a rewrite.
+        let port_url =
+            "https://gitlab.example.com:8443/api/v4/projects/group%2Ffoo/repository/tags?per_page=100";
+        let http = FakeHttpClient::new().with(port_url, GITLAB_TAGS_FIXTURE);
+        let checker = GitlabTagsChecker::new(&http, "gitlab.example.com:8443", "group/foo");
+        assert!(checker.confirm("foo", "2.0").unwrap());
+        assert_eq!(http.gets(), vec![port_url.to_string()]);
+        // A non-numeric port is not a host.
+        let gets_before = http.gets().len();
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com:abc", "group/foo");
+        assert!(checker.confirm("foo", "2.0").is_err());
+        assert_eq!(http.gets().len(), gets_before);
+    }
+
+    #[test]
+    fn gitlab_newer_by_date_older_candidate_is_false() {
+        let body = r#"[
+            {"name": "v0.12", "commit": {"committed_date": "2009-01-15T00:00:00Z"}},
+            {"name": "v0.8.2", "commit": {"committed_date": "2021-06-01T00:00:00Z"}}
+        ]"#;
+        let http = FakeHttpClient::new().with(
+            "https://gitlab.com/api/v4/projects/owner%2Fflowgrind/repository/tags?per_page=100",
+            body,
+        );
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "owner/flowgrind");
+        assert_eq!(
+            checker.newer_by_date("flowgrind", "0.12", "0.8.2").unwrap(),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn gitlab_newer_by_date_newer_candidate_is_true() {
+        let http = FakeHttpClient::new().with(GITLAB_TAGS_URL, GITLAB_TAGS_FIXTURE);
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        assert_eq!(
+            checker.newer_by_date("foo", "2.0", "1.9").unwrap(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn gitlab_newer_by_date_unknown_version_is_none() {
+        let http = FakeHttpClient::new().with(GITLAB_TAGS_URL, GITLAB_TAGS_FIXTURE);
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        assert_eq!(checker.newer_by_date("foo", "3.0", "1.9").unwrap(), None);
+        assert_eq!(checker.newer_by_date("foo", "2.0", "3.0").unwrap(), None);
+    }
+
+    #[test]
+    fn gitlab_confirm_tagged_finds_prefixed_tag() {
+        // The tag-tracked twin of the GitHub confirm: only the
+        // tracked `rust-v*` stream confirms 2.0 — the untagged
+        // lookup cannot see these tags at all (it strips only a
+        // leading `v`), so without the override a GitLab
+        // tag-tracked package never confirms.
+        let body = r#"[
+            {"name": "rust-v2.0", "commit": {"committed_date": "2024-01-15T10:30:00Z"}},
+            {"name": "rust-v1.9", "commit": {"committed_date": "2023-05-01T00:00:00Z"}}
+        ]"#;
+        let http = FakeHttpClient::new().with(GITLAB_TAGS_URL, body);
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        let filter = TagFilter::Prefix("rust-v".to_string());
+        assert!(checker.confirm_tagged("foo", "2.0", &filter).unwrap());
+        assert!(!checker.confirm("foo", "2.0").unwrap());
+        assert!(!checker.confirm_tagged("foo", "3.0", &filter).unwrap());
+    }
+
+    #[test]
+    fn gitlab_newer_by_date_tagged_older_candidate_on_stream_is_false() {
+        // The tag-tracked twin of the flowgrind case: the
+        // candidate sorts higher but dates older, on the tracked
+        // `rust-v*` stream. The untagged lookup cannot see these
+        // tags at all, so it returns no verdict -- the tagged
+        // lookup is what makes the veto fire for tag-tracked
+        // packages.
+        let body = r#"[
+            {"name": "rust-v2.0", "commit": {"committed_date": "2009-01-15T00:00:00Z"}},
+            {"name": "rust-v1.9", "commit": {"committed_date": "2021-06-01T00:00:00Z"}}
+        ]"#;
+        let http = FakeHttpClient::new().with(GITLAB_TAGS_URL, body);
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        let filter = TagFilter::Prefix("rust-v".to_string());
+        assert_eq!(
+            checker
+                .newer_by_date_tagged("foo", "2.0", "1.9", &filter)
+                .unwrap(),
+            Some(false)
+        );
+        assert_eq!(checker.newer_by_date("foo", "2.0", "1.9").unwrap(), None);
+    }
+
+    #[test]
+    fn gitlab_newer_by_date_tagged_newer_candidate_on_stream_is_true() {
+        let body = r#"[
+            {"name": "rust-v2.0", "commit": {"committed_date": "2024-01-15T10:30:00Z"}},
+            {"name": "rust-v1.9", "commit": {"committed_date": "2023-05-01T00:00:00Z"}}
+        ]"#;
+        let http = FakeHttpClient::new().with(GITLAB_TAGS_URL, body);
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        let filter = TagFilter::Prefix("rust-v".to_string());
+        assert_eq!(
+            checker
+                .newer_by_date_tagged("foo", "2.0", "1.9", &filter)
+                .unwrap(),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn gitlab_newer_by_date_tagged_ignores_the_sibling_stream() {
+        // Only the tracked stream's dates count: the sibling
+        // `rusty-v8-2.0` tag must not stand in for 2.0's date.
+        let body = r#"[
+            {"name": "rusty-v8-2.0", "commit": {"committed_date": "2024-01-15T10:30:00Z"}},
+            {"name": "rust-v1.9", "commit": {"committed_date": "2023-05-01T00:00:00Z"}}
+        ]"#;
+        let http = FakeHttpClient::new().with(GITLAB_TAGS_URL, body);
+        let checker = GitlabTagsChecker::new(&http, "gitlab.com", "group/foo");
+        let filter = TagFilter::Prefix("rust-v".to_string());
+        assert_eq!(
+            checker
+                .newer_by_date_tagged("foo", "2.0", "1.9", &filter)
+                .unwrap(),
+            None
+        );
     }
 }

@@ -62,6 +62,13 @@ impl<'a> FactoryClient<'a> {
         self.obs.cat(FACTORY_PROJECT, package, &file, None)
     }
 
+    /// Return the raw `_service` file for `package` on Factory.
+    /// The watcher reads it only as the `_service` obs_scm fallback,
+    /// when the spec's `URL:` / `Source0:` resolve to no upstream.
+    pub fn get_service(&self, package: &str) -> Result<String, GeectlError> {
+        self.obs.cat(FACTORY_PROJECT, package, "_service", None)
+    }
+
     /// Return the Factory Version of `package`, or None.
     pub fn get_version(&self, package: &str) -> Result<Option<String>, GeectlError> {
         Ok(parse_spec_version(&self.get_spec(package)?))
@@ -154,6 +161,20 @@ mod tests {
             factory.get_version("foo").unwrap(),
             Some("1.2.3".to_string())
         );
+    }
+
+    #[test]
+    fn get_service_reads_through_geectl_cat() {
+        let http = FakeHttpClient::new().with(
+            "https://api.opensuse.org/source/openSUSE:Factory/foo/_service",
+            "<services><service name=\"obs_scm\"><param name=\"url\">https://github.com/owner/foo.git</param></service></services>",
+        );
+        let obs = crate::test_support::test_obs_client(&http);
+        let factory = FactoryClient::new(&obs);
+        assert!(factory
+            .get_service("foo")
+            .unwrap()
+            .contains("https://github.com/owner/foo.git"));
     }
 
     #[test]

@@ -1,12 +1,23 @@
 //! Watcher: find Factory packages that are behind their upstream release.
 //!
 //! For each package in scope, the watcher queries the collectors in
-//! priority order (Repology, Anitya, PyPI for Python packages,
-//! Distrowatch), confirms the candidate version (see
-//! `crate::collectors::confirmed_candidate`), compares it against the
-//! Factory version with proper RPM version comparison, and emits a queue
-//! entry when the upstream version is newer. Report-only by default: it
-//! queues and reports, and files nothing.
+//! priority order (Repology, Anitya, PyPI for Python packages, npm and
+//! crates.io where `Source0` needs them, Distrowatch), confirms the
+//! candidate version (see `crate::collectors::confirmed_candidate`),
+//! compares it against the Factory version with proper RPM version
+//! comparison, and emits a queue entry when the upstream version is
+//! newer. Report-only by default: it queues and reports, and files
+//! nothing.
+//!
+//! The authoritative upstream comes from the spec itself
+//! (`URL:` / `Source0:`, the `_service` obs_scm URL as fallback —
+//! see `crate::collectors::source0`): when `Source0` is served by a
+//! package registry (PyPI, npm, crates.io), that registry's latest
+//! stable decides — a forge tag ahead of it is not a consumable
+//! release, and a lost registry leaves the package undetermined with
+//! no fallback. When the spec names a code forge (GitHub, GitLab),
+//! the watcher wires the matching upstream checker for the package,
+//! so the release-date veto runs in production, not just in tests.
 //!
 //! In dry-run mode the watcher still polls the collectors (reads run
 //! ungated) and prints exactly what it WOULD queue — package, Factory
@@ -14,19 +25,24 @@
 //! nothing to the queue.
 
 use crate::collectors::anitya::AnityaCollector;
+use crate::collectors::crates::CratesCollector;
 use crate::collectors::distrowatch::{DistrowatchCollector, DistrowatchSweep};
+use crate::collectors::npm::NpmCollector;
 use crate::collectors::pypi::PypiCollector;
 use crate::collectors::repology::RepologyCollector;
-use crate::collectors::upstream::{GithubReleasesChecker, TagFilter, UpstreamChecker};
+use crate::collectors::source0::{is_local_source0, parse_spec_sources, resolve_upstream, Forge};
+use crate::collectors::upstream::{
+    GithubReleasesChecker, GitlabTagsChecker, TagFilter, UpstreamChecker,
+};
 use crate::collectors::{
     confirmed_candidate, probe, pypi_name, summarize, Candidate, Collector, CollectorOutcome,
-    CollectorRead,
+    CollectorRead, VersionOutcome,
 };
 use crate::config::{PackageOverride, Track};
 use crate::cve::CveValidator;
 use crate::discovery::{CoverageVerdict, PackageCoverage};
 use crate::dry_run::DryRun;
-use crate::factory::FactoryClient;
+use crate::factory::{parse_spec_version, FactoryClient};
 use crate::http::{HttpClient, HttpError};
 use crate::queue::{SourceState, UpdateKind};
 use crate::target::{FactoryPolicy, Target, UpdatePolicy};
@@ -121,6 +137,12 @@ pub enum OverrideKind {
     Pin,
     Track,
     Lockstep,
+    /// The `Source0` registry's answer overrode the fallback: it
+    /// answered present-but-no-stable, so a newer candidate from
+    /// another source was not queued. The authority's answer, not
+    /// an operator-set override — named so the suppression is
+    /// visible.
+    Registry,
 }
 
 impl fmt::Display for OverrideKind {
@@ -130,6 +152,7 @@ impl fmt::Display for OverrideKind {
             OverrideKind::Pin => "pin",
             OverrideKind::Track => "track",
             OverrideKind::Lockstep => "lockstep",
+            OverrideKind::Registry => "registry",
         };
         write!(f, "{name}")
     }
@@ -139,8 +162,8 @@ impl fmt::Display for OverrideKind {
 /// and why. The sweep collects these on its coverage and the
 /// report-only feed carries them, so an override never silently
 /// drops a package — a skipped package, a pinned candidate, a
-/// rejected tag stream, and a missing lockstep partner all show
-/// up with their reason.
+/// rejected tag stream, a missing lockstep partner, and a registry
+/// answer that vetoed the fallback all show up with their reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WatcherNote {
     pub package: String,
@@ -158,6 +181,15 @@ pub struct WatcherNote {
 /// `probed` false, so the sweep can tell "not probed" from
 /// "probed but no collector answered" instead of inferring it
 /// from an empty outcomes list.
+/// `authoritative_lost` is true when the `Source0` registry that
+/// decides the package did not answer: the package is undetermined
+/// even when another collector answered, because a forge tag is not
+/// a release this package can consume.
+/// `authoritative_no_stable` is true when that registry answered
+/// present-but-no-stable: the package is determined even when no
+/// collector returned a version, because the authority said there
+/// is no stable release to download — there is nothing to queue
+/// and nothing unknown.
 #[derive(Debug)]
 pub struct PackageCheck {
     pub entry: Option<QueueEntry>,
@@ -171,6 +203,8 @@ pub struct PackageCheck {
     /// application that suppressed an entry (a pin, a track
     /// rejection). Empty when nothing was suppressed.
     pub notes: Vec<WatcherNote>,
+    pub authoritative_lost: bool,
+    pub authoritative_no_stable: bool,
 }
 
 /// The updater-discovery coverage of one watcher sweep:
@@ -307,9 +341,12 @@ impl<'a> Watcher<'a> {
             return Err(WatchError::LeapNotImplemented);
         }
 
-        // Fetch the Factory version first: when the spec is unavailable
-        // (404), the collector calls below are wasted work.
-        let factory_version = match self.factory.get_version(package)? {
+        // Fetch the spec once: the Factory version and the upstream
+        // resolution (`URL:` / `Source0:`) both read it. When the spec
+        // is unavailable (404), the collector calls below are wasted
+        // work.
+        let spec = self.factory.get_spec(package)?;
+        let factory_version = match parse_spec_version(&spec) {
             Some(version) => version,
             None => {
                 return Ok(PackageCheck {
@@ -318,10 +355,42 @@ impl<'a> Watcher<'a> {
                     probed: false,
                     confirm_error: None,
                     notes: Vec::new(),
+                    authoritative_lost: false,
+                    authoritative_no_stable: false,
                 });
             }
         };
 
+        // The authoritative upstream for this package, from the spec.
+        // A pinned-snapshot package whose spec resolves to nothing
+        // falls back to the `_service` obs_scm URL. A missing
+        // `_service` (404) just means no fallback; any other
+        // lookup failure fails the check — the forge date veto it
+        // would have wired is unknown, so the package must report
+        // as partial coverage, never silently queue without it.
+        // Only a pinned snapshot triggers the fetch: its `Source0:`
+        // is a bare local filename (the service-generated tarball),
+        // so an ordinary package with a homepage `URL:` and a
+        // remote tarball `Source0:` never pays an authenticated
+        // OBS `_service` read per sweep for a file that is almost
+        // always a 404.
+        let sources = parse_spec_sources(&spec);
+        let mut resolution = resolve_upstream(sources.url.as_deref(), sources.source0.as_deref());
+        if resolution.registry.is_none()
+            && resolution.forge.is_none()
+            && sources.source0.as_deref().is_some_and(is_local_source0)
+        {
+            match self.factory.get_service(package) {
+                Ok(service) => {
+                    if let Some(scm_url) = crate::collectors::source0::service_scm_url(&service) {
+                        resolution = resolve_upstream(Some(&scm_url), None);
+                    }
+                }
+                Err(e) if e.kind() == geectl::error::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let registry = resolution.registry.clone();
         let track = package_override.and_then(|entry| entry.track.as_ref());
         // The track's forge builds a per-package upstream checker:
         // the attached checker is the generic one, the track names
@@ -331,14 +400,38 @@ impl<'a> Watcher<'a> {
         let forge_checker = track
             .and_then(|track| track.repo.as_ref())
             .map(|repo| GithubReleasesChecker::new(self.http, repo));
-        let upstream_ref: Option<&dyn UpstreamChecker> = match (&forge_checker, &self.upstream) {
-            (Some(checker), _) => Some(checker),
-            (None, Some(checker)) => Some(checker.as_ref()),
-            (None, None) => None,
+        // The upstream checker for the resolved forge (GitHub, GitLab):
+        // the production watcher wires it per package, so the date
+        // veto runs here and not only in tests. A watcher-level
+        // checker (injected by tests) is the fallback when the spec
+        // names no forge.
+        let resolved_checker: Option<Box<dyn UpstreamChecker + 'a>> = match &resolution.forge {
+            Some(Forge::GitHub { owner, repo }) => Some(Box::new(GithubReleasesChecker::new(
+                self.http,
+                &format!("{owner}/{repo}"),
+            ))),
+            Some(Forge::GitLab { host, project }) => {
+                Some(Box::new(GitlabTagsChecker::new(self.http, host, project)))
+            }
+            _ => None,
         };
+        // Checker precedence: the track's forge is the explicit
+        // operator override, the spec-resolved forge is the
+        // package's declared upstream, and the watcher-injected
+        // checker is the generic fallback.
+        let upstream_ref: Option<&dyn UpstreamChecker> =
+            match (&forge_checker, &resolved_checker, &self.upstream) {
+                (Some(checker), _, _) => Some(checker),
+                (None, Some(checker), _) => Some(checker.as_ref()),
+                (None, None, Some(checker)) => Some(checker.as_ref()),
+                (None, None, None) => None,
+            };
         // The track's tag selector, when it names one: only the
         // checker path confirms a tracked package (see
-        // `confirmed_candidate`).
+        // `confirmed_candidate`) — a registry-decided candidate is
+        // not gated by it: the registry's latest stable is the
+        // consumable release by definition, so no tag stream
+        // applies.
         let tag_filter = track.and_then(tag_filter_for);
         // A note is a would-skip line in dry-run too: the plan names
         // what the override suppressed, like the date veto below.
@@ -350,13 +443,14 @@ impl<'a> Watcher<'a> {
         };
 
         let (candidates, outcomes) = match self.http.for_parallel_gets() {
-            Some(http) => collect_parallel(http, &self.repology, package, sweep),
+            Some(http) => collect_parallel(http, &self.repology, package, sweep, registry.as_ref()),
             None => {
                 let collectors = collectors_with_distrowatch(
                     self.http,
                     package,
                     DistrowatchCollector::for_sweep(self.http, sweep),
                     &self.repology,
+                    registry.as_ref(),
                 );
                 crate::collectors::collect_outcomes(package, &collectors)
             }
@@ -409,6 +503,115 @@ impl<'a> Watcher<'a> {
                     ),
                 }
             });
+        // The deciding registry is the `Source0` registry alone:
+        // its candidate is the confirmed one (no second source
+        // needed), and a lost deciding registry leaves the package
+        // undetermined — a forge tag ahead of it is not a release
+        // this package can consume, so there is no fallback to the
+        // other collectors' candidates. A 404 from the registry is
+        // an answer ("no such package there"), not a loss: the
+        // normal confirmation flow runs then. Present-but-no-stable
+        // is the third case: the registry answered that the package
+        // exists with no stable release, so the fallback is vetoed
+        // like a loss below — a newer version elsewhere is not a
+        // release this package can consume. A track registry
+        // never decides: it only selects which candidates may
+        // queue (above), and confirmation still needs
+        // corroboration or the checker — a tracked candidate with
+        // disagreeing collectors confirms nothing. The deciding
+        // candidate is searched in the kept candidates, so a track
+        // that partitions it away never lets it decide. Its loss
+        // does not decide either: when the track selects a
+        // different registry, the operator routed around the
+        // deciding registry, so its silence leaves nothing
+        // undetermined — the tracked collector determines the
+        // package, subject to the normal confirmation below.
+        let deciding_registry: Option<&str> = registry.as_ref().map(|forge| forge.kind_name());
+        let mut registry_candidate: Option<Candidate> = None;
+        if let Some(registry_name) = deciding_registry {
+            // The loss veto respects the track partition too: when
+            // the track selects a different registry, the operator
+            // routed around the deciding registry. When there is
+            // no track registry, or it names the deciding registry
+            // itself, the loss still vetoes: the authority the
+            // package depends on did not answer.
+            let routed_around = track
+                .and_then(|track| track.registry.as_ref())
+                .is_some_and(|track_registry| track_registry.as_str() != registry_name);
+            if !routed_around
+                && outcomes.iter().any(|outcome| {
+                    outcome.name == registry_name && matches!(outcome.read, CollectorRead::Lost(_))
+                })
+            {
+                let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                for note in &notes {
+                    dry_note(note);
+                }
+                return Ok(PackageCheck {
+                    entry: None,
+                    outcomes,
+                    probed: true,
+                    confirm_error: None,
+                    notes,
+                    authoritative_lost: true,
+                    authoritative_no_stable: false,
+                });
+            }
+            // Present-but-no-stable vetoes like a loss, for the same
+            // reason: the authority the package depends on answered,
+            // and its answer is that there is no stable release to
+            // download. A 404 is different — "no such package there"
+            // lets the normal confirmation flow run — but a package
+            // the registry knows with only prereleases (or only
+            // yanked releases) has nothing consumable, so a newer
+            // multi-source Repology version must not queue in its
+            // place. The veto respects the track partition like the
+            // loss veto: when the track selects a different registry,
+            // the operator routed around the deciding registry. The
+            // package is determined, not lost: the authority
+            // answered, so `authoritative_lost` stays false and
+            // `authoritative_no_stable` marks it determined even
+            // when no other source returned a version. The
+            // suppression is named, never silent: when a candidate
+            // newer than Factory would otherwise have queued, the
+            // note says which one the registry's answer blocked.
+            if !routed_around
+                && outcomes.iter().any(|outcome| {
+                    outcome.name == registry_name && matches!(outcome.read, CollectorRead::NoStable)
+                })
+            {
+                let mut notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                if let Some(primary) = candidates.first().filter(|candidate| {
+                    self.policy
+                        .needs_update(&factory_version, &candidate.version)
+                }) {
+                    notes.push(WatcherNote {
+                        package: package.to_string(),
+                        override_applied: OverrideKind::Registry,
+                        reason: format!(
+                            "Source0 registry {registry_name} has no stable release; ignoring candidate {} from {} (newer than Factory {factory_version})",
+                            primary.version, primary.collector
+                        ),
+                    });
+                }
+                for note in &notes {
+                    dry_note(note);
+                }
+                return Ok(PackageCheck {
+                    entry: None,
+                    outcomes,
+                    probed: true,
+                    confirm_error: None,
+                    notes,
+                    authoritative_lost: false,
+                    authoritative_no_stable: true,
+                });
+            }
+            registry_candidate = candidates
+                .iter()
+                .find(|candidate| candidate.collector == registry_name)
+                .cloned();
+        }
         // An upstream confirm that errors fails the confirmation:
         // the candidate stays unconfirmed (never queued on a garbage
         // upstream response), and the failure is logged.
@@ -427,60 +630,69 @@ impl<'a> Watcher<'a> {
                 .chain(dropped.iter().cloned())
                 .collect()
         };
-        let candidate = match confirmed_candidate(
-            &confirm_candidates,
-            upstream_ref,
-            package,
-            tag_filter.as_ref(),
-        ) {
-            Ok(Some(candidate)) => candidate,
-            Ok(None) => {
-                let mut notes = Vec::new();
-                if let Some(filter) = &tag_filter {
-                    // The filter rejected the primary candidate (or
-                    // there was no checker to ask): the candidate is
-                    // newer than Factory, so the track suppressed an
-                    // entry worth naming.
-                    if let Some(primary) = candidates.first() {
-                        if self.policy.needs_update(&factory_version, &primary.version) {
-                            notes.push(tag_rejection_note(
-                                package,
-                                &primary.version,
-                                filter,
-                                upstream_ref.is_some(),
-                            ));
+        let registry_decided = registry_candidate.is_some();
+        let candidate = if let Some(candidate) = registry_candidate {
+            candidate
+        } else {
+            match confirmed_candidate(
+                &confirm_candidates,
+                upstream_ref,
+                package,
+                tag_filter.as_ref(),
+            ) {
+                Ok(Some(candidate)) => candidate,
+                Ok(None) => {
+                    let mut notes = Vec::new();
+                    if let Some(filter) = &tag_filter {
+                        // The filter rejected the primary candidate (or
+                        // there was no checker to ask): the candidate is
+                        // newer than Factory, so the track suppressed an
+                        // entry worth naming.
+                        if let Some(primary) = candidates.first() {
+                            if self.policy.needs_update(&factory_version, &primary.version) {
+                                notes.push(tag_rejection_note(
+                                    package,
+                                    &primary.version,
+                                    filter,
+                                    upstream_ref.is_some(),
+                                ));
+                            }
                         }
                     }
+                    if let Some(note) = registry_note {
+                        notes.push(note);
+                    }
+                    for note in &notes {
+                        dry_note(note);
+                    }
+                    return Ok(PackageCheck {
+                        entry: None,
+                        outcomes,
+                        probed: true,
+                        confirm_error: None,
+                        notes,
+                        authoritative_lost: false,
+                        authoritative_no_stable: false,
+                    });
                 }
-                if let Some(note) = registry_note {
-                    notes.push(note);
+                Err(e) => {
+                    eprintln!(
+                        "warning: upstream confirm failed for {package}: {e}; treating as unconfirmed"
+                    );
+                    let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                    for note in &notes {
+                        dry_note(note);
+                    }
+                    return Ok(PackageCheck {
+                        entry: None,
+                        outcomes,
+                        probed: true,
+                        confirm_error: Some(e.to_string()),
+                        notes,
+                        authoritative_lost: false,
+                        authoritative_no_stable: false,
+                    });
                 }
-                for note in &notes {
-                    dry_note(note);
-                }
-                return Ok(PackageCheck {
-                    entry: None,
-                    outcomes,
-                    probed: true,
-                    confirm_error: None,
-                    notes,
-                });
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: upstream confirm failed for {package}: {e}; treating as unconfirmed"
-                );
-                let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
-                for note in &notes {
-                    dry_note(note);
-                }
-                return Ok(PackageCheck {
-                    entry: None,
-                    outcomes,
-                    probed: true,
-                    confirm_error: Some(e.to_string()),
-                    notes,
-                });
             }
         };
         let upstream_version = candidate.version.clone();
@@ -496,44 +708,50 @@ impl<'a> Watcher<'a> {
             // versions and the candidate is not newer by date, it is not
             // an update. Either date unknown (or the date fetch failing)
             // keeps the string verdict: the date check vetoes only on
-            // positive evidence.
-            if let Some(checker) = upstream_ref {
-                // A tag-tracked package dates its versions on the
-                // tracked stream: the untagged lookup strips only
-                // a leading `v`, so it never finds a prefixed tag
-                // like `rust-v2.0` and the veto silently never
-                // fired for those packages.
-                let dated = match &tag_filter {
-                    Some(filter) => checker.newer_by_date_tagged(
-                        package,
-                        &upstream_version,
-                        &factory_version,
-                        filter,
-                    ),
-                    None => checker.newer_by_date(package, &upstream_version, &factory_version),
-                };
-                match dated {
-                    Ok(Some(false)) => {
-                        self.dry_run.note(&format!(
-                            "would-skip {package}: {upstream_version} is older by release date than {factory_version}"
-                        ));
-                        let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
-                        for note in &notes {
-                            dry_note(note);
+            // positive evidence. A registry-decided candidate skips
+            // the veto: the registry's latest stable is the consumable
+            // release by definition.
+            if !registry_decided {
+                if let Some(checker) = upstream_ref {
+                    // A tag-tracked package dates its versions on the
+                    // tracked stream: the untagged lookup strips only
+                    // a leading `v`, so it never finds a prefixed tag
+                    // like `rust-v2.0` and the veto silently never
+                    // fired for those packages.
+                    let dated = match &tag_filter {
+                        Some(filter) => checker.newer_by_date_tagged(
+                            package,
+                            &upstream_version,
+                            &factory_version,
+                            filter,
+                        ),
+                        None => checker.newer_by_date(package, &upstream_version, &factory_version),
+                    };
+                    match dated {
+                        Ok(Some(false)) => {
+                            self.dry_run.note(&format!(
+                                "would-skip {package}: {upstream_version} is older by release date than {factory_version}"
+                            ));
+                            let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                            for note in &notes {
+                                dry_note(note);
+                            }
+                            return Ok(PackageCheck {
+                                entry: None,
+                                outcomes,
+                                probed: true,
+                                confirm_error: None,
+                                notes,
+                                authoritative_lost: false,
+                                authoritative_no_stable: false,
+                            });
                         }
-                        return Ok(PackageCheck {
-                            entry: None,
-                            outcomes,
-                            probed: true,
-                            confirm_error: None,
-                            notes,
-                        });
-                    }
-                    Ok(Some(true)) | Ok(None) => {}
-                    Err(e) => {
-                        eprintln!(
-                            "warning: date check failed for {package}: {e}; keeping the string verdict"
-                        );
+                        Ok(Some(true)) | Ok(None) => {}
+                        Err(e) => {
+                            eprintln!(
+                                "warning: date check failed for {package}: {e}; keeping the string verdict"
+                            );
+                        }
                     }
                 }
             }
@@ -564,6 +782,8 @@ impl<'a> Watcher<'a> {
                         probed: true,
                         confirm_error: None,
                         notes,
+                        authoritative_lost: false,
+                        authoritative_no_stable: false,
                     });
                 }
             }
@@ -586,6 +806,8 @@ impl<'a> Watcher<'a> {
                 probed: true,
                 confirm_error: None,
                 notes: Vec::new(),
+                authoritative_lost: false,
+                authoritative_no_stable: false,
             })
         } else {
             let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
@@ -598,6 +820,8 @@ impl<'a> Watcher<'a> {
                 probed: true,
                 confirm_error: None,
                 notes,
+                authoritative_lost: false,
+                authoritative_no_stable: false,
             })
         }
     }
@@ -706,6 +930,13 @@ impl<'a> Watcher<'a> {
                             CollectorRead::NotFound => {
                                 sources.push((outcome.name.to_string(), SourceState::Ok));
                             }
+                            // Present but no stable release: the source
+                            // answered, so it records Ok — and not a
+                            // version, so it does not determine the
+                            // package, like NotFound.
+                            CollectorRead::NoStable => {
+                                sources.push((outcome.name.to_string(), SourceState::Ok));
+                            }
                             CollectorRead::Lost(error) => {
                                 sources.push((outcome.name.to_string(), SourceState::Lost));
                                 lost.push(outcome.name.to_string());
@@ -727,7 +958,18 @@ impl<'a> Watcher<'a> {
                             }
                         }
                     }
-                    if !determined || confirm_failed {
+                    // A lost authoritative registry leaves the package
+                    // undetermined even when another collector answered:
+                    // the registry's version is the only consumable one.
+                    // A registry that answered present-but-no-stable
+                    // determines the package the other way: the
+                    // authority said there is no stable release, so
+                    // there is nothing to queue and nothing unknown —
+                    // even when no other source returned a version.
+                    if (!determined && !check.authoritative_no_stable)
+                        || confirm_failed
+                        || check.authoritative_lost
+                    {
                         undetermined.push(package.to_string());
                     }
                     covered.push(PackageCoverage {
@@ -933,12 +1175,46 @@ fn collect_parallel(
     repology: &RepologyCollector<'_>,
     package: &str,
     sweep: &DistrowatchSweep,
+    registry: Option<&Forge>,
 ) -> (Vec<Candidate>, Vec<CollectorOutcome>) {
-    let pypi = pypi_name(package);
+    // A code forge is never a registry: treat it as no registry, the
+    // same as the sequential path does — the prefix PyPI collector
+    // runs instead. The filter also keeps the forge arms below from
+    // ever firing; they read as a miss, never a panic.
+    let registry = registry.filter(|forge| forge.is_registry());
+    let pypi = if registry.is_some() {
+        // The Source0 registry occupies the PyPI slot: its name comes
+        // from the URL, not the package-name prefix guess.
+        None
+    } else {
+        pypi_name(package)
+    };
     std::thread::scope(|scope| {
         // A thread limit should cost parallelism, not a lost provider or a panic.
         let anitya = || probe(&AnityaCollector::new(http), package);
         let anitya_worker = std::thread::Builder::new().spawn_scoped(scope, anitya).ok();
+        let registry = registry.map(|forge| {
+            // The closure captures only Copy values (the HTTP client,
+            // the forge reference, the registry name), so the spawn
+            // can copy it and the fallback keeps one too — the same
+            // shape as the PyPI probe below.
+            let name = forge.registry_name().unwrap_or("");
+            let lookup = move || match forge {
+                Forge::Pypi { .. } => probe(&PypiCollector::new(http), name),
+                Forge::Npm { .. } => probe(&NpmCollector::new(http), name),
+                Forge::Crates { .. } => probe(&CratesCollector::new(http), name),
+                // Filtered out above; if one ever reaches here, read
+                // as a miss under the forge's own name, never panic
+                // inside the worker thread.
+                Forge::GitHub { .. } | Forge::GitLab { .. } => {
+                    (forge.kind_name(), Ok(VersionOutcome::NotFound))
+                }
+            };
+            (
+                lookup,
+                std::thread::Builder::new().spawn_scoped(scope, lookup).ok(),
+            )
+        });
         let pypi = pypi.as_deref().map(|name| {
             let lookup = move || probe(&PypiCollector::new(http), name);
             (
@@ -955,10 +1231,12 @@ fn collect_parallel(
 
         let primary = probe(repology, package);
         let anitya = anitya_worker.map_or_else(anitya, |worker| worker.join().unwrap());
+        let registry =
+            registry.map(|(lookup, worker)| worker.map_or_else(lookup, |w| w.join().unwrap()));
         let pypi = pypi.map(|(lookup, worker)| worker.map_or_else(lookup, |w| w.join().unwrap()));
         let table = table.map_or_else(lookup, |worker| worker.join().unwrap());
         summarize(
-            [Some(primary), Some(anitya), pypi, Some(table)]
+            [Some(primary), Some(anitya), registry, pypi, Some(table)]
                 .into_iter()
                 .flatten(),
         )
@@ -970,6 +1248,7 @@ fn collectors_with_distrowatch<'a>(
     package: &str,
     distrowatch: DistrowatchCollector<'a>,
     repology: &RepologyCollector<'a>,
+    registry: Option<&Forge>,
 ) -> Vec<Box<dyn Collector + 'a>> {
     // The per-package Repology collector shares the template's
     // limiter and dump cache: a fresh collector per package would
@@ -979,13 +1258,31 @@ fn collectors_with_distrowatch<'a>(
         Box::new(RepologyCollector::with_shared(http, limiter, dump)),
         Box::new(AnityaCollector::new(http)),
     ];
-    if let Some(pypi) = pypi_name(package) {
-        // The PyPI collector queries by PyPI name; bind it to the mapped
-        // name (the OBS name differs).
-        collectors.push(Box::new(PypiByName {
+    // The `Source0` registry occupies the PyPI slot: its collector
+    // queries by the registry name from the URL, and the
+    // package-name-prefix PyPI collector does not run alongside it —
+    // the URL name is the authority, not the prefix guess.
+    match registry {
+        Some(Forge::Pypi { name }) => collectors.push(Box::new(PypiByName {
             http,
-            pypi_name: pypi,
-        }));
+            pypi_name: name.clone(),
+        })),
+        Some(Forge::Npm { name }) => collectors.push(Box::new(NpmByName {
+            http,
+            npm_name: name.clone(),
+        })),
+        Some(Forge::Crates { name }) => collectors.push(Box::new(CratesByName {
+            http,
+            crates_name: name.clone(),
+        })),
+        Some(Forge::GitHub { .. } | Forge::GitLab { .. }) | None => {
+            if let Some(pypi) = pypi_name(package) {
+                collectors.push(Box::new(PypiByName {
+                    http,
+                    pypi_name: pypi,
+                }));
+            }
+        }
     }
     collectors.push(Box::new(distrowatch));
     collectors
@@ -1002,9 +1299,43 @@ impl<'a> Collector for PypiByName<'a> {
         "pypi"
     }
 
-    fn latest_version(&self, _package: &str) -> Result<Option<Candidate>, HttpError> {
+    fn latest_version(&self, _package: &str) -> Result<VersionOutcome, HttpError> {
         let inner = PypiCollector::new(self.http);
         inner.latest_version(&self.pypi_name)
+    }
+}
+
+/// An npm collector bound to a fixed npm name (the OBS name differs).
+struct NpmByName<'a> {
+    http: &'a dyn HttpClient,
+    npm_name: String,
+}
+
+impl<'a> Collector for NpmByName<'a> {
+    fn name(&self) -> &'static str {
+        "npm"
+    }
+
+    fn latest_version(&self, _package: &str) -> Result<VersionOutcome, HttpError> {
+        let inner = NpmCollector::new(self.http);
+        inner.latest_version(&self.npm_name)
+    }
+}
+
+/// A crates.io collector bound to a fixed crate name (the OBS name differs).
+struct CratesByName<'a> {
+    http: &'a dyn HttpClient,
+    crates_name: String,
+}
+
+impl<'a> Collector for CratesByName<'a> {
+    fn name(&self) -> &'static str {
+        "crates"
+    }
+
+    fn latest_version(&self, _package: &str) -> Result<VersionOutcome, HttpError> {
+        let inner = CratesCollector::new(self.http);
+        inner.latest_version(&self.crates_name)
     }
 }
 
@@ -1113,6 +1444,591 @@ mod tests {
         };
         assert_eq!(sources(0), ["repology", "anitya", "pypi", "distrowatch"]);
         assert_eq!(sources(1), ["repology", "anitya", "distrowatch"]);
+    }
+
+    #[test]
+    fn parallel_reads_cover_source0_registry() {
+        // The production path: the real client returns `Some` from
+        // `for_parallel_gets`, so the registry probe must work in
+        // `collect_parallel` too — the registry occupying the PyPI
+        // slot, queried by the URL name, deciding the candidate.
+        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::time::Duration;
+
+        struct Controlled(Sender<(String, SyncSender<String>)>);
+
+        impl HttpClient for Controlled {
+            fn for_parallel_gets(&self) -> Option<&(dyn HttpClient + Sync)> {
+                Some(self)
+            }
+
+            fn get(&self, url: &str) -> Result<String, HttpError> {
+                let (send, receive) = sync_channel(0);
+                self.0.send((url.into(), send)).unwrap();
+                Ok(receive.recv().unwrap())
+            }
+
+            fn post(&self, _: &str, _: &str, _: Option<(&str, &str)>) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+
+        let (send, requests) = channel();
+        let http = Controlled(send);
+        let specs = FakeHttpClient::new().with(
+            &crate::test_support::obs_file_url(
+                geectl::obs::OBS_API_BASE,
+                "openSUSE:Factory",
+                "python3-requests",
+                "python3-requests.spec",
+            ),
+            "Name: python3-requests\nVersion: 1.9\nURL: https://github.com/owner/requests\nSource0: https://files.pythonhosted.org/packages/source/r/requests/requests-1.9.tar.gz\n",
+        );
+        let obs = crate::test_support::test_obs_client(&specs);
+        let mut watcher = Watcher::new(&http, FactoryClient::new(&obs), None, live());
+        watcher.repology = RepologyCollector::with_interval(&http, Duration::ZERO);
+        let (entries, coverage) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut pending = (0..4)
+                    .map(|_| requests.recv_timeout(Duration::from_secs(30)).unwrap())
+                    .collect::<Vec<_>>();
+                pending.sort_by_key(|(url, _)| url.contains("repology.org"));
+                for (url, reply) in pending {
+                    let body = if url.contains("repology.org") {
+                        r#"[{"repo":"a","version":"3.0","status":"newest"},{"repo":"b","version":"3.0","status":"newest"}]"#
+                    } else if url.contains("release-monitoring.org") {
+                        r#"{"items":[]}"#
+                    } else if url == "https://pypi.org/pypi/requests/json" {
+                        r#"{"info":{"name":"requests","version":"2.0"}}"#
+                    } else {
+                        assert!(url.contains("distrowatch.com"));
+                        "<table><tr><td>bar</td><td>1.0</td></tr></table>"
+                    };
+                    reply.send(body.into()).unwrap();
+                }
+            });
+            watcher.check_packages(&["python3-requests"], &[])
+        });
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "2.0");
+        assert_eq!(entries[0].source, "pypi");
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+        assert!(coverage.warnings.is_empty());
+        let sources = coverage.packages[0]
+            .sources
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(sources, ["repology", "anitya", "pypi", "distrowatch"]);
+    }
+
+    #[test]
+    fn parallel_reads_cover_source0_npm_registry() {
+        // Same production path as the PyPI arm, through npm: the
+        // Source0 registry occupies the PyPI slot, queried by the
+        // URL name, deciding the candidate — a swapped npm arm
+        // (probing PyPI for an npm name) must fail here, not
+        // silently fall back to forge tags in production.
+        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::time::Duration;
+
+        struct Controlled(Sender<(String, SyncSender<String>)>);
+
+        impl HttpClient for Controlled {
+            fn for_parallel_gets(&self) -> Option<&(dyn HttpClient + Sync)> {
+                Some(self)
+            }
+
+            fn get(&self, url: &str) -> Result<String, HttpError> {
+                let (send, receive) = sync_channel(0);
+                self.0.send((url.into(), send)).unwrap();
+                Ok(receive.recv().unwrap())
+            }
+
+            fn post(&self, _: &str, _: &str, _: Option<(&str, &str)>) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+
+        let (send, requests) = channel();
+        let http = Controlled(send);
+        let specs = FakeHttpClient::new().with(
+            &crate::test_support::obs_file_url(
+                geectl::obs::OBS_API_BASE,
+                "openSUSE:Factory",
+                "nodejs-foo",
+                "nodejs-foo.spec",
+            ),
+            "Name: nodejs-foo\nVersion: 1.0\nURL: https://github.com/owner/foo\nSource0: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n",
+        );
+        let obs = crate::test_support::test_obs_client(&specs);
+        let mut watcher = Watcher::new(&http, FactoryClient::new(&obs), None, live());
+        watcher.repology = RepologyCollector::with_interval(&http, Duration::ZERO);
+        let (entries, coverage) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut pending = (0..4)
+                    .map(|_| requests.recv_timeout(Duration::from_secs(30)).unwrap())
+                    .collect::<Vec<_>>();
+                pending.sort_by_key(|(url, _)| url.contains("repology.org"));
+                for (url, reply) in pending {
+                    let body = if url.contains("repology.org") {
+                        r#"[{"repo":"a","version":"3.0","status":"newest"},{"repo":"b","version":"3.0","status":"newest"}]"#
+                    } else if url.contains("release-monitoring.org") {
+                        r#"{"items":[]}"#
+                    } else if url == "https://registry.npmjs.org/foo" {
+                        r#"{"dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#
+                    } else {
+                        assert!(url.contains("distrowatch.com"));
+                        "<table><tr><td>bar</td><td>1.0</td></tr></table>"
+                    };
+                    reply.send(body.into()).unwrap();
+                }
+            });
+            watcher.check_packages(&["nodejs-foo"], &[])
+        });
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "2.0.0");
+        assert_eq!(entries[0].source, "npm");
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+        assert!(coverage.warnings.is_empty());
+        let sources = coverage.packages[0]
+            .sources
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(sources, ["repology", "anitya", "npm", "distrowatch"]);
+    }
+
+    #[test]
+    fn prerelease_only_npm_registry_vetoes_repology_candidate() {
+        // Plusky CR 2026-12-17 (review 6397945875): a successful npm
+        // response containing only prereleases returns Ok(None),
+        // exactly like HTTP 404 - both become NotFound and fall
+        // through to confirmed_candidate, so a newer multi-source
+        // Repology version queues even though Source0 has no stable
+        // release to download. The deciding registry answering
+        // present-but-no-stable must veto the fallback.
+        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::time::Duration;
+
+        struct Controlled(Sender<(String, SyncSender<String>)>);
+
+        impl HttpClient for Controlled {
+            fn for_parallel_gets(&self) -> Option<&(dyn HttpClient + Sync)> {
+                Some(self)
+            }
+
+            fn get(&self, url: &str) -> Result<String, HttpError> {
+                let (send, receive) = sync_channel(0);
+                self.0.send((url.into(), send)).unwrap();
+                Ok(receive.recv().unwrap())
+            }
+
+            fn post(&self, _: &str, _: &str, _: Option<(&str, &str)>) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+
+        let (send, requests) = channel();
+        let http = Controlled(send);
+        let specs = FakeHttpClient::new().with(
+            &crate::test_support::obs_file_url(
+                geectl::obs::OBS_API_BASE,
+                "openSUSE:Factory",
+                "nodejs-foo",
+                "nodejs-foo.spec",
+            ),
+            "Name: nodejs-foo\nVersion: 1.0\nURL: https://example.com/foo\nSource0: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n",
+        );
+        let obs = crate::test_support::test_obs_client(&specs);
+        let mut watcher = Watcher::new(&http, FactoryClient::new(&obs), None, live());
+        watcher.repology = RepologyCollector::with_interval(&http, Duration::ZERO);
+        let (entries, coverage) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // Four requests, no date check: the spec names no
+                // forge, so there is no upstream checker to date the
+                // Repology candidate with.
+                let mut pending = (0..4)
+                    .map(|_| requests.recv_timeout(Duration::from_secs(30)).unwrap())
+                    .collect::<Vec<_>>();
+                pending.sort_by_key(|(url, _)| url.contains("repology.org"));
+                for (url, reply) in pending {
+                    let body = if url.contains("repology.org") {
+                        r#"[{"repo":"a","version":"3.0","status":"newest"},{"repo":"b","version":"3.0","status":"newest"}]"#
+                    } else if url.contains("release-monitoring.org") {
+                        r#"{"items":[]}"#
+                    } else if url == "https://registry.npmjs.org/foo" {
+                        // Prerelease-only packument: the package exists
+                        // on npm, but there is no stable release.
+                        r#"{"dist-tags": {"latest": "3.0.0-beta.1"}, "versions": {"3.0.0-beta.1": {}}, "time": {"3.0.0-beta.1": "2024-06-01T00:00:00Z"}}"#
+                    } else {
+                        assert!(url.contains("distrowatch.com"));
+                        "<table><tr><td>bar</td><td>1.0</td></tr></table>"
+                    };
+                    reply.send(body.into()).unwrap();
+                }
+            });
+            watcher.check_packages(&["nodejs-foo"], &[])
+        });
+        assert!(
+            entries.is_empty(),
+            "prerelease-only npm registry must veto the Repology candidate, got: {entries:?}"
+        );
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+        assert!(coverage.warnings.is_empty());
+        // The suppression is named, never silent: the Registry note
+        // says which candidate the registry's answer blocked.
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Registry);
+        assert_eq!(coverage.notes[0].package, "nodejs-foo");
+        assert!(
+            coverage.notes[0].reason.contains("npm") && coverage.notes[0].reason.contains("3.0"),
+            "unexpected note reason: {}",
+            coverage.notes[0].reason
+        );
+        let sources = coverage.packages[0]
+            .sources
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(sources, ["repology", "anitya", "npm", "distrowatch"]);
+    }
+
+    #[test]
+    fn npm_404_still_falls_back_to_repology_candidate() {
+        // The real 404 keeps its old meaning: the registry says "no
+        // such package there", so the normal confirmation flow runs
+        // and a newer multi-source Repology version queues. Only
+        // present-but-no-stable vetoes.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/nodejs-foo",
+                r#"[{"repo":"a","version":"3.0","status":"newest"},{"repo":"b","version":"3.0","status":"newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                r#"{"items": []}"#,
+            )
+            .with_status("https://registry.npmjs.org/foo", 404, "not found")
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/nodejs-foo/nodejs-foo.spec",
+                "Name: nodejs-foo\nVersion: 1.0\nURL: https://example.com/foo\nSource0: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let entry = watcher.check_package("nodejs-foo").unwrap().entry.unwrap();
+        assert_eq!(entry.upstream_version, "3.0");
+        assert_eq!(entry.source, "repology");
+    }
+
+    #[test]
+    fn nostable_veto_without_other_ok_is_complete_not_partial() {
+        // The NoStable veto determines the package even when no
+        // other source returns a version: the authority answered
+        // that there is no stable release, so there is nothing to
+        // queue and nothing unknown — the sweep reads Complete,
+        // never Partial with the package undetermined.
+        let http = FakeHttpClient::new()
+            .with_status(
+                "https://repology.org/api/v1/project/nodejs-foo",
+                404,
+                "not found",
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://registry.npmjs.org/foo",
+                r#"{"dist-tags": {"latest": "3.0.0-beta.1"}, "versions": {"3.0.0-beta.1": {}}, "time": {"3.0.0-beta.1": "2024-06-01T00:00:00Z"}}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/nodejs-foo/nodejs-foo.spec",
+                "Name: nodejs-foo\nVersion: 1.0\nURL: https://example.com/foo\nSource0: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["nodejs-foo"], &[]);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+        assert!(coverage.warnings.is_empty());
+        assert!(coverage.notes.is_empty());
+    }
+
+    #[test]
+    fn prerelease_only_pypi_registry_vetoes_repology_candidate() {
+        // Sibling of the npm finding, through PyPI: a prerelease-only
+        // release set is present-but-no-stable, so the deciding
+        // registry vetoes the newer multi-source Repology candidate.
+        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::time::Duration;
+
+        struct Controlled(Sender<(String, SyncSender<String>)>);
+
+        impl HttpClient for Controlled {
+            fn for_parallel_gets(&self) -> Option<&(dyn HttpClient + Sync)> {
+                Some(self)
+            }
+
+            fn get(&self, url: &str) -> Result<String, HttpError> {
+                let (send, receive) = sync_channel(0);
+                self.0.send((url.into(), send)).unwrap();
+                Ok(receive.recv().unwrap())
+            }
+
+            fn post(&self, _: &str, _: &str, _: Option<(&str, &str)>) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+
+        let (send, requests) = channel();
+        let http = Controlled(send);
+        let specs = FakeHttpClient::new().with(
+            &crate::test_support::obs_file_url(
+                geectl::obs::OBS_API_BASE,
+                "openSUSE:Factory",
+                "python3-requests",
+                "python3-requests.spec",
+            ),
+            "Name: python3-requests\nVersion: 1.9\nURL: https://example.com/requests\nSource0: https://files.pythonhosted.org/packages/source/r/requests/requests-1.9.tar.gz\n",
+        );
+        let obs = crate::test_support::test_obs_client(&specs);
+        let mut watcher = Watcher::new(&http, FactoryClient::new(&obs), None, live());
+        watcher.repology = RepologyCollector::with_interval(&http, Duration::ZERO);
+        let (entries, coverage) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut pending = (0..4)
+                    .map(|_| requests.recv_timeout(Duration::from_secs(30)).unwrap())
+                    .collect::<Vec<_>>();
+                pending.sort_by_key(|(url, _)| url.contains("repology.org"));
+                for (url, reply) in pending {
+                    let body = if url.contains("repology.org") {
+                        r#"[{"repo":"a","version":"3.0","status":"newest"},{"repo":"b","version":"3.0","status":"newest"}]"#
+                    } else if url.contains("release-monitoring.org") {
+                        r#"{"items":[]}"#
+                    } else if url == "https://pypi.org/pypi/requests/json" {
+                        r#"{"info": {"name": "requests", "version": "2.0rc1"}, "releases": {"2.0rc1": [{"upload_time_iso_8601": "2024-06-01T00:00:00Z"}]}}"#
+                    } else {
+                        assert!(url.contains("distrowatch.com"));
+                        "<table><tr><td>bar</td><td>1.0</td></tr></table>"
+                    };
+                    reply.send(body.into()).unwrap();
+                }
+            });
+            watcher.check_packages(&["python3-requests"], &[])
+        });
+        assert!(
+            entries.is_empty(),
+            "prerelease-only PyPI registry must veto the Repology candidate, got: {entries:?}"
+        );
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+        assert!(coverage.warnings.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Registry);
+        assert!(
+            coverage.notes[0].reason.contains("pypi") && coverage.notes[0].reason.contains("3.0"),
+            "unexpected note reason: {}",
+            coverage.notes[0].reason
+        );
+        let sources = coverage.packages[0]
+            .sources
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(sources, ["repology", "anitya", "pypi", "distrowatch"]);
+    }
+
+    #[test]
+    fn prerelease_only_crates_registry_vetoes_repology_candidate() {
+        // Sibling of the npm finding, through crates.io: a
+        // prerelease-only crate is present-but-no-stable, so the
+        // deciding registry vetoes the newer multi-source Repology
+        // candidate.
+        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::time::Duration;
+
+        struct Controlled(Sender<(String, SyncSender<String>)>);
+
+        impl HttpClient for Controlled {
+            fn for_parallel_gets(&self) -> Option<&(dyn HttpClient + Sync)> {
+                Some(self)
+            }
+
+            fn get(&self, url: &str) -> Result<String, HttpError> {
+                let (send, receive) = sync_channel(0);
+                self.0.send((url.into(), send)).unwrap();
+                Ok(receive.recv().unwrap())
+            }
+
+            fn post(&self, _: &str, _: &str, _: Option<(&str, &str)>) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+
+        let (send, requests) = channel();
+        let http = Controlled(send);
+        let specs = FakeHttpClient::new().with(
+            &crate::test_support::obs_file_url(
+                geectl::obs::OBS_API_BASE,
+                "openSUSE:Factory",
+                "foo",
+                "foo.spec",
+            ),
+            "Name: foo\nVersion: 1.0.0\nURL: https://example.com/foo\nSource0: https://static.crates.io/crates/foo/foo-1.0.0.crate\n",
+        );
+        let obs = crate::test_support::test_obs_client(&specs);
+        let mut watcher = Watcher::new(&http, FactoryClient::new(&obs), None, live());
+        watcher.repology = RepologyCollector::with_interval(&http, Duration::ZERO);
+        let (entries, coverage) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut pending = (0..4)
+                    .map(|_| requests.recv_timeout(Duration::from_secs(30)).unwrap())
+                    .collect::<Vec<_>>();
+                pending.sort_by_key(|(url, _)| url.contains("repology.org"));
+                for (url, reply) in pending {
+                    let body = if url.contains("repology.org") {
+                        r#"[{"repo":"a","version":"3.0","status":"newest"},{"repo":"b","version":"3.0","status":"newest"}]"#
+                    } else if url.contains("release-monitoring.org") {
+                        r#"{"items":[]}"#
+                    } else if url == "https://crates.io/api/v1/crates/foo" {
+                        r#"{"crate": {"max_stable_version": "3.0.0-beta.1"}, "versions": [{"num": "3.0.0-beta.1", "yanked": false, "created_at": "2024-06-01T00:00:00Z"}]}"#
+                    } else {
+                        assert!(url.contains("distrowatch.com"));
+                        "<table><tr><td>bar</td><td>1.0</td></tr></table>"
+                    };
+                    reply.send(body.into()).unwrap();
+                }
+            });
+            watcher.check_packages(&["foo"], &[])
+        });
+        assert!(
+            entries.is_empty(),
+            "prerelease-only crates.io registry must veto the Repology candidate, got: {entries:?}"
+        );
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+        assert!(coverage.warnings.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Registry);
+        assert!(
+            coverage.notes[0].reason.contains("crates") && coverage.notes[0].reason.contains("3.0"),
+            "unexpected note reason: {}",
+            coverage.notes[0].reason
+        );
+        let sources = coverage.packages[0]
+            .sources
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(sources, ["repology", "anitya", "crates", "distrowatch"]);
+    }
+
+    #[test]
+    fn parallel_reads_cover_source0_crates_registry() {
+        // Same production path as the PyPI arm, through crates.io:
+        // the Source0 registry occupies the PyPI slot, queried by
+        // the URL name, deciding the candidate.
+        use std::sync::mpsc::{channel, sync_channel, Sender, SyncSender};
+        use std::time::Duration;
+
+        struct Controlled(Sender<(String, SyncSender<String>)>);
+
+        impl HttpClient for Controlled {
+            fn for_parallel_gets(&self) -> Option<&(dyn HttpClient + Sync)> {
+                Some(self)
+            }
+
+            fn get(&self, url: &str) -> Result<String, HttpError> {
+                let (send, receive) = sync_channel(0);
+                self.0.send((url.into(), send)).unwrap();
+                Ok(receive.recv().unwrap())
+            }
+
+            fn post(&self, _: &str, _: &str, _: Option<(&str, &str)>) -> Result<String, HttpError> {
+                unreachable!()
+            }
+        }
+
+        let (send, requests) = channel();
+        let http = Controlled(send);
+        let specs = FakeHttpClient::new().with(
+            &crate::test_support::obs_file_url(
+                geectl::obs::OBS_API_BASE,
+                "openSUSE:Factory",
+                "foo",
+                "foo.spec",
+            ),
+            "Name: foo\nVersion: 1.0.0\nURL: https://github.com/owner/foo\nSource0: https://static.crates.io/crates/foo/foo-1.0.0.crate\n",
+        );
+        let obs = crate::test_support::test_obs_client(&specs);
+        let mut watcher = Watcher::new(&http, FactoryClient::new(&obs), None, live());
+        watcher.repology = RepologyCollector::with_interval(&http, Duration::ZERO);
+        let (entries, coverage) = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut pending = (0..4)
+                    .map(|_| requests.recv_timeout(Duration::from_secs(30)).unwrap())
+                    .collect::<Vec<_>>();
+                pending.sort_by_key(|(url, _)| url.contains("repology.org"));
+                for (url, reply) in pending {
+                    let body = if url.contains("repology.org") {
+                        r#"[{"repo":"a","version":"3.0","status":"newest"},{"repo":"b","version":"3.0","status":"newest"}]"#
+                    } else if url.contains("release-monitoring.org") {
+                        r#"{"items":[]}"#
+                    } else if url == "https://crates.io/api/v1/crates/foo" {
+                        r#"{"crate": {"max_stable_version": "2.0.0"}, "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"}, {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}]}"#
+                    } else {
+                        assert!(url.contains("distrowatch.com"));
+                        "<table><tr><td>bar</td><td>1.0</td></tr></table>"
+                    };
+                    reply.send(body.into()).unwrap();
+                }
+            });
+            watcher.check_packages(&["foo"], &[])
+        });
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "2.0.0");
+        assert_eq!(entries[0].source, "crates");
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+        assert!(coverage.warnings.is_empty());
+        let sources = coverage.packages[0]
+            .sources
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(sources, ["repology", "anitya", "crates", "distrowatch"]);
+    }
+
+    #[test]
+    fn parallel_forge_registry_reads_as_miss_not_panic() {
+        // A code forge passed as the registry (a caller mistake, not
+        // a real resolution) must degrade to a miss: the sweep keeps
+        // going, and the prefix PyPI collector runs instead.
+        use std::time::Duration;
+        let http = FakeHttpClient::new();
+        let repology = RepologyCollector::with_interval(&http, Duration::ZERO);
+        let sweep = DistrowatchSweep::default();
+        let forge = Forge::GitHub {
+            owner: "owner".to_string(),
+            repo: "foo".to_string(),
+        };
+        let (candidates, outcomes) =
+            collect_parallel(&http, &repology, "python-foo", &sweep, Some(&forge));
+        assert!(candidates.is_empty());
+        // The forge is filtered out before spawning: no registry
+        // outcome at all, and the prefix PyPI collector runs
+        // instead, as in the sequential path.
+        let names = outcomes
+            .iter()
+            .map(|outcome| outcome.name)
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["repology", "anitya", "pypi", "distrowatch"]);
     }
 
     #[test]
@@ -2500,6 +3416,870 @@ mod tests {
                 "[dry-run] would-skip bar: pinned at 1.9; candidate 2.0 not queued",
                 "[dry-run] would-skip foo: lockstep partner bar has no surviving entry in this sweep",
             ]
+        );
+    }
+
+    #[test]
+    fn source0_pypi_behind_newer_github_tag_yields_pypi_version() {
+        // The issue's first fixture: PyPI serves Source0 while a
+        // GitHub tag (via Repology) is newer — the PyPI version
+        // decides, the tag is not a consumable release. The GitHub
+        // releases URL is deliberately NOT canned: the forge checker
+        // is never consulted for a registry-decided candidate.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/python3-requests",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://pypi.org/pypi/requests/json",
+                r#"{"info": {"name": "requests", "version": "2.0"}}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/python3-requests/python3-requests.spec",
+                "Name: python3-requests\nVersion: 1.9\nURL: https://github.com/owner/requests\nSource0: https://files.pythonhosted.org/packages/source/r/requests/requests-1.9.tar.gz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        // No injected checker: this is the production shape
+        // (`Watcher::new(..., None, ...)` in main.rs).
+        let watcher = watcher_with_http(http, live());
+        let entry = watcher
+            .check_package("python3-requests")
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(entry.upstream_version, "2.0");
+        assert_eq!(entry.source, "pypi");
+    }
+
+    #[test]
+    fn tag_filter_does_not_gate_registry_decided_candidate() {
+        // Registry authority over the tag track: the spec's
+        // Source0 registry decides, and a track tag filter never
+        // gates its candidate — the registry's latest stable is
+        // the consumable release by definition, so no tag stream
+        // applies. The `rust-v` prefix would reject `2.0` if it
+        // were applied; the entry still queues, with no
+        // tag-rejection note, and the track forge is never
+        // consulted (its releases URL is not canned).
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/python3-requests",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://pypi.org/pypi/requests/json",
+                r#"{"info": {"name": "requests", "version": "2.0"}}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/python3-requests/python3-requests.spec",
+                "Name: python3-requests\nVersion: 1.9\nURL: https://github.com/owner/requests\nSource0: https://files.pythonhosted.org/packages/source/r/requests/requests-1.9.tar.gz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  python3-requests:\n    track:\n      forge: github\n      repo: owner/requests\n      tag_prefix: rust-v\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["python3-requests"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "2.0");
+        assert_eq!(entries[0].source, "pypi");
+        assert!(coverage.notes.is_empty());
+        assert!(!http
+            .gets()
+            .iter()
+            .any(|u| u.contains("api.github.com/repos/owner/requests/releases")));
+    }
+
+    #[test]
+    fn production_wired_watcher_skips_older_by_date_tag() {
+        // The issue's second fixture: a newer-by-string but
+        // older-by-date tag is skipped by a watcher built the way
+        // production builds it (no injected checker) — the forge is
+        // resolved from the spec itself.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/flowgrind",
+                r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/flowgrind/flowgrind.spec",
+                "Name: flowgrind\nVersion: 0.8.2\nURL: https://github.com/owner/flowgrind\nSource0: https://github.com/owner/flowgrind/archive/refs/tags/v%{version}.tar.gz\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/flowgrind/releases?per_page=100",
+                r#"[{"tag_name": "v0.12", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "published_at": "2021-06-01T00:00:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        assert!(watcher.check_package("flowgrind").unwrap().entry.is_none());
+    }
+
+    #[test]
+    fn production_wired_gitlab_watcher_skips_older_by_date_tag() {
+        // The GitLab twin of the GitHub skip fixture: the tags
+        // checker is wired from the spec's URL:, and the older-by-
+        // date tag is skipped in a production-wired watcher.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/flowgrind",
+                r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/flowgrind/flowgrind.spec",
+                "Name: flowgrind\nVersion: 0.8.2\nURL: https://gitlab.com/owner/flowgrind\n",
+            )
+            .with(
+                "https://gitlab.com/api/v4/projects/owner%2Fflowgrind/repository/tags?per_page=100",
+                r#"[{"name": "v0.12", "commit": {"committed_date": "2009-01-15T00:00:00Z"}}, {"name": "v0.8.2", "commit": {"committed_date": "2021-06-01T00:00:00Z"}}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        assert!(watcher.check_package("flowgrind").unwrap().entry.is_none());
+    }
+
+    #[test]
+    fn lost_source0_registry_is_partial_with_package_undetermined() {
+        // The issue's third fixture: the Source0 registry does not
+        // answer (no canned PyPI response — a transport failure, so
+        // the read is Lost), while Repology answers 2.0. The package
+        // is undetermined anyway: a forge tag is not a release this
+        // package can consume, so there is no fallback.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nURL: https://github.com/owner/foo\nSource0: https://files.pythonhosted.org/packages/source/f/foo/foo-1.9.tar.gz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.checked, 1);
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec!["pypi".to_string()],
+                undetermined: vec!["foo".to_string()],
+            }
+        );
+        assert_eq!(coverage.packages[0].lost, vec!["pypi".to_string()]);
+        assert!(coverage
+            .warnings
+            .iter()
+            .any(|w| w.contains("pypi") && w.contains("foo")));
+    }
+
+    #[test]
+    fn malformed_source0_npm_is_partial_with_package_undetermined() {
+        // A 200-with-`{}` from the Source0 registry is a failed
+        // read, not a miss: Repology answers a newer 3.0, but the
+        // package stays undetermined instead of falling back to it.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/nodejs-foo",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                r#"{"items": []}"#,
+            )
+            .with("https://registry.npmjs.org/foo", "{}")
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/nodejs-foo/nodejs-foo.spec",
+                "Name: nodejs-foo\nVersion: 1.0\nURL: https://github.com/owner/foo\nSource0: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["nodejs-foo"], &[]);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.checked, 1);
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec!["npm".to_string()],
+                undetermined: vec!["nodejs-foo".to_string()],
+            }
+        );
+        assert_eq!(coverage.packages[0].lost, vec!["npm".to_string()]);
+    }
+
+    #[test]
+    fn malformed_source0_crates_is_partial_with_package_undetermined() {
+        // Same, through crates.io: a response with a
+        // `max_stable_version` but no `versions` list is
+        // structurally incomplete, so the newer Repology 3.0 must
+        // not win by fallback.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://crates.io/api/v1/crates/foo",
+                r#"{"crate": {"max_stable_version": "2.0.0"}}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.0.0\nURL: https://github.com/owner/foo\nSource0: https://static.crates.io/crates/foo/foo-1.0.0.crate\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.checked, 1);
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec!["crates".to_string()],
+                undetermined: vec!["foo".to_string()],
+            }
+        );
+        assert_eq!(coverage.packages[0].lost, vec!["crates".to_string()]);
+    }
+
+    #[test]
+    fn malformed_source0_pypi_is_partial_with_package_undetermined() {
+        // Same, through PyPI: a response naming a pre-release
+        // version but listing no releases is structurally
+        // incomplete, so the newer Repology 3.0 must not win by
+        // fallback.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://pypi.org/pypi/foo/json",
+                r#"{"info": {"version": "2.0rc1"}}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nURL: https://github.com/owner/foo\nSource0: https://files.pythonhosted.org/packages/source/f/foo/foo-1.9.tar.gz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.checked, 1);
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec!["pypi".to_string()],
+                undetermined: vec!["foo".to_string()],
+            }
+        );
+        assert_eq!(coverage.packages[0].lost, vec!["pypi".to_string()]);
+    }
+
+    #[test]
+    fn source0_registry_404_falls_back_to_other_collectors() {
+        // A 404 from the registry is an answer ("no such package
+        // there"), not a loss: the normal confirmation flow runs.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}, {"repo": "debian_12", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with_status("https://pypi.org/pypi/foo/json", 404, "not found")
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nURL: https://github.com/owner/foo\nSource0: https://files.pythonhosted.org/packages/source/f/foo/foo-1.9.tar.gz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "2.0");
+        assert_eq!(entries[0].source, "repology");
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+    }
+
+    #[test]
+    fn source0_npm_behind_newer_tag_yields_npm_version() {
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/nodejs-foo",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://registry.npmjs.org/foo",
+                r#"{"dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/nodejs-foo/nodejs-foo.spec",
+                "Name: nodejs-foo\nVersion: 1.0\nURL: https://github.com/owner/foo\nSource0: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let entry = watcher.check_package("nodejs-foo").unwrap().entry.unwrap();
+        assert_eq!(entry.upstream_version, "2.0.0");
+        assert_eq!(entry.source, "npm");
+    }
+
+    #[test]
+    fn source0_npm_encoded_scope_behind_newer_tag_yields_npm_version() {
+        // The scoped Source0 arrives percent-encoded
+        // (`@scope%2Fpkg`): the registry lookup and the candidate
+        // must be the same `@scope/pkg` the literal form yields.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/nodejs-foo",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://registry.npmjs.org/@scope%2Fpkg",
+                r#"{"dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/nodejs-foo/nodejs-foo.spec",
+                "Name: nodejs-foo\nVersion: 1.0\nURL: https://github.com/owner/foo\nSource0: https://registry.npmjs.org/@scope%2Fpkg/-/pkg-1.0.0.tgz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let entry = watcher.check_package("nodejs-foo").unwrap().entry.unwrap();
+        assert_eq!(entry.upstream_version, "2.0.0");
+        assert_eq!(entry.source, "npm");
+    }
+
+    #[test]
+    fn source0_npm_literal_scope_behind_newer_tag_yields_npm_version() {
+        // The literal form of the same scoped Source0 must reach
+        // the same registry lookup and candidate as the encoded
+        // form above.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/nodejs-foo",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://registry.npmjs.org/@scope%2Fpkg",
+                r#"{"dist-tags": {"latest": "2.0.0"}, "versions": {"2.0.0": {}}, "time": {"2.0.0": "2024-01-15T10:30:00Z"}}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/nodejs-foo/nodejs-foo.spec",
+                "Name: nodejs-foo\nVersion: 1.0\nURL: https://github.com/owner/foo\nSource0: https://registry.npmjs.org/@scope/pkg/-/pkg-1.0.0.tgz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let entry = watcher.check_package("nodejs-foo").unwrap().entry.unwrap();
+        assert_eq!(entry.upstream_version, "2.0.0");
+        assert_eq!(entry.source, "npm");
+    }
+
+    #[test]
+    fn source0_crates_behind_newer_tag_yields_crates_version() {
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://crates.io/api/v1/crates/foo",
+                r#"{"crate": {"max_stable_version": "2.0.0"}, "versions": [{"num": "1.0.0", "yanked": false, "created_at": "2022-01-01T00:00:00Z"}, {"num": "2.0.0", "yanked": false, "created_at": "2024-01-15T10:30:00Z"}]}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.0.0\nURL: https://github.com/owner/foo\nSource0: https://static.crates.io/crates/foo/foo-1.0.0.crate\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
+        assert_eq!(entry.upstream_version, "2.0.0");
+        assert_eq!(entry.source, "crates");
+    }
+
+    #[test]
+    fn service_fallback_wires_forge_checker() {
+        // A pinned-snapshot package: homepage URL:, bare local
+        // Source0: — the real upstream is the `_service` obs_scm
+        // URL, and the date veto runs on the forge it names.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/flowgrind",
+                r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/flowgrind/flowgrind.spec",
+                "Name: flowgrind\nVersion: 0.8.2\nURL: https://flowgrind.example.com\nSource0: flowgrind-0.8.2.tar.gz\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/flowgrind/_service",
+                "<services><service name=\"obs_scm\"><param name=\"url\">https://github.com/owner/flowgrind.git</param></service></services>",
+            )
+            .with(
+                "https://api.github.com/repos/owner/flowgrind/releases?per_page=100",
+                r#"[{"tag_name": "v0.12", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v0.8.2", "published_at": "2021-06-01T00:00:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        assert!(watcher.check_package("flowgrind").unwrap().entry.is_none());
+    }
+
+    #[test]
+    fn service_fallback_missing_service_proceeds_normally() {
+        // A missing `_service` (a 404) just means no fallback: the
+        // package proceeds through normal confirmation instead of
+        // failing the check. A failed lookup is a different arm —
+        // see the sibling test below — so the fixture cans a
+        // genuine 404, not an uncanned URL: the fake maps an
+        // uncanned URL to a transport error, which must fail.
+        // Here the multi-source Repology 0.12 confirms on its own
+        // and, with no forge checker wired, no date veto runs, so
+        // the entry queues.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/flowgrind",
+                r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/flowgrind/flowgrind.spec",
+                "Name: flowgrind\nVersion: 0.8.2\nURL: https://flowgrind.example.com\nSource0: flowgrind-0.8.2.tar.gz\n",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/openSUSE:Factory/flowgrind/_service",
+                404,
+                "",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["flowgrind"], &[]);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "0.12");
+        assert_eq!(entries[0].source, "repology");
+        assert_eq!(coverage.checked, 1);
+        assert!(coverage.failed.is_empty());
+        assert_eq!(coverage.verdict, CoverageVerdict::Complete);
+        assert!(coverage.packages[0].lost.is_empty());
+    }
+
+    #[test]
+    fn service_fallback_failed_lookup_is_partial_with_package_undetermined() {
+        // A failed `_service` lookup (here a 500) is not absence:
+        // the forge date veto it would have wired is unknown, so
+        // the check fails and the package reports as partial
+        // coverage instead of silently queueing without the veto.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/flowgrind",
+                r#"[{"repo": "fedora_41", "version": "0.12", "status": "newest"}, {"repo": "debian_12", "version": "0.12", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=flowgrind",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/flowgrind/flowgrind.spec",
+                "Name: flowgrind\nVersion: 0.8.2\nURL: https://flowgrind.example.com\nSource0: flowgrind-0.8.2.tar.gz\n",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/openSUSE:Factory/flowgrind/_service",
+                500,
+                "",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["flowgrind"], &[]);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.checked, 0);
+        assert_eq!(coverage.failed, vec!["flowgrind".to_string()]);
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec![],
+                undetermined: vec!["flowgrind".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn track_forge_beats_spec_resolved_forge() {
+        // Checker precedence, track arm: the spec URL: names
+        // GitHub ownerB/foo, but the track names ownerA/foo —
+        // only A's releases are consulted for confirm and the
+        // date veto. B's releases date 2.0 older than 1.9, so
+        // consulting B would veto the entry instead of queueing
+        // it; and the single-source Repology candidate needs the
+        // checker to confirm at all.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nURL: https://github.com/ownerB/foo\n",
+            )
+            .with(
+                "https://api.github.com/repos/ownerA/foo/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"}]"#,
+            )
+            .with(
+                "https://api.github.com/repos/ownerB/foo/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: ownerA/foo\n",
+        );
+        let (entries, _) = watcher.check_packages(&["foo"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "2.0");
+        let gets = http.gets();
+        assert!(gets
+            .iter()
+            .any(|u| u == "https://api.github.com/repos/ownerA/foo/releases?per_page=100"));
+        assert!(!gets
+            .iter()
+            .any(|u| u == "https://api.github.com/repos/ownerB/foo/releases?per_page=100"));
+    }
+
+    #[test]
+    fn spec_resolved_forge_beats_injected_checker() {
+        // Checker precedence, resolved arm: the spec URL: names
+        // GitHub ownerB/foo and the watcher carries an injected
+        // checker for ownerC/foo — only B's releases are
+        // consulted. C's releases date 2.0 older than 1.9, so
+        // consulting C would veto the entry instead of queueing
+        // it. (Production passes no injected checker, so this arm
+        // is test-only — but the precedence must still hold.)
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nURL: https://github.com/ownerB/foo\n",
+            )
+            .with(
+                "https://api.github.com/repos/ownerB/foo/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "published_at": "2024-01-15T10:30:00Z"}, {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"}]"#,
+            )
+            .with(
+                "https://api.github.com/repos/ownerC/foo/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_upstream(http, live(), "ownerC/foo");
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
+        assert_eq!(entry.upstream_version, "2.0");
+        let gets = http.gets();
+        assert!(gets
+            .iter()
+            .any(|u| u == "https://api.github.com/repos/ownerB/foo/releases?per_page=100"));
+        assert!(!gets
+            .iter()
+            .any(|u| u == "https://api.github.com/repos/ownerC/foo/releases?per_page=100"));
+    }
+
+    #[test]
+    fn gitlab_forge_wires_tags_checker() {
+        // The GitLab forge from URL: wires the tags checker, and a
+        // candidate newer by date is queued. Repology answers from
+        // a single repo, so the candidate cannot confirm on its
+        // own — confirmation must come from the tags checker.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/foo",
+                r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/foo.spec",
+                "Name: foo\nVersion: 1.9\nURL: https://gitlab.com/group/foo\n",
+            )
+            .with(
+                "https://gitlab.com/api/v4/projects/group%2Ffoo/repository/tags?per_page=100",
+                r#"[{"name": "v2.0", "commit": {"committed_date": "2024-01-15T10:30:00Z"}}, {"name": "v1.9", "commit": {"committed_date": "2023-05-01T00:00:00Z"}}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let entry = watcher.check_package("foo").unwrap().entry.unwrap();
+        assert_eq!(entry.upstream_version, "2.0");
+        assert!(http
+            .gets()
+            .iter()
+            .any(|u| u
+                == "https://gitlab.com/api/v4/projects/group%2Ffoo/repository/tags?per_page=100"));
+    }
+
+    #[test]
+    fn registry_decided_candidate_skips_older_by_date_veto() {
+        // The veto-skip pin: PyPI 2.0 decides, but the GitHub
+        // forge dates 2.0 older than 1.9 (2009 vs 2021) — if the
+        // veto ran, the entry would be skipped. The registry's
+        // latest stable is the consumable release by definition,
+        // so the entry still queues.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/python3-requests",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://pypi.org/pypi/requests/json",
+                r#"{"info": {"name": "requests", "version": "2.0"}}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/python3-requests/python3-requests.spec",
+                "Name: python3-requests\nVersion: 1.9\nURL: https://github.com/owner/requests\nSource0: https://files.pythonhosted.org/packages/source/r/requests/requests-1.9.tar.gz\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/requests/releases?per_page=100",
+                r#"[{"tag_name": "v2.0", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "v1.9", "published_at": "2021-06-01T00:00:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let entry = watcher
+            .check_package("python3-requests")
+            .unwrap()
+            .entry
+            .unwrap();
+        assert_eq!(entry.upstream_version, "2.0");
+        assert_eq!(entry.source, "pypi");
+    }
+
+    #[test]
+    fn track_registry_partitions_deciding_candidate_away() {
+        // The track-partition pin: the Source0 registry is PyPI,
+        // but the track selects Repology — the PyPI candidate is
+        // partitioned away, so it never decides, and the Repology
+        // candidate queues on corroboration. A deciding candidate
+        // is only searched in the kept candidates.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/python3-requests",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://pypi.org/pypi/requests/json",
+                r#"{"info": {"name": "requests", "version": "2.0"}}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/python3-requests/python3-requests.spec",
+                "Name: python3-requests\nVersion: 1.9\nURL: https://github.com/owner/requests\nSource0: https://files.pythonhosted.org/packages/source/r/requests/requests-1.9.tar.gz\n",
+            )
+            .with(
+                "https://api.github.com/repos/owner/requests/releases?per_page=100",
+                r#"[{"tag_name": "v3.0", "published_at": "2024-01-15T00:00:00Z"}, {"tag_name": "v1.9", "published_at": "2023-05-01T00:00:00Z"}]"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  python3-requests:\n    track:\n      registry: repology\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["python3-requests"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "3.0");
+        assert_eq!(entries[0].source, "repology");
+        assert!(coverage.notes.is_empty());
+    }
+
+    #[test]
+    fn track_registry_routes_around_lost_deciding_registry() {
+        // The lost-veto pin: the Source0 registry is npm and npm
+        // is down (no canned npm response), but the track selects
+        // Repology — the operator routed around the deciding
+        // registry, so its silence does not leave the package
+        // undetermined. The Repology candidate queues on
+        // corroboration; the loss still shows in coverage, without
+        // forcing the package undetermined.
+        let http = FakeHttpClient::new()
+            .with(
+                "https://repology.org/api/v1/project/nodejs-foo",
+                r#"[{"repo": "fedora_41", "version": "3.0", "status": "newest"}, {"repo": "debian_12", "version": "3.0", "status": "newest"}]"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=nodejs-foo",
+                r#"{"items": []}"#,
+            )
+            .with(
+                "https://distrowatch.com/table.php?distribution=opensuse",
+                "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/nodejs-foo/nodejs-foo.spec",
+                "Name: nodejs-foo\nVersion: 1.0\nURL: https://github.com/owner/foo\nSource0: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n",
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  nodejs-foo:\n    track:\n      registry: repology\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["nodejs-foo"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "3.0");
+        assert_eq!(entries[0].source, "repology");
+        assert!(coverage.notes.is_empty());
+        assert_eq!(
+            coverage.verdict,
+            CoverageVerdict::Partial {
+                lost: vec!["npm".to_string()],
+                undetermined: vec![],
+            }
         );
     }
 }

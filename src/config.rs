@@ -221,8 +221,9 @@ pub struct Track {
     /// Only candidates from this collector count (`repology`,
     /// `anitya`, `pypi`, or `distrowatch`).
     pub registry: Option<String>,
-    /// The forge that confirms the candidate (`github`, the only
-    /// forge with an upstream checker); needs `repo`.
+    /// The forge that confirms the candidate (`github` only — a
+    /// GitLab checker is wired from the spec's `URL:`, not from a
+    /// track); needs `repo`.
     pub forge: Option<String>,
     /// The `owner/repo` the forge checker reads; needs `forge`.
     pub repo: Option<String>,
@@ -2039,9 +2040,16 @@ const TRACK_KEYS: &[&str] = &[
     "subdirectory",
 ];
 
-/// The collectors a `track registry:` may name: the watcher's
-/// four collector names, exactly as `Collector::name` reports
-/// them.
+/// The collectors a `track registry:` may name: Repology,
+/// Anitya, PyPI and Distrowatch — the collectors that can run
+/// without the spec's `Source0:` naming one, exactly as
+/// `Collector::name` reports them. PyPI only runs for
+/// Python-named packages, but it needs no `Source0:` to do so.
+/// npm and crates.io are deliberately excluded: their collector
+/// only runs when the spec's `Source0:` names one, in which case
+/// that registry already decides, so selecting it via track is
+/// redundant (and for any other package it would select an
+/// empty set).
 const TRACK_REGISTRIES: &[&str] = &["repology", "anitya", "pypi", "distrowatch"];
 
 /// Validate the `package_overrides` section at config load: one
@@ -2289,7 +2297,7 @@ fn parse_track(
     if let Some(forge) = &forge {
         if forge != "github" {
             return Err(ConfigError(format!(
-                "package_overrides {package} track forge: unknown forge {forge:?} (only github has an upstream checker)"
+                "package_overrides {package} track forge: unknown forge {forge:?} (track forge supports github only; a GitLab checker comes from the spec URL)"
             )));
         }
     }

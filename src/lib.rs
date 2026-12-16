@@ -2,7 +2,8 @@
 //! Tumbleweed/Factory.
 //!
 //! The watcher queries version collectors in priority order (Repology,
-//! Anitya, PyPI for Python packages, Distrowatch), confirms the candidate
+//! Anitya, PyPI for Python packages, npm and crates.io where `Source0`
+//! needs them, Distrowatch), confirms the candidate
 //! version, compares it against the Factory version with proper RPM
 //! version comparison, and queues updates for packages that are behind.
 //! The queue deduplicates (devel already new, open submit request,

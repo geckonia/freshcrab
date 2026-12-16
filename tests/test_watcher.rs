@@ -96,6 +96,7 @@ fn pypi_fixture_version() {
     let body = fixture("pypi-requests.json");
     let candidate = freshcrab::collectors::pypi::parse_pypi_response(&body)
         .unwrap()
+        .candidate()
         .unwrap();
     assert_eq!(candidate.version, "2.32.3");
 }

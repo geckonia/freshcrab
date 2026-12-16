@@ -95,8 +95,9 @@ report would-do instead of writing.
 The default config watches only the packages the acting user maintains
 on OBS (direct or through a group), except the exclusions. To watch all
 of Factory instead, set `watch_all_packages: true` — a full run then
-takes a while (one Repology/Anitya/Distrowatch query per package, at
-the collectors' rate limits). For a quick smoke test, pass a package
+takes a while (one Repology/Anitya/Distrowatch query per package,
+plus a PyPI, npm or crates.io query where the spec names one, at the
+collectors' rate limits). For a quick smoke test, pass a package
 list:
 
 ```sh
@@ -162,6 +163,12 @@ package_overrides:
       tag_prefix: rust-v
   # Only PyPI's version counts for this package; the other
   # collectors only corroborate that version, never supply one.
+  # A track registry overrides the Source0 registry too: the
+  # deciding candidate is searched only among the kept (tracked)
+  # candidates, so a track naming another registry partitions the
+  # Source0 candidate away — and if that Source0 registry is lost,
+  # the track routes around it instead of leaving the package
+  # undetermined.
   python3-requests:
     track:
       registry: pypi
@@ -1021,5 +1028,6 @@ There is no UI mutation token: mutations are loopback-only.
 cargo test
 ```
 
-No live network is used in the tests; the fixtures in `tests/fixtures/`
-stand in for Repology, Anitya, PyPI, Distrowatch, and the OBS API.
+No live network is used in the tests; canned responses stand in for
+Repology, Anitya, PyPI, npm, crates.io, Distrowatch, GitHub, GitLab, and
+the OBS API.

@@ -33,7 +33,7 @@
 //! builder driving it — so the sink tracks the opening
 //! script/style tag and ignores every token inside one.
 
-use crate::collectors::{Candidate, Collector};
+use crate::collectors::{Candidate, Collector, VersionOutcome};
 use crate::http::{HttpClient, HttpError};
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
@@ -476,11 +476,19 @@ impl<'a> Collector for DistrowatchCollector<'a> {
         "distrowatch"
     }
 
-    fn latest_version(&self, package: &str) -> Result<Option<Candidate>, HttpError> {
-        let Some(sweep) = self.sweep else {
-            return parse_distrowatch_page(&self.http.get(DISTROWATCH_URL)?, package);
+    fn latest_version(&self, package: &str) -> Result<VersionOutcome, HttpError> {
+        // Distrowatch is a table scrape: no row means a miss, which
+        // reads `NotFound`. It has no stable-release concept. The
+        // parse/lookup keep their `Option` shape.
+        let outcome = if let Some(sweep) = self.sweep {
+            sweep.lookup(self.http, package)
+        } else {
+            parse_distrowatch_page(&self.http.get(DISTROWATCH_URL)?, package)
         };
-        sweep.lookup(self.http, package)
+        outcome.map(|outcome| match outcome {
+            Some(candidate) => VersionOutcome::Found(candidate),
+            None => VersionOutcome::NotFound,
+        })
     }
 }
 
@@ -505,7 +513,7 @@ mod tests {
                         .latest_version(package)
                         .unwrap();
                     assert_eq!(
-                        hit.as_ref().map(|c| c.version.as_str()),
+                        hit.as_candidate().map(|c| c.version.as_str()),
                         (package == "foo").then_some("2")
                     );
                 });
