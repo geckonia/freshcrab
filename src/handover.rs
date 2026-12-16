@@ -383,13 +383,70 @@ pub fn strip_handover_variant_appendices(brief_md: &str) -> String {
 /// grader it cannot run. `resolved_alias` is the gateway
 /// resolution for the entry (see `ObsGateway::resolve_instance`),
 /// never the raw entry label: the brief names the same instance
-/// the handover file carries.
+/// the handover file carries. `queue_path` is the daemon's
+/// resolved queue path (see `HandoverFile`): the heartbeat
+/// command names it, quoted as one shell argument, never
+/// `<data-dir>/queue.json` — the daemon may run a staged queue
+/// with a non-default basename. Every path has two tokens: the
+/// plain one carries the raw value for literal paths (the clone
+/// destination), the `-quoted` one carries the single-quote
+/// escaping for shell arguments — one token cannot serve both
+/// contexts, an apostrophe in the directory would make them
+/// disagree.
+/// Escape a path value for a single-quoted shell argument: a
+/// `'` ends the quoted span, so it is written as `'\\''`
+/// (close, escaped quote, reopen) and the value stays one shell
+/// argument. The escaped form is ONLY for shell contexts: a
+/// literal path (a clone destination, a field naming a file)
+/// takes the raw value, never this — an apostrophe in the
+/// directory would make the literal disagree with the command.
+/// Every renderer below therefore offers each path twice: the
+/// plain token is the raw value, the `-quoted` / `_quoted`
+/// token is this escaping, and each use site takes the one
+/// matching its context.
+fn escape_shell_single_quotes(value: &str) -> String {
+    value.replace('\'', "'\\''")
+}
+
+/// Substitute the brief's `<name>` tokens in one pass: the scan
+/// walks the text once, a known name is replaced by its value
+/// verbatim, and substituted text is never rescanned — so a value
+/// holding marker-like text (a worktree path containing a literal
+/// `<queue-path>`) passes through untouched instead of being
+/// expanded again, the failure the chained `.replace()` calls
+/// had. Unknown `<...>` text is left alone: the tools section
+/// legitimately carries worker-filled placeholders such as
+/// `<package>` and `<step>`.
+fn substitute_brief_tokens_once(text: &str, values: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find('<') {
+        let after_open = &rest[start + 1..];
+        let Some(end) = after_open.find('>') else {
+            break;
+        };
+        let name = &after_open[..end];
+        out.push_str(&rest[..start]);
+        if let Some((_, value)) = values.iter().find(|(n, _)| *n == name) {
+            out.push_str(value);
+        } else {
+            out.push('<');
+            out.push_str(name);
+            out.push('>');
+        }
+        rest = &after_open[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn render_muse_brief(
     brief_md: &str,
     plan: &UpdatePlan,
     run_id: &str,
     resolved_alias: &str,
     data_dir: &Path,
+    queue_path: &str,
 ) -> Result<String, String> {
     let mut brief = brief_md.to_string();
     // The guard needs the top-level heading: the appendix's own
@@ -420,10 +477,30 @@ pub fn render_muse_brief(
         let worktree = data_dir
             .join("worktrees")
             .join(format!("freshcrab-muse-{run_id}"));
-        let tools = format!("## Tools via SSH\n\n{tools}")
-            .replace("<data-dir>", &data_dir.to_string_lossy())
-            .replace("<run_id>", run_id)
-            .replace("<worktree>", &worktree.to_string_lossy());
+        // Single pass, one token per context: the plain tokens
+        // carry the raw paths for literal uses (the clone
+        // destination), the `-quoted` tokens carry the
+        // single-quote escaping for the heartbeat's shell
+        // arguments — a staged queue basename with a space or
+        // an apostrophe stays one argument there, and the
+        // literal paths stay the paths.
+        let data_dir_raw = data_dir.to_string_lossy();
+        let data_dir_quoted = escape_shell_single_quotes(&data_dir_raw);
+        let worktree_raw = worktree.to_string_lossy();
+        let worktree_quoted = escape_shell_single_quotes(&worktree_raw);
+        let queue_path_quoted = escape_shell_single_quotes(queue_path);
+        let tools = substitute_brief_tokens_once(
+            &format!("## Tools via SSH\n\n{tools}"),
+            &[
+                ("data-dir", data_dir_raw.as_ref()),
+                ("data-dir-quoted", data_dir_quoted.as_str()),
+                ("run_id", run_id),
+                ("worktree", worktree_raw.as_ref()),
+                ("worktree-quoted", worktree_quoted.as_str()),
+                ("queue-path", queue_path),
+                ("queue-path-quoted", queue_path_quoted.as_str()),
+            ],
+        );
         brief.replace_range(tools_start..tools_end, &tools);
         // Step 7: replace from the "7. " line to the next section,
         // whatever shape step 7 has in the base brief.
@@ -495,15 +572,19 @@ fn assignment_block(plan: &UpdatePlan, resolved_alias: &str, run_id: &str) -> St
 /// container", the external step 7 in place of step 7, and the
 /// external completion section in place of "Completion file" —
 /// plus the assignment block. The tools section names the
-/// daemon's config and queue paths, so the watcher runs the
-/// heartbeat CLI against the same files the daemon holds. Both
+/// daemon's config and queue paths, quoted as one shell argument
+/// each, so the watcher runs the heartbeat CLI against the same
+/// files the daemon holds. Both
 /// appendices are dropped from the output: they are the source,
 /// not content. The same fail-closed shape as the Muse render:
 /// a brief with no appendix and no external sections fails
 /// instead of handing the watcher a brief that tells it to file
 /// or to run a grader it cannot run. `config_path` and
 /// `queue_path` are the daemon's paths (see `HandoverFile`):
-/// the watcher container mounts them at those paths.
+/// the watcher container mounts them at those paths. Each path
+/// has two tokens, as in the Muse render: the plain one is the
+/// raw value, the `-quoted` one the single-quote escaping for
+/// shell arguments.
 pub fn render_external_brief(
     brief_md: &str,
     plan: &UpdatePlan,
@@ -535,11 +616,26 @@ pub fn render_external_brief(
             .find("## Tools in the container")
             .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
         let tools_end = section_end(&brief, tools_start);
-        let tools = format!("## Tools on PATH\n\n{tools}")
-            .replace("<data-dir>", &data_dir.to_string_lossy())
-            .replace("<run_id>", run_id)
-            .replace("<config-path>", config_path)
-            .replace("<queue-path>", queue_path);
+        // Single pass, one token per context, as in the Muse
+        // render: the plain tokens carry the raw paths, the
+        // `-quoted` tokens carry the single-quote escaping for
+        // the heartbeat's shell arguments.
+        let data_dir_raw = data_dir.to_string_lossy();
+        let data_dir_quoted = escape_shell_single_quotes(&data_dir_raw);
+        let config_path_quoted = escape_shell_single_quotes(config_path);
+        let queue_path_quoted = escape_shell_single_quotes(queue_path);
+        let tools = substitute_brief_tokens_once(
+            &format!("## Tools on PATH\n\n{tools}"),
+            &[
+                ("data-dir", data_dir_raw.as_ref()),
+                ("data-dir-quoted", data_dir_quoted.as_str()),
+                ("run_id", run_id),
+                ("config-path", config_path),
+                ("config-path-quoted", config_path_quoted.as_str()),
+                ("queue-path", queue_path),
+                ("queue-path-quoted", queue_path_quoted.as_str()),
+            ],
+        );
         brief.replace_range(tools_start..tools_end, &tools);
         // Step 7: replace from the "7. " line to the next section,
         // whatever shape step 7 has in the base brief — bounded
@@ -591,10 +687,12 @@ const EXTERNAL_SPAWN_TEMPLATE_MD: &str = include_str!("../worker/external-spawn-
 
 /// Placeholders the spawn template may use. The renderer fills
 /// every one; an unknown placeholder is a template bug, not a
-/// missing field. The last three come from the handover file:
+/// missing field. The last five come from the handover file:
 /// the external watcher needs the expected grader and the
-/// daemon's config and queue paths to do its work.
-const SPAWN_PLACEHOLDERS: [&str; 18] = [
+/// daemon's config and queue paths to do its work — each path
+/// twice, raw for the literal fields and `_quoted` for the
+/// heartbeat's single-quoted shell arguments.
+const SPAWN_PLACEHOLDERS: [&str; 20] = [
     "run_id",
     "package",
     "instance",
@@ -613,6 +711,8 @@ const SPAWN_PLACEHOLDERS: [&str; 18] = [
     "expected_grader",
     "config_path",
     "queue_path",
+    "config_path_quoted",
+    "queue_path_quoted",
 ];
 
 /// The watcher OCR-delegate template: the
@@ -632,11 +732,12 @@ const EXTERNAL_DELEGATE_TEMPLATE_MD: &str = include_str!("../worker/external-del
 /// Placeholders the OCR-delegate template may use. The renderer
 /// fills every one; an unknown placeholder is a template bug,
 /// not a missing field. `expected_grader` is the grader string
-/// the verdict sidecar must carry, from the handover file —
-/// both templates write it verbatim instead of spelling the
-/// identity themselves, so the handover file is the one place
-/// that names it.
-const DELEGATE_PLACEHOLDERS: [&str; 10] = [
+/// the verdict sidecar must carry, from the handover file — both
+/// templates write it verbatim instead of spelling the identity
+/// themselves, so the handover file is the one place that names
+/// it. Each daemon path comes twice: raw for the literal lines,
+/// `_quoted` (single-quote escaped) for the shell commands.
+const DELEGATE_PLACEHOLDERS: [&str; 12] = [
     "run_id",
     "package",
     "branch_project",
@@ -644,8 +745,10 @@ const DELEGATE_PLACEHOLDERS: [&str; 10] = [
     "workdir",
     "completion_path",
     "verdict_path",
+    "verdict_path_quoted",
     "handover_path",
     "data_dir",
+    "data_dir_quoted",
     "expected_grader",
 ];
 
@@ -774,7 +877,7 @@ fn render_spawn_brief_template(
     handover_path: &Path,
     data_dir: &Path,
 ) -> Result<String, String> {
-    let values: [(&str, String); 17] = [
+    let values: [(&str, String); 19] = [
         ("run_id", item.run_id.clone()),
         ("package", item.package.clone()),
         ("instance", item.instance.clone()),
@@ -793,8 +896,22 @@ fn render_spawn_brief_template(
         ),
         ("data_dir", data_dir.to_string_lossy().into_owned()),
         ("expected_grader", item.expected_grader.clone()),
+        // One token per context: the plain names are the raw
+        // paths for the literal "Daemon config/queue" fields;
+        // the `_quoted` names are the single-quote escaping
+        // for the heartbeat line's shell arguments. One token
+        // cannot serve both — an apostrophe in the directory
+        // would make the literal disagree with the command.
         ("config_path", item.config_path.clone()),
         ("queue_path", item.queue_path.clone()),
+        (
+            "config_path_quoted",
+            escape_shell_single_quotes(&item.config_path),
+        ),
+        (
+            "queue_path_quoted",
+            escape_shell_single_quotes(&item.queue_path),
+        ),
     ];
     render_template(
         template,
@@ -837,7 +954,7 @@ fn render_ocr_delegate_brief_template(
     template: &str,
     brief: &OcrDelegateBrief,
 ) -> Result<String, String> {
-    let values: [(&str, String); 10] = [
+    let values: [(&str, String); 12] = [
         ("run_id", brief.run_id.clone()),
         ("package", brief.package.clone()),
         ("branch_project", brief.branch_project.clone()),
@@ -848,6 +965,21 @@ fn render_ocr_delegate_brief_template(
         ("handover_path", brief.handover_path.clone()),
         ("data_dir", brief.data_dir.clone()),
         ("expected_grader", brief.expected_grader.clone()),
+        // One token per context, as in the spawn render: the
+        // plain names are the raw paths for the literal lines;
+        // the `_quoted` names are the single-quote escaping
+        // for the shell commands (`mkdir`/`cd`/`diff`, `mv`/`ln`).
+        // The double quotes the templates used to carry do not
+        // stop `$` or backtick expansion — a literal dollar in
+        // the data dir would change the destination.
+        (
+            "verdict_path_quoted",
+            escape_shell_single_quotes(&brief.verdict_path),
+        ),
+        (
+            "data_dir_quoted",
+            escape_shell_single_quotes(&brief.data_dir),
+        ),
     ];
     render_template(
         template,
@@ -1099,6 +1231,7 @@ impl UpdateExecutor for HandoverExecutor {
                 &run_id,
                 &resolved.alias,
                 &self.data_dir,
+                &queue_path,
             )?,
             AgentBackend::External => render_external_brief(
                 WORKER_BRIEF_MD,
@@ -2376,6 +2509,7 @@ mod tests {
             "run-1",
             "default",
             Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
         )
         .unwrap();
         assert!(!brief.contains("## Tools in the container"));
@@ -2386,7 +2520,12 @@ mod tests {
         assert!(brief.contains("- Package: foo (instance default)"));
         assert!(brief.contains("/srv/freshcrab"));
         assert!(brief.contains("CARGO_PROFILE_DEV_DEBUG=0 cargo run"));
-        assert!(brief.contains("--target-dir /srv/freshcrab/worktrees/freshcrab-muse-run-1/target"));
+        assert!(
+            brief.contains("--target-dir '/srv/freshcrab/worktrees/freshcrab-muse-run-1/target'")
+        );
+        assert!(brief.contains("/srv/freshcrab/worktrees/freshcrab-muse-run-1"));
+        // The heartbeat names the resolved queue path.
+        assert!(brief.contains("--queue '/srv/freshcrab/queue.json' --live heartbeat"));
         // Steps 1-6 survive verbatim.
         assert!(brief.contains("1. **Branch from the devel project.**"));
         assert!(brief.contains("6. **Adversarial audit.**"));
@@ -2412,10 +2551,117 @@ mod tests {
             "run-1",
             "suse",
             Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
         )
         .unwrap();
         assert!(brief.contains("- Package: foo (instance suse)"));
         assert!(!brief.contains("(instance )"));
+    }
+
+    #[test]
+    fn render_muse_brief_uses_the_resolved_queue_path() {
+        // The heartbeat names the daemon's resolved queue path,
+        // never <data-dir>/queue.json: the daemon may run a
+        // staged queue with a non-default basename.
+        let brief = render_muse_brief(
+            WORKER_BRIEF_MD,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json.tmux-staged",
+        )
+        .unwrap();
+        assert!(brief.contains("--queue '/srv/freshcrab/queue.json.tmux-staged' --live heartbeat"));
+        assert!(!brief.contains("<data-dir>/queue.json"));
+        assert!(!brief.contains("<queue-path>"));
+    }
+
+    #[test]
+    fn render_muse_brief_quotes_a_queue_path_with_a_space_and_an_apostrophe() {
+        // CR1/CR2 on #698: a staged queue basename with a space
+        // or an apostrophe must stay one shell argument in the
+        // heartbeat command — the template single-quotes it and
+        // the renderer escapes the apostrophe.
+        for (queue_path, quoted) in [
+            (
+                "/srv/freshcrab/queue staged.json",
+                "--queue '/srv/freshcrab/queue staged.json' --live heartbeat",
+            ),
+            (
+                "/srv/freshcrab/queue o'brien.json",
+                "--queue '/srv/freshcrab/queue o'\\''brien.json' --live heartbeat",
+            ),
+        ] {
+            let brief = render_muse_brief(
+                WORKER_BRIEF_MD,
+                &factory_plan(),
+                "run-1",
+                "default",
+                Path::new("/srv/freshcrab"),
+                queue_path,
+            )
+            .unwrap();
+            assert!(brief.contains(quoted), "{brief}");
+            assert!(!brief.contains("<queue-path>"));
+        }
+    }
+
+    #[test]
+    fn render_muse_brief_keeps_literal_paths_raw_and_quotes_shell_arguments() {
+        // CR3 on #698: the worktree is both a literal path (the
+        // clone destination) and a shell argument (the heartbeat's
+        // --manifest-path/--target-dir), and the queue path is a
+        // shell argument — one token cannot serve both. An
+        // apostrophe, dollar sign and double quote in the
+        // directory: the literal line names the raw path, the
+        // heartbeat names the single-quote-escaped form.
+        let brief = render_muse_brief(
+            WORKER_BRIEF_MD,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/fresh'crab $dir \"x\""),
+            "/srv/fresh'crab/queue $staged \"x\".json",
+        )
+        .unwrap();
+        assert!(brief.contains(
+            "Clone fresh once into `/srv/fresh'crab $dir \"x\"/worktrees/freshcrab-muse-run-1` and work there."
+        ));
+        assert!(brief.contains(
+            "--manifest-path '/srv/fresh'\\''crab $dir \"x\"/worktrees/freshcrab-muse-run-1/Cargo.toml'"
+        ));
+        assert!(brief.contains(
+            "--target-dir '/srv/fresh'\\''crab $dir \"x\"/worktrees/freshcrab-muse-run-1/target'"
+        ));
+        assert!(brief
+            .contains("--queue '/srv/fresh'\\''crab/queue $staged \"x\".json' --live heartbeat"));
+        assert!(!brief.contains("<worktree>"));
+        assert!(!brief.contains("<worktree-quoted>"));
+        assert!(!brief.contains("<queue-path>"));
+        assert!(!brief.contains("<queue-path-quoted>"));
+    }
+
+    #[test]
+    fn render_muse_brief_substitutes_tokens_in_one_pass() {
+        // CR2 on #698: a literal `<queue-path>` in the worktree
+        // path must not be expanded again, and a literal
+        // `<worktree>` in the queue path must not be expanded
+        // either — substitution is one pass, values verbatim.
+        let brief = render_muse_brief(
+            WORKER_BRIEF_MD,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/<queue-path>"),
+            "/srv/<worktree>/queue.json",
+        )
+        .unwrap();
+        assert!(brief.contains(
+            "--manifest-path '/srv/<queue-path>/worktrees/freshcrab-muse-run-1/Cargo.toml'"
+        ));
+        assert!(brief.contains("--queue '/srv/<worktree>/queue.json' --live heartbeat"));
+        assert!(!brief.contains("<data-dir>"));
     }
 
     fn spawn_fixture() -> HandoverFile {
@@ -2425,6 +2671,7 @@ mod tests {
             "run-1",
             "default",
             Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
         )
         .unwrap();
         HandoverFile {
@@ -2671,7 +2918,7 @@ mod tests {
         // The diff operands are quoted: the paths come from the
         // worker-written completion file, so each must stay one argument.
         assert!(brief.contains(
-            "diff -ruN \"/srv/freshcrab/worktrees/freshcrab-muse-ocr-muse-run-1/<devel project, : as %3A>/foo\" \"/srv/freshcrab/worktrees/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo\""
+            "diff -ruN '/srv/freshcrab/worktrees/freshcrab-muse-ocr-muse-run-1/<devel project, : as %3A>/foo' '/srv/freshcrab/worktrees/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo'"
         ));
         assert!(brief.contains(
             "/srv/freshcrab/worktrees/freshcrab-muse-ocr-muse-run-1/<branch project, : as %3A>/foo/"
@@ -2679,11 +2926,16 @@ mod tests {
         // The temp-dir creation is quoted too: an unterminated
         // quote breaks the delegate's first step outright.
         assert!(
-            brief.contains("mkdir -p \"/srv/freshcrab/worktrees/freshcrab-muse-ocr-muse-run-1/\"")
+            brief.contains("mkdir -p '/srv/freshcrab/worktrees/freshcrab-muse-ocr-muse-run-1/'")
         );
         // The verdict claim is atomic: a second delegate's link
-        // fails instead of overwriting the first verdict.
-        assert!(brief.contains("ln <temp> /srv/freshcrab/handover/work/muse-run-1/verdict.json"));
+        // fails instead of overwriting the first verdict. The
+        // claim single-quotes the verdict path, as the template's
+        // other interpolated paths are single-quoted: a space in
+        // the data dir must stay one argument in both the move
+        // and the link.
+        assert!(brief.contains("ln <temp> '/srv/freshcrab/handover/work/muse-run-1/verdict.json'"));
+        assert!(brief.contains("mv <temp> '/srv/freshcrab/handover/work/muse-run-1/verdict.json'"));
         assert!(brief.contains("the first verdict for a tree stands"));
         assert!(brief.contains("the latest grading of the latest tree supersedes"));
         assert!(!brief.contains("`mv` it into place"));
@@ -2694,10 +2946,82 @@ mod tests {
             "read the verdict at /srv/freshcrab/handover/work/muse-run-1/verdict.json if one is present"
         ));
         assert!(brief.contains("instead of writing over it"));
+
         for name in DELEGATE_PLACEHOLDERS {
             assert!(
                 !brief.contains(&format!("{{{{{name}}}}}")),
                 "placeholder {name} left unfilled"
+            );
+        }
+    }
+
+    #[test]
+    fn render_delegate_briefs_keep_literal_paths_raw_and_quote_shell_arguments() {
+        // CR3 on #698: one token cannot serve both contexts.
+        // The verdict and data-dir paths carry a space, an
+        // apostrophe, a dollar sign and a double quote: the
+        // literal lines name the raw paths, the shell commands
+        // (`mv`/`ln`, `mkdir`/`cd`/`diff`) name the
+        // single-quote-escaped form — a dollar inside double
+        // quotes would change the destination.
+        let mut brief = delegate_fixture();
+        brief.verdict_path =
+            "/srv/fresh crab's $dir \"x\"/handover/work/muse-run-1/verdict.json".to_string();
+        brief.data_dir = "/srv/fresh crab's $dir \"x\"".to_string();
+        let raw_verdict = "/srv/fresh crab's $dir \"x\"/handover/work/muse-run-1/verdict.json";
+        let quoted_verdict =
+            "/srv/fresh crab'\\''s $dir \"x\"/handover/work/muse-run-1/verdict.json";
+        let raw_data_dir = "/srv/fresh crab's $dir \"x\"";
+        let quoted_data_dir = "/srv/fresh crab'\\''s $dir \"x\"";
+        for rendered in [
+            render_ocr_delegate_brief(&brief).unwrap(),
+            render_external_delegate_brief(&brief).unwrap(),
+        ] {
+            // Literal lines: the raw paths.
+            assert!(
+                rendered.contains(&format!("Verdict sidecar: {raw_verdict}")),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("Write the verdict to {raw_verdict}")),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "read the verdict at {raw_verdict} if one is present"
+                )),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("Daemon data dir: {raw_data_dir}")),
+                "{rendered}"
+            );
+            // Shell commands: the single-quote-escaped form.
+            assert!(
+                rendered.contains(&format!("mv <temp> '{quoted_verdict}'")),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("ln <temp> '{quoted_verdict}'")),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("mkdir -p '{quoted_data_dir}/worktrees/")),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains(&format!("diff -ruN '{quoted_data_dir}/worktrees/")),
+                "{rendered}"
+            );
+            // The old double-quoted form is gone: a dollar inside
+            // it would have expanded.
+            assert!(
+                !rendered.contains(&format!("mv <temp> \"{raw_verdict}\"")),
+                "{rendered}"
+            );
+            assert!(
+                !rendered.contains(&format!("ln <temp> \"{raw_verdict}\"")),
+                "{rendered}"
             );
         }
     }
@@ -2722,6 +3046,7 @@ mod tests {
             "run-1",
             "default",
             Path::new("/srv"),
+            "/srv/queue.json",
         )
         .unwrap();
         assert!(brief.contains("Hand the filing over — you never file in this run"));
@@ -2744,6 +3069,7 @@ mod tests {
             "run-1",
             "default",
             Path::new("/srv"),
+            "/srv/queue.json",
         )
         .unwrap_err();
         assert!(err.contains("step 7"), "{err}");
@@ -2760,6 +3086,7 @@ mod tests {
             "run-1",
             "default",
             Path::new("/srv"),
+            "/srv/queue.json",
         )
         .unwrap_err();
         assert!(err.contains("no Step 7 subsection"), "{err}");
@@ -2771,6 +3098,7 @@ mod tests {
             "run-1",
             "default",
             Path::new("/srv"),
+            "/srv/queue.json",
         )
         .unwrap_err();
         assert!(err.contains("no Tools via SSH subsection"), "{err}");
@@ -2789,6 +3117,7 @@ mod tests {
             "run-1",
             "default",
             Path::new("/srv"),
+            "/srv/queue.json",
         )
         .unwrap_err();
         assert!(err.contains("no Completion file section"), "{err}");
@@ -2803,6 +3132,7 @@ mod tests {
             "run-1",
             "default",
             Path::new("/srv"),
+            "/srv/queue.json",
         )
         .unwrap_err();
         assert!(err.contains("Muse variant appendix"), "{err}");
@@ -2828,6 +3158,7 @@ mod tests {
             "run-1",
             "default",
             Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
         )
         .unwrap();
         let twice = render_muse_brief(
@@ -2836,6 +3167,7 @@ mod tests {
             "run-1",
             "default",
             Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
         )
         .unwrap();
         assert_eq!(twice.matches("## Tools via SSH").count(), 1);
@@ -2851,7 +3183,8 @@ mod tests {
             &factory_plan(),
             "run-1",
             "default",
-            Path::new("/srv")
+            Path::new("/srv"),
+            "/srv/queue.json",
         )
         .is_err());
     }
@@ -2916,6 +3249,38 @@ mod tests {
     }
 
     #[test]
+    fn execute_writes_a_muse_handover_with_the_resolved_queue_path() {
+        // The Muse brief names the daemon's resolved queue path:
+        // a staged queue with a non-default basename must reach
+        // the worker's heartbeat command, not <data-dir>/queue.json.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let executor = HandoverExecutor::new(
+            dir.path().to_path_buf(),
+            Some(muse_agent()),
+            AgentBackend::Muse,
+            "/srv/freshcrab/config.yaml".to_string(),
+            "/srv/freshcrab/queue.json.tmux-staged".to_string(),
+        );
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let spawn = match execution {
+            Execution::Started { spawn } => spawn,
+            other => panic!("expected Started, got {other:?}"),
+        };
+        let handover_path = spawn.handover_path.clone().unwrap();
+        let back = HandoverFile::read_from(Path::new(&handover_path)).unwrap();
+        assert_eq!(back.queue_path, "/srv/freshcrab/queue.json.tmux-staged");
+        assert!(back
+            .brief_text
+            .contains("--queue '/srv/freshcrab/queue.json.tmux-staged' --live heartbeat"));
+        assert!(!back.brief_text.contains("<data-dir>/queue.json"));
+    }
+
+    #[test]
     fn execute_writes_an_external_handover_with_the_configured_grader() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let executor = HandoverExecutor::new(
@@ -2951,7 +3316,7 @@ mod tests {
         // and no trace of the Muse variant.
         assert!(back.brief_text.contains("## Tools on PATH"));
         assert!(back.brief_text.contains(
-            "freshcrab --config /srv/freshcrab/config.yaml --queue /srv/freshcrab/queue.json --live heartbeat"
+            "freshcrab --config '/srv/freshcrab/config.yaml' --queue '/srv/freshcrab/queue.json' --live heartbeat"
         ));
         assert!(!back.brief_text.contains("## Tools via SSH"));
         assert!(!back.brief_text.contains("## Muse variant"));
@@ -2989,10 +3354,14 @@ mod tests {
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(back.config_path, cwd.join("config.yaml").to_str().unwrap());
         assert_eq!(back.queue_path, cwd.join("queue.json").to_str().unwrap());
+        // The heartbeat line carries the single-quote-escaped
+        // form: an apostrophe in the checkout path must stay one
+        // shell argument there, while the handover file's own
+        // fields above stay the raw paths.
         assert!(back.brief_text.contains(&format!(
-            "freshcrab --config {} --queue {} --live heartbeat",
-            cwd.join("config.yaml").display(),
-            cwd.join("queue.json").display()
+            "freshcrab --config '{}' --queue '{}' --live heartbeat",
+            escape_shell_single_quotes(&cwd.join("config.yaml").to_string_lossy()),
+            escape_shell_single_quotes(&cwd.join("queue.json").to_string_lossy()),
         )));
     }
 
@@ -3105,6 +3474,31 @@ mod tests {
     }
 
     #[test]
+    fn render_external_brief_quotes_config_and_queue_paths() {
+        // Same root cause as the Muse heartbeat (CR1/CR2 on
+        // #698): the external heartbeat names the daemon's config
+        // and queue paths, so a space or an apostrophe in either
+        // must stay one shell argument.
+        let brief = render_external_brief(
+            WORKER_BRIEF_MD,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/fresh crab/config.yaml",
+            "/srv/queue $o'brien \"x\".json",
+        )
+        .unwrap();
+        assert!(brief.contains(
+            "--config '/srv/fresh crab/config.yaml' --queue '/srv/queue $o'\\''brien \"x\".json' --live heartbeat",
+        ));
+        assert!(!brief.contains("<config-path>"));
+        assert!(!brief.contains("<config-path-quoted>"));
+        assert!(!brief.contains("<queue-path>"));
+        assert!(!brief.contains("<queue-path-quoted>"));
+    }
+
+    #[test]
     fn render_external_spawn_brief_fills_every_placeholder() {
         let mut item = spawn_fixture();
         item.backend = AgentBackend::External;
@@ -3122,6 +3516,34 @@ mod tests {
         assert!(brief.contains("/srv/freshcrab/queue.json"));
         assert!(brief.contains("external watcher container"));
         assert!(!brief.contains("{{"));
+    }
+
+    #[test]
+    fn render_external_spawn_brief_quotes_config_and_queue_paths() {
+        // The spawn wrapper names the same two paths in its own
+        // heartbeat line, so the same quoting applies there: a
+        // space in the config path, an apostrophe in the queue
+        // path, each staying one shell argument.
+        let mut item = spawn_fixture();
+        item.backend = AgentBackend::External;
+        item.expected_grader = "skill-changes-review:run-1".to_string();
+        item.config_path = "/srv/fresh crab/config.yaml".to_string();
+        item.queue_path = "/srv/queue $o'brien \"x\".json".to_string();
+        let brief = render_external_spawn_brief(
+            &item,
+            Path::new("/srv/freshcrab/handover/run-1.json"),
+            Path::new("/srv/freshcrab"),
+        )
+        .unwrap();
+        // CR3 on #698: the literal fields name the raw paths —
+        // the escaped form there would disagree with the files
+        // the daemon holds — while the heartbeat line names the
+        // single-quote-escaped form.
+        assert!(brief.contains("- Daemon config: /srv/fresh crab/config.yaml"));
+        assert!(brief.contains("- Daemon queue: /srv/queue $o'brien \"x\".json"));
+        assert!(brief.contains(
+            "--config '/srv/fresh crab/config.yaml' --queue '/srv/queue $o'\\''brien \"x\".json' --live heartbeat",
+        ));
     }
 
     #[test]
