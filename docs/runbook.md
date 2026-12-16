@@ -87,10 +87,11 @@ podman run --rm --network host -v "$PWD/config.yaml:/app/config.yaml:ro" freshcr
 
 The dashboard is a read-first view of the queue
 (docs/architecture.md); the writes it offers are the priority
-override and the human decisions (`POST /api/decide` and `POST
+override, the human decisions (`POST /api/decide` and `POST
 /api/review-decide`, the same decisions as the `freshcrab decide`
-CLI), both loopback-only. In dry-run the decisions validate and
-report would-do instead of writing.
+CLI), and cancel/retry for a live run (below), all loopback-only.
+In dry-run the decisions validate and report would-do instead of
+writing.
 
 The default config watches only the packages the acting user maintains
 on OBS (direct or through a group), except the exclusions. To watch all
@@ -108,6 +109,46 @@ sandbox tooling (`bubblewrap`, `rpm-build`) on purpose, because a
 container refuses the mounts a bwrap sandbox needs (`/proc` and
 `/dev/pts`). `rpmspec` and `%prep` are proven by the OBS build
 instead, and an unproven check reads UNKNOWN, never green.
+
+## Cancel a live run and retry it
+
+A runaway or mistaken live run is stopped from the dashboard, never
+by killing its container by hand: the cancel is a durable request
+bound to the run id and the entry generation, and the pipeline's
+reconcile step signals the run and settles the outcome. The item
+page shows the request, the reconciliation, and the final outcome
+with timestamps; the same fields are in `GET /api/item`.
+
+```sh
+# Stop the live run for foo (run id and generation from the item page).
+curl -s -X POST http://127.0.0.1:8080/api/item/cancel \
+  -H 'Content-Type: application/json' \
+  -d '{"instance": "default", "package": "foo", "expected_run_id": "run-1", "expected_generation": 0}'
+# Next cycle reconciles it: stopped (container killed or handover
+# revoked, entry held cancelled), completed-first (the run finished
+# before the signal landed; collect owns the outcome), or uncertain
+# (the run's fate could not be proven; the entry stays parked for
+# triage and retry refuses it).
+```
+
+Retry re-enters a cancelled entry into the ordinary dispatch with a
+new run identity, re-running the normal dedup, scope, budget, and
+gate checks — it never blanket-clears waits or reuses stale
+evidence:
+
+```sh
+curl -s -X POST http://127.0.0.1:8080/api/item/retry \
+  -H 'Content-Type: application/json' \
+  -d '{"instance": "default", "package": "foo", "expected_generation": 0}'
+```
+
+Limitations: a cancel naming a stale run id or generation is refused
+with 409 — re-read the item page, never guess; a duplicate request
+for the same run and generation is idempotent. Cancel never retracts
+an external submission: a run whose SR already filed reconciles
+completed-first, and a run with an unreconciled filing intent is left
+alone until the intent resolves. In dry-run both actions validate and
+report would-do instead of writing.
 
 ## Configure the package set
 

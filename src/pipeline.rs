@@ -606,6 +606,410 @@ pub(crate) fn reclaim_for_cycle(
     })
 }
 
+/// The reconcile report: how many outstanding cancel requests
+/// the pass saw, and how each settled.
+#[derive(Debug, Default)]
+pub struct CancelReconcileReport {
+    pub requested: usize,
+    pub stopped: usize,
+    pub completed_first: usize,
+    pub uncertain: usize,
+    pub deferred: usize,
+}
+
+/// Settle one outstanding cancel request through the queue's
+/// transition (#748) and count it: `stopped` and
+/// `completed-first` count under their outcomes, anything else
+/// counts `uncertain`. A failed settle is logged and returns
+/// false — one request's failure must not strand the rest.
+/// The caller folds the return into the pass's save decision.
+fn settle_cancel_request(
+    queue: &mut Queue,
+    package: &str,
+    instance: &str,
+    outcome: &str,
+    detail: &str,
+    dry_run: &DryRun,
+    report: &mut CancelReconcileReport,
+) -> bool {
+    match queue.reconcile_cancel_for(package, instance, outcome, detail, dry_run) {
+        Ok(_) => {
+            match outcome {
+                "stopped" => report.stopped += 1,
+                "completed-first" => report.completed_first += 1,
+                _ => report.uncertain += 1,
+            }
+            true
+        }
+        Err(e) => {
+            eprintln!("cancel: {package}: reconcile failed: {e}");
+            false
+        }
+    }
+}
+
+/// Defer one cancel request this cycle by heartbeating its lock:
+/// the lock stops being reclaimable until the worker limit
+/// passes again, so `reclaim_stale` skips the entry and the next
+/// cycle retries the signal — the same deferral shape as the
+/// reclaim kill pass (see `defer_reclaim`).
+fn defer_cancel_request(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    now: u64,
+    dry_run: &DryRun,
+    report: &mut CancelReconcileReport,
+) {
+    if let Err(e) = heartbeat_parked(queue, entry, now, dry_run) {
+        eprintln!(
+            "cancel: {}: heartbeat for deferred cancel failed: {e}",
+            entry.package
+        );
+    }
+    report.deferred += 1;
+}
+
+/// Reconcile outstanding cancel requests (#748): the consume half
+/// of the durable cancel. Runs before `collect_finished_runs` in
+/// the pipeline, so a run that finished before the signal landed
+/// is never killed by the reclaim kill pass, and a stopped run is
+/// never collected as a crash.
+///
+/// Per request, re-reading the entry under the cycle (a request
+/// recorded after the last cycle may already be moot):
+/// - the entry's run is gone, or the generation moved: the run's
+///   fate is unprovable — `uncertain`, the spawn stays for
+///   collect, retry refuses the entry. A run already collected
+///   to `done` reads `completed-first` instead.
+/// - the SR already filed, or the handover already completed or
+///   failed: `completed-first` — the run finished before the
+///   signal; the spawn stays for the normal collect, which owns
+///   the outcome.
+/// - an unreconciled filing intent (`action_intent` with no SR):
+///   deferred — killing a worker mid-file could strand a landed
+///   write; the lock is heartbeated so reclaim does not take the
+///   run while the intent resolves.
+/// - a handover run: revoke the handover file. `Revoked`,
+///   `Removed`, or `Gone` settles `stopped`; a revoke error that
+///   is permanent escalates for triage (like reclaim) with the
+///   outcome `uncertain`; a transient revoke error defers with a
+///   heartbeat, like an unprovable container.
+/// - an opencode run: kill the container (a missing container
+///   counts as killed — it is already gone), then re-read the
+///   completion: a valid completion settles `completed-first`
+///   (left for collect), anything else settles `stopped`.
+///   An inspect error or a kill failure defers with a heartbeat:
+///   an unprovable container is treated as alive.
+///
+/// Only live mode reconciles: dry-run and report-only runs leave
+/// outstanding requests alone (the caller gates on that). The
+/// spend needs no settling here: the dispatch-time estimate
+/// already stands in the ledger for the run, and a stopped run
+/// reports no metered actuals — like a crash, the estimate
+/// stands. A save lands the reconciled requests before dispatch
+/// runs, so a run that aborts after reconcile must not
+/// re-reconcile — or re-collect — on the next cycle.
+pub(crate) fn reconcile_cancel_requests(
+    queue: &mut Queue,
+    now: u64,
+    dry_run: &DryRun,
+    inspector: &dyn ContainerInspector,
+) -> Result<CancelReconcileReport, String> {
+    if !dry_run.live() {
+        return Ok(CancelReconcileReport::default());
+    }
+    // Snapshot the outstanding requests first: settling mutates
+    // the queue, so the loop must not hold a borrow on it.
+    let outstanding: Vec<(String, String)> = queue
+        .entries()
+        .iter()
+        .filter(|entry| entry.cancel_request.is_some() && entry.spawn_record.is_some())
+        .map(|entry| (entry.package.clone(), entry.instance.clone()))
+        .collect();
+    let mut report = CancelReconcileReport {
+        requested: outstanding.len(),
+        ..Default::default()
+    };
+    let mut reconciled_any = false;
+    for (package, instance) in &outstanding {
+        let Some(entry) = queue.find_for(package, instance).cloned() else {
+            continue;
+        };
+        let Some(request) = entry.cancel_request.clone() else {
+            continue;
+        };
+        let prefix = format!("cancel: {package} (run {})", request.run_id);
+        // The run already left the entry: a collected run reads
+        // completed-first, anything else is unprovable.
+        let spawn = match &entry.spawn_record {
+            Some(spawn) if spawn.run_id == request.run_id => spawn.clone(),
+            _ => {
+                if entry.status == "done" {
+                    eprintln!("{prefix}: run already collected; reconciling completed-first");
+                    if settle_cancel_request(
+                        queue,
+                        package,
+                        instance,
+                        "completed-first",
+                        "run already collected",
+                        dry_run,
+                        &mut report,
+                    ) {
+                        reconciled_any = true;
+                    }
+                } else {
+                    eprintln!("{prefix}: run already gone or replaced; reconciling uncertain");
+                    if settle_cancel_request(
+                        queue,
+                        package,
+                        instance,
+                        "uncertain",
+                        "the cancelled run already left the entry; outcome unknown",
+                        dry_run,
+                        &mut report,
+                    ) {
+                        reconciled_any = true;
+                    }
+                }
+                continue;
+            }
+        };
+        if entry.generation != request.generation {
+            eprintln!("{prefix}: entry generation moved; reconciling uncertain");
+            if settle_cancel_request(
+                queue,
+                package,
+                instance,
+                "uncertain",
+                "entry refreshed since the cancel was requested; outcome unknown",
+                dry_run,
+                &mut report,
+            ) {
+                reconciled_any = true;
+            }
+            continue;
+        }
+        // The filing already landed: the cancel is moot.
+        if let Some(sr_id) = &entry.sr_id {
+            eprintln!("{prefix}: SR {sr_id} already filed; reconciling completed-first");
+            if settle_cancel_request(
+                queue,
+                package,
+                instance,
+                "completed-first",
+                &format!("SR {sr_id} already filed for this version"),
+                dry_run,
+                &mut report,
+            ) {
+                reconciled_any = true;
+            }
+            continue;
+        }
+        // An unreconciled filing intent: the worker may be
+        // mid-file. Defer — killing it could strand a landed write.
+        if entry.action_intent.is_some() {
+            eprintln!("{prefix}: unreconciled filing intent; deferring");
+            defer_cancel_request(queue, &entry, now, dry_run, &mut report);
+            continue;
+        }
+        if spawn.backend.is_handover() {
+            let Some(path) = spawn.handover_path.as_deref() else {
+                eprintln!("{prefix}: handover run carries no handover file; reconciling uncertain");
+                if settle_cancel_request(
+                    queue,
+                    package,
+                    instance,
+                    "uncertain",
+                    "handover run carries no handover file; outcome unknown",
+                    dry_run,
+                    &mut report,
+                ) {
+                    reconciled_any = true;
+                }
+                continue;
+            };
+            if crate::handover::handover_completion_present(std::path::Path::new(path)) {
+                eprintln!("{prefix}: handover completion present; reconciling completed-first");
+                if settle_cancel_request(
+                    queue,
+                    package,
+                    instance,
+                    "completed-first",
+                    "handover completion present; left for collect",
+                    dry_run,
+                    &mut report,
+                ) {
+                    reconciled_any = true;
+                }
+                continue;
+            }
+            match crate::handover::revoke_handover_file(
+                std::path::Path::new(path),
+                "cancel requested",
+            ) {
+                Ok(crate::handover::RevokeOutcome::Completed) => {
+                    eprintln!("{prefix}: handover already completed; reconciling completed-first");
+                    if settle_cancel_request(
+                        queue,
+                        package,
+                        instance,
+                        "completed-first",
+                        "handover already completed; left for collect",
+                        dry_run,
+                        &mut report,
+                    ) {
+                        reconciled_any = true;
+                    }
+                }
+                Ok(crate::handover::RevokeOutcome::Failed) => {
+                    eprintln!("{prefix}: handover already failed; reconciling completed-first");
+                    if settle_cancel_request(
+                        queue,
+                        package,
+                        instance,
+                        "completed-first",
+                        "handover already failed; left for collect to route the failure",
+                        dry_run,
+                        &mut report,
+                    ) {
+                        reconciled_any = true;
+                    }
+                }
+                Ok(_) => {
+                    eprintln!("{prefix}: handover revoked; reconciling stopped");
+                    if settle_cancel_request(
+                        queue,
+                        package,
+                        instance,
+                        "stopped",
+                        "handover revoked",
+                        dry_run,
+                        &mut report,
+                    ) {
+                        reconciled_any = true;
+                    }
+                }
+                Err(e) if e.is_permanent() => {
+                    // Permanent corruption: the file will fail the
+                    // same way every cycle, so park it for triage
+                    // instead of pinning the entry in_progress
+                    // with its stale lock forever (like reclaim).
+                    let reason = format!(
+                        "handover file {path} permanently unreadable: {}",
+                        e.message()
+                    );
+                    eprintln!("{prefix}: {reason}; escalating for triage");
+                    if let Err(e) = queue.escalate_for(package, instance, &reason, dry_run) {
+                        eprintln!("{prefix}: escalate failed: {e}");
+                        continue;
+                    }
+                    if settle_cancel_request(
+                        queue,
+                        package,
+                        instance,
+                        "uncertain",
+                        &reason,
+                        dry_run,
+                        &mut report,
+                    ) {
+                        reconciled_any = true;
+                    }
+                    if let Err(e) = queue.clear_spawn_for(package, instance, dry_run) {
+                        eprintln!("{prefix}: clear spawn failed: {e}");
+                    }
+                }
+                Err(e) => {
+                    eprintln!(
+                        "{prefix}: cannot revoke handover file {path}: {}; deferring",
+                        e.message()
+                    );
+                    defer_cancel_request(queue, &entry, now, dry_run, &mut report);
+                }
+            }
+            continue;
+        }
+        if spawn.backend != AgentBackend::Opencode {
+            eprintln!(
+                "{prefix}: backend {:?} has no canceller yet; deferring",
+                spawn.backend
+            );
+            defer_cancel_request(queue, &entry, now, dry_run, &mut report);
+            continue;
+        }
+        let Some(container) = spawn.container().map(str::to_string) else {
+            eprintln!("{prefix}: spawn carries no container id or name; deferring");
+            defer_cancel_request(queue, &entry, now, dry_run, &mut report);
+            continue;
+        };
+        match inspector.inspect(&container) {
+            Ok(ContainerState::Running) => match inspector.kill(&container) {
+                Ok(()) => {}
+                Err(e) if reports_missing_container(&e) => {
+                    // Raced with the container exiting under
+                    // `--rm`: it is gone now, which is the state
+                    // the kill wanted (see `kill_reclaimable_spawns`).
+                }
+                Err(e) => {
+                    eprintln!("{prefix}: podman kill failed: {e}; deferring");
+                    defer_cancel_request(queue, &entry, now, dry_run, &mut report);
+                    continue;
+                }
+            },
+            Ok(_) => {}
+            Err(e) => {
+                eprintln!("{prefix}: podman inspect failed: {e}; deferring");
+                defer_cancel_request(queue, &entry, now, dry_run, &mut report);
+                continue;
+            }
+        }
+        // The run is dead (killed, exited, or gone): a valid
+        // completion written before the kill means it finished
+        // first — leave it for collect. Anything else is stopped.
+        let workdir = std::path::Path::new(&spawn.workdir);
+        let completed = matches!(
+            CompletionFile::read_from(workdir)
+                .and_then(|completion| completion.validate_for(&spawn, &entry)),
+            Ok(())
+        );
+        if completed {
+            eprintln!("{prefix}: valid completion present; reconciling completed-first");
+            if settle_cancel_request(
+                queue,
+                package,
+                instance,
+                "completed-first",
+                "valid completion present; left for collect",
+                dry_run,
+                &mut report,
+            ) {
+                reconciled_any = true;
+            }
+            continue;
+        }
+        eprintln!("{prefix}: run stopped with no valid completion; reconciling stopped");
+        if settle_cancel_request(
+            queue,
+            package,
+            instance,
+            "stopped",
+            "container stopped with no valid completion",
+            dry_run,
+            &mut report,
+        ) {
+            reconciled_any = true;
+        }
+    }
+    // Persist the reconciled requests (and the cleared spawns)
+    // before dispatch runs: a run that aborts after reconcile
+    // must not re-reconcile — or re-collect — on the next cycle.
+    if reconciled_any {
+        queue
+            .save(dry_run)
+            .map_err(|e| format!("cancel reconcile: queue save failed: {e}"))?;
+    }
+    Ok(report)
+}
+
 /// The cap tail of a stage summary line: the kind's run/day
 /// caps and the total run/day caps, formatted. The one cap tail:
 /// the four stage summaries read it, so a cap wording change
@@ -2884,6 +3288,28 @@ pub fn run_pipeline_once(
         )
         .with_obs_url(filing_url.clone())
     };
+    // Reconcile outstanding cancel requests before collect: a
+    // run that finished before the signal landed must never be
+    // killed by the reclaim kill pass, and a stopped run must
+    // never be collected as a crash.
+    if dry_run.live() && !config.report_only {
+        match reconcile_cancel_requests(&mut *queue, now, dry_run, &PodmanInspector) {
+            Ok(report) => {
+                if report.requested > 0 {
+                    eprintln!(
+                        "reconciled {} cancel request(s): {} stopped, {} completed first, {} uncertain, {} deferred",
+                        report.requested,
+                        report.stopped,
+                        report.completed_first,
+                        report.uncertain,
+                        report.deferred
+                    );
+                }
+            }
+            Err(e) => return Err(format!("error: cancel reconcile failed: {e}")),
+        }
+    }
+
     let collect_report = if dry_run.live() && !config.report_only {
         // The collect worker keeps the dry-run executor: collect
         // routes finished runs (`worker.collect`), it never
@@ -13716,6 +14142,7 @@ mod tests {
     use super::*;
     use crate::config::{AgentSettings, ModelPrice, ObserverSettings};
     use crate::handover::{HandoverFile, HandoverHeartbeat};
+    use crate::live_executor::CompletionFile;
     use crate::obs_gateway::ObsGateway;
     use crate::queue::{
         HandoffDecision, HandoffProgress, ItemLock, PendingFiling, SpawnRecord, UpdateKind,
@@ -16616,6 +17043,464 @@ mod tests {
             )
             .unwrap();
         (dir, queue, dry, handover_path)
+    }
+
+    /// A valid completion attesting the crashed run: run-1 for
+    /// foo, with the gate tree and branch the validator requires.
+    /// No filing and no verdict — the reconcile step only asks
+    /// whether the run finished, not what it filed.
+    fn cancel_completion() -> CompletionFile {
+        CompletionFile {
+            run_id: "run-1".to_string(),
+            package: "foo".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: "abc123".to_string(),
+            branch_project: "home:scarabeus_iv".to_string(),
+            pending_filing: None,
+            verdict: None,
+            tokens_input: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 1000,
+            finished_at: 2000,
+            model: None,
+            log_tail: vec![],
+        }
+    }
+
+    #[test]
+    fn cancel_reconcile_kills_running_opencode_run_and_stops_it() {
+        let (dir, mut queue, dry, _workdir) = crashed_setup("cancel-kill-running");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.requested, 1);
+        assert_eq!(report.stopped, 1);
+        assert_eq!(report.completed_first, 0);
+        assert_eq!(report.uncertain, 0);
+        assert_eq!(report.deferred, 0);
+        assert!(inspector.killed.borrow().contains(&"c1".to_string()));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "cancelled");
+        assert!(entry.spawn_record.is_none());
+        assert!(entry.cancel_request.is_none());
+        assert_eq!(entry.cancel_outcome.as_ref().unwrap().outcome, "stopped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_stops_gone_opencode_run_without_kill() {
+        let (dir, mut queue, dry, _workdir) = crashed_setup("cancel-gone");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        // No state canned: the inspector answers Gone, so there is
+        // nothing to kill — the run is already dead.
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.stopped, 1);
+        assert!(inspector.killed.borrow().is_empty());
+        assert_eq!(queue.find("foo").unwrap().status, "cancelled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_completed_first_when_valid_completion_present() {
+        let (dir, mut queue, dry, workdir) = crashed_setup("cancel-completed-first");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        write_completion(&workdir, &cancel_completion());
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.requested, 1);
+        assert_eq!(report.completed_first, 1);
+        assert_eq!(report.stopped, 0);
+        // The run finished first: the spawn stays for the normal
+        // collect, which owns the outcome.
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.spawn_record.is_some());
+        assert!(entry.cancel_request.is_none());
+        assert_eq!(
+            entry.cancel_outcome.as_ref().unwrap().outcome,
+            "completed-first"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_completed_first_when_sr_already_filed() {
+        let (dir, mut queue, dry, _workdir) = crashed_setup("cancel-sr-filed");
+        queue.mark_filed_for("foo", "", "1400001", &dry).unwrap();
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.completed_first, 1);
+        assert_eq!(report.stopped, 0);
+        // The cancel is moot: the filing landed, so the spawn
+        // stays for collect.
+        let entry = queue.find("foo").unwrap();
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(
+            entry.cancel_outcome.as_ref().unwrap().outcome,
+            "completed-first"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_defers_when_filing_intent_unreconciled() {
+        let (dir, mut queue, dry, _workdir) = crashed_setup("cancel-intent");
+        queue
+            .record_action_intent_for("foo", "", "file SR for foo", &dry)
+            .unwrap();
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.stopped, 0);
+        // Killing a worker mid-file could strand a landed write:
+        // the request stays outstanding for the next cycle, and
+        // the container is never touched.
+        assert!(inspector.killed.borrow().is_empty());
+        assert!(queue.find("foo").unwrap().cancel_request.is_some());
+        assert!(queue.find("foo").unwrap().spawn_record.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_defers_when_inspect_fails() {
+        let (dir, mut queue, dry, _workdir) = crashed_setup("cancel-inspect-fails");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        inspector.fail_inspect("podman inspect failed");
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.stopped, 0);
+        // An unprovable container is treated as alive.
+        assert!(queue.find("foo").unwrap().cancel_request.is_some());
+        assert!(queue.find("foo").unwrap().spawn_record.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_defers_when_kill_fails() {
+        let (dir, mut queue, dry, _workdir) = crashed_setup("cancel-kill-fails");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        inspector.fail_kill("podman kill failed");
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.stopped, 0);
+        assert!(queue.find("foo").unwrap().cancel_request.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_muse_revoke_stops_run() {
+        let (dir, mut queue, dry, _handover_path) = muse_spawn_setup("cancel-muse-revoke", 1000);
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.requested, 1);
+        assert_eq!(report.stopped, 1);
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "cancelled");
+        assert!(entry.spawn_record.is_none());
+        assert_eq!(entry.cancel_outcome.as_ref().unwrap().outcome, "stopped");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_muse_completed_first_when_completion_present() {
+        let (dir, mut queue, dry, _handover_path) = muse_spawn_setup("cancel-muse-completed", 1000);
+        // The worker finished: its completion file is present at
+        // the path the handover file records.
+        std::fs::write(
+            dir.join("handover")
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.completed_first, 1);
+        assert_eq!(report.stopped, 0);
+        // The run finished first: the handover is never revoked,
+        // the spawn stays for collect.
+        let entry = queue.find("foo").unwrap();
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(
+            entry.cancel_outcome.as_ref().unwrap().outcome,
+            "completed-first"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_uncertain_when_run_replaced() {
+        let (dir, mut queue, dry, workdir) = crashed_setup("cancel-run-replaced");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        // The run the cancel named is gone and a new run took its
+        // place: the cancelled run's fate is unprovable.
+        queue.clear_spawn_for("foo", "", &dry).unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new("run-2", "c2", "c2", workdir.to_str().unwrap()),
+                &dry,
+            )
+            .unwrap();
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.uncertain, 1);
+        assert_eq!(report.stopped, 0);
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.spawn_record.as_ref().unwrap().run_id, "run-2");
+        assert_eq!(entry.cancel_outcome.as_ref().unwrap().outcome, "uncertain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_completed_first_when_run_collected_to_done() {
+        let (dir, mut queue, dry, workdir) = crashed_setup("cancel-run-collected");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        // Collect took the run and a new run started; the entry
+        // already reads done, so the cancelled run finished.
+        queue.clear_spawn_for("foo", "", &dry).unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                SpawnRecord::new("run-2", "c2", "c2", workdir.to_str().unwrap()),
+                &dry,
+            )
+            .unwrap();
+        queue.set_status_for("foo", "", "done", &dry).unwrap();
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.completed_first, 1);
+        assert_eq!(report.uncertain, 0);
+        assert_eq!(
+            queue
+                .find("foo")
+                .unwrap()
+                .cancel_outcome
+                .as_ref()
+                .unwrap()
+                .outcome,
+            "completed-first"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_uncertain_when_handover_has_no_file() {
+        let (dir, mut queue, dry, workdir) = crashed_setup("cancel-no-handover-file");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        // The spawn is a handover run whose file is gone from the
+        // record: nothing can prove the run's fate.
+        queue.clear_spawn_for("foo", "", &dry).unwrap();
+        let mut spawn = SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/tmp/run-1");
+        spawn.handover_path = None;
+        spawn.workdir = workdir.to_str().unwrap().to_string();
+        queue.record_spawn_for("foo", "", spawn, &dry).unwrap();
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.uncertain, 1);
+        assert_eq!(report.stopped, 0);
+        assert_eq!(
+            queue
+                .find("foo")
+                .unwrap()
+                .cancel_outcome
+                .as_ref()
+                .unwrap()
+                .outcome,
+            "uncertain"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_defers_when_opencode_has_no_container() {
+        let (dir, mut queue, dry, workdir) = crashed_setup("cancel-no-container");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        // The spawn names no container to inspect or kill.
+        queue.clear_spawn_for("foo", "", &dry).unwrap();
+        let mut spawn = SpawnRecord::new("run-1", "c1", "c1", workdir.to_str().unwrap());
+        spawn.container_id = None;
+        spawn.container_name = None;
+        queue.record_spawn_for("foo", "", spawn, &dry).unwrap();
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.stopped, 0);
+        assert!(queue.find("foo").unwrap().cancel_request.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_defers_when_backend_has_no_canceller() {
+        let (dir, mut queue, dry, workdir) = crashed_setup("cancel-no-canceller");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        // Auto is neither a handover backend nor opencode: there
+        // is no canceller for it yet, so the request waits.
+        queue.clear_spawn_for("foo", "", &dry).unwrap();
+        let mut spawn = SpawnRecord::new("run-1", "c1", "c1", workdir.to_str().unwrap());
+        spawn.backend = AgentBackend::Auto;
+        queue.record_spawn_for("foo", "", spawn, &dry).unwrap();
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.stopped, 0);
+        assert!(queue.find("foo").unwrap().cancel_request.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_uncertain_and_escalates_when_handover_permanently_unreadable() {
+        let (dir, mut queue, dry, handover_path) = muse_spawn_setup("cancel-muse-unreadable", 1000);
+        // A directory where the handover file was: the bounded
+        // reader refuses a non-regular file permanently.
+        std::fs::remove_file(&handover_path).unwrap();
+        std::fs::create_dir(&handover_path).unwrap();
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.uncertain, 1);
+        assert_eq!(report.stopped, 0);
+        // The permanent failure parks the entry for triage and
+        // clears the spawn: the file will fail the same way every
+        // cycle.
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.escalation_reason.is_some());
+        assert!(entry.spawn_record.is_none());
+        assert_eq!(entry.cancel_outcome.as_ref().unwrap().outcome, "uncertain");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_defers_when_revoke_fails_transiently() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, mut queue, dry, handover_path) = muse_spawn_setup("cancel-muse-transient", 1000);
+        // Unreadable, but not in a permanently-unreadable shape:
+        // a permission failure may clear next cycle, so the
+        // request waits instead of settling.
+        std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.deferred, 1);
+        assert_eq!(report.stopped, 0);
+        assert_eq!(report.uncertain, 0);
+        assert!(queue.find("foo").unwrap().cancel_request.is_some());
+        std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_completed_first_when_handover_already_failed() {
+        let (dir, mut queue, dry, handover_path) = muse_spawn_setup("cancel-muse-failed", 1000);
+        // The watcher already stopped the run: the handover file
+        // reads failed with no completion file, so the completion
+        // probe passes it to the revoke, which reports Failed.
+        let mut file = read_muse_handover(&handover_path);
+        file.state = "failed".to_string();
+        std::fs::write(&handover_path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.completed_first, 1);
+        assert_eq!(report.stopped, 0);
+        // The run finished first: the spawn stays for collect,
+        // which routes the failure.
+        let entry = queue.find("foo").unwrap();
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(
+            entry.cancel_outcome.as_ref().unwrap().outcome,
+            "completed-first"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_stops_when_kill_races_container_removal() {
+        let (dir, mut queue, dry, _workdir) = crashed_setup("cancel-kill-raced");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        // `--rm` removed the container under the kill: it is gone
+        // now, which is the state the kill wanted.
+        inspector.fail_kill("Error: no such container c1");
+        let report = reconcile_cancel_requests(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        assert_eq!(report.stopped, 1);
+        assert_eq!(report.deferred, 0);
+        assert!(inspector.killed.borrow().contains(&"c1".to_string()));
+        assert_eq!(queue.find("foo").unwrap().status, "cancelled");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancel_reconcile_dry_run_leaves_requests_alone() {
+        let (dir, mut queue, dry, _workdir) = crashed_setup("cancel-dry-run");
+        queue
+            .request_cancel_for("foo", "", "run-1", 0, "webui", &dry)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Running);
+        let dry_run = DryRun::new(true);
+        let report =
+            reconcile_cancel_requests(&mut queue, now_unix(), &dry_run, &inspector).unwrap();
+        assert_eq!(report.requested, 0);
+        assert_eq!(report.stopped, 0);
+        assert_eq!(report.deferred, 0);
+        assert!(inspector.killed.borrow().is_empty());
+        assert!(queue.find("foo").unwrap().cancel_request.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

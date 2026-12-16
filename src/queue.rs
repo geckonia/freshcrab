@@ -52,7 +52,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::path::Path;
 
-pub const STATUSES: &[&str] = &["pending", "in_progress", "done", "blocked", "escalated"];
+/// The entry statuses. `cancelled` is the terminal hold a
+/// reconciled cancel leaves (#748): the run is stopped, the entry
+/// dispatches nothing until an explicit retry re-enters it, and a
+/// newer upstream version refreshes it like any other terminal
+/// entry.
+pub const STATUSES: &[&str] = &[
+    "pending",
+    "in_progress",
+    "done",
+    "blocked",
+    "escalated",
+    "cancelled",
+];
 
 /// The board phases of the skill's batch board (`batch-status.py`,
 /// #632): the phase vocabulary an external orchestrator records
@@ -1352,6 +1364,80 @@ impl SpawnRecord {
     }
 }
 
+/// The durable intent of a cancel request (#748): which run the
+/// operator asked to stop, and which update generation it was
+/// issued against. Saved before any signal is sent — the request
+/// is the intent, the pipeline's reconcile step does the
+/// signalling — so a restart between the click and the kill
+/// loses nothing. A duplicate request for the same run and
+/// generation returns the recorded request instead of recording
+/// a second one; a request naming another run or generation is
+/// stale and refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelRequest {
+    /// The run id of the live run to stop.
+    pub run_id: String,
+    /// The entry generation the request was issued against.
+    pub generation: u64,
+    /// When the request was recorded (ISO-8601, like `updated_at`).
+    pub requested_at: String,
+    /// Who asked: "webui" for the dashboard mutation.
+    pub requested_by: String,
+}
+
+impl CancelRequest {
+    pub fn new(run_id: &str, generation: u64, requested_by: &str) -> Self {
+        CancelRequest {
+            run_id: run_id.to_string(),
+            generation,
+            requested_at: now_iso(),
+            requested_by: requested_by.to_string(),
+        }
+    }
+}
+
+/// The reconciled outcome of a cancel request (#748): the
+/// request it answers, which of the three terminal outcomes the
+/// pipeline settled on, when, and why. `stopped` — the run was
+/// signalled and is dead; the entry holds status `cancelled`
+/// until an explicit retry. `completed-first` — the run finished
+/// before the signal landed; the spawn is left for the normal
+/// collect, which owns the outcome. `uncertain` — the run's fate
+/// could not be proven (its handover is unreadable, its
+/// container unprovable); the spawn stays for collect and retry
+/// refuses the entry until a human triages it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CancelOutcome {
+    /// The reconciled outcome: `stopped`, `completed-first`, or
+    /// `uncertain`.
+    pub outcome: String,
+    /// The run id the request named.
+    pub run_id: String,
+    /// The generation the request named.
+    pub generation: u64,
+    /// When the request was recorded (ISO-8601).
+    pub requested_at: String,
+    /// When the pipeline reconciled it (ISO-8601).
+    pub reconciled_at: String,
+    /// Why: the evidence for the outcome (completion present,
+    /// kill landed, handover unreadable, ...), truncated to
+    /// `HANDOFF_TEXT_CAP`.
+    pub detail: String,
+}
+
+impl CancelOutcome {
+    pub fn new(request: &CancelRequest, outcome: &str, detail: &str) -> Self {
+        CancelOutcome {
+            outcome: outcome.to_string(),
+            run_id: request.run_id.clone(),
+            generation: request.generation,
+            requested_at: request.requested_at.clone(),
+            reconciled_at: now_iso(),
+            detail: truncate_handoff_text(detail),
+        }
+    }
+}
+
 /// One board event on a queue entry: the append-only per-entry
 /// journal `freshcrab event` records and `status --json` / the web
 /// UI read (#632). The fields are the board's (`batch-status.py`):
@@ -1614,6 +1700,30 @@ pub struct QueueEntry {
     /// Queue files without a `spawn_record` field load with `None`.
     #[serde(default)]
     pub spawn_record: Option<SpawnRecord>,
+    /// The entry's generation: bumped on every refresh with a new
+    /// update (`Queue::add`), so a cancel or retry request can bind
+    /// to the exact update it was issued against — two updates in
+    /// the same second share an `updated_at`, a generation never
+    /// collides. Queue files without a `generation` field load
+    /// with 0.
+    #[serde(default)]
+    pub generation: u64,
+    /// The outstanding cancel request for this entry's live run, if
+    /// one was recorded: the durable intent, saved before any
+    /// signal is sent (see `Queue::request_cancel_for`). None when
+    /// no cancel is outstanding. Queue files without a
+    /// `cancel_request` field load with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_request: Option<CancelRequest>,
+    /// The last reconciled cancel outcome, if any: the request it
+    /// answers, the outcome (`stopped`, `completed-first`,
+    /// `uncertain`), when it reconciled, and why. The item page
+    /// reads it, and retry refuses an `uncertain` outcome.
+    /// Cleared when a new run spawns or the entry refreshes.
+    /// Queue files without a `cancel_outcome` field load with
+    /// `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancel_outcome: Option<CancelOutcome>,
     /// The append-only per-entry event journal (#632): board
     /// transitions recorded through `freshcrab event`, escalations,
     /// decisions, and claims, oldest first, capped at
@@ -1896,6 +2006,9 @@ impl QueueEntry {
             testing_graduation_streak: 0,
             testing_graduated: false,
             spawn_record: None,
+            generation: 0,
+            cancel_request: None,
+            cancel_outcome: None,
             events: Vec::new(),
             escalation_notified: None,
             escalation_pending: None,
@@ -4353,12 +4466,12 @@ impl Queue {
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.status = status.to_string();
         // A terminal transition drops the pending filing: an
-        // escalated, done, or blocked entry must never file past
-        // human triage (or past its own completion) on a filing
-        // recorded before the transition. The submitter's
-        // collection filters to pending entries too — this is the
-        // first half.
-        if matches!(status, "done" | "blocked" | "escalated") {
+        // escalated, done, blocked, or cancelled entry must never
+        // file past human triage (or past its own completion, or
+        // past a cancel) on a filing recorded before the
+        // transition. The submitter's collection filters to
+        // pending entries too — this is the first half.
+        if matches!(status, "done" | "blocked" | "escalated" | "cancelled") {
             entry.pending_filing = None;
             entry.testing = false;
         }
@@ -4417,7 +4530,10 @@ impl Queue {
         // below (clearing the old escalation). A Hotfix entry
         // refreshes an escalated Hotfix entry the same way: the
         // dead fix work is replaced by the new grade's, since no
-        // handoff decision unparks the old one.
+        // handoff decision unparks the old one. A cancelled entry
+        // holds the same way: the same update must not silently
+        // un-cancel it — only a newer version refreshes it, or an
+        // explicit retry re-enters it.
         if let Some(existing) = self
             .entries
             .iter()
@@ -4435,18 +4551,22 @@ impl Queue {
             // the new grade's — no handoff decision unparks
             // the old one, so the same-version skip would park
             // the package forever.
-            if existing.status == "escalated"
+            if (existing.status == "escalated" || existing.status == "cancelled")
                 && compare_evr(&existing.upstream_version, &entry.upstream_version)
                     == Ordering::Equal
                 && !(existing.kind == UpdateKind::Hotfix && entry.kind == UpdateKind::Hotfix)
             {
-                let reason = existing
-                    .escalation_reason
-                    .clone()
-                    .unwrap_or_else(|| "escalated".to_string());
+                let reason = if existing.status == "cancelled" {
+                    "cancelled".to_string()
+                } else {
+                    existing
+                        .escalation_reason
+                        .clone()
+                        .unwrap_or_else(|| "escalated".to_string())
+                };
                 dry_run.note(&format!(
-                    "would-skip {}: still escalated ({reason})",
-                    entry.package
+                    "would-skip {}: still {} ({reason})",
+                    entry.package, existing.status
                 ));
                 return Ok(None);
             }
@@ -4508,10 +4628,11 @@ impl Queue {
             UpdateKind::Routine => "",
         };
         // One entry per work item: when an entry already exists (done,
-        // blocked, or escalated — not in flight, or `in_flight_for`
-        // above would have skipped), refresh it in place instead of
-        // pushing a duplicate. A duplicate pending entry would also
-        // make `set_status` act on the wrong (first) entry.
+        // blocked, escalated, or cancelled — not in flight, or
+        // `in_flight_for` above would have skipped), refresh it in
+        // place instead of pushing a duplicate. A duplicate pending
+        // entry would also make `set_status` act on the wrong
+        // (first) entry.
         if let Some(existing) = self
             .entries
             .iter_mut()
@@ -4558,6 +4679,12 @@ impl Queue {
             existing.cves = entry.cves.clone();
             existing.escalation_reason = None;
             existing.escalated_at = None;
+            // A refresh is a new update: the generation bumps so a
+            // cancel or retry bound to the old update goes stale,
+            // and the old cancel state belongs to the old run.
+            existing.generation += 1;
+            existing.cancel_request = None;
+            existing.cancel_outcome = None;
             // A refresh is a new update: the handoff record and the
             // decision answering it belong to the old version's
             // unknown, not the new one.
@@ -5120,6 +5247,10 @@ impl Queue {
             )));
         }
         entry.spawn_record = Some(spawn);
+        // A new run supersedes the last cancel outcome: the
+        // outcome answered the previous run, and the new run's
+        // fate is its own. The journal keeps the audit trail.
+        entry.cancel_outcome = None;
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -5163,6 +5294,226 @@ impl Queue {
         self.find_for(package, instance)
             .and_then(|entry| entry.spawn_record.as_ref())
             .and_then(|spawn| spawn.handover_path.clone())
+    }
+
+    /// Record a durable cancel request for the (package,
+    /// instance) pair's live run (#748): the intent is saved
+    /// before any signal is sent, so a restart between the click
+    /// and the kill loses nothing, and the pipeline's reconcile
+    /// step does the signalling. The request binds to the run id
+    /// and the entry generation the caller passes: a request
+    /// naming another run or an older generation is stale and
+    /// refused, and a duplicate for the same run and generation
+    /// returns the recorded request (duplicate clicks are
+    /// idempotent). The spawn record, the lock, and the
+    /// reservations are preserved until reconciliation — the
+    /// request stops nothing by itself. In dry-run, logs the
+    /// would-do and records nothing, returning the request that
+    /// would have been recorded.
+    pub fn request_cancel_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        expected_run_id: &str,
+        expected_generation: u64,
+        requested_by: &str,
+        dry_run: &DryRun,
+    ) -> Result<CancelRequest, QueueError> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        let Some(spawn) = self.entries[at].spawn_record.clone() else {
+            return Err(QueueError(format!(
+                "cannot cancel {package:?} (instance {instance:?}): no active run"
+            )));
+        };
+        if spawn.run_id != expected_run_id {
+            return Err(QueueError(format!(
+                "stale cancel identity for {package:?} (instance {instance:?}): run {expected_run_id:?} is not the active run {:?}",
+                spawn.run_id
+            )));
+        }
+        if self.entries[at].generation != expected_generation {
+            return Err(QueueError(format!(
+                "stale cancel identity for {package:?} (instance {instance:?}): generation {expected_generation} is not the current generation {}",
+                self.entries[at].generation
+            )));
+        }
+        if let Some(existing) = &self.entries[at].cancel_request {
+            if existing.run_id == expected_run_id && existing.generation == expected_generation {
+                return Ok(existing.clone());
+            }
+            return Err(QueueError(format!(
+                "stale cancel identity for {package:?} (instance {instance:?}): a cancel is already outstanding for run {:?}",
+                existing.run_id
+            )));
+        }
+        let request = CancelRequest::new(expected_run_id, expected_generation, requested_by);
+        if !dry_run.allow(&format!("record cancel request for {package}")) {
+            return Ok(request);
+        }
+        let status = self.entries[at].status.clone();
+        self.entries[at].cancel_request = Some(request.clone());
+        self.entries[at].updated_at = now_iso();
+        self.push_event(
+            at,
+            QueueEvent::now(
+                package,
+                instance,
+                &status,
+                &status,
+                "cancel-requested",
+                requested_by,
+            ),
+        );
+        Ok(request)
+    }
+
+    /// Retry a cancelled entry (#748): re-enter it into the
+    /// ordinary dispatch with a new run identity. Refused unless
+    /// the entry is `cancelled` for the generation the caller
+    /// passes, with no active run, no outstanding cancel, no
+    /// pending filing, no filed SR for this version, and no
+    /// `uncertain` cancel outcome — retry never guesses past an
+    /// unproven run. The wait state is preserved (the normal
+    /// backoff rules apply, never blanket-cleared) and the cancel
+    /// outcome stays on the entry as the audit trail. In dry-run,
+    /// logs the would-do and changes nothing.
+    pub fn retry_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        expected_generation: u64,
+        requested_by: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        let entry = &self.entries[at];
+        if entry.generation != expected_generation {
+            return Err(QueueError(format!(
+                "stale retry identity for {package:?} (instance {instance:?}): generation {expected_generation} is not the current generation {}",
+                entry.generation
+            )));
+        }
+        if entry.status != "cancelled" {
+            return Err(QueueError(format!(
+                "cannot retry {package:?} (instance {instance:?}): status is {:?}, only a cancelled entry retries",
+                entry.status
+            )));
+        }
+        if entry.spawn_record.is_some() {
+            return Err(QueueError(format!(
+                "cannot retry {package:?} (instance {instance:?}): a run is still active"
+            )));
+        }
+        if entry.cancel_request.is_some() {
+            return Err(QueueError(format!(
+                "cannot retry {package:?} (instance {instance:?}): a cancel is still outstanding"
+            )));
+        }
+        if let Some(outcome) = &entry.cancel_outcome {
+            if outcome.outcome == "uncertain" {
+                return Err(QueueError(format!(
+                    "cannot retry {package:?} (instance {instance:?}): last cancel reconciled uncertain"
+                )));
+            }
+        }
+        if entry.pending_filing.is_some() {
+            return Err(QueueError(format!(
+                "cannot retry {package:?} (instance {instance:?}): a filing is already pending"
+            )));
+        }
+        if let Some(sr_id) = &entry.sr_id {
+            return Err(QueueError(format!(
+                "cannot retry {package:?} (instance {instance:?}): SR {sr_id} already filed for this version"
+            )));
+        }
+        if entry.escalation_reason.is_some() {
+            return Err(QueueError(format!(
+                "cannot retry {package:?} (instance {instance:?}): entry is escalated"
+            )));
+        }
+        if !dry_run.allow(&format!("retry cancelled entry {package}")) {
+            return Ok(());
+        }
+        self.entries[at].status = "pending".to_string();
+        self.entries[at].attempts += 1;
+        self.entries[at].updated_at = now_iso();
+        self.push_event(
+            at,
+            QueueEvent::now(
+                package,
+                instance,
+                "cancelled",
+                "pending",
+                "retry",
+                requested_by,
+            ),
+        );
+        Ok(())
+    }
+
+    /// Apply a reconciled cancel outcome (#748): clear the
+    /// outstanding request, record the outcome, and — for
+    /// `stopped` only — clear the spawn and hold the entry
+    /// `cancelled` until an explicit retry. `completed-first`
+    /// and `uncertain` leave the spawn, the lock, and the status
+    /// for the normal collect, which owns the run's outcome. In
+    /// dry-run, logs the would-do and changes nothing.
+    pub fn reconcile_cancel_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        outcome: &str,
+        detail: &str,
+        dry_run: &DryRun,
+    ) -> Result<CancelOutcome, QueueError> {
+        if !matches!(outcome, "stopped" | "completed-first" | "uncertain") {
+            return Err(QueueError(format!("unknown cancel outcome: {outcome:?}")));
+        }
+        let at = self
+            .entries
+            .iter()
+            .position(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        let Some(request) = self.entries[at].cancel_request.clone() else {
+            return Err(QueueError(format!(
+                "cannot reconcile cancel for {package:?} (instance {instance:?}): no cancel request outstanding"
+            )));
+        };
+        if !dry_run.allow(&format!("reconcile cancel for {package} as {outcome}")) {
+            return Ok(CancelOutcome::new(&request, outcome, detail));
+        }
+        let outcome = CancelOutcome::new(&request, outcome, detail);
+        let from = self.entries[at].status.clone();
+        self.entries[at].cancel_request = None;
+        self.entries[at].cancel_outcome = Some(outcome.clone());
+        if outcome.outcome == "stopped" {
+            self.entries[at].spawn_record = None;
+            // The terminal transition drops the pending filing
+            // and releases the lock; it re-finds the entry.
+            self.set_status_for(package, instance, "cancelled", dry_run)?;
+        }
+        let to = self.entries[at].status.clone();
+        self.entries[at].updated_at = now_iso();
+        self.push_event(
+            at,
+            QueueEvent::now(
+                package,
+                instance,
+                &from,
+                &to,
+                "cancel-reconciled",
+                "pipeline",
+            ),
+        );
+        Ok(outcome)
     }
 
     /// Record the OCR verdict for the (package, instance) pair,
@@ -15687,6 +16038,573 @@ mod tests {
             err.to_string().contains("run-1"),
             "refusal must name the live run: {err}"
         );
+        let _ = fs::remove_file(&path);
+    }
+
+    /// A queue with one spawned entry: `foo` on `default`, live
+    /// Muse run `run-1`, generation 0. The cancel/retry tests
+    /// share it; each test owns its temp file and removes it.
+    fn spawned_queue() -> (String, Queue) {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.0",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.instance = "default".to_string();
+        queue.add(entry, DedupChecks::none(), &live()).unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "default",
+                SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1"),
+                &live(),
+            )
+            .unwrap();
+        (path, queue)
+    }
+
+    /// Drive a spawned entry to `cancelled` through the public
+    /// transitions: request the cancel, reconcile it stopped.
+    fn cancel_entry_to_cancelled(queue: &mut Queue) {
+        queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &live())
+            .unwrap();
+        queue
+            .reconcile_cancel_for("foo", "default", "stopped", "run stopped", &live())
+            .unwrap();
+    }
+
+    #[test]
+    fn cancel_request_records_request_and_is_idempotent() {
+        let (path, mut queue) = spawned_queue();
+        let first = queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &live())
+            .unwrap();
+        assert_eq!(first.run_id, "run-1");
+        assert_eq!(first.generation, 0);
+        assert_eq!(first.requested_by, "webui");
+        // The status does not move: the request is an intent, the
+        // pipeline's reconcile step owns the transition.
+        let entry = queue.find_for("foo", "default").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.cancel_request.is_some());
+        // A duplicate for the same run and generation returns the
+        // recorded request instead of a second one.
+        let second = queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &live())
+            .unwrap();
+        assert_eq!(second, first);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cancel_request_refuses_stale_run_id() {
+        let (path, mut queue) = spawned_queue();
+        let err = queue
+            .request_cancel_for("foo", "default", "run-2", 0, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("stale cancel identity"),
+            "refusal must name the stale identity: {err}"
+        );
+        assert!(
+            err.to_string().contains("run-1"),
+            "refusal must name the active run: {err}"
+        );
+        assert!(queue
+            .find_for("foo", "default")
+            .unwrap()
+            .cancel_request
+            .is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cancel_request_refuses_stale_generation() {
+        let (path, mut queue) = spawned_queue();
+        let err = queue
+            .request_cancel_for("foo", "default", "run-1", 3, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("stale cancel identity"),
+            "refusal must name the stale identity: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("generation 3 is not the current generation 0"),
+            "refusal must name both generations: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cancel_request_refuses_no_active_run() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.0",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.instance = "default".to_string();
+        queue.add(entry, DedupChecks::none(), &live()).unwrap();
+        let err = queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no active run"),
+            "refusal must name the missing run: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cancel_request_dry_run_records_nothing() {
+        let (path, mut queue) = spawned_queue();
+        let request = queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &dry())
+            .unwrap();
+        assert_eq!(request.run_id, "run-1");
+        assert!(queue
+            .find_for("foo", "default")
+            .unwrap()
+            .cancel_request
+            .is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reconcile_stopped_clears_spawn_holds_cancelled_and_releases_lock() {
+        let (path, mut queue) = spawned_queue();
+        // A filing recorded before the cancel must not survive it:
+        // the terminal transition drops it with the lock. The
+        // filing is recorded first: recording re-pends the entry
+        // and drops the lock, so the lock is taken after it.
+        queue
+            .record_pending_filing_for("foo", "default", pending_filing(), &live())
+            .unwrap();
+        queue
+            .lock_entry_for("foo", "default", "worker-1", 1000, &live())
+            .unwrap();
+        queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &live())
+            .unwrap();
+        let outcome = queue
+            .reconcile_cancel_for("foo", "default", "stopped", "container stopped", &live())
+            .unwrap();
+        assert_eq!(outcome.outcome, "stopped");
+        assert_eq!(outcome.run_id, "run-1");
+        let entry = queue.find_for("foo", "default").unwrap();
+        assert_eq!(entry.status, "cancelled");
+        assert!(entry.spawn_record.is_none());
+        assert!(entry.cancel_request.is_none());
+        assert!(entry.lock.is_none());
+        assert!(entry.pending_filing.is_none());
+        assert_eq!(entry.cancel_outcome.as_ref().unwrap().outcome, "stopped");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reconcile_completed_first_leaves_spawn_and_status() {
+        let (path, mut queue) = spawned_queue();
+        queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &live())
+            .unwrap();
+        let outcome = queue
+            .reconcile_cancel_for(
+                "foo",
+                "default",
+                "completed-first",
+                "run finished before the signal",
+                &live(),
+            )
+            .unwrap();
+        assert_eq!(outcome.outcome, "completed-first");
+        // The spawn stays for the normal collect, which owns the
+        // run's outcome — reconcile never takes it.
+        let entry = queue.find_for("foo", "default").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.spawn_record.is_some());
+        assert!(entry.cancel_request.is_none());
+        assert_eq!(
+            entry.cancel_outcome.as_ref().unwrap().outcome,
+            "completed-first"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reconcile_uncertain_leaves_spawn_and_status() {
+        let (path, mut queue) = spawned_queue();
+        queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &live())
+            .unwrap();
+        let outcome = queue
+            .reconcile_cancel_for("foo", "default", "uncertain", "fate unproven", &live())
+            .unwrap();
+        assert_eq!(outcome.outcome, "uncertain");
+        let entry = queue.find_for("foo", "default").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.spawn_record.is_some());
+        assert!(entry.cancel_request.is_none());
+        assert_eq!(entry.cancel_outcome.as_ref().unwrap().outcome, "uncertain");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reconcile_refuses_unknown_outcome_and_missing_request() {
+        let (path, mut queue) = spawned_queue();
+        let err = queue
+            .reconcile_cancel_for("foo", "default", "bogus", "no such outcome", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("unknown cancel outcome"),
+            "refusal must name the bad outcome: {err}"
+        );
+        let err = queue
+            .reconcile_cancel_for("foo", "default", "stopped", "no request", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no cancel request outstanding"),
+            "refusal must name the missing request: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reconcile_dry_run_changes_nothing() {
+        let (path, mut queue) = spawned_queue();
+        queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &live())
+            .unwrap();
+        let outcome = queue
+            .reconcile_cancel_for("foo", "default", "stopped", "would stop", &dry())
+            .unwrap();
+        assert_eq!(outcome.outcome, "stopped");
+        let entry = queue.find_for("foo", "default").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.spawn_record.is_some());
+        assert!(entry.cancel_request.is_some());
+        assert!(entry.cancel_outcome.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retry_reenters_cancelled_entry() {
+        let (path, mut queue) = spawned_queue();
+        cancel_entry_to_cancelled(&mut queue);
+        queue
+            .retry_for("foo", "default", 0, "webui", &live())
+            .unwrap();
+        let entry = queue.find_for("foo", "default").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.attempts, 1);
+        // The cancel outcome stays as the audit trail.
+        assert_eq!(entry.cancel_outcome.as_ref().unwrap().outcome, "stopped");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retry_refuses_non_cancelled_entry() {
+        let (path, mut queue) = spawned_queue();
+        let err = queue
+            .retry_for("foo", "default", 0, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("only a cancelled entry retries"),
+            "refusal must name the status rule: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retry_refuses_stale_generation() {
+        let (path, mut queue) = spawned_queue();
+        cancel_entry_to_cancelled(&mut queue);
+        let err = queue
+            .retry_for("foo", "default", 5, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("stale retry identity"),
+            "refusal must name the stale identity: {err}"
+        );
+        assert!(
+            err.to_string()
+                .contains("generation 5 is not the current generation 0"),
+            "refusal must name both generations: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retry_refuses_active_run() {
+        let (path, mut queue) = spawned_queue();
+        // Cancelled in status only: the run is still recorded.
+        queue
+            .set_status_for("foo", "default", "cancelled", &live())
+            .unwrap();
+        let err = queue
+            .retry_for("foo", "default", 0, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("a run is still active"),
+            "refusal must name the live run: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retry_refuses_outstanding_cancel() {
+        let (path, mut queue) = spawned_queue();
+        queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &live())
+            .unwrap();
+        queue.clear_spawn_for("foo", "default", &live()).unwrap();
+        queue
+            .set_status_for("foo", "default", "cancelled", &live())
+            .unwrap();
+        let err = queue
+            .retry_for("foo", "default", 0, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("a cancel is still outstanding"),
+            "refusal must name the outstanding cancel: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retry_refuses_pending_filing() {
+        let (path, mut queue) = spawned_queue();
+        cancel_entry_to_cancelled(&mut queue);
+        // No public transition produces cancelled + pending filing:
+        // recording a filing re-pends the entry, and the terminal
+        // transition drops the filing. The guard is defence in
+        // depth for a state only a foreign queue file could hold,
+        // so the test sets it up directly.
+        queue
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity("foo", "default"))
+            .unwrap()
+            .pending_filing = Some(pending_filing());
+        let err = queue
+            .retry_for("foo", "default", 0, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("a filing is already pending"),
+            "refusal must name the pending filing: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retry_refuses_filed_sr() {
+        let (path, mut queue) = spawned_queue();
+        queue
+            .mark_filed_for("foo", "default", "1400001", &live())
+            .unwrap();
+        queue.clear_spawn_for("foo", "default", &live()).unwrap();
+        queue
+            .set_status_for("foo", "default", "cancelled", &live())
+            .unwrap();
+        let err = queue
+            .retry_for("foo", "default", 0, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("SR 1400001 already filed"),
+            "refusal must name the filed SR: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retry_refuses_escalated_entry() {
+        let (path, mut queue) = spawned_queue();
+        queue
+            .escalate_for("foo", "default", "needs triage", &live())
+            .unwrap();
+        queue.clear_spawn_for("foo", "default", &live()).unwrap();
+        queue
+            .set_status_for("foo", "default", "cancelled", &live())
+            .unwrap();
+        let err = queue
+            .retry_for("foo", "default", 0, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("entry is escalated"),
+            "refusal must name the escalation: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retry_refuses_uncertain_outcome() {
+        let (path, mut queue) = spawned_queue();
+        queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &live())
+            .unwrap();
+        queue.clear_spawn_for("foo", "default", &live()).unwrap();
+        queue
+            .set_status_for("foo", "default", "cancelled", &live())
+            .unwrap();
+        queue
+            .reconcile_cancel_for("foo", "default", "uncertain", "fate unproven", &live())
+            .unwrap();
+        let err = queue
+            .retry_for("foo", "default", 0, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("last cancel reconciled uncertain"),
+            "refusal must name the uncertain outcome: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn retry_dry_run_changes_nothing() {
+        let (path, mut queue) = spawned_queue();
+        cancel_entry_to_cancelled(&mut queue);
+        queue
+            .retry_for("foo", "default", 0, "webui", &dry())
+            .unwrap();
+        assert_eq!(
+            queue.find_for("foo", "default").unwrap().status,
+            "cancelled"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_skips_same_version_cancelled_entry() {
+        let (path, mut queue) = spawned_queue();
+        cancel_entry_to_cancelled(&mut queue);
+        let mut same = QueueEntry::new(
+            "foo",
+            "1.0",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        same.instance = "default".to_string();
+        let added = queue.add(same, DedupChecks::none(), &live()).unwrap();
+        assert!(
+            added.is_none(),
+            "same-version re-add must skip a cancelled entry"
+        );
+        assert_eq!(
+            queue.find_for("foo", "default").unwrap().status,
+            "cancelled"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refresh_bumps_generation_and_clears_cancel_state() {
+        let (path, mut queue) = spawned_queue();
+        // A pending entry with a live run is in flight, so a newer
+        // version cannot refresh it yet: the cancel must settle
+        // first, which takes the entry out of flight.
+        cancel_entry_to_cancelled(&mut queue);
+        let mut newer = QueueEntry::new(
+            "foo",
+            "1.0",
+            "2.1",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        newer.instance = "default".to_string();
+        let refreshed = queue
+            .add(newer, DedupChecks::none(), &live())
+            .unwrap()
+            .expect("a newer version refreshes the entry");
+        assert_eq!(refreshed.generation, 1);
+        assert!(refreshed.cancel_request.is_none());
+        assert!(refreshed.cancel_outcome.is_none());
+        assert_eq!(refreshed.status, "pending");
+        // The old retry identity is stale against the new
+        // generation: the cancelled run-1 retry can never land.
+        let err = queue
+            .retry_for("foo", "default", 0, "webui", &live())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("stale retry identity"),
+            "old identity must go stale after refresh: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn save_load_roundtrip_preserves_cancel_state() {
+        let (path, mut queue) = spawned_queue();
+        queue
+            .request_cancel_for("foo", "default", "run-1", 0, "webui", &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        let reread = Queue::open_read(&path).unwrap();
+        let entry = reread.find_for("foo", "default").unwrap();
+        let request = entry.cancel_request.as_ref().unwrap();
+        assert_eq!(request.run_id, "run-1");
+        assert_eq!(request.generation, 0);
+        assert_eq!(request.requested_by, "webui");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn late_heartbeat_on_cancelled_entry_is_refused() {
+        let (path, mut queue) = spawned_queue();
+        cancel_entry_to_cancelled(&mut queue);
+        // The cancel released the lock: nothing can heartbeat a
+        // cancelled entry back to life.
+        let err = queue
+            .heartbeat_entry_for(
+                "foo",
+                "default",
+                None,
+                HandoffProgress::default(),
+                2000,
+                &live(),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("entry is not locked"),
+            "heartbeat must refuse a lockless entry: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn new_spawn_clears_cancel_outcome() {
+        let (path, mut queue) = spawned_queue();
+        cancel_entry_to_cancelled(&mut queue);
+        queue
+            .retry_for("foo", "default", 0, "webui", &live())
+            .unwrap();
+        queue
+            .record_spawn_for(
+                "foo",
+                "default",
+                SpawnRecord::new_muse("run-2", "/srv/handover/run-2.json", "/srv/work/run-2"),
+                &live(),
+            )
+            .unwrap();
+        // The outcome answered the previous run; the new run's
+        // fate is its own.
+        assert!(queue
+            .find_for("foo", "default")
+            .unwrap()
+            .cancel_outcome
+            .is_none());
         let _ = fs::remove_file(&path);
     }
 

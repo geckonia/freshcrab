@@ -8,8 +8,9 @@
 //! `ui_port`), serving `GET /` (the server-rendered dashboard),
 //! `GET /api/queue` (the same list as JSON), `GET /item?...` and
 //! `GET /api/item?...` (one item as HTML or JSON). There are
-//! three mutations — the priority override below and the two
-//! human-decision endpoints (§2.11) — and no live forge
+//! five mutations — the priority override below, the two
+//! human-decision endpoints (§2.11), and the cancel/retry
+//! endpoints below — and no live forge
 //! section: every value is store-read, from the last poll,
 //! labelled as such on every page.
 //!
@@ -46,9 +47,23 @@
 //! through the exact CLI sequence via shared code (the queue
 //! recorders), no new decision kinds, no second path. The §2.7
 //! auth rule (loopback-only, 403 + log otherwise) and one
-//! stderr audit line per decision apply, like the priority
+//! the priority
 //! mutation; the item page shows the recorded decision
 //! afterwards.
+//!
+//! The cancel/retry interface (#748): `POST /api/item/cancel`
+//! and `POST /api/item/retry` host the operator's stop and
+//! restart for a live run. Cancel records a durable intent
+//! bound to the run id and the entry generation
+//! (`Queue::request_cancel_for`); the pipeline's reconcile step
+//! signals the run and settles the outcome. Retry re-enters a
+//! cancelled entry into the ordinary dispatch
+//! (`Queue::retry_for`) and refuses active, uncertain,
+//! submitted, stale, or human-blocked items. The §2.7 auth rule
+//! (loopback-only, 403 + log otherwise) and one stderr audit
+//! line per action apply, like the priority mutation; the item
+//! page shows the request, the reconciliation, and the final
+//! outcome afterwards.
 //!
 //! The server thread serves the last snapshot the daemon
 //! published: the daemon seeds one at startup from the freshly
@@ -1381,6 +1396,21 @@ impl Response {
         )
     }
 
+    /// A 409 for a mutation whose target state conflicts with the
+    /// requested action (a stale run id or generation, no active
+    /// run, a retry on a non-cancelled entry): the message names
+    /// the conflict class, never operator data — the caller
+    /// already holds the identity it sent.
+    fn conflict(json: bool, message: &str) -> Self {
+        Self::error(
+            409,
+            "Conflict",
+            json,
+            &Self::json_error_body(message),
+            message,
+        )
+    }
+
     /// A 500 for a mutation the server could not store: the
     /// detail goes to stderr, never into the response — the store
     /// error can name config content.
@@ -1665,6 +1695,324 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
         review_event_id,
         snapshot_hash,
     })
+}
+
+/// The parsed cancel body: `{instance, package,
+/// expected_run_id, expected_generation}`. All four fields must
+/// be present; the identity fields are non-empty strings and the
+/// generation is a JSON number. Anything else — malformed JSON,
+/// a missing or mistyped field — is a 400, never a guess.
+struct CancelBody {
+    instance: String,
+    package: String,
+    expected_run_id: String,
+    expected_generation: u64,
+}
+
+fn parse_cancel_body(body: &[u8]) -> Option<CancelBody> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    let instance = required_body_field(object, "instance")?;
+    let package = required_body_field(object, "package")?;
+    let expected_run_id = required_body_field(object, "expected_run_id")?;
+    let expected_generation = object.get("expected_generation")?.as_u64()?;
+    Some(CancelBody {
+        instance,
+        package,
+        expected_run_id,
+        expected_generation,
+    })
+}
+
+/// The parsed retry body: `{instance, package,
+/// expected_generation}`. Same strictness as the cancel body.
+struct RetryBody {
+    instance: String,
+    package: String,
+    expected_generation: u64,
+}
+
+fn parse_retry_body(body: &[u8]) -> Option<RetryBody> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    let instance = required_body_field(object, "instance")?;
+    let package = required_body_field(object, "package")?;
+    let expected_generation = object.get("expected_generation")?.as_u64()?;
+    Some(RetryBody {
+        instance,
+        package,
+        expected_generation,
+    })
+}
+
+/// The cancel mutation (#748): `POST /api/item/cancel
+/// {instance, package, expected_run_id, expected_generation}`
+/// records a durable cancel intent through
+/// `Queue::request_cancel_for` — the intent is saved before any
+/// signal is sent, and the pipeline's reconcile step does the
+/// signalling. Auth (§2.7) runs before the body is parsed:
+/// loopback only, else 403 + log. After auth, a POST whose
+/// `Content-Type` is not `application/json` is refused with 415,
+/// before the body is parsed. The entry lookup is by (package,
+/// instance): no entry is 404. A stale identity (another run id
+/// or generation) or no active run is 409. A duplicate request
+/// for the same run and generation is idempotent and reports
+/// `already-requested`. Each request is logged to stderr (package,
+/// run id, remote address). A store failure is a 500 with the
+/// detail on stderr, never in the response.
+fn handle_cancel(
+    request: &HttpRequest,
+    queue: &Mutex<Queue>,
+    config: &Config,
+    dry_run_override: Option<bool>,
+    remote: Option<SocketAddr>,
+) -> Response {
+    let remote_str = remote
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    if !mutation_authorized(remote) {
+        eprintln!("freshcrab-ui: refused cancel mutation from {remote_str} (not loopback)");
+        return Response::forbidden(true);
+    }
+    if !is_json_content_type(request.content_type.as_deref()) {
+        eprintln!(
+            "freshcrab-ui: refused cancel mutation from {remote_str} (content type is not application/json)"
+        );
+        return Response::unsupported_media_type(true);
+    }
+    let Some(body) = parse_cancel_body(&request.body) else {
+        return Response::bad_request(true);
+    };
+    let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
+    let mut locked = match lock_queue_or_503(
+        queue,
+        &format!("cancel for {}", sanitize_for_log(&body.package)),
+    ) {
+        Ok(locked) => locked,
+        Err(response) => return response,
+    };
+    let Some(entry) = locked
+        .entries()
+        .iter()
+        .find(|entry| entry.package == body.package && entry.instance == body.instance)
+        .cloned()
+    else {
+        return Response::not_found(true);
+    };
+    // Identity and eligibility, validated under the lock: the
+    // queue cannot move under the handler, so these checks and
+    // the record below are one atomic step.
+    let Some(spawn) = &entry.spawn_record else {
+        return Response::conflict(true, "no active run");
+    };
+    if spawn.run_id != body.expected_run_id {
+        return Response::conflict(true, "stale cancel identity");
+    }
+    if entry.generation != body.expected_generation {
+        return Response::conflict(true, "stale cancel identity");
+    }
+    if let Some(existing) = &entry.cancel_request {
+        if existing.run_id == body.expected_run_id
+            && existing.generation == body.expected_generation
+        {
+            eprintln!(
+                "freshcrab-ui: cancel {}: already requested (run {}) from {remote_str}",
+                sanitize_for_log(&body.package),
+                sanitize_for_log(&body.expected_run_id),
+            );
+            return Response::json(&serde_json::json!({
+                "package": body.package,
+                "instance": body.instance,
+                "run_id": body.expected_run_id,
+                "generation": body.expected_generation,
+                "outcome": "already-requested",
+                "recorded": !dry_run.enabled(),
+                "dry_run": dry_run.enabled(),
+                "next_cycle_within_secs": config.planner.poll_interval_seconds,
+            }));
+        }
+        return Response::conflict(true, "stale cancel identity");
+    }
+    let outcome = if dry_run.enabled() {
+        "would-request"
+    } else {
+        "requested"
+    };
+    match locked.request_cancel_for(
+        &body.package,
+        &body.instance,
+        &body.expected_run_id,
+        body.expected_generation,
+        "webui",
+        &dry_run,
+    ) {
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!(
+                "freshcrab-ui: cancel failed for {}: {}",
+                sanitize_for_log(&body.package),
+                sanitize_for_log(&e.to_string())
+            );
+            return Response::internal_error(true);
+        }
+    }
+    if let Err(e) = locked.save(&dry_run) {
+        eprintln!(
+            "freshcrab-ui: cancel save failed for {}: {}",
+            sanitize_for_log(&body.package),
+            sanitize_for_log(&e.to_string())
+        );
+        return Response::internal_error(true);
+    }
+    let recorded = !dry_run.enabled();
+    eprintln!(
+        "freshcrab-ui: cancel {}: {} (run {}) from {remote_str}{}",
+        sanitize_for_log(&body.package),
+        outcome,
+        sanitize_for_log(&body.expected_run_id),
+        if recorded {
+            ""
+        } else {
+            " (dry-run: not recorded)"
+        }
+    );
+    Response::json(&serde_json::json!({
+        "package": body.package,
+        "instance": body.instance,
+        "run_id": body.expected_run_id,
+        "generation": body.expected_generation,
+        "outcome": outcome,
+        "recorded": recorded,
+        "dry_run": dry_run.enabled(),
+        "next_cycle_within_secs": config.planner.poll_interval_seconds,
+    }))
+}
+
+/// The retry mutation (#748): `POST /api/item/retry
+/// {instance, package, expected_generation}` re-enters a
+/// cancelled entry into the ordinary dispatch through
+/// `Queue::retry_for`. Same auth, content-type, and lock
+/// discipline as the cancel mutation. The entry lookup is by
+/// (package, instance): no entry is 404. A stale generation, a
+/// non-cancelled entry, an active run, an outstanding cancel, an
+/// uncertain outcome, a pending filing, a filed SR, or an
+/// escalated entry is 409. Each retry is logged to stderr.
+fn handle_retry(
+    request: &HttpRequest,
+    queue: &Mutex<Queue>,
+    config: &Config,
+    dry_run_override: Option<bool>,
+    remote: Option<SocketAddr>,
+) -> Response {
+    let remote_str = remote
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    if !mutation_authorized(remote) {
+        eprintln!("freshcrab-ui: refused retry mutation from {remote_str} (not loopback)");
+        return Response::forbidden(true);
+    }
+    if !is_json_content_type(request.content_type.as_deref()) {
+        eprintln!(
+            "freshcrab-ui: refused retry mutation from {remote_str} (content type is not application/json)"
+        );
+        return Response::unsupported_media_type(true);
+    }
+    let Some(body) = parse_retry_body(&request.body) else {
+        return Response::bad_request(true);
+    };
+    let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
+    let mut locked = match lock_queue_or_503(
+        queue,
+        &format!("retry for {}", sanitize_for_log(&body.package)),
+    ) {
+        Ok(locked) => locked,
+        Err(response) => return response,
+    };
+    let Some(entry) = locked
+        .entries()
+        .iter()
+        .find(|entry| entry.package == body.package && entry.instance == body.instance)
+        .cloned()
+    else {
+        return Response::not_found(true);
+    };
+    if entry.generation != body.expected_generation {
+        return Response::conflict(true, "stale retry identity");
+    }
+    if entry.status != "cancelled" {
+        return Response::conflict(true, "entry is not cancelled");
+    }
+    if entry.spawn_record.is_some() {
+        return Response::conflict(true, "run still active");
+    }
+    if entry.cancel_request.is_some() {
+        return Response::conflict(true, "cancel outstanding");
+    }
+    if entry
+        .cancel_outcome
+        .as_ref()
+        .is_some_and(|outcome| outcome.outcome == "uncertain")
+    {
+        return Response::conflict(true, "cancel uncertain");
+    }
+    if entry.pending_filing.is_some() {
+        return Response::conflict(true, "filing pending");
+    }
+    if entry.sr_id.is_some() {
+        return Response::conflict(true, "already filed");
+    }
+    if entry.escalation_reason.is_some() {
+        return Response::conflict(true, "entry escalated");
+    }
+    let outcome = if dry_run.enabled() {
+        "would-retry"
+    } else {
+        "retried"
+    };
+    match locked.retry_for(
+        &body.package,
+        &body.instance,
+        body.expected_generation,
+        "webui",
+        &dry_run,
+    ) {
+        Ok(_) => {}
+        Err(e) => {
+            eprintln!(
+                "freshcrab-ui: retry failed for {}: {}",
+                sanitize_for_log(&body.package),
+                sanitize_for_log(&e.to_string())
+            );
+            return Response::internal_error(true);
+        }
+    }
+    if let Err(e) = locked.save(&dry_run) {
+        eprintln!(
+            "freshcrab-ui: retry save failed for {}: {}",
+            sanitize_for_log(&body.package),
+            sanitize_for_log(&e.to_string())
+        );
+        return Response::internal_error(true);
+    }
+    let recorded = !dry_run.enabled();
+    eprintln!(
+        "freshcrab-ui: retry {}: {outcome} from {remote_str}{}",
+        sanitize_for_log(&body.package),
+        if recorded {
+            ""
+        } else {
+            " (dry-run: not recorded)"
+        }
+    );
+    Response::json(&serde_json::json!({
+        "package": body.package,
+        "instance": body.instance,
+        "generation": body.expected_generation,
+        "outcome": outcome,
+        "recorded": recorded,
+        "dry_run": dry_run.enabled(),
+        "next_cycle_within_secs": config.planner.poll_interval_seconds,
+    }))
 }
 
 /// The decisions interface (§2.11): `POST /api/decide
@@ -2077,6 +2425,8 @@ fn route(
             | "/api/priority"
             | "/api/decide"
             | "/api/review-decide"
+            | "/api/item/cancel"
+            | "/api/item/retry"
     ) {
         return Response::not_found_route(json);
     }
@@ -2097,6 +2447,18 @@ fn route(
             return Response::method_not_allowed_post(json);
         }
         return handle_review_decide(request, queue, published, config, dry_run_override, remote);
+    }
+    if request.path == "/api/item/cancel" {
+        if request.method != "POST" {
+            return Response::method_not_allowed_post(json);
+        }
+        return handle_cancel(request, queue, config, dry_run_override, remote);
+    }
+    if request.path == "/api/item/retry" {
+        if request.method != "POST" {
+            return Response::method_not_allowed_post(json);
+        }
+        return handle_retry(request, queue, config, dry_run_override, remote);
     }
     if request.method != "GET" {
         return Response::method_not_allowed(json);
@@ -3652,6 +4014,57 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                     lock.step.as_deref().unwrap_or("no step yet"),
                 );
             }
+            item_field(&mut out, "Generation", &entry.generation.to_string());
+            match &entry.cancel_request {
+                Some(request) => item_field(
+                    &mut out,
+                    "Cancel request",
+                    &format!(
+                        "run {} requested {} by {}",
+                        request.run_id,
+                        format_cycle_time(&request.requested_at),
+                        request.requested_by
+                    ),
+                ),
+                None => item_field(&mut out, "Cancel request", "—"),
+            }
+            match &entry.cancel_outcome {
+                Some(outcome) => item_field(
+                    &mut out,
+                    "Cancel outcome",
+                    &format!(
+                        "{} (run {}, requested {}, reconciled {}): {}",
+                        outcome.outcome,
+                        outcome.run_id,
+                        format_cycle_time(&outcome.requested_at),
+                        format_cycle_time(&outcome.reconciled_at),
+                        outcome.detail
+                    ),
+                ),
+                None => item_field(&mut out, "Cancel outcome", "—"),
+            }
+            if entry.cancel_request.is_none() {
+                if let Some(spawn) = &entry.spawn_record {
+                    item_field(
+                        &mut out,
+                        "Cancel",
+                        &format!(
+                            "POST /api/item/cancel {{\"instance\": {:?}, \"package\": {:?}, \"expected_run_id\": {:?}, \"expected_generation\": {}}}",
+                            entry.instance, entry.package, spawn.run_id, entry.generation
+                        ),
+                    );
+                }
+            }
+            if entry.status == "cancelled" {
+                item_field(
+                    &mut out,
+                    "Retry",
+                    &format!(
+                        "POST /api/item/retry {{\"instance\": {:?}, \"package\": {:?}, \"expected_generation\": {}}}",
+                        entry.instance, entry.package, entry.generation
+                    ),
+                );
+            }
             out.push_str("</dl>\n");
             if let Some(link) = forge_link_entry(entry) {
                 out.push_str(&format!(
@@ -4603,6 +5016,7 @@ mod tests {
     use crate::observer::TokenAttribution;
     use crate::queue::{
         DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock, PendingFiling,
+        SpawnRecord,
     };
     use crate::review_queue::ReviewAction;
     use crate::target::Target;
@@ -6453,6 +6867,457 @@ mod tests {
             Some(loopback_addr()),
         );
         assert_eq!(response.status, 404);
+    }
+
+    /// A queue for the cancel/retry mutation tests: a live run
+    /// (`run-pkg` on `default`, Muse run `run-1`), a cancelled
+    /// entry (`cancelled-pkg`), and a cancelled entry whose last
+    /// cancel reconciled uncertain (`uncertain-pkg`).
+    fn cancel_test_queue() -> (Mutex<Queue>, tempfile::TempDir, std::path::PathBuf) {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let dry_run = DryRun::new(false);
+        let mut run = test_entry("run-pkg", UpdateKind::Routine);
+        run.instance = "default".to_string();
+        queue.add(run, DedupChecks::none(), &dry_run).unwrap();
+        queue
+            .record_spawn_for(
+                "run-pkg",
+                "default",
+                SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1"),
+                &dry_run,
+            )
+            .unwrap();
+        let mut cancelled = test_entry("cancelled-pkg", UpdateKind::Routine);
+        cancelled.instance = "default".to_string();
+        queue.add(cancelled, DedupChecks::none(), &dry_run).unwrap();
+        queue
+            .set_status_for("cancelled-pkg", "default", "cancelled", &dry_run)
+            .unwrap();
+        let mut uncertain = test_entry("uncertain-pkg", UpdateKind::Routine);
+        uncertain.instance = "default".to_string();
+        queue.add(uncertain, DedupChecks::none(), &dry_run).unwrap();
+        queue
+            .record_spawn_for(
+                "uncertain-pkg",
+                "default",
+                SpawnRecord::new_muse("run-9", "/srv/handover/run-9.json", "/srv/work/run-9"),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .request_cancel_for("uncertain-pkg", "default", "run-9", 0, "webui", &dry_run)
+            .unwrap();
+        queue
+            .clear_spawn_for("uncertain-pkg", "default", &dry_run)
+            .unwrap();
+        queue
+            .set_status_for("uncertain-pkg", "default", "cancelled", &dry_run)
+            .unwrap();
+        queue
+            .reconcile_cancel_for(
+                "uncertain-pkg",
+                "default",
+                "uncertain",
+                "run replaced",
+                &dry_run,
+            )
+            .unwrap();
+        (Mutex::new(queue), dir, path)
+    }
+
+    fn cancel_body(package: &str, run_id: &str, generation: u64) -> String {
+        format!(
+            r#"{{"instance":"default","package":"{package}","expected_run_id":"{run_id}","expected_generation":{generation}}}"#
+        )
+    }
+
+    fn retry_body(package: &str, generation: u64) -> String {
+        format!(
+            r#"{{"instance":"default","package":"{package}","expected_generation":{generation}}}"#
+        )
+    }
+
+    #[test]
+    fn cancel_records_request_and_reports_requested() {
+        let (queue, _dir, path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/cancel", &cancel_body("run-pkg", "run-1", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["package"], "run-pkg");
+        assert_eq!(body["run_id"], "run-1");
+        assert_eq!(body["generation"], 0);
+        assert_eq!(body["outcome"], "requested");
+        assert_eq!(body["recorded"], true);
+        assert_eq!(body["dry_run"], false);
+        // In memory the request is recorded; on disk the same,
+        // re-read from the file.
+        let locked = lock_queue(&queue);
+        let entry = locked.find_for("run-pkg", "default").unwrap();
+        assert_eq!(entry.cancel_request.as_ref().unwrap().run_id, "run-1");
+        drop(locked);
+        let reread = Queue::open_read(path.to_str().unwrap()).unwrap();
+        let entry = reread.find_for("run-pkg", "default").unwrap();
+        assert_eq!(entry.cancel_request.as_ref().unwrap().run_id, "run-1");
+    }
+
+    #[test]
+    fn cancel_duplicate_is_idempotent() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let first = route_decide_test(
+            &post_decide("/api/item/cancel", &cancel_body("run-pkg", "run-1", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(first.status, 200);
+        let second = route_decide_test(
+            &post_decide("/api/item/cancel", &cancel_body("run-pkg", "run-1", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(second.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&second.body).unwrap();
+        assert_eq!(body["outcome"], "already-requested");
+        assert_eq!(body["recorded"], true);
+    }
+
+    #[test]
+    fn cancel_stale_run_id_is_409() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/cancel", &cancel_body("run-pkg", "run-2", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409);
+    }
+
+    #[test]
+    fn cancel_stale_generation_is_409() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/cancel", &cancel_body("run-pkg", "run-1", 7)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409);
+    }
+
+    #[test]
+    fn cancel_no_active_run_is_409() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/item/cancel",
+                &cancel_body("cancelled-pkg", "run-1", 0),
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409);
+    }
+
+    #[test]
+    fn cancel_unknown_package_is_404() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/cancel", &cancel_body("nope", "run-1", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn cancel_malformed_body_is_400() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/item/cancel",
+                r#"{"instance":"default","package":"run-pkg"}"#,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 400);
+    }
+
+    #[test]
+    fn cancel_wrong_content_type_is_415() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide_content_type(
+                "/api/item/cancel",
+                &cancel_body("run-pkg", "run-1", 0),
+                Some("text/plain"),
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 415);
+    }
+
+    #[test]
+    fn cancel_non_loopback_is_403() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/cancel", &cancel_body("run-pkg", "run-1", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(remote_addr()),
+        );
+        assert_eq!(response.status, 403);
+    }
+
+    #[test]
+    fn cancel_dry_run_reports_would_request() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/cancel", &cancel_body("run-pkg", "run-1", 0)),
+            &queue,
+            &live_config(),
+            Some(true),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "would-request");
+        assert_eq!(body["recorded"], false);
+        assert_eq!(body["dry_run"], true);
+        let locked = lock_queue(&queue);
+        assert!(locked
+            .find_for("run-pkg", "default")
+            .unwrap()
+            .cancel_request
+            .is_none());
+    }
+
+    #[test]
+    fn retry_reenters_cancelled_entry() {
+        let (queue, _dir, path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/retry", &retry_body("cancelled-pkg", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["package"], "cancelled-pkg");
+        assert_eq!(body["outcome"], "retried");
+        assert_eq!(body["recorded"], true);
+        assert_eq!(body["dry_run"], false);
+        let locked = lock_queue(&queue);
+        assert_eq!(
+            locked.find_for("cancelled-pkg", "default").unwrap().status,
+            "pending"
+        );
+        drop(locked);
+        let reread = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            reread.find_for("cancelled-pkg", "default").unwrap().status,
+            "pending"
+        );
+    }
+
+    #[test]
+    fn retry_non_cancelled_is_409() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/retry", &retry_body("run-pkg", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409);
+    }
+
+    #[test]
+    fn retry_stale_generation_is_409() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/retry", &retry_body("cancelled-pkg", 7)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409);
+    }
+
+    #[test]
+    fn retry_uncertain_outcome_is_409() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/retry", &retry_body("uncertain-pkg", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 409);
+    }
+
+    #[test]
+    fn retry_unknown_package_is_404() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/retry", &retry_body("nope", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn retry_malformed_body_is_400() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide(
+                "/api/item/retry",
+                r#"{"instance":"default","package":"cancelled-pkg"}"#,
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 400);
+    }
+
+    #[test]
+    fn retry_wrong_content_type_is_415() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide_content_type(
+                "/api/item/retry",
+                &retry_body("cancelled-pkg", 0),
+                Some("text/plain"),
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 415);
+    }
+
+    #[test]
+    fn retry_non_loopback_is_403() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/retry", &retry_body("cancelled-pkg", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(remote_addr()),
+        );
+        assert_eq!(response.status, 403);
+    }
+
+    #[test]
+    fn retry_dry_run_reports_would_retry() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        let response = route_decide_test(
+            &post_decide("/api/item/retry", &retry_body("cancelled-pkg", 0)),
+            &queue,
+            &live_config(),
+            Some(true),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "would-retry");
+        assert_eq!(body["recorded"], false);
+        assert_eq!(body["dry_run"], true);
+        let locked = lock_queue(&queue);
+        assert_eq!(
+            locked.find_for("cancelled-pkg", "default").unwrap().status,
+            "cancelled"
+        );
+    }
+
+    #[test]
+    fn cancel_records_request_shows_on_the_item_page() {
+        let (queue, _dir, _path) = cancel_test_queue();
+        // Before the cancel, the live run's page carries the
+        // cancel POST line; the cancelled entry's page carries
+        // the retry POST line instead.
+        let locked = lock_queue(&queue);
+        let snapshot = QueueSnapshot::from_queue_at(&locked, now_unix());
+        let entry = locked.find_for("run-pkg", "default").unwrap();
+        let page = render_item(&snapshot, &live_config(), Item::Updater(entry));
+        assert!(
+            page.contains("/api/item/cancel"),
+            "live run page must show the cancel POST line: {page}"
+        );
+        let entry = locked.find_for("cancelled-pkg", "default").unwrap();
+        let page = render_item(&snapshot, &live_config(), Item::Updater(entry));
+        assert!(
+            page.contains("/api/item/retry"),
+            "cancelled entry page must show the retry POST line: {page}"
+        );
+        drop(locked);
+        let response = route_decide_test(
+            &post_decide("/api/item/cancel", &cancel_body("run-pkg", "run-1", 0)),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        // The item page is store-read: re-snapshot from the live
+        // queue and render the entry. Once the cancel is
+        // outstanding the cancel POST line is gone — the request
+        // itself is what the page shows.
+        let locked = lock_queue(&queue);
+        let snapshot = QueueSnapshot::from_queue_at(&locked, now_unix());
+        let entry = locked.find_for("run-pkg", "default").unwrap();
+        let page = render_item(&snapshot, &live_config(), Item::Updater(entry));
+        assert!(
+            page.contains("run-1"),
+            "item page must show the cancelled run id: {page}"
+        );
+        assert!(
+            page.contains("Cancel request"),
+            "item page must show the cancel request: {page}"
+        );
+        assert!(
+            page.contains("Generation"),
+            "item page must show the generation: {page}"
+        );
+        assert!(
+            !page.contains("/api/item/cancel"),
+            "item page must hide the cancel POST line once requested: {page}"
+        );
     }
 
     #[test]
