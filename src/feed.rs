@@ -11,7 +11,10 @@
 //! `entries`; a run where a collector failed reads `partial` with
 //! the lost sources and undetermined packages named. A failed read
 //! is never treated as empty — the coverage verdict is part of the
-//! feed, not a log line.
+//! feed, not a log line. Its `notes` name the override applications
+//! that suppressed an entry, each with its reason, so a skipped
+//! package, a pinned candidate, a rejected tag stream, and a missing
+//! lockstep partner are visible in the output, never silent drops.
 //!
 //! Versioning: `schema_version` is the envelope version. Additive
 //! fields may appear within a version; consumers must ignore
@@ -21,8 +24,7 @@
 //! report-only run used to print (see `docs/report-only-feed.md`).
 
 use crate::discovery::CoverageVerdict;
-use crate::watcher::QueueEntry;
-use crate::watcher::WatchCoverage;
+use crate::watcher::{QueueEntry, WatchCoverage, WatcherNote};
 use serde::Serialize;
 
 /// The schema version of the report-only feed envelope.
@@ -69,7 +71,8 @@ pub struct FeedCoverage {
 /// the sweep's coverage verdict; `save_failed` is true when a
 /// mid-run queue save failed (the in-memory queue holds a mutation
 /// the file lacks); `paused` is true when the kill switch paused
-/// the run before anything was checked.
+/// the run before anything was checked; `notes` are the override
+/// applications that suppressed an entry, each with its reason.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct FeedReport {
     pub schema_version: u32,
@@ -77,6 +80,10 @@ pub struct FeedReport {
     pub coverage: FeedCoverage,
     pub save_failed: bool,
     pub paused: bool,
+    /// The override notes for this sweep, in package order. Additive
+    /// within schema version 1: consumers ignore unknown fields,
+    /// and an empty list means no override applied.
+    pub notes: Vec<WatcherNote>,
 }
 
 impl FeedReport {
@@ -94,6 +101,7 @@ impl FeedReport {
             coverage: FeedCoverage::from_watch(coverage),
             save_failed,
             paused: false,
+            notes: coverage.notes.clone(),
         }
     }
 
@@ -115,6 +123,7 @@ impl FeedReport {
             },
             save_failed: false,
             paused: true,
+            notes: Vec::new(),
         }
     }
 }
@@ -236,6 +245,7 @@ mod tests {
             warnings: vec!["WARNING: source anitya lost for bar: 403".to_string()],
             failed: vec!["baz".to_string()],
             verdict,
+            notes: Vec::new(),
         }
     }
 
@@ -283,6 +293,7 @@ mod tests {
                 warnings: Vec::new(),
                 failed: Vec::new(),
                 verdict: CoverageVerdict::Complete,
+                notes: Vec::new(),
             },
             false,
         );
@@ -308,6 +319,30 @@ mod tests {
             .unwrap()
             .iter()
             .any(|w| w.as_str().unwrap().contains("qux")));
+    }
+
+    #[test]
+    fn notes_serialize_with_package_override_and_reason() {
+        let mut watch = coverage(CoverageVerdict::Complete);
+        watch.notes = vec![WatcherNote {
+            package: "foo".to_string(),
+            override_applied: crate::watcher::OverrideKind::Skip,
+            reason: "deliberately pinned upstream".to_string(),
+        }];
+        let report = FeedReport::report_only(Vec::new(), &watch, false);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["schema_version"], 1);
+        assert_eq!(json["notes"].as_array().unwrap().len(), 1);
+        assert_eq!(json["notes"][0]["package"], "foo");
+        assert_eq!(json["notes"][0]["override_applied"], "skip");
+        assert_eq!(json["notes"][0]["reason"], "deliberately pinned upstream");
+    }
+
+    #[test]
+    fn paused_envelope_has_empty_notes() {
+        let report = FeedReport::paused();
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["notes"].as_array().unwrap().len(), 0);
     }
 
     #[test]

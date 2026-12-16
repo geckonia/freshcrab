@@ -32,7 +32,14 @@ partial sweep looks like, and how to scope the run.
     "warnings": ["WARNING: source anitya lost for bar: 403"]
   },
   "save_failed": false,
-  "paused": false
+  "paused": false,
+  "notes": [
+    {
+      "package": "foo",
+      "override_applied": "skip",
+      "reason": "deliberately pinned upstream"
+    }
+  ]
 }
 ```
 
@@ -43,6 +50,7 @@ partial sweep looks like, and how to scope the run.
 | `coverage` | What the sweep could and could not check (below). |
 | `save_failed` | Whether the queue state file failed to save after the sweep. The entries are still the sweep's result; the failure is on stderr too. |
 | `paused` | Whether the kill switch paused the pipeline. A paused run prints the envelope with `paused: true` and empty entries (below). |
+| `notes` | The override applications that suppressed an entry this sweep, in package order (below). Empty when no override applied. Additive within schema version 1. |
 
 ### Entries
 
@@ -88,6 +96,26 @@ counted in `checked`.
 A source lost deliberately — a collector the operator disabled —
 reads `complete` with a warning naming the skip, not `partial`:
 the sweep checked everything it was asked to check.
+
+### Notes
+
+`notes` is how a per-package override (`package_overrides:` in
+`config.yaml`) shows up in the feed instead of silently dropping a
+package: every override application that suppressed an entry is one
+note, with the package, the override that applied, and the reason.
+
+| Field | Meaning |
+| --- | --- |
+| `package` | The Factory package name. |
+| `override_applied` | Which override applied: `skip`, `pin`, `track`, or `lockstep`. |
+| `reason` | Why no entry was produced. For `skip` it is the configured reason verbatim; for `pin` it names the pin and the candidate (`pinned at 4.7.1; candidate 5.0 not queued`); for `track` it names the rule and the rejected candidate or the unverifiable stream; for `lockstep` it names the partner with no candidate in this sweep. |
+
+A skipped package is never probed, so it counts in neither
+`coverage.checked` nor `coverage.undetermined` — its note is the only
+trace of it in the sweep. A pinned or tracked package is probed and
+counts as checked; only the entry is suppressed. Notes are additive
+within schema version 1: a consumer that does not know them ignores
+the field, and the schema version does not move for them.
 
 ### Exit codes
 

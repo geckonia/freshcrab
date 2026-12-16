@@ -17,11 +17,12 @@ use crate::collectors::anitya::AnityaCollector;
 use crate::collectors::distrowatch::{DistrowatchCollector, DistrowatchSweep};
 use crate::collectors::pypi::PypiCollector;
 use crate::collectors::repology::RepologyCollector;
-use crate::collectors::upstream::UpstreamChecker;
+use crate::collectors::upstream::{GithubReleasesChecker, TagFilter, UpstreamChecker};
 use crate::collectors::{
     confirmed_candidate, probe, pypi_name, summarize, Candidate, Collector, CollectorOutcome,
     CollectorRead,
 };
+use crate::config::{PackageOverride, Track};
 use crate::cve::CveValidator;
 use crate::discovery::{CoverageVerdict, PackageCoverage};
 use crate::dry_run::DryRun;
@@ -29,8 +30,10 @@ use crate::factory::FactoryClient;
 use crate::http::{HttpClient, HttpError};
 use crate::queue::{SourceState, UpdateKind};
 use crate::target::{FactoryPolicy, Target, UpdatePolicy};
+use crate::version::rpmvercmp;
 use geectl::error::GeectlError;
 use serde::Serialize;
+use std::cmp::Ordering;
 use std::fmt;
 
 /// Error from checking one package.
@@ -109,6 +112,42 @@ impl QueueEntry {
 /// comparison, and there is no CVE validator. The target, policy, and
 /// validator are settable via `with_target` / `with_policy` /
 /// `with_cve_validator`.
+/// Which override applied to a package: the value the feed
+/// reports for a note (see `WatcherNote`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OverrideKind {
+    Skip,
+    Pin,
+    Track,
+    Lockstep,
+}
+
+impl fmt::Display for OverrideKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            OverrideKind::Skip => "skip",
+            OverrideKind::Pin => "pin",
+            OverrideKind::Track => "track",
+            OverrideKind::Lockstep => "lockstep",
+        };
+        write!(f, "{name}")
+    }
+}
+
+/// One override application: the package, which override applied,
+/// and why. The sweep collects these on its coverage and the
+/// report-only feed carries them, so an override never silently
+/// drops a package — a skipped package, a pinned candidate, a
+/// rejected tag stream, and a missing lockstep partner all show
+/// up with their reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WatcherNote {
+    pub package: String,
+    pub override_applied: OverrideKind,
+    pub reason: String,
+}
+
 /// The outcome of checking one package: the queue
 /// entry, if the package needs an update, plus the per-source
 /// read outcomes — so the sweep's coverage names lost sources and
@@ -128,6 +167,10 @@ pub struct PackageCheck {
     /// the candidate stays unconfirmed, and the sweep records the
     /// failure in coverage instead of reading Complete.
     pub confirm_error: Option<String>,
+    /// The override notes for this package: a note per override
+    /// application that suppressed an entry (a pin, a track
+    /// rejection). Empty when nothing was suppressed.
+    pub notes: Vec<WatcherNote>,
 }
 
 /// The updater-discovery coverage of one watcher sweep:
@@ -153,6 +196,12 @@ pub struct WatchCoverage {
     /// says what failed instead of reporting a clean sweep.
     pub failed: Vec<String>,
     pub verdict: CoverageVerdict,
+    /// The override notes for the sweep, in package order: every
+    /// override application that suppressed an entry. The feed
+    /// carries these, so an override never silently drops a
+    /// package; a skipped package is not counted in `checked`,
+    /// so its note is the only trace of it in the sweep.
+    pub notes: Vec<WatcherNote>,
 }
 
 pub struct Watcher<'a> {
@@ -216,14 +265,28 @@ impl<'a> Watcher<'a> {
     /// date, unconfirmed, or when a version is unavailable. In dry-run,
     /// prints what it WOULD queue and returns the entry (the caller
     /// decides whether to persist it; the queue also consults dry-run).
+    ///
+    /// Per-package overrides do not apply here: the single-package
+    /// check has no sweep to read them from and no lockstep partner
+    /// to compare against. The sweep (`check_packages`) applies them.
     pub fn check_package(&self, package: &str) -> Result<PackageCheck, WatchError> {
-        self.check_in_sweep(package, &DistrowatchSweep::default())
+        let check = self.check_in_sweep(package, &DistrowatchSweep::default(), None)?;
+        // The single-package check has no sweep filter after it, so
+        // the queue decision is final here: report it now. The sweep
+        // reports its decisions only after lockstep (see
+        // `check_packages`), so a dropped entry never prints a
+        // "would queue" it does not keep.
+        if let Some(entry) = &check.entry {
+            self.dry_run.note(&would_queue_note(entry));
+        }
+        Ok(check)
     }
 
     fn check_in_sweep(
         &self,
         package: &str,
         sweep: &DistrowatchSweep,
+        package_override: Option<&PackageOverride>,
     ) -> Result<PackageCheck, WatchError> {
         // Leap targets are planned: fail loudly before any
         // network I/O, so no rate-limited collector requests are burned
@@ -244,8 +307,36 @@ impl<'a> Watcher<'a> {
                     outcomes: Vec::new(),
                     probed: false,
                     confirm_error: None,
+                    notes: Vec::new(),
                 });
             }
+        };
+
+        let track = package_override.and_then(|entry| entry.track.as_ref());
+        // The track's forge builds a per-package upstream checker:
+        // the attached checker is the generic one, the track names
+        // the repo to confirm against, so the track wins. The
+        // checker borrows the watcher's HTTP client, so it lives
+        // only for this check.
+        let forge_checker = track
+            .and_then(|track| track.repo.as_ref())
+            .map(|repo| GithubReleasesChecker::new(self.http, repo));
+        let upstream_ref: Option<&dyn UpstreamChecker> = match (&forge_checker, &self.upstream) {
+            (Some(checker), _) => Some(checker),
+            (None, Some(checker)) => Some(checker.as_ref()),
+            (None, None) => None,
+        };
+        // The track's tag selector, when it names one: only the
+        // checker path confirms a tracked package (see
+        // `confirmed_candidate`).
+        let tag_filter = track.and_then(tag_filter_for);
+        // A note is a would-skip line in dry-run too: the plan names
+        // what the override suppressed, like the date veto below.
+        // Live mode records nothing here; the note rides the feed
+        // instead.
+        let dry_note = |note: &WatcherNote| {
+            self.dry_run
+                .note(&format!("would-skip {package}: {}", note.reason));
         };
 
         let (candidates, outcomes) = match self.http.for_parallel_gets() {
@@ -259,32 +350,95 @@ impl<'a> Watcher<'a> {
                 crate::collectors::collect_outcomes(package, &collectors)
             }
         };
-        let upstream_ref = self.upstream.as_deref();
+        // A registry track keeps only that collector's candidates:
+        // the rest are not candidates for this package. A dropped
+        // candidate newer than Factory is noted below — never
+        // silently dropped — but only when nothing queues: an entry
+        // means the track did not suppress the outcome.
+        let mut dropped: Vec<Candidate> = Vec::new();
+        let mut candidates = candidates;
+        if let Some(registry) = track.and_then(|track| track.registry.as_ref()) {
+            let (kept, cut): (Vec<Candidate>, Vec<Candidate>) = candidates
+                .into_iter()
+                .partition(|candidate| candidate.collector == registry);
+            candidates = kept;
+            dropped = cut;
+        }
+        let registry_note = dropped
+            .iter()
+            .find(|candidate| {
+                self.policy
+                    .needs_update(&factory_version, &candidate.version)
+            })
+            .map(|candidate| {
+                let registry = track
+                    .and_then(|track| track.registry.as_ref())
+                    .map(String::as_str)
+                    .unwrap_or_default();
+                WatcherNote {
+                    package: package.to_string(),
+                    override_applied: OverrideKind::Track,
+                    reason: format!(
+                        "track registry {registry} ignored candidate {} from {} (newer than Factory {factory_version})",
+                        candidate.version, candidate.collector
+                    ),
+                }
+            });
         // An upstream confirm that errors fails the confirmation:
         // the candidate stays unconfirmed (never queued on a garbage
         // upstream response), and the failure is logged.
-        let candidate = match confirmed_candidate(&candidates, upstream_ref, package) {
-            Ok(Some(candidate)) => candidate,
-            Ok(None) => {
-                return Ok(PackageCheck {
-                    entry: None,
-                    outcomes,
-                    probed: true,
-                    confirm_error: None,
-                });
-            }
-            Err(e) => {
-                eprintln!(
+        let candidate =
+            match confirmed_candidate(&candidates, upstream_ref, package, tag_filter.as_ref()) {
+                Ok(Some(candidate)) => candidate,
+                Ok(None) => {
+                    let mut notes = Vec::new();
+                    if let Some(filter) = &tag_filter {
+                        // The filter rejected the primary candidate (or
+                        // there was no checker to ask): the candidate is
+                        // newer than Factory, so the track suppressed an
+                        // entry worth naming.
+                        if let Some(primary) = candidates.first() {
+                            if self.policy.needs_update(&factory_version, &primary.version) {
+                                notes.push(tag_rejection_note(
+                                    package,
+                                    &primary.version,
+                                    filter,
+                                    upstream_ref.is_some(),
+                                ));
+                            }
+                        }
+                    }
+                    if let Some(note) = registry_note {
+                        notes.push(note);
+                    }
+                    for note in &notes {
+                        dry_note(note);
+                    }
+                    return Ok(PackageCheck {
+                        entry: None,
+                        outcomes,
+                        probed: true,
+                        confirm_error: None,
+                        notes,
+                    });
+                }
+                Err(e) => {
+                    eprintln!(
                     "warning: upstream confirm failed for {package}: {e}; treating as unconfirmed"
                 );
-                return Ok(PackageCheck {
-                    entry: None,
-                    outcomes,
-                    probed: true,
-                    confirm_error: Some(e.to_string()),
-                });
-            }
-        };
+                    let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                    for note in &notes {
+                        dry_note(note);
+                    }
+                    return Ok(PackageCheck {
+                        entry: None,
+                        outcomes,
+                        probed: true,
+                        confirm_error: Some(e.to_string()),
+                        notes,
+                    });
+                }
+            };
         let upstream_version = candidate.version.clone();
 
         if self
@@ -300,16 +454,35 @@ impl<'a> Watcher<'a> {
             // keeps the string verdict: the date check vetoes only on
             // positive evidence.
             if let Some(checker) = upstream_ref {
-                match checker.newer_by_date(package, &upstream_version, &factory_version) {
+                // A tag-tracked package dates its versions on the
+                // tracked stream: the untagged lookup strips only
+                // a leading `v`, so it never finds a prefixed tag
+                // like `rust-v2.0` and the veto silently never
+                // fired for those packages.
+                let dated = match &tag_filter {
+                    Some(filter) => checker.newer_by_date_tagged(
+                        package,
+                        &upstream_version,
+                        &factory_version,
+                        filter,
+                    ),
+                    None => checker.newer_by_date(package, &upstream_version, &factory_version),
+                };
+                match dated {
                     Ok(Some(false)) => {
                         self.dry_run.note(&format!(
                             "would-skip {package}: {upstream_version} is older by release date than {factory_version}"
                         ));
+                        let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                        for note in &notes {
+                            dry_note(note);
+                        }
                         return Ok(PackageCheck {
                             entry: None,
                             outcomes,
                             probed: true,
                             confirm_error: None,
+                            notes,
                         });
                     }
                     Ok(Some(true)) | Ok(None) => {}
@@ -320,6 +493,28 @@ impl<'a> Watcher<'a> {
                     }
                 }
             }
+            // A pin caps the version that may queue: a candidate
+            // newer than the pin yields a note, not an entry. A
+            // candidate at or below the pin queues normally.
+            if let Some(pin) = package_override.and_then(|entry| entry.pin.as_ref()) {
+                if rpmvercmp(&upstream_version, pin) == Ordering::Greater {
+                    let note = WatcherNote {
+                        package: package.to_string(),
+                        override_applied: OverrideKind::Pin,
+                        reason: format!("pinned at {pin}; candidate {upstream_version} not queued"),
+                    };
+                    dry_note(&note);
+                    let mut notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                    notes.push(note);
+                    return Ok(PackageCheck {
+                        entry: None,
+                        outcomes,
+                        probed: true,
+                        confirm_error: None,
+                        notes,
+                    });
+                }
+            }
             let mut entry = QueueEntry::new(
                 package,
                 &factory_version,
@@ -327,31 +522,30 @@ impl<'a> Watcher<'a> {
                 candidate.collector,
             );
             entry.target = self.target.clone();
-            let kind_suffix = match entry.kind {
-                UpdateKind::Security => " (security)",
-                UpdateKind::Hotfix => " (hotfix)",
-                UpdateKind::Routine => "",
-            };
-            self.dry_run.note(&format!(
-                "would queue: {} {} -> {} (source: {}){}",
-                entry.package,
-                entry.factory_version,
-                entry.upstream_version,
-                entry.source,
-                kind_suffix
-            ));
+            // No dry-run note here: the sweep reports queue
+            // decisions only after its filters have run (see
+            // `check_packages`), and the single-package check
+            // reports its own decision (see `check_package`).
+            // Printing "would queue" here would lie whenever
+            // lockstep then drops the entry.
             Ok(PackageCheck {
                 entry: Some(entry),
                 outcomes,
                 probed: true,
                 confirm_error: None,
+                notes: Vec::new(),
             })
         } else {
+            let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+            for note in &notes {
+                dry_note(note);
+            }
             Ok(PackageCheck {
                 entry: None,
                 outcomes,
                 probed: true,
                 confirm_error: None,
+                notes,
             })
         }
     }
@@ -361,8 +555,26 @@ impl<'a> Watcher<'a> {
     /// deduped lost-source warnings, and the verdict. A package whose
     /// check fails (e.g. the Factory spec 404s) is logged and skipped;
     /// one bad package leaves the run going.
-    pub fn check_packages(&self, packages: &[&str]) -> (Vec<QueueEntry>, WatchCoverage) {
+    ///
+    /// `overrides` are the config's per-package watcher overrides
+    /// (see `PackageOverride`): a skipped package is never probed
+    /// and yields a note, never an entry; a pinned or tracked
+    /// package notes instead of queueing; a lockstep entry survives
+    /// only when its partner also yields a candidate in this sweep.
+    /// In dry-run the sweep's queue decisions print only after the
+    /// lockstep filter has run, so a dropped entry never prints a
+    /// "would queue" — each suppression prints its skip reason.
+    /// The notes ride the coverage into the report-only feed, so an
+    /// override never silently drops a package. Overrides are read
+    /// on every sweep, so editing the config takes effect with no
+    /// restart — the daemon's reloaded config flows here each cycle.
+    pub fn check_packages(
+        &self,
+        packages: &[&str],
+        overrides: &[PackageOverride],
+    ) -> (Vec<QueueEntry>, WatchCoverage) {
         let mut entries = Vec::new();
+        let mut notes: Vec<WatcherNote> = Vec::new();
         let mut checked = 0usize;
         let mut failed: Vec<String> = Vec::new();
         let mut covered = Vec::new();
@@ -377,11 +589,31 @@ impl<'a> Watcher<'a> {
         let mut lost_warnings: Vec<(String, String, Vec<String>)> = Vec::new();
         let sweep = DistrowatchSweep::default();
         for package in packages {
-            match self.check_in_sweep(package, &sweep) {
+            // A skip never probes the package: no Factory read, no
+            // collector calls — and the note carries the reason, so
+            // the skip is visible in the feed, never a silent drop.
+            // A skipped package is not counted in `checked`, and it
+            // is not failed or undetermined either: the sweep did
+            // not fail to check it, it was told not to.
+            if let Some(reason) =
+                override_for(overrides, package).and_then(|entry| entry.skip.as_ref())
+            {
+                let note = WatcherNote {
+                    package: package.to_string(),
+                    override_applied: OverrideKind::Skip,
+                    reason: reason.clone(),
+                };
+                self.dry_run
+                    .note(&format!("would-skip {package}: {reason}"));
+                notes.push(note);
+                continue;
+            }
+            match self.check_in_sweep(package, &sweep, override_for(overrides, package)) {
                 Ok(check) => {
                     if let Some(entry) = check.entry {
                         entries.push(entry);
                     }
+                    notes.extend(check.notes);
                     if !check.probed {
                         // Not probed: the spec carries no Version
                         // field, so no collector ran for this
@@ -478,6 +710,69 @@ impl<'a> Watcher<'a> {
             }
             warnings.push(format!("WARNING: source {name} lost for {named}: {error}"));
         }
+        // Lockstep: an entry survives only when its partner also
+        // has an entry in this sweep. Iterate to a fixed point, so a
+        // chain (A with B, B with C, C with no candidate) drops B
+        // first and then A — one pass would keep A on B's pre-drop
+        // entry. A dropped entry notes the missing partner; the
+        // package was checked, so its coverage is untouched.
+        loop {
+            let have: std::collections::HashSet<String> =
+                entries.iter().map(|entry| entry.package.clone()).collect();
+            let mut dropped = false;
+            entries.retain(|entry| {
+                let Some(partner) = override_for(overrides, &entry.package)
+                    .and_then(|entry| entry.lockstep_with.as_ref())
+                else {
+                    return true;
+                };
+                if have.contains(partner) {
+                    return true;
+                }
+                notes.push(WatcherNote {
+                    package: entry.package.clone(),
+                    override_applied: OverrideKind::Lockstep,
+                    reason: format!("lockstep partner {partner} has no candidate in this sweep"),
+                });
+                dropped = true;
+                false
+            });
+            if !dropped {
+                break;
+            }
+        }
+        // Lockstep notes append after the per-package notes, so sort
+        // back to package order before the coverage leaves: the
+        // feed reports notes in package order. Stable, so a
+        // package with two notes keeps their order.
+        notes.sort_by(|a, b| a.package.cmp(&b.package));
+        // The dry-run plan reports sweep queue decisions only now,
+        // once every filter has run: a "would queue" printed when
+        // the candidate was found lies when lockstep then drops the
+        // entry (A requires B, B has no candidate — the sweep
+        // removes A but the dry run still said it would queue A).
+        // Each surviving entry prints its queue decision; each
+        // suppression prints its skip reason, in the same package
+        // order as the notes above.
+        let mut decisions: Vec<(&str, String)> = entries
+            .iter()
+            .map(|entry| (entry.package.as_str(), would_queue_note(entry)))
+            .collect();
+        decisions.extend(
+            notes
+                .iter()
+                .filter(|note| note.override_applied == OverrideKind::Lockstep)
+                .map(|note| {
+                    (
+                        note.package.as_str(),
+                        format!("would-skip {}: {}", note.package, note.reason),
+                    )
+                }),
+        );
+        decisions.sort_by_key(|(a, _)| *a);
+        for (_, decision) in &decisions {
+            self.dry_run.note(decision);
+        }
         undetermined.extend(failed.iter().cloned());
         let verdict = if lost_sources.is_empty() && undetermined.is_empty() {
             CoverageVerdict::Complete
@@ -495,8 +790,84 @@ impl<'a> Watcher<'a> {
                 warnings,
                 failed,
                 verdict,
+                notes,
             },
         )
+    }
+}
+
+/// The dry-run line for a queue decision: package, versions,
+/// source, and the kind suffix. One formatter for both reporters
+/// — the single-package check and the sweep, which reports its
+/// decisions only after its filters have run.
+fn would_queue_note(entry: &QueueEntry) -> String {
+    let kind_suffix = match entry.kind {
+        UpdateKind::Security => " (security)",
+        UpdateKind::Hotfix => " (hotfix)",
+        UpdateKind::Routine => "",
+    };
+    format!(
+        "would queue: {} {} -> {} (source: {}){}",
+        entry.package, entry.factory_version, entry.upstream_version, entry.source, kind_suffix
+    )
+}
+
+/// The override for `package`, if `overrides` names one. One
+/// override per package, so the first match is the only match.
+fn override_for<'a>(
+    overrides: &'a [PackageOverride],
+    package: &str,
+) -> Option<&'a PackageOverride> {
+    overrides.iter().find(|entry| entry.package == package)
+}
+
+/// The tag selector a track names, if it names one. A regex that
+/// fails to compile is unreachable — config load compiles it —
+/// and degrades to a filter matching nothing, never to no filter
+/// (no filter would let the candidate confirm on the collector
+/// shortcuts).
+fn tag_filter_for(track: &Track) -> Option<TagFilter> {
+    if let Some(prefix) = &track.tag_prefix {
+        Some(TagFilter::Prefix(prefix.clone()))
+    } else if let Some(pattern) = &track.tag_regex {
+        let regex = regex::Regex::new(pattern).unwrap_or_else(|_| regex::Regex::new("$^").unwrap());
+        Some(TagFilter::Regex(regex))
+    } else {
+        None
+    }
+}
+
+/// The note for a candidate the tag track rejected: the stream had
+/// no tag for the version, or there was no checker to ask.
+fn tag_rejection_note(
+    package: &str,
+    version: &str,
+    filter: &TagFilter,
+    has_checker: bool,
+) -> WatcherNote {
+    let reason = if has_checker {
+        match filter {
+            TagFilter::Prefix(prefix) => {
+                format!("no release for {version} on the {prefix} tag stream")
+            }
+            TagFilter::Regex(pattern) => {
+                format!("no release for {version} matching the {pattern} tag stream")
+            }
+        }
+    } else {
+        match filter {
+            TagFilter::Prefix(prefix) => format!(
+                "track tag_prefix {prefix} cannot be verified: no upstream checker is configured"
+            ),
+            TagFilter::Regex(pattern) => format!(
+                "track tag_regex {pattern} cannot be verified: no upstream checker is configured"
+            ),
+        }
+    };
+    WatcherNote {
+        package: package.to_string(),
+        override_applied: OverrideKind::Track,
+        reason,
     }
 }
 
@@ -672,7 +1043,7 @@ mod tests {
                     }
                 }
             });
-            watcher.check_packages(&["python-foo", "bar"])
+            watcher.check_packages(&["python-foo", "bar"], &[])
         });
         assert_eq!(entries.len(), 2);
         assert!(entries
@@ -1102,7 +1473,7 @@ mod tests {
             );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        let (entries, coverage) = watcher.check_packages(&["bad", "good"]);
+        let (entries, coverage) = watcher.check_packages(&["bad", "good"], &[]);
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].package, "good");
         // "bad" errored before probing, so only "good" counts as
@@ -1168,7 +1539,7 @@ mod tests {
         let obs = crate::test_support::test_obs_client(&specs);
         let pages = Pages(Cell::new(0));
         let watcher = Watcher::new(&pages, FactoryClient::new(&obs), None, live());
-        let (entries, coverage) = watcher.check_packages(&["a", "b", "c", "d"]);
+        let (entries, coverage) = watcher.check_packages(&["a", "b", "c", "d"], &[]);
         assert_eq!(pages.0.get(), 3);
         assert_eq!(coverage.packages[0].lost, ["distrowatch"]);
         assert_eq!(coverage.packages[1].lost, ["distrowatch"]);
@@ -1176,7 +1547,7 @@ mod tests {
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].package, "c");
 
-        let (entries, coverage) = watcher.check_packages(&["c", "d"]);
+        let (entries, coverage) = watcher.check_packages(&["c", "d"], &[]);
         assert_eq!(pages.0.get(), 4);
         assert_eq!(coverage.verdict, CoverageVerdict::Complete);
         assert_eq!(entries.len(), 1);
@@ -1202,7 +1573,7 @@ mod tests {
         assert!(check.entry.is_none());
         assert!(!check.probed);
         assert!(check.outcomes.is_empty());
-        let (entries, coverage) = watcher.check_packages(&["foo"]);
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
         assert!(http.gets().iter().all(|url| !url.contains("distrowatch")));
         assert!(entries.is_empty());
         assert_eq!(coverage.checked, 0);
@@ -1219,7 +1590,7 @@ mod tests {
         let http = FakeHttpClient::new();
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        let (entries, coverage) = watcher.check_packages(&[]);
+        let (entries, coverage) = watcher.check_packages(&[], &[]);
         assert!(entries.is_empty());
         assert_eq!(coverage.checked, 0);
         assert!(coverage.failed.is_empty());
@@ -1262,7 +1633,7 @@ mod tests {
             Some(Box::new(FailingUpstream)),
             live(),
         );
-        let (entries, coverage) = watcher.check_packages(&["foo"]);
+        let (entries, coverage) = watcher.check_packages(&["foo"], &[]);
         assert!(entries.is_empty());
         assert_eq!(coverage.checked, 1);
         assert!(matches!(coverage.verdict, CoverageVerdict::Partial { .. }));
@@ -1309,7 +1680,7 @@ mod tests {
         let http = FakeHttpClient::new();
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        let (entries, coverage) = watcher.check_packages(&["bad"]);
+        let (entries, coverage) = watcher.check_packages(&["bad"], &[]);
         assert!(entries.is_empty());
         assert_eq!(coverage.checked, 0);
         assert_eq!(coverage.failed, vec!["bad".to_string()]);
@@ -1344,7 +1715,7 @@ mod tests {
         );
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
         let watcher = watcher_with_http(http, live());
-        let (entries, coverage) = watcher.check_packages(&["good"]);
+        let (entries, coverage) = watcher.check_packages(&["good"], &[]);
         assert_eq!(entries.len(), 1);
         assert_eq!(coverage.checked, 1);
         assert_eq!(
@@ -1436,6 +1807,37 @@ mod tests {
             dry_run.plan(),
             vec!["[dry-run] would-skip flowgrind: 0.12 is older by release date than 0.8.2"]
         );
+    }
+
+    #[test]
+    fn tag_tracked_package_older_by_date_is_not_queued() {
+        // The tag-tracked twin of the flowgrind veto: 2.0 sorts
+        // higher than 1.9 but the `rust-v2.0` release dates to
+        // 2009 while `rust-v1.9` dates to 2021, so the candidate
+        // is not an update. The confirm passes (the tag is on the
+        // tracked stream); only the date veto blocks it.
+        let http = sweep_http(&[("rust", "1.9", "2.0")]).with(
+            "https://api.github.com/repos/owner/rust/releases?per_page=100",
+            r#"[{"tag_name": "rust-v2.0", "published_at": "2009-01-15T00:00:00Z"}, {"tag_name": "rust-v1.9", "published_at": "2021-06-01T00:00:00Z"}]"#,
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  rust:\n    track:\n      forge: github\n      repo: owner/rust\n      tag_prefix: rust-v\n",
+        );
+        let (entries, _) = watcher.check_packages(&["rust"], &overrides);
+        assert!(entries.is_empty());
+        // The same candidate with newer dates queues: the veto,
+        // not the confirm, is what blocked it above.
+        let http = sweep_http(&[("rust", "1.9", "2.0")]).with(
+            "https://api.github.com/repos/owner/rust/releases?per_page=100",
+            r#"[{"tag_name": "rust-v2.0", "published_at": "2024-01-15T00:00:00Z"}, {"tag_name": "rust-v1.9", "published_at": "2023-05-01T00:00:00Z"}]"#,
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, _) = watcher.check_packages(&["rust"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "2.0");
     }
 
     #[test]
@@ -1554,5 +1956,350 @@ mod tests {
         let watcher = watcher_with_upstream(http, live(), "owner/foo");
         let entry = watcher.check_package("foo").unwrap().entry.unwrap();
         assert_eq!(entry.upstream_version, "2.0");
+    }
+
+    /// Canned collector responses for a sweep: each package gets a
+    /// multi-source Repology candidate at `repology_version`, an
+    /// empty Anitya list, and a spec at `factory_version`. The
+    /// Distrowatch table names only `bar`, so it answers for
+    /// nothing here unless a package is `bar`.
+    fn sweep_http(packages: &[(&str, &str, &str)]) -> FakeHttpClient {
+        let mut http = FakeHttpClient::new().with(
+            "https://distrowatch.com/table.php?distribution=opensuse",
+            "<table><tr><td>bar</td><td>1.0</td></tr></table>",
+        );
+        for (package, factory_version, repology_version) in packages {
+            let repology = format!(
+                "[{{\"repo\": \"fedora_41\", \"version\": \"{repology_version}\", \"status\": \"newest\"}}, {{\"repo\": \"debian_12\", \"version\": \"{repology_version}\", \"status\": \"newest\"}}]"
+            );
+            http = http
+                .with(
+                    &format!("https://repology.org/api/v1/project/{package}"),
+                    &repology,
+                )
+                .with(
+                    &format!("https://release-monitoring.org/api/v2/projects/?name={package}"),
+                    r#"{"items": []}"#,
+                )
+                .with(
+                    &format!(
+                        "https://api.opensuse.org/source/openSUSE:Factory/{package}/{package}.spec"
+                    ),
+                    &format!("Name: {package}\nVersion: {factory_version}\n"),
+                );
+        }
+        http
+    }
+
+    fn overrides_for(text: &str) -> Vec<PackageOverride> {
+        crate::config::load_config_text(text)
+            .unwrap()
+            .package_overrides
+    }
+
+    #[test]
+    fn sibling_prefix_tag_is_never_a_candidate() {
+        // The `rust` package tracks the `rust-v*` stream of a monorepo
+        // whose sibling stream is `rusty-v8-*`: Repology reports 2.0
+        // (multi-source, so it would confirm on its own), the releases
+        // list has the sibling tag for 2.0 but no `rust-v2.0` tag.
+        let http = sweep_http(&[("rust", "1.9", "2.0")]).with(
+            "https://api.github.com/repos/owner/rust/releases?per_page=100",
+            r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v1.9"}]"#,
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  rust:\n    track:\n      forge: github\n      repo: owner/rust\n      tag_prefix: rust-v\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["rust"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].package, "rust");
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Track);
+        assert!(
+            coverage.notes[0].reason.contains("rust-v"),
+            "note names the stream: {}",
+            coverage.notes[0].reason
+        );
+        // The tracked stream does have 2.0: the same candidate queues.
+        let http = sweep_http(&[("rust", "1.9", "2.0")]).with(
+            "https://api.github.com/repos/owner/rust/releases?per_page=100",
+            r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v2.0"}]"#,
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["rust"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "2.0");
+        assert!(coverage.notes.is_empty());
+    }
+
+    #[test]
+    fn tag_track_without_a_checker_notes_instead_of_queueing() {
+        // A tag prefix with no forge/repo and no attached checker
+        // cannot be verified: the candidate never queues, and the
+        // note says so instead of silently dropping the package.
+        let http = sweep_http(&[("rust", "1.9", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides =
+            overrides_for("package_overrides:\n  rust:\n    track:\n      tag_prefix: rust-v\n");
+        let (entries, coverage) = watcher.check_packages(&["rust"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Track);
+        assert!(
+            coverage.notes[0].reason.contains("cannot be verified"),
+            "note names the missing checker: {}",
+            coverage.notes[0].reason
+        );
+    }
+
+    #[test]
+    fn tag_regex_track_filters_the_stream() {
+        let http = sweep_http(&[("rust", "1.9", "2.0")]).with(
+            "https://api.github.com/repos/owner/rust/releases?per_page=100",
+            r#"[{"tag_name": "rusty-v8-2.0"}]"#,
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  rust:\n    track:\n      forge: github\n      repo: owner/rust\n      tag_regex: ^rust-v\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["rust"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Track);
+    }
+
+    #[test]
+    fn registry_track_ignores_other_collectors() {
+        // Only PyPI counts for this package, and PyPI has no
+        // candidate for a non-Python name — Repology's 2.0 is noted,
+        // never queued.
+        let http = sweep_http(&[("foo", "1.9", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides =
+            overrides_for("package_overrides:\n  foo:\n    track:\n      registry: pypi\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Track);
+        assert!(
+            coverage.notes[0].reason.contains("repology")
+                && coverage.notes[0].reason.contains("2.0"),
+            "note names the ignored candidate: {}",
+            coverage.notes[0].reason
+        );
+        // Tracking repology queues the same candidate.
+        let http = sweep_http(&[("foo", "1.9", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides =
+            overrides_for("package_overrides:\n  foo:\n    track:\n      registry: repology\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert!(coverage.notes.is_empty());
+    }
+
+    #[test]
+    fn pinned_package_yields_a_note_not_an_entry() {
+        let http = sweep_http(&[("foo", "1.9", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for("package_overrides:\n  foo:\n    pin: 1.9\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].package, "foo");
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Pin);
+        assert!(
+            coverage.notes[0].reason.contains("1.9") && coverage.notes[0].reason.contains("2.0"),
+            "note names the pin and the candidate: {}",
+            coverage.notes[0].reason
+        );
+        // A candidate at the pin queues normally.
+        let http = sweep_http(&[("foo", "1.8", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for("package_overrides:\n  foo:\n    pin: 2.0\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert!(coverage.notes.is_empty());
+        // A suffixed-major package pinned to its line: the new major
+        // notes, never queues.
+        let http = sweep_http(&[("ffmpeg-4", "4.6", "5.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for("package_overrides:\n  ffmpeg-4:\n    pin: 4.7.1\n");
+        let (entries, coverage) = watcher.check_packages(&["ffmpeg-4"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Pin);
+    }
+
+    #[test]
+    fn skipped_package_yields_a_note_with_its_reason() {
+        let http = sweep_http(&[("foo", "1.9", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let dry_run = dry();
+        let watcher = watcher_with_http(http, dry_run);
+        let overrides =
+            overrides_for("package_overrides:\n  foo:\n    skip: deliberately pinned upstream\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.checked, 0);
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Skip);
+        assert_eq!(coverage.notes[0].reason, "deliberately pinned upstream");
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would-skip foo: deliberately pinned upstream"]
+        );
+        // The skip never probed the package: no collector read ran.
+        assert!(http.gets().is_empty());
+    }
+
+    #[test]
+    fn skip_beats_pin_for_the_same_package() {
+        let http = sweep_http(&[("foo", "1.9", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides =
+            overrides_for("package_overrides:\n  foo:\n    skip: skip wins\n    pin: 1.9\n");
+        let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
+        assert!(entries.is_empty());
+        // One note, the skip — never probed, so no pin note either.
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Skip);
+        assert_eq!(coverage.notes[0].reason, "skip wins");
+        assert!(http.gets().is_empty());
+    }
+
+    #[test]
+    fn lockstep_entry_needs_its_partner_in_the_same_sweep() {
+        let overrides = overrides_for(
+            "packages:\n  - foo\n  - bar\npackage_overrides:\n  foo:\n    lockstep_with: bar\n",
+        );
+        // Both have candidates: both queue.
+        let http = sweep_http(&[("foo", "1.9", "2.0"), ("bar", "1.9", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["foo", "bar"], &overrides);
+        assert_eq!(entries.len(), 2);
+        assert!(coverage.notes.is_empty());
+        // Only foo has a candidate: foo notes the missing partner.
+        let http = sweep_http(&[("foo", "1.9", "2.0"), ("bar", "2.0", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["foo", "bar"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].package, "foo");
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Lockstep);
+        assert!(
+            coverage.notes[0].reason.contains("bar"),
+            "note names the missing partner: {}",
+            coverage.notes[0].reason
+        );
+        // A chain drops in order: C is up to date, so B drops, then
+        // A drops on B — one pass would keep A on B's pre-drop entry.
+        let overrides = overrides_for(
+            "packages:\n  - a\n  - b\n  - c\npackage_overrides:\n  a:\n    lockstep_with: b\n  b:\n    lockstep_with: c\n",
+        );
+        let http = sweep_http(&[
+            ("a", "1.9", "2.0"),
+            ("b", "1.9", "2.0"),
+            ("c", "2.0", "2.0"),
+        ]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let (entries, coverage) = watcher.check_packages(&["a", "b", "c"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 2);
+        assert!(coverage
+            .notes
+            .iter()
+            .any(|note| note.package == "a" && note.override_applied == OverrideKind::Lockstep));
+        assert!(coverage
+            .notes
+            .iter()
+            .any(|note| note.package == "b" && note.override_applied == OverrideKind::Lockstep));
+    }
+
+    #[test]
+    fn lockstep_drop_reports_a_skip_without_a_queue_message_in_dry_run() {
+        // The finding: the sweep printed "would queue" when the
+        // candidate was found, before the lockstep filter dropped
+        // it — the dry run said it would queue A while the sweep
+        // removed A. A missing partner now yields only its skip
+        // reason, never a queue message.
+        let overrides = overrides_for(
+            "packages:\n  - foo\n  - bar\npackage_overrides:\n  foo:\n    lockstep_with: bar\n",
+        );
+        let http = sweep_http(&[("foo", "1.9", "2.0"), ("bar", "2.0", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let dry_run = dry();
+        let watcher = watcher_with_http(http, dry_run);
+        let (entries, coverage) = watcher.check_packages(&["foo", "bar"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(
+            dry_run.plan(),
+            vec!["[dry-run] would-skip foo: lockstep partner bar has no candidate in this sweep"]
+        );
+    }
+
+    #[test]
+    fn lockstep_transitive_drop_reports_each_skip_without_queue_messages_in_dry_run() {
+        // A chain drops in order (C up to date, so B drops, then A
+        // drops on B): every suppression reports its skip reason
+        // and no dropped package prints a queue message.
+        let overrides = overrides_for(
+            "packages:\n  - a\n  - b\n  - c\npackage_overrides:\n  a:\n    lockstep_with: b\n  b:\n    lockstep_with: c\n",
+        );
+        let http = sweep_http(&[
+            ("a", "1.9", "2.0"),
+            ("b", "1.9", "2.0"),
+            ("c", "2.0", "2.0"),
+        ]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let dry_run = dry();
+        let watcher = watcher_with_http(http, dry_run);
+        let (entries, coverage) = watcher.check_packages(&["a", "b", "c"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 2);
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would-skip a: lockstep partner b has no candidate in this sweep",
+                "[dry-run] would-skip b: lockstep partner c has no candidate in this sweep",
+            ]
+        );
+    }
+
+    #[test]
+    fn lockstep_survivors_still_report_queue_decisions_in_dry_run() {
+        // Both partners have candidates: both survive lockstep and
+        // both queue decisions print, with no skip reason.
+        let overrides = overrides_for(
+            "packages:\n  - foo\n  - bar\npackage_overrides:\n  foo:\n    lockstep_with: bar\n",
+        );
+        let http = sweep_http(&[("foo", "1.9", "2.0"), ("bar", "1.9", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let dry_run = dry();
+        let watcher = watcher_with_http(http, dry_run);
+        let (entries, coverage) = watcher.check_packages(&["foo", "bar"], &overrides);
+        assert_eq!(entries.len(), 2);
+        assert!(coverage.notes.is_empty());
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would queue: bar 1.9 -> 2.0 (source: repology)",
+                "[dry-run] would queue: foo 1.9 -> 2.0 (source: repology)",
+            ]
+        );
     }
 }

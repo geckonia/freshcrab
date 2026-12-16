@@ -125,12 +125,51 @@ targets:
 packages:
   - curl
   - git
+  # `foo` and `bar` are the lockstep pair below: a lockstep partner
+  # must be a watched package when the list names one.
+  - foo
+  - bar
+  # The overridden packages below: an override names a watched
+  # package when the list names one.
+  - ffmpeg-4
+  - rust
+  - python3-requests
+  - gcc13
 
 # Outside auto-update:
 exclusions:
   - gcc
   - qemu
   - kernel
+
+# Per-package watcher overrides: a pin, a tracked upstream stream, a
+# lockstep partner, or a skip with a reason. One override per package;
+# the fields combine, except `skip`, which wins over every other field
+# for that package. An override never silently drops a package: what it
+# suppresses shows up as a note in the report-only feed, with the reason.
+package_overrides:
+  # Never bump past 4.7.1: a newer candidate notes, never queues.
+  ffmpeg-4:
+    pin: 4.7.1
+  # Only the `rust-v*` tags of the monorepo count for this package;
+  # the sibling `rusty-v8-*` stream never yields a candidate.
+  rust:
+    track:
+      forge: github
+      repo: rust-lang/rust
+      tag_prefix: rust-v
+  # Only PyPI's version counts for this package.
+  python3-requests:
+    track:
+      registry: pypi
+  # Deliberately pinned upstream: never yields an entry; the reason
+  # rides the feed note.
+  gcc13:
+    skip: "deliberately pinned to the GCC 13 line"
+  # Valid only with its partner: an entry only when the partner also
+  # has a candidate in this sweep.
+  foo:
+    lockstep_with: bar
 
 concurrency: 4
 # 0 means unlimited.

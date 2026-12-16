@@ -174,15 +174,36 @@ pub(crate) fn summarize(
 /// confirms the primary candidate, that also confirms it. An upstream
 /// check that errors fails the confirmation (the caller logs it): a
 /// garbage upstream response never reads as "no release".
+/// `tag_filter` is the package's tag-stream selector, when it tracks one:
+/// with a filter only the checker path confirms, never the shortcuts
+/// below — the collectors cannot tell a sibling tag stream from the
+/// tracked one, so their agreement is not a confirmation.
 pub fn confirmed_candidate(
     candidates: &[Candidate],
     upstream: Option<&dyn upstream::UpstreamChecker>,
     package: &str,
+    tag_filter: Option<&upstream::TagFilter>,
 ) -> Result<Option<Candidate>, HttpError> {
     let Some(primary) = candidates.first().cloned() else {
         return Ok(None);
     };
     let version = primary.version.clone();
+
+    // A tag track narrows confirmation to the upstream checker: the
+    // collector shortcuts below cannot verify a tag stream, so they
+    // never confirm a tracked package — a sibling stream's version
+    // that two collectors agree on still needs a tag on the tracked
+    // stream. Without a checker nothing confirms: the caller notes
+    // the unverifiable track instead of queueing on it.
+    if let Some(filter) = tag_filter {
+        let Some(checker) = upstream else {
+            return Ok(None);
+        };
+        if checker.confirm_tagged(package, &version, filter)? {
+            return Ok(Some(primary));
+        }
+        return Ok(None);
+    }
 
     // A multi-source candidate (e.g. Repology `newest` in at least two
     // distinct repos) confirms on its own.
@@ -272,7 +293,7 @@ mod tests {
     #[test]
     fn repology_newest_confirms_on_its_own() {
         let candidates = vec![candidate("repology", "2.0", true)];
-        let confirmed = confirmed_candidate(&candidates, None, "foo")
+        let confirmed = confirmed_candidate(&candidates, None, "foo", None)
             .unwrap()
             .unwrap();
         assert_eq!(confirmed.version, "2.0");
@@ -285,7 +306,7 @@ mod tests {
             candidate("anitya", "2.0", false),
             candidate("distrowatch", "2.0", false),
         ];
-        let confirmed = confirmed_candidate(&candidates, None, "foo")
+        let confirmed = confirmed_candidate(&candidates, None, "foo", None)
             .unwrap()
             .unwrap();
         assert_eq!(confirmed.version, "2.0");
@@ -296,13 +317,19 @@ mod tests {
     #[test]
     fn single_non_multi_source_collector_does_not_confirm() {
         let candidates = vec![candidate("distrowatch", "2.0", false)];
-        assert_eq!(confirmed_candidate(&candidates, None, "foo"), Ok(None));
+        assert_eq!(
+            confirmed_candidate(&candidates, None, "foo", None),
+            Ok(None)
+        );
     }
 
     #[test]
     fn no_candidates_means_none() {
         let candidates: Vec<Candidate> = vec![];
-        assert_eq!(confirmed_candidate(&candidates, None, "foo"), Ok(None));
+        assert_eq!(
+            confirmed_candidate(&candidates, None, "foo", None),
+            Ok(None)
+        );
     }
 
     struct FailingUpstream;
@@ -319,8 +346,83 @@ mod tests {
         // "no release" — the caller logs it and treats the
         // candidate as unconfirmed.
         let candidates = vec![candidate("distrowatch", "2.0", false)];
-        let err = confirmed_candidate(&candidates, Some(&FailingUpstream), "foo").unwrap_err();
+        let err =
+            confirmed_candidate(&candidates, Some(&FailingUpstream), "foo", None).unwrap_err();
         assert!(matches!(err, HttpError::Other(_)));
+    }
+
+    #[test]
+    fn tag_filter_confirms_only_the_tracked_stream() {
+        use crate::http::FakeHttpClient;
+        // The sibling stream has 2.0; the tracked stream stops at 1.9.
+        let http = FakeHttpClient::new().with(
+            "https://api.github.com/repos/owner/rust/releases?per_page=100",
+            r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v1.9"}]"#,
+        );
+        let checker = upstream::GithubReleasesChecker::new(&http, "owner/rust");
+        let filter = upstream::TagFilter::Prefix("rust-v".to_string());
+        // Two collectors agree on 2.0 — without the filter that would
+        // confirm. With it, only the checker path counts, and the
+        // sibling tag is not on the tracked stream.
+        let candidates = vec![
+            candidate("repology", "2.0", true),
+            candidate("anitya", "2.0", false),
+        ];
+        assert_eq!(
+            confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter)),
+            Ok(None)
+        );
+        // The tracked stream does have 2.0: it confirms.
+        let http = FakeHttpClient::new().with(
+            "https://api.github.com/repos/owner/rust/releases?per_page=100",
+            r#"[{"tag_name": "rusty-v8-2.0"}, {"tag_name": "rust-v2.0"}]"#,
+        );
+        let checker = upstream::GithubReleasesChecker::new(&http, "owner/rust");
+        assert_eq!(
+            confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter))
+                .unwrap()
+                .unwrap()
+                .version,
+            "2.0"
+        );
+    }
+
+    #[test]
+    fn tag_filter_without_a_checker_confirms_nothing() {
+        // Multi-source agreement is not a tag-stream proof: without a
+        // checker a tracked package never confirms.
+        let candidates = vec![candidate("repology", "2.0", true)];
+        let filter = upstream::TagFilter::Prefix("rust-v".to_string());
+        assert_eq!(
+            confirmed_candidate(&candidates, None, "rust", Some(&filter)),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn tag_regex_filter_matches_the_stream() {
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with(
+            "https://api.github.com/repos/owner/rust/releases?per_page=100",
+            r#"[{"tag_name": "rust-v2.0"}]"#,
+        );
+        let checker = upstream::GithubReleasesChecker::new(&http, "owner/rust");
+        let candidates = vec![candidate("repology", "2.0", true)];
+        let filter = upstream::TagFilter::Regex(regex::Regex::new("^rust-v").unwrap());
+        assert_eq!(
+            confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter))
+                .unwrap()
+                .unwrap()
+                .version,
+            "2.0"
+        );
+        // A regex that consumes the version matches nothing: the
+        // version follows the match, so `^rust-v2` leaves `.0`.
+        let filter = upstream::TagFilter::Regex(regex::Regex::new("^rust-v2").unwrap());
+        assert_eq!(
+            confirmed_candidate(&candidates, Some(&checker), "rust", Some(&filter)),
+            Ok(None)
+        );
     }
 
     #[test]

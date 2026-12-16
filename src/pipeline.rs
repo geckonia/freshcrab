@@ -2340,7 +2340,7 @@ pub fn run_pipeline_once(
                 .map(|s| s.as_str())
                 .filter(|p| config.watched(p))
                 .collect();
-            watcher.check_packages(&in_scope)
+            watcher.check_packages(&in_scope, &config.package_overrides)
         }
         None => {
             if !config.packages.is_empty() {
@@ -2350,7 +2350,7 @@ pub fn run_pipeline_once(
                     .map(|s| s.as_str())
                     .filter(|p| config.watched(p))
                     .collect();
-                watcher.check_packages(&in_scope)
+                watcher.check_packages(&in_scope, &config.package_overrides)
             } else {
                 // Maintained-only default: the packages the acting
                 // user maintains, intersected with Factory — or all
@@ -2364,7 +2364,7 @@ pub fn run_pipeline_once(
                 };
                 let candidates: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
                 let in_scope = poll_in_scope(&candidates, config, maintained.as_ref());
-                watcher.check_packages(&in_scope)
+                watcher.check_packages(&in_scope, &config.package_overrides)
             }
         }
     };
@@ -2463,6 +2463,15 @@ pub fn run_pipeline_once(
     record_coverage_states(queue, &coverage, dry_run);
     for warning in &coverage.warnings {
         eprintln!("updater discovery: {warning}");
+    }
+    // Override notes are stderr-visible in every mode, not only in
+    // the report-only feed: a dispatcher run prints no feed, so
+    // without this a skip would be silent there.
+    for note in &coverage.notes {
+        eprintln!(
+            "updater discovery: override {} for {}: {}",
+            note.override_applied, note.package, note.reason
+        );
     }
     match &coverage.verdict {
         crate::discovery::CoverageVerdict::Complete => {
@@ -9432,6 +9441,7 @@ mod discovery_tests {
             warnings: Vec::new(),
             failed: Vec::new(),
             verdict: CoverageVerdict::Complete,
+            notes: Vec::new(),
         };
         record_coverage_states(&mut queue, &coverage, &dry_run);
         // The done entry records the sweep's states like any other

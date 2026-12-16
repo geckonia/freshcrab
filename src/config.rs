@@ -3,7 +3,9 @@
 //! The config file is YAML, but only the documented subset is supported
 //! (see `docs/runbook.md`): top-level `key: value` scalars (string,
 //! integer, boolean) and top-level `key:` followed by `  - item` string
-//! lists, plus the `observer:`, `planner:`, and `agent:` sections. The file is
+//! lists, plus the `observer:`, `planner:`, and `agent:` sections and the
+//! `package_overrides:` section (one nested map per package, with a `track:`
+//! map inside it). The file is
 //! parsed with noyalib; a lexical pre-pass (`check_subset_syntax`)
 //! rejects the YAML the subset never allowed (inline flow syntax,
 //! `0x`/`0o`/`0b` integers, leading-zero integers, YAML 1.1 booleans,
@@ -11,7 +13,8 @@
 //! scalars, document markers, quoted keys, indented lines outside a
 //! section), so a bad config still fails fast instead of being
 //! silently misread. The parsed tree is then validated by `validate` —
-//! the domain rules (OBS names, forges, prices, priority overrides)
+//! the domain rules (OBS names, forges, prices, priority overrides,
+//! package overrides)
 //! are unchanged. Quoted escapes now follow YAML (double-quoted
 //! escapes unescape and single-quoted `''` doubling unquotes — the
 //! old parser kept the backslash and both quotes), and a bare `null`
@@ -100,6 +103,7 @@ const KNOWN_KEYS: &[&str] = &[
     "cleanup_usage_items_threshold",
     "cleanup_usage_bytes_threshold",
     "priority_overrides",
+    "package_overrides",
     "ui_bind",
     "ui_port",
     "ui_base_url",
@@ -175,6 +179,61 @@ impl Priority {
 pub struct PriorityOverride {
     pub handle: String,
     pub priority: Priority,
+}
+
+/// One per-package watcher override (the `package_overrides:`
+/// section in config.yaml): the package it names, and the fields
+/// that apply to it. One override per package — a duplicate
+/// package key is a config error — and the fields combine
+/// conjunctively, except `skip`, which wins over every other
+/// field for that package: a skipped package never yields an
+/// entry, whatever else its override says. The watcher applies
+/// these; the scope predicates (`Config::watched`,
+/// `watched_repository`, `watched_bug`) do not — a skipped
+/// package still reaches the watcher, so its note reaches the
+/// feed instead of the package silently leaving the scope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackageOverride {
+    pub package: String,
+    /// The upstream stream the package tracks, when it tracks one
+    /// narrower than the collectors' default.
+    pub track: Option<Track>,
+    /// The newest upstream version that may queue: a candidate
+    /// newer than this yields a note, not an entry.
+    pub pin: Option<String>,
+    /// The partner package a candidate is valid only with: an
+    /// entry only when the partner also yields a candidate in the
+    /// same sweep.
+    pub lockstep_with: Option<String>,
+    /// Skip the package: the reason it never yields an entry. The
+    /// reason rides the feed note, so the skip is never silent.
+    pub skip: Option<String>,
+}
+
+/// The upstream stream a package tracks (the `track:` map of a
+/// `package_overrides:` entry): which versions count as
+/// candidates for the package. Only the fields the watcher can
+/// honour through its collector/upstream paths are accepted — a
+/// field it cannot honour is a config error, never a silent
+/// no-op (see `parse_track`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Track {
+    /// Only candidates from this collector count (`repology`,
+    /// `anitya`, `pypi`, or `distrowatch`).
+    pub registry: Option<String>,
+    /// The forge that confirms the candidate (`github`, the only
+    /// forge with an upstream checker); needs `repo`.
+    pub forge: Option<String>,
+    /// The `owner/repo` the forge checker reads; needs `forge`.
+    pub repo: Option<String>,
+    /// Tags must start with this prefix (e.g. `rust-v` keeps the
+    /// `rusty-v8-*` stream out of a `rust` package).
+    pub tag_prefix: Option<String>,
+    /// Tags must match this regex — the alternative to
+    /// `tag_prefix`. The version follows the match: anchor the
+    /// regex to the stream prefix (e.g. `^rust-v`), never to the
+    /// version itself.
+    pub tag_regex: Option<String>,
 }
 
 /// The planner schedule (the `planner:` section of config.yaml):
@@ -655,6 +714,12 @@ pub struct Config {
     /// list): one entry per overridden item, in file order. Empty
     /// (the default) means no item is overridden.
     pub priority_overrides: Vec<PriorityOverride>,
+    /// The per-package watcher overrides (the
+    /// `package_overrides:` section): one entry per overridden
+    /// package, in file order. Empty (the default) means no
+    /// package is overridden. Applied by the watcher sweep, not
+    /// by the scope predicates — see `PackageOverride`.
+    pub package_overrides: Vec<PackageOverride>,
     /// The web UI bind address: the dashboard
     /// listens on this address. Default `127.0.0.1` (loopback).
     /// Host-local reachability assumes that default, and the
@@ -741,6 +806,7 @@ impl Default for Config {
             cleanup_usage_items_threshold: 0,
             cleanup_usage_bytes_threshold: 0,
             priority_overrides: Vec::new(),
+            package_overrides: Vec::new(),
             ui_bind: DEFAULT_UI_BIND.to_string(),
             ui_port: DEFAULT_UI_PORT,
             ui_base_url: None,
@@ -756,6 +822,16 @@ impl Config {
             .iter()
             .find(|e| e.handle == handle)
             .map(|e| e.priority)
+    }
+
+    /// The watcher override for `package`, if one is configured.
+    /// One override per package, so the first match is the only
+    /// match; the watcher reads it on every sweep, so editing the
+    /// config takes effect with no restart.
+    pub fn package_override(&self, package: &str) -> Option<&PackageOverride> {
+        self.package_overrides
+            .iter()
+            .find(|entry| entry.package == package)
     }
 
     /// The priority class `handle` dispatches as: its override when
@@ -984,7 +1060,8 @@ fn strip_comment(line: &str) -> &str {
 /// rejected them.
 /// The check is lexical — quote- and comment-aware — and mirrors
 /// the old hand-rolled parser's state machine: a `key:` with no
-/// value opens a list (or, for `observer:`/`planner:`/`agent:`, a section),
+/// value opens a list (or, for `observer:`/`planner:`/`agent:`/
+/// `package_overrides:`, a section),
 /// a `key: value` line closes it, and a list item belongs to the
 /// most recent open list. It never decides validity beyond these
 /// shapes; types and values are the parser's and `validate`'s job.
@@ -1006,6 +1083,19 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
     let mut list_key: Option<&str> = None;
     let mut seen_top: HashSet<&str> = HashSet::new();
     let mut seen_section: HashSet<&str> = HashSet::new();
+    // The `package_overrides:` section nests one map per package,
+    // and a `track:` map inside it — three levels the flat section
+    // machine never allowed. The per-level duplicate sets are
+    // cleared when their parent opens (a new package clears the
+    // override fields, a new `track:` clears the track fields),
+    // so the same field name under two packages never trips the
+    // flat section's duplicate check.
+    let mut in_package_overrides = false;
+    let mut seen_packages: HashSet<String> = HashSet::new();
+    let mut seen_override_fields: HashSet<String> = HashSet::new();
+    let mut seen_track_fields: HashSet<String> = HashSet::new();
+    let mut in_package = false;
+    let mut in_track = false;
     for (lineno, raw_line) in text.lines().enumerate() {
         let lineno = lineno + 1;
         if raw_line.contains('\t') {
@@ -1032,9 +1122,31 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
                 "line {lineno}: directives are not in the config subset"
             )));
         }
+        let indented = line.starts_with(' ');
+        // An indent-0 line is a top-level construct: it closes the
+        // `package_overrides:` section (package keys live at 2
+        // spaces, fields at 4, track fields at 6), so a top-level
+        // key -- or a top-level list item -- after the section parses
+        // as itself instead of tripping the section's indentation
+        // rules. Without this the section state leaked past its end:
+        // the `in_package_overrides` branch below ran before the
+        // indent test, and its reset in the `!indented` block was
+        // unreachable for those lines. The reset below repeats it
+        // for key lines; this one runs before the list-item branch,
+        // which otherwise sees the stale state first.
+        if !indented {
+            in_package_overrides = false;
+            in_package = false;
+            in_track = false;
+        }
         // A list item belongs to the most recent `key:` with no
         // value, at the top level or inside a section.
         if let Some(item) = trimmed.strip_prefix("- ") {
+            if in_package_overrides {
+                return Err(ConfigError(format!(
+                    "line {lineno}: list items are not allowed in package_overrides"
+                )));
+            }
             if !list_open {
                 return Err(ConfigError(format!(
                     "line {lineno}: list item without a preceding key"
@@ -1057,7 +1169,6 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
         if trimmed == "-" {
             return Err(ConfigError(format!("line {lineno}: empty list item")));
         }
-        let indented = line.starts_with(' ');
         if indented && !section_open {
             return Err(ConfigError(format!(
                 "line {lineno}: unexpected indentation (only list items may be indented)"
@@ -1102,7 +1213,92 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
         if key.contains(' ') {
             return Err(ConfigError(format!("line {lineno}: invalid key {key:?}")));
         }
-        if indented {
+        if in_package_overrides {
+            // The `package_overrides:` section nests one map per
+            // package, and a `track:` map inside it — three levels
+            // the flat section machine never allowed, so this
+            // section has its own depth rules instead of the flat
+            // duplicate and list state below: package keys at 2
+            // spaces, override fields at 4, track fields at 6. A
+            // list never opens here; the shared value check below
+            // still runs for the field values.
+            let trimmed_value = value.trim();
+            let indent = line.len() - line.trim_start().len();
+            match indent {
+                2 => {
+                    // A package key opens its override map: it
+                    // takes no value, and a second entry for the
+                    // same package is a duplicate.
+                    if !trimmed_value.is_empty() {
+                        return Err(ConfigError(format!(
+                            "line {lineno}: package_overrides entries must be mappings (a package name followed by indented fields), got {trimmed:?}"
+                        )));
+                    }
+                    if !seen_packages.insert(key.to_string()) {
+                        return Err(ConfigError(format!(
+                            "line {lineno}: duplicate package_overrides entry {key:?}"
+                        )));
+                    }
+                    seen_override_fields.clear();
+                    seen_track_fields.clear();
+                    in_package = true;
+                    in_track = false;
+                    list_open = false;
+                    list_key = None;
+                }
+                4 => {
+                    if !in_package {
+                        return Err(ConfigError(format!(
+                            "line {lineno}: package_overrides field {key:?} without a package above it"
+                        )));
+                    }
+                    if !seen_override_fields.insert(key.to_string()) {
+                        return Err(ConfigError(format!(
+                            "line {lineno}: duplicate package_overrides field {key:?}"
+                        )));
+                    }
+                    // Only `track:` opens a nested map; every
+                    // other field takes its value on the line.
+                    if trimmed_value.is_empty() {
+                        if key != "track" {
+                            return Err(ConfigError(format!(
+                                "line {lineno}: package_overrides field {key:?} needs a value"
+                            )));
+                        }
+                        seen_track_fields.clear();
+                        in_track = true;
+                    } else {
+                        in_track = false;
+                    }
+                    list_open = false;
+                    list_key = None;
+                }
+                6 => {
+                    if !in_track {
+                        return Err(ConfigError(format!(
+                            "line {lineno}: package_overrides track field {key:?} without a track: above it"
+                        )));
+                    }
+                    if !seen_track_fields.insert(key.to_string()) {
+                        return Err(ConfigError(format!(
+                            "line {lineno}: duplicate package_overrides track field {key:?}"
+                        )));
+                    }
+                    if trimmed_value.is_empty() {
+                        return Err(ConfigError(format!(
+                            "line {lineno}: package_overrides track field {key:?} needs a value"
+                        )));
+                    }
+                    list_open = false;
+                    list_key = None;
+                }
+                _ => {
+                    return Err(ConfigError(format!(
+                        "line {lineno}: unexpected indentation in package_overrides (package keys at 2 spaces, fields at 4, track fields at 6)"
+                    )));
+                }
+            }
+        } else if indented {
             if !seen_section.insert(key) {
                 return Err(ConfigError(format!("line {lineno}: duplicate key {key}")));
             }
@@ -1114,16 +1310,25 @@ fn check_subset_syntax(text: &str) -> Result<(), ConfigError> {
             list_open = false;
             section_open = false;
             list_key = None;
+            in_package_overrides = false;
+            in_package = false;
+            in_track = false;
             if value.is_empty() {
                 if key == "observer" || key == "planner" || key == "agent" {
                     section_open = true;
                     seen_section.clear();
+                } else if key == "package_overrides" {
+                    section_open = true;
+                    in_package_overrides = true;
+                    seen_packages.clear();
+                    seen_override_fields.clear();
+                    seen_track_fields.clear();
                 } else {
                     list_open = true;
                     list_key = Some(key);
                 }
             }
-        } else {
+        } else if !in_package_overrides {
             // A section subkey with no value starts a list;
             // `subkey: value` closes it.
             list_open = value.is_empty();
@@ -1151,7 +1356,7 @@ fn is_null_scalar(value: &str) -> bool {
 }
 
 /// Whether `key` takes a list or a section value: the top-level
-/// list keys and the three sections, plus `prices:` inside the
+/// list keys and the four sections, plus `prices:` inside the
 /// `observer:` section (`in_section`).
 fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
     if in_section {
@@ -1169,6 +1374,7 @@ fn is_list_or_section_key(key: &str, in_section: bool) -> bool {
                 | "jira_projects"
                 | "github_repos"
                 | "priority_overrides"
+                | "package_overrides"
                 | "observer"
                 | "planner"
                 | "agent"
@@ -1598,10 +1804,13 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     validate_jira_built_jql_len(&jira_search, &jira_projects, &jira_assignees)?;
     let observer = require_observer(map)?;
     let agent = require_agent(map, &observer.model_prices)?;
+    let packages = validate_packages(require_list(map, "packages")?)?;
+    let exclusions = require_list(map, "exclusions")?;
+    let package_overrides = validate_package_overrides(map, &packages, &exclusions)?;
 
     Ok(Config {
-        packages: validate_packages(require_list(map, "packages")?)?,
-        exclusions: require_list(map, "exclusions")?,
+        packages,
+        exclusions,
         targets: require_targets(map)?,
         concurrency: require_int(map, "concurrency", 1, u32::MAX as i64)? as u32,
         daily_sr_cap: require_capped_u32(map, "daily_sr_cap", 10)?,
@@ -1701,6 +1910,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
             i64::MAX,
         )? as u64,
         priority_overrides: validate_priority_overrides(require_list(map, "priority_overrides")?)?,
+        package_overrides,
         ui_bind: validate_ui_bind(require_string(map, "ui_bind")?)?,
         ui_port: require_int(map, "ui_port", 1, 65535)? as u16,
         ui_base_url,
@@ -1811,6 +2021,317 @@ fn validate_priority_overrides(
         }
     }
     Ok(entries)
+}
+
+/// The known keys of one `package_overrides:` entry.
+const OVERRIDE_KEYS: &[&str] = &["track", "pin", "lockstep_with", "skip"];
+
+/// The known keys of a `track:` map. `subdirectory` is known
+/// but unsupported — `parse_track` rejects it outright, so a
+/// config asking for it fails loudly instead of loading as if
+/// the field did not exist.
+const TRACK_KEYS: &[&str] = &[
+    "registry",
+    "forge",
+    "repo",
+    "tag_prefix",
+    "tag_regex",
+    "subdirectory",
+];
+
+/// The collectors a `track registry:` may name: the watcher's
+/// four collector names, exactly as `Collector::name` reports
+/// them.
+const TRACK_REGISTRIES: &[&str] = &["repology", "anitya", "pypi", "distrowatch"];
+
+/// Validate the `package_overrides` section at config load: one
+/// override per package, each a mapping of the known override
+/// keys (see `PackageOverride`). Unknown override or track keys
+/// fail; a `track` field the watcher cannot honour
+/// (`subdirectory`) fails with its own message, never silently.
+/// `lockstep_with` is checked in a second pass, once every
+/// override is known: the partner must be a valid package name,
+/// not the package itself, not excluded, not skipped, and — when
+/// `packages` names the watch list — a member of it. The
+/// overridden package itself gets the same membership check in
+/// that pass, so a typo'd override name fails load instead of
+/// silently never applying. With an empty `packages` list the
+/// load cannot know the Factory list, so any valid name passes
+/// and a partner with no candidate in the sweep notes at runtime.
+fn validate_package_overrides(
+    map: &serde_yaml::Mapping,
+    packages: &[String],
+    exclusions: &[String],
+) -> Result<Vec<PackageOverride>, ConfigError> {
+    let Some(section) = map.get("package_overrides") else {
+        return Ok(Vec::new());
+    };
+    if matches!(section, serde_yaml::Value::Null) {
+        return Ok(Vec::new());
+    }
+    let serde_yaml::Value::Mapping(section) = section else {
+        return Err(ConfigError(
+            "package_overrides: expected a section".to_string(),
+        ));
+    };
+    let mut overrides: Vec<PackageOverride> = Vec::new();
+    for (key, value) in section {
+        let package = key_as_str(key);
+        if !valid_obs_name(&package) {
+            return Err(ConfigError(format!(
+                "package_overrides {package:?}: expected a valid OBS package name"
+            )));
+        }
+        let serde_yaml::Value::Mapping(override_map) = value else {
+            return Err(ConfigError(format!(
+                "package_overrides {package}: expected an override mapping"
+            )));
+        };
+        check_unknown_keys(
+            override_map,
+            OVERRIDE_KEYS,
+            &format!("package_overrides {package}"),
+            &[],
+        )?;
+        let track = parse_track(&package, override_map.get("track"))?;
+        let pin = match override_map.get("pin") {
+            None => None,
+            Some(value) => Some(require_pin(&package, value)?),
+        };
+        let lockstep_with = match override_map.get("lockstep_with") {
+            None => None,
+            Some(serde_yaml::Value::String(s)) => {
+                let partner = s.trim();
+                if !valid_obs_name(partner) {
+                    return Err(ConfigError(format!(
+                        "package_overrides {package} lockstep_with: expected a valid OBS package name, got {s:?}"
+                    )));
+                }
+                Some(partner.to_string())
+            }
+            Some(_) => {
+                return Err(ConfigError(format!(
+                    "package_overrides {package} lockstep_with: expected a string"
+                )));
+            }
+        };
+        if let Some(partner) = &lockstep_with {
+            if partner == &package {
+                return Err(ConfigError(format!(
+                    "package_overrides {package} lockstep_with: a package cannot lockstep with itself"
+                )));
+            }
+        }
+        let skip = match override_map.get("skip") {
+            None => None,
+            Some(serde_yaml::Value::String(s)) => {
+                let reason = s.trim();
+                if reason.is_empty() {
+                    return Err(ConfigError(format!(
+                        "package_overrides {package} skip: the reason must be non-empty"
+                    )));
+                }
+                Some(reason.to_string())
+            }
+            Some(_) => {
+                return Err(ConfigError(format!(
+                    "package_overrides {package} skip: expected a string"
+                )));
+            }
+        };
+        if track.is_none() && pin.is_none() && lockstep_with.is_none() && skip.is_none() {
+            return Err(ConfigError(format!(
+                "package_overrides {package}: the override names no field (pin, track, lockstep_with, or skip)"
+            )));
+        }
+        overrides.push(PackageOverride {
+            package,
+            track,
+            pin,
+            lockstep_with,
+            skip,
+        });
+    }
+    for entry in &overrides {
+        // The overridden package itself must be watched when the
+        // list names one: a typo'd name (say `ffmpeg4:` for
+        // `ffmpeg-4:`) would otherwise load fine and silently
+        // never apply, leaving the package queued or bumped as if
+        // unprotected. Same rule as the lockstep partner below.
+        if !packages.is_empty() && !packages.iter().any(|p| p == &entry.package) {
+            return Err(ConfigError(format!(
+                "package_overrides {}: package {:?} is not a watched package",
+                entry.package, entry.package
+            )));
+        }
+        let Some(partner) = &entry.lockstep_with else {
+            continue;
+        };
+        if exclusions.iter().any(|e| e == partner) {
+            return Err(ConfigError(format!(
+                "package_overrides {} lockstep_with: partner {partner:?} is excluded and can never yield a candidate",
+                entry.package
+            )));
+        }
+        if overrides
+            .iter()
+            .any(|other| other.package == *partner && other.skip.is_some())
+        {
+            return Err(ConfigError(format!(
+                "package_overrides {} lockstep_with: partner {partner:?} is skipped and can never yield a candidate",
+                entry.package
+            )));
+        }
+        if !packages.is_empty() && !packages.iter().any(|p| p == partner) {
+            return Err(ConfigError(format!(
+                "package_overrides {} lockstep_with: partner {partner:?} is not a watched package",
+                entry.package
+            )));
+        }
+    }
+    Ok(overrides)
+}
+
+/// The `pin:` value: a version string. A bare `4.7` parses as a
+/// YAML float, not a string, so a number is accepted too and read
+/// as its spelling — a pin is a version, and quoting every `x.y`
+/// pin would be a footgun. Anything else errors.
+fn require_pin(package: &str, value: &serde_yaml::Value) -> Result<String, ConfigError> {
+    let raw = match value {
+        serde_yaml::Value::String(s) => s.clone(),
+        serde_yaml::Value::Number(n) => n.to_string(),
+        _ => {
+            return Err(ConfigError(format!(
+                "package_overrides {package} pin: expected a string"
+            )));
+        }
+    };
+    let pin = raw.trim();
+    if pin.is_empty() || pin.contains(char::is_whitespace) {
+        return Err(ConfigError(format!(
+            "package_overrides {package} pin: expected a non-empty version with no whitespace, got {raw:?}"
+        )));
+    }
+    Ok(pin.to_string())
+}
+
+/// Validate one `track:` map (see `Track`): unknown sub-keys
+/// fail; `registry` must name a collector, `forge` only
+/// `github`, `forge` and `repo` need each other, `tag_prefix`
+/// and `tag_regex` are alternatives, and `subdirectory` is
+/// rejected outright — no collector reads subdirectory versions,
+/// so accepting it would silently ignore the operator's intent.
+/// An empty map names no stream and fails too.
+fn parse_track(
+    package: &str,
+    value: Option<&serde_yaml::Value>,
+) -> Result<Option<Track>, ConfigError> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let serde_yaml::Value::Mapping(track) = value else {
+        return Err(ConfigError(format!(
+            "package_overrides {package} track: expected a mapping"
+        )));
+    };
+    check_unknown_keys(
+        track,
+        TRACK_KEYS,
+        &format!("package_overrides {package} track"),
+        &[],
+    )?;
+    // Unsupported first: the config asks for something the
+    // watcher cannot honour, whatever else the track says.
+    if track.get("subdirectory").is_some() {
+        return Err(ConfigError(format!(
+            "package_overrides {package} track subdirectory: not supported by the watcher — no collector reads subdirectory versions"
+        )));
+    }
+    let string_field = |name: &str| -> Result<Option<String>, ConfigError> {
+        match track.get(name) {
+            None => Ok(None),
+            Some(serde_yaml::Value::String(s)) => {
+                let value = s.trim();
+                if value.is_empty() {
+                    return Err(ConfigError(format!(
+                        "package_overrides {package} track {name}: must be non-empty"
+                    )));
+                }
+                Ok(Some(value.to_string()))
+            }
+            Some(_) => Err(ConfigError(format!(
+                "package_overrides {package} track {name}: expected a string"
+            ))),
+        }
+    };
+    let registry = string_field("registry")?;
+    if let Some(registry) = &registry {
+        if !TRACK_REGISTRIES.contains(&registry.as_str()) {
+            return Err(ConfigError(format!(
+                "package_overrides {package} track registry: unknown collector {registry:?} (expected repology, anitya, pypi, or distrowatch)"
+            )));
+        }
+    }
+    let forge = string_field("forge")?;
+    if let Some(forge) = &forge {
+        if forge != "github" {
+            return Err(ConfigError(format!(
+                "package_overrides {package} track forge: unknown forge {forge:?} (only github has an upstream checker)"
+            )));
+        }
+    }
+    let repo = string_field("repo")?;
+    if let Some(repo) = &repo {
+        if !is_owner_repo(repo) {
+            return Err(ConfigError(format!(
+                "package_overrides {package} track repo: expected owner/repo, got {repo:?}"
+            )));
+        }
+    }
+    match (&forge, &repo) {
+        (Some(_), None) => {
+            return Err(ConfigError(format!(
+                "package_overrides {package} track forge: a forge needs a repo (owner/repo)"
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(ConfigError(format!(
+                "package_overrides {package} track repo: a repo needs a forge"
+            )));
+        }
+        _ => {}
+    }
+    let tag_prefix = string_field("tag_prefix")?;
+    let tag_regex = string_field("tag_regex")?;
+    if let Some(pattern) = &tag_regex {
+        if let Err(e) = regex::Regex::new(pattern) {
+            return Err(ConfigError(format!(
+                "package_overrides {package} track tag_regex: invalid regex {pattern:?}: {e}"
+            )));
+        }
+    }
+    if tag_prefix.is_some() && tag_regex.is_some() {
+        return Err(ConfigError(format!(
+            "package_overrides {package} track: tag_prefix and tag_regex are alternatives, set one"
+        )));
+    }
+    if registry.is_none()
+        && forge.is_none()
+        && repo.is_none()
+        && tag_prefix.is_none()
+        && tag_regex.is_none()
+    {
+        return Err(ConfigError(format!(
+            "package_overrides {package} track: the track names no field (registry, forge, tag_prefix, or tag_regex)"
+        )));
+    }
+    Ok(Some(Track {
+        registry,
+        forge,
+        repo,
+        tag_prefix,
+        tag_regex,
+    }))
 }
 
 /// The one handle rule for priority overrides: non-empty with no
@@ -4759,6 +5280,272 @@ mod tests {
         assert!(load_config_text("priority_overrides:\n  - my pkg:security\n").is_err());
         // Empty list is the default.
         assert!(load_config_text("").unwrap().priority_overrides.is_empty());
+    }
+
+    #[test]
+    fn package_overrides_parse() {
+        let cfg = load_config_text(
+            "packages:\n  - foo\n  - bar\n  - ffmpeg-4\n  - rust\n  - requests\n  - qux\n  - skipped\n  - both\npackage_overrides:\n  foo:\n    pin: 4.7.1\n  bar:\n    lockstep_with: foo\n  ffmpeg-4:\n    pin: 4.7\n  rust:\n    track:\n      forge: github\n      repo: rust-lang/rust\n      tag_prefix: rust-v\n  requests:\n    track:\n      registry: pypi\n  qux:\n    track:\n      tag_regex: ^qux-v\n  skipped:\n    skip: deliberately pinned upstream\n  both:\n    skip: skip wins over the pin\n    pin: 1.0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.package_overrides,
+            vec![
+                PackageOverride {
+                    package: "foo".to_string(),
+                    track: None,
+                    pin: Some("4.7.1".to_string()),
+                    lockstep_with: None,
+                    skip: None,
+                },
+                PackageOverride {
+                    package: "bar".to_string(),
+                    track: None,
+                    pin: None,
+                    lockstep_with: Some("foo".to_string()),
+                    skip: None,
+                },
+                PackageOverride {
+                    package: "ffmpeg-4".to_string(),
+                    track: None,
+                    pin: Some("4.7".to_string()),
+                    lockstep_with: None,
+                    skip: None,
+                },
+                PackageOverride {
+                    package: "rust".to_string(),
+                    track: Some(Track {
+                        registry: None,
+                        forge: Some("github".to_string()),
+                        repo: Some("rust-lang/rust".to_string()),
+                        tag_prefix: Some("rust-v".to_string()),
+                        tag_regex: None,
+                    }),
+                    pin: None,
+                    lockstep_with: None,
+                    skip: None,
+                },
+                PackageOverride {
+                    package: "requests".to_string(),
+                    track: Some(Track {
+                        registry: Some("pypi".to_string()),
+                        forge: None,
+                        repo: None,
+                        tag_prefix: None,
+                        tag_regex: None,
+                    }),
+                    pin: None,
+                    lockstep_with: None,
+                    skip: None,
+                },
+                PackageOverride {
+                    package: "qux".to_string(),
+                    track: Some(Track {
+                        registry: None,
+                        forge: None,
+                        repo: None,
+                        tag_prefix: None,
+                        tag_regex: Some("^qux-v".to_string()),
+                    }),
+                    pin: None,
+                    lockstep_with: None,
+                    skip: None,
+                },
+                PackageOverride {
+                    package: "skipped".to_string(),
+                    track: None,
+                    pin: None,
+                    lockstep_with: None,
+                    skip: Some("deliberately pinned upstream".to_string()),
+                },
+                PackageOverride {
+                    package: "both".to_string(),
+                    track: None,
+                    pin: Some("1.0".to_string()),
+                    lockstep_with: None,
+                    skip: Some("skip wins over the pin".to_string()),
+                },
+            ]
+        );
+        // A bare `4.7` pin parses as a YAML float and still loads.
+        assert_eq!(
+            cfg.package_override("ffmpeg-4").unwrap().pin.as_deref(),
+            Some("4.7")
+        );
+        assert!(cfg.package_override("missing").is_none());
+        // With no watch list, any valid lockstep partner loads: the
+        // load cannot know the Factory list, so the sweep notes at
+        // runtime when the partner has no candidate.
+        let cfg = load_config_text("package_overrides:\n  foo:\n    lockstep_with: baz\n").unwrap();
+        assert_eq!(
+            cfg.package_overrides[0].lockstep_with.as_deref(),
+            Some("baz")
+        );
+        // Empty section is the default.
+        assert!(load_config_text("").unwrap().package_overrides.is_empty());
+    }
+
+    #[test]
+    fn package_overrides_in_the_middle_of_the_config_loads() {
+        // Regression: the section used to swallow every top-level
+        // key after it -- the section state never reset on an
+        // indent-0 line, so `package_overrides:` anywhere but last
+        // failed the whole config load, including the runbook
+        // example (which puts `concurrency:` after the section).
+        // The runbook's own shape: packages, exclusions, the
+        // section, then top-level keys.
+        let cfg = load_config_text(
+            "packages:\n  - foo\n  - bar\n  - ffmpeg-4\nexclusions:\n  - gcc\npackage_overrides:\n  foo:\n    lockstep_with: bar\n  ffmpeg-4:\n    pin: 4.7.1\nconcurrency: 4\ndaily_sr_cap: 20\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.concurrency, 4);
+        assert_eq!(cfg.daily_sr_cap, Some(20));
+        assert_eq!(cfg.package_overrides.len(), 2);
+        assert_eq!(
+            cfg.packages,
+            vec!["foo".to_string(), "bar".to_string(), "ffmpeg-4".to_string()]
+        );
+    }
+
+    #[test]
+    fn package_overrides_followed_by_a_top_level_list_loads() {
+        // Same stale-state class as the key case, via the
+        // list-item branch: a top-level list after the section
+        // must parse as a list, not error as a section item. The
+        // items sit at indent 0, so the section state has to reset
+        // before the list-item branch runs.
+        let cfg =
+            load_config_text("package_overrides:\n  foo:\n    pin: 1.0\npackages:\n- foo\n- bar\n")
+                .unwrap();
+        assert_eq!(cfg.packages, vec!["foo".to_string(), "bar".to_string()]);
+        assert_eq!(cfg.package_overrides.len(), 1);
+    }
+
+    #[test]
+    fn runbook_example_config_loads() {
+        // The runbook's worked example is a whole config with
+        // `package_overrides:` in the middle and top-level keys
+        // after it: it must load as a whole, not just parse. The
+        // example's packages list names every overridden package,
+        // so the watch-list membership check passes too.
+        let runbook = include_str!("../docs/runbook.md");
+        let start = runbook.find("```yaml").expect("runbook example block") + "```yaml".len();
+        let rest = &runbook[start..];
+        let end = rest.find("\n```").expect("runbook example block end");
+        let cfg = load_config_text(rest[..end].trim_start_matches('\n')).unwrap();
+        assert_eq!(cfg.concurrency, 4);
+        assert_eq!(cfg.package_overrides.len(), 5);
+    }
+
+    #[test]
+    fn package_overrides_rejects_unwatched_package() {
+        // A typo'd override name loads fine and silently never
+        // applies when the watch list names packages: it must
+        // fail load, like a lockstep partner outside the list.
+        assert!(load_config_text(
+            "packages:\n  - ffmpeg-4\npackage_overrides:\n  ffmpeg4:\n    pin: 1.0\n"
+        )
+        .is_err());
+        // With no watch list the load cannot know the Factory
+        // list, so any valid name passes.
+        assert!(load_config_text("package_overrides:\n  ffmpeg4:\n    pin: 1.0\n").is_ok());
+    }
+
+    #[test]
+    fn package_overrides_rejects_unknown_keys() {
+        // Unknown override key.
+        assert!(load_config_text("package_overrides:\n  foo:\n    bogus: 1\n").is_err());
+        // Unknown track key.
+        assert!(
+            load_config_text("package_overrides:\n  foo:\n    track:\n      bogus: x\n").is_err()
+        );
+        // A near-miss top-level key is still the allowlist's job.
+        assert!(load_config_text("package_override:\n  foo:\n    pin: 1.0\n").is_err());
+    }
+
+    #[test]
+    fn package_overrides_rejects_malformed() {
+        // An override that names no field.
+        assert!(load_config_text("package_overrides:\n  foo:\n").is_err());
+        // A track that names no field.
+        assert!(load_config_text("package_overrides:\n  foo:\n    track:\n").is_err());
+        // An empty skip reason.
+        assert!(load_config_text("package_overrides:\n  foo:\n    skip: \"\"\n").is_err());
+        // A bad regex.
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      tag_regex: \"[\"\n"
+        )
+        .is_err());
+        // An unknown registry.
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      registry: bogus\n"
+        )
+        .is_err());
+        // An unknown forge.
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      forge: gitlab\n      repo: owner/repo\n"
+        )
+        .is_err());
+        // A forge without a repo, and a repo without a forge.
+        assert!(
+            load_config_text("package_overrides:\n  foo:\n    track:\n      forge: github\n")
+                .is_err()
+        );
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      repo: owner/repo\n"
+        )
+        .is_err());
+        // A bad repo shape.
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: not-a-repo\n"
+        )
+        .is_err());
+        // tag_prefix and tag_regex are alternatives.
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      tag_prefix: foo-v\n      tag_regex: ^foo-v\n"
+        )
+        .is_err());
+        // A subdirectory track is known but unsupported.
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      subdirectory: crates/foo\n"
+        )
+        .is_err());
+        // A package cannot lockstep with itself.
+        assert!(load_config_text(
+            "packages:\n  - foo\npackage_overrides:\n  foo:\n    lockstep_with: foo\n"
+        )
+        .is_err());
+        // A lockstep partner outside the watch list.
+        assert!(load_config_text(
+            "packages:\n  - foo\npackage_overrides:\n  foo:\n    lockstep_with: baz\n"
+        )
+        .is_err());
+        // A lockstep partner that is excluded.
+        assert!(load_config_text(
+            "packages:\n  - foo\n  - bar\nexclusions:\n  - bar\npackage_overrides:\n  foo:\n    lockstep_with: bar\n"
+        )
+        .is_err());
+        // A lockstep partner that is skipped.
+        assert!(load_config_text(
+            "packages:\n  - foo\n  - bar\npackage_overrides:\n  foo:\n    lockstep_with: bar\n  bar:\n    skip: never bump\n"
+        )
+        .is_err());
+        // A pin with whitespace is not a version.
+        assert!(load_config_text("package_overrides:\n  foo:\n    pin: \"4.7 beta\"\n").is_err());
+        // A package entry must be a mapping, not a scalar.
+        assert!(load_config_text("package_overrides:\n  foo: bar\n").is_err());
+        // A duplicate package, and a duplicate field.
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    pin: 1.0\n  foo:\n    pin: 2.0\n"
+        )
+        .is_err());
+        assert!(
+            load_config_text("package_overrides:\n  foo:\n    pin: 1.0\n    pin: 2.0\n").is_err()
+        );
+        // A field at package depth is a package key with a value.
+        assert!(load_config_text("package_overrides:\n  pin: 1.0\n").is_err());
+        // List items are not mappings.
+        assert!(load_config_text("package_overrides:\n  - foo\n").is_err());
     }
 
     #[test]
