@@ -98,7 +98,7 @@ use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC
 use serde::Serialize;
 
 use crate::config::{load_config, set_priority_override, valid_override_handle, Config, Priority};
-use crate::daemon::{effective_dry_run, PollSummary};
+use crate::daemon::{effective_dry_run, PollAttempt, PollCounters};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
@@ -237,9 +237,42 @@ pub(crate) struct CycleStatus {
     pub(crate) finished_at: Option<u64>,
 }
 
+/// The last successful poll's counters with their own time:
+/// the dashboard labels retained counters with the time the poll
+/// that produced them ran, never with the newer cycle finish
+/// time they sit next to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LastSuccessfulPoll {
+    pub(crate) at: u64,
+    pub(crate) counters: PollCounters,
+}
+
+/// The latest poll attempt the dashboard knows about: success,
+/// failure or skip, each with its own time — so a failed or
+/// skipped cycle never passes its counters off as fresh.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum LatestPollAttempt {
+    Succeeded { at: u64 },
+    Failed { at: u64, reason: String },
+    Skipped { at: u64, reason: String },
+}
+
+/// The poll state the daemon publishes: the last successful
+/// counters with their timestamp, plus the latest attempt's
+/// outcome. A failed or skipped cycle keeps the last success and
+/// records its own attempt; a successful one replaces both. The
+/// counters are the publishable half of the poll only — the
+/// internal down set never reaches the dashboard, so a read
+/// clones counters, never it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct PublishedPoll {
+    pub(crate) last_success: Option<LastSuccessfulPoll>,
+    pub(crate) latest: Option<LatestPollAttempt>,
+}
+
 /// The dashboard state the daemon publishes: the last snapshot
 /// and budget take, the cycle status, and the last cycle's poll
-/// summary. The daemon seeds it at startup and re-publishes at
+/// state. The daemon seeds it at startup and re-publishes at
 /// the end of every cycle; the server thread reads it under a
 /// `try_lock` and never blocks on a cycle for it.
 #[derive(Clone, Default)]
@@ -247,7 +280,7 @@ pub(crate) struct PublishedState {
     pub(crate) snapshot: Option<Arc<QueueSnapshot>>,
     pub(crate) budget: Option<Arc<BudgetTake>>,
     pub(crate) cycle: CycleStatus,
-    pub(crate) poll: Option<PollSummary>,
+    pub(crate) poll: Option<PublishedPoll>,
 }
 
 /// The read half of a published state: the snapshot and budget
@@ -258,7 +291,7 @@ pub(crate) struct PublishedRead {
     pub(crate) snapshot: Arc<QueueSnapshot>,
     pub(crate) budget: Arc<BudgetTake>,
     pub(crate) cycle: CycleStatus,
-    pub(crate) poll: Option<PollSummary>,
+    pub(crate) poll: Option<PublishedPoll>,
 }
 
 /// The state the server thread shares with the daemon: the
@@ -293,12 +326,17 @@ impl UiState {
     /// Publish the dashboard state at the end of a cycle (or the
     /// startup seed): a fresh snapshot and budget take from the
     /// queue and observer the daemon holds, plus the cycle's poll
-    /// summary and status. The takes are built before the swap,
+    /// attempt and status. The takes are built before the swap,
     /// and the swap is an RCU update on the current publication:
     /// a read loads the latest publication lock-free and never
     /// blocks on a cycle, and a concurrent decision refresh is
-    /// preserved, not clobbered. A cycle that recorded no poll
-    /// leaves the last poll in place. Both takes share one
+    /// preserved, not clobbered. An attempt updates the latest
+    /// outcome; only a successful one replaces the retained
+    /// counters, stamped with its own time — a failed or skipped
+    /// cycle leaves the last success in place, so the dashboard
+    /// shows the counters the poll that produced them ran with,
+    /// labelled with that poll's time. `None` (the startup seed)
+    /// records no attempt. Both takes share one
     /// captured instant, so the queue half's SR count and the
     /// budget half's spend are keyed to the same day even across
     /// a midnight UTC boundary.
@@ -306,7 +344,7 @@ impl UiState {
         &self,
         queue: &Queue,
         observer: &Observer,
-        poll: Option<PollSummary>,
+        attempt: Option<PollAttempt>,
         cycle: CycleStatus,
     ) {
         // Build the takes before the swap: the clones run while
@@ -327,12 +365,37 @@ impl UiState {
             let mut next = (**current).clone();
             next.snapshot = Some(Arc::clone(&snapshot));
             next.budget = Some(Arc::clone(&budget));
-            // A cycle that recorded no poll (skipped, throttled,
-            // failed) keeps the last cycle's poll: the dashboard shows
-            // the last poll that ran, not a blank for a cycle that did
-            // not poll.
-            if let Some(poll) = &poll {
-                next.poll = Some(poll.clone());
+            // A poll attempt updates the latest outcome; only a
+            // successful one replaces the retained counters, stamped
+            // with its own time. A failed or skipped cycle leaves
+            // the last success in place: the dashboard shows the
+            // last poll that ran, not a blank for a cycle that did
+            // not poll — labelled with that poll's time, never
+            // with the newer cycle finish time.
+            if let Some(attempt) = &attempt {
+                let mut poll = next.poll.clone().unwrap_or_default();
+                match attempt {
+                    PollAttempt::Succeeded { at, counters } => {
+                        poll.last_success = Some(LastSuccessfulPoll {
+                            at: *at,
+                            counters: counters.clone(),
+                        });
+                        poll.latest = Some(LatestPollAttempt::Succeeded { at: *at });
+                    }
+                    PollAttempt::Failed { at, reason } => {
+                        poll.latest = Some(LatestPollAttempt::Failed {
+                            at: *at,
+                            reason: reason.clone(),
+                        });
+                    }
+                    PollAttempt::Skipped { at, reason } => {
+                        poll.latest = Some(LatestPollAttempt::Skipped {
+                            at: *at,
+                            reason: reason.clone(),
+                        });
+                    }
+                }
+                next.poll = Some(poll);
             }
             next.cycle = cycle.clone();
             Arc::new(next)
@@ -921,13 +984,13 @@ fn budget_take_for_at(
 
 /// The dashboard request's one take: the queue snapshot and the
 /// budget take acquired together for this request, plus the cycle
-/// status and the last cycle's poll summary from the same
+/// status and the last cycle's poll state from the same
 /// published state. The budget stamp determines the day for both caps.
 struct DashboardSnapshot {
     snapshot: Arc<QueueSnapshot>,
     budget: Arc<BudgetTake>,
     cycle: CycleStatus,
-    poll: Option<PollSummary>,
+    poll: Option<PublishedPoll>,
 }
 
 /// One parsed HTTP request: the method, the path, the query
@@ -2028,6 +2091,47 @@ fn handle_review_decide(
     }
 }
 
+/// The published poll state as JSON: the latest attempt's
+/// outcome with its own time, and the last successful counters
+/// with theirs — the two times are separate fields, so a failed
+/// or skipped cycle can never pass retained counters off as
+/// fresh. `null` last success means no poll ever succeeded.
+fn poll_json(poll: &PublishedPoll) -> serde_json::Value {
+    let latest = match &poll.latest {
+        Some(LatestPollAttempt::Succeeded { at }) => {
+            serde_json::json!({"outcome": "succeeded", "at": at})
+        }
+        Some(LatestPollAttempt::Failed { at, reason }) => {
+            serde_json::json!({"outcome": "failed", "at": at, "reason": reason})
+        }
+        Some(LatestPollAttempt::Skipped { at, reason }) => {
+            serde_json::json!({"outcome": "skipped", "at": at, "reason": reason})
+        }
+        None => serde_json::Value::Null,
+    };
+    let last_success = poll.last_success.as_ref().map(|success| {
+        let counters = &success.counters;
+        serde_json::json!({
+            "at": success.at,
+            "items": counters.items,
+            "polled_forges": counters.polled_forges,
+            "skipped_down": counters.skipped_down,
+            "skipped_not_configured": counters.skipped_not_configured,
+            "truncated_forges": counters.truncated_forges,
+            "skipped_wrong_response": counters.skipped_wrong_response,
+            "upserted": counters.upserted,
+            "updated": counters.updated,
+            "skipped_unknown": counters.skipped_unknown,
+            "skipped_out_of_scope": counters.skipped_out_of_scope,
+            "marked_terminal": counters.marked_terminal,
+        })
+    });
+    serde_json::json!({
+        "latest": latest,
+        "last_success": last_success,
+    })
+}
+
 /// Route one request (§2.2): `GET /` is the dashboard, `GET
 /// /api/queue` the same list as JSON, `GET /api/budget` the
 /// budget panel as JSON, `GET /item?...` and `GET /api/item?...`
@@ -2142,19 +2246,7 @@ fn route(
                     "started_at": dashboard.cycle.started_at,
                     "finished_at": dashboard.cycle.finished_at,
                 },
-                "poll": dashboard.poll.as_ref().map(|poll| serde_json::json!({
-                    "items": poll.items,
-                    "polled_forges": poll.polled_forges,
-                    "skipped_down": poll.skipped_down,
-                    "skipped_not_configured": poll.skipped_not_configured,
-                    "truncated_forges": poll.truncated_forges,
-                    "skipped_wrong_response": poll.skipped_wrong_response,
-                    "upserted": poll.upserted,
-                    "updated": poll.updated,
-                    "skipped_unknown": poll.skipped_unknown,
-                    "skipped_out_of_scope": poll.skipped_out_of_scope,
-                    "marked_terminal": poll.marked_terminal,
-                })),
+                "poll": dashboard.poll.as_ref().map(poll_json),
             });
             Response::json(&body)
         }
@@ -2819,6 +2911,31 @@ fn forge_link_entry(entry: &QueueEntry) -> Option<String> {
     submission_url(&format!("obs:{sr_id}"), "", "")
 }
 
+/// One poll's counters as a dashboard line: the counts only,
+/// no time — the caller prefixes the time the poll that produced
+/// them ran.
+fn poll_counters_line(counters: &PollCounters) -> String {
+    let forges = if counters.polled_forges == 1 {
+        "1 forge".to_string()
+    } else {
+        format!("{} forges", counters.polled_forges)
+    };
+    format!(
+        "{} items from {} ({} down, {} unconfigured, {} truncated, {} malformed); ingest: {} new, {} updated, {} skipped, {} out of scope, {} marked terminal.",
+        counters.items,
+        forges,
+        counters.skipped_down,
+        counters.skipped_not_configured,
+        counters.truncated_forges,
+        counters.skipped_wrong_response,
+        counters.upserted,
+        counters.updated,
+        counters.skipped_unknown,
+        counters.skipped_out_of_scope,
+        counters.marked_terminal
+    )
+}
+
 /// The dashboard page (§2.3 + §2.4): the filter form, the list,
 /// and the store-read sections below it. `present` is the set of
 /// instance names still configured (for the orphaned section);
@@ -2835,7 +2952,7 @@ fn render_dashboard(
     query: &ListQuery,
     present: Option<&HashSet<String>>,
     cycle: &CycleStatus,
-    poll: Option<&PollSummary>,
+    poll: Option<&PublishedPoll>,
 ) -> String {
     // One instant for the whole render: the rows carry their ages
     // from the `now` the row builders ran on, and the loop prints
@@ -2861,7 +2978,12 @@ fn render_dashboard(
     ));
     // The daemon status, as-is: whether a cycle is running, when
     // the last one finished, and what its poll produced — an
-    // empty queue is a state to display, not an error.
+    // empty queue is a state to display, not an error. The poll
+    // lines carry the attempt's own time: the latest attempt
+    // first, then the retained counters with the time the poll
+    // that produced them ran, so a failed or skipped cycle never
+    // shows old counters next to the newer cycle finish time
+    // without saying whose they are.
     match (cycle.in_progress, cycle.started_at, cycle.finished_at) {
         (true, Some(started), Some(finished)) => {
             out.push_str(&format!(
@@ -2897,25 +3019,51 @@ fn render_dashboard(
     }
     match poll {
         Some(poll) => {
-            let forges = if poll.polled_forges == 1 {
-                "1 forge".to_string()
-            } else {
-                format!("{} forges", poll.polled_forges)
+            // The retained counters, when the latest attempt did
+            // not produce them: labelled with the time the poll
+            // that produced them ran.
+            let retained = |out: &mut String| {
+                if let Some(success) = &poll.last_success {
+                    out.push_str(&format!(
+                        "<p class=\"store-read\">Last successful poll at {}: {}.</p>\n",
+                        escape_html(&format_cycle_time(&success.at.to_string())),
+                        poll_counters_line(&success.counters)
+                    ));
+                }
             };
-            out.push_str(&format!(
-                "<p class=\"store-read\">Last poll: {} items from {} ({} down, {} unconfigured, {} truncated, {} malformed); ingest: {} new, {} updated, {} skipped, {} out of scope, {} marked terminal.</p>\n",
-                poll.items,
-                forges,
-                poll.skipped_down,
-                poll.skipped_not_configured,
-                poll.truncated_forges,
-                poll.skipped_wrong_response,
-                poll.upserted,
-                poll.updated,
-                poll.skipped_unknown,
-                poll.skipped_out_of_scope,
-                poll.marked_terminal
-            ));
+            match &poll.latest {
+                Some(LatestPollAttempt::Succeeded { at }) => {
+                    if let Some(success) = &poll.last_success {
+                        out.push_str(&format!(
+                            "<p class=\"store-read\">Last poll succeeded at {}: {}.</p>\n",
+                            escape_html(&format_cycle_time(&success.at.to_string())),
+                            poll_counters_line(&success.counters)
+                        ));
+                    } else {
+                        out.push_str(&format!(
+                            "<p class=\"store-read\">Last poll succeeded at {}.</p>\n",
+                            escape_html(&format_cycle_time(&at.to_string()))
+                        ));
+                    }
+                }
+                Some(LatestPollAttempt::Failed { at, reason }) => {
+                    out.push_str(&format!(
+                        "<p class=\"store-read\">Last poll failed at {}: {}.</p>\n",
+                        escape_html(&format_cycle_time(&at.to_string())),
+                        escape_html(reason)
+                    ));
+                    retained(&mut out);
+                }
+                Some(LatestPollAttempt::Skipped { at, reason }) => {
+                    out.push_str(&format!(
+                        "<p class=\"store-read\">Last poll skipped at {}: {}.</p>\n",
+                        escape_html(&format_cycle_time(&at.to_string())),
+                        escape_html(reason)
+                    ));
+                    retained(&mut out);
+                }
+                None => {}
+            }
         }
         None => {
             out.push_str("<p class=\"store-read\">No poll recorded for the last cycle.</p>\n");
@@ -6792,7 +6940,10 @@ mod tests {
                 state.publish(
                     &queue,
                     &observer,
-                    Some(PollSummary::default()),
+                    Some(PollAttempt::Succeeded {
+                        at: 1_700_000_000,
+                        counters: PollCounters::default(),
+                    }),
                     CycleStatus {
                         in_progress: false,
                         started_at: Some(1_700_000_000),
@@ -8031,11 +8182,14 @@ mod tests {
             dry_run_override: None,
         };
         assert!(state.read_published().is_none());
-        let poll = PollSummary {
-            items: 7,
-            polled_forges: 1,
-            skipped_out_of_scope: 7,
-            ..Default::default()
+        let attempt = PollAttempt::Succeeded {
+            at: 1_700_000_100,
+            counters: PollCounters {
+                items: 7,
+                polled_forges: 1,
+                skipped_out_of_scope: 7,
+                ..Default::default()
+            },
         };
         {
             let queue_guard = state.queue.lock().unwrap();
@@ -8043,7 +8197,7 @@ mod tests {
             state.publish(
                 &queue_guard,
                 &observer_guard,
-                Some(poll),
+                Some(attempt),
                 CycleStatus {
                     in_progress: false,
                     started_at: Some(1_700_000_000),
@@ -8055,14 +8209,21 @@ mod tests {
         assert!(!published.cycle.in_progress);
         assert_eq!(published.cycle.started_at, Some(1_700_000_000));
         assert_eq!(published.cycle.finished_at, Some(1_700_000_300));
-        assert_eq!(published.poll.as_ref().unwrap().items, 7);
-        assert_eq!(published.poll.as_ref().unwrap().skipped_out_of_scope, 7);
+        let poll = published.poll.as_ref().expect("published poll");
+        let success = poll.last_success.as_ref().expect("last success");
+        assert_eq!(success.at, 1_700_000_100);
+        assert_eq!(success.counters.items, 7);
+        assert_eq!(success.counters.skipped_out_of_scope, 7);
+        assert_eq!(
+            poll.latest,
+            Some(LatestPollAttempt::Succeeded { at: 1_700_000_100 })
+        );
         state.mark_cycle_started(1_700_000_600);
         let published = state.read_published().expect("published state");
         assert!(published.cycle.in_progress);
         assert_eq!(published.cycle.started_at, Some(1_700_000_600));
         assert_eq!(published.cycle.finished_at, Some(1_700_000_300));
-        // A cycle that recorded no poll keeps the last one.
+        // A publish with no attempt keeps the last poll state.
         state.publish(
             &state.queue.lock().unwrap(),
             &observer.lock().unwrap(),
@@ -8074,8 +8235,166 @@ mod tests {
             },
         );
         let published = state.read_published().expect("published state");
-        assert_eq!(published.poll.as_ref().unwrap().items, 7);
+        let poll = published.poll.as_ref().expect("published poll");
+        assert_eq!(poll.last_success.as_ref().unwrap().counters.items, 7);
+        assert_eq!(
+            poll.latest,
+            Some(LatestPollAttempt::Succeeded { at: 1_700_000_100 })
+        );
         assert_eq!(published.cycle.finished_at, Some(1_700_001_200));
+    }
+
+    /// The #761 sequence: success, failure, skip, recovery. A
+    /// failed or skipped cycle keeps the last successful counters
+    /// with their own time and records its own attempt; the
+    /// recovery replaces both. The dashboard never shows the old
+    /// counters as if they were the latest cycle's.
+    #[test]
+    fn published_poll_labels_retained_counters_through_failure_skip_and_recovery() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let observer = test_observer(path.to_str().unwrap());
+        let state = UiState {
+            queue: Arc::new(Mutex::new(queue)),
+            observer: Arc::clone(&observer),
+            published: ArcSwap::from_pointee(PublishedState::default()),
+            config_path: "config.yaml".to_string(),
+            dry_run_override: None,
+        };
+        let publish = |state: &UiState,
+                       observer: &Arc<Mutex<Observer>>,
+                       attempt: Option<PollAttempt>,
+                       finished_at: u64| {
+            let queue_guard = state.queue.lock().unwrap();
+            let observer_guard = observer.lock().unwrap();
+            state.publish(
+                &queue_guard,
+                &observer_guard,
+                attempt,
+                CycleStatus {
+                    in_progress: false,
+                    started_at: Some(finished_at - 300),
+                    finished_at: Some(finished_at),
+                },
+            );
+        };
+        let counters = |items: usize| PollCounters {
+            items,
+            polled_forges: 1,
+            skipped_out_of_scope: items,
+            ..Default::default()
+        };
+        // Success: the counters land with their own time.
+        publish(
+            &state,
+            &observer,
+            Some(PollAttempt::Succeeded {
+                at: 1_700_000_100,
+                counters: counters(7),
+            }),
+            1_700_000_300,
+        );
+        let published = state.read_published().expect("published state");
+        let poll = published.poll.as_ref().expect("published poll");
+        assert_eq!(poll.last_success.as_ref().unwrap().at, 1_700_000_100);
+        assert_eq!(poll.last_success.as_ref().unwrap().counters.items, 7);
+        // Failure: the counters stay, stamped with the success,
+        // and the latest attempt is the failure.
+        publish(
+            &state,
+            &observer,
+            Some(PollAttempt::Failed {
+                at: 1_700_000_200,
+                reason: "forge unreachable".to_string(),
+            }),
+            1_700_000_400,
+        );
+        let published = state.read_published().expect("published state");
+        let poll = published.poll.as_ref().expect("published poll");
+        assert_eq!(poll.last_success.as_ref().unwrap().at, 1_700_000_100);
+        assert_eq!(poll.last_success.as_ref().unwrap().counters.items, 7);
+        assert_eq!(
+            poll.latest,
+            Some(LatestPollAttempt::Failed {
+                at: 1_700_000_200,
+                reason: "forge unreachable".to_string(),
+            })
+        );
+        assert_eq!(published.cycle.finished_at, Some(1_700_000_400));
+        // The page says the latest attempt failed and labels the
+        // retained counters with the success's time, not the
+        // newer cycle finish time.
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            None,
+            &published.cycle,
+            Some(poll),
+        );
+        assert!(
+            html.contains("Last poll failed at 2023-11-14T22:16:40Z: forge unreachable."),
+            "got: {html}"
+        );
+        assert!(
+            html.contains("Last successful poll at 2023-11-14T22:15:00Z: 7 items from 1 forge"),
+            "got: {html}"
+        );
+        assert!(!html.contains("Last poll: 7 items"), "got: {html}");
+        // Skip: the counters still stay, the latest attempt is
+        // the skip — and the JSON says so too.
+        publish(
+            &state,
+            &observer,
+            Some(PollAttempt::Skipped {
+                at: 1_700_000_300,
+                reason: "kill switch on".to_string(),
+            }),
+            1_700_000_500,
+        );
+        let published = state.read_published().expect("published state");
+        let poll = published.poll.as_ref().expect("published poll");
+        assert_eq!(poll.last_success.as_ref().unwrap().at, 1_700_000_100);
+        assert_eq!(poll.last_success.as_ref().unwrap().counters.items, 7);
+        assert_eq!(
+            poll.latest,
+            Some(LatestPollAttempt::Skipped {
+                at: 1_700_000_300,
+                reason: "kill switch on".to_string(),
+            })
+        );
+        let json = poll_json(poll);
+        assert_eq!(json["latest"]["outcome"], "skipped");
+        assert_eq!(json["latest"]["at"], 1_700_000_300);
+        assert_eq!(json["latest"]["reason"], "kill switch on");
+        assert_eq!(json["last_success"]["at"], 1_700_000_100);
+        assert_eq!(json["last_success"]["items"], 7);
+        // Recovery: the new success replaces both halves.
+        publish(
+            &state,
+            &observer,
+            Some(PollAttempt::Succeeded {
+                at: 1_700_000_400,
+                counters: counters(9),
+            }),
+            1_700_000_600,
+        );
+        let published = state.read_published().expect("published state");
+        let poll = published.poll.as_ref().expect("published poll");
+        assert_eq!(poll.last_success.as_ref().unwrap().at, 1_700_000_400);
+        assert_eq!(poll.last_success.as_ref().unwrap().counters.items, 9);
+        assert_eq!(
+            poll.latest,
+            Some(LatestPollAttempt::Succeeded { at: 1_700_000_400 })
+        );
+        let json = poll_json(poll);
+        assert_eq!(json["latest"]["outcome"], "succeeded");
+        assert_eq!(json["last_success"]["at"], 1_700_000_400);
+        assert_eq!(json["last_success"]["items"], 9);
     }
 
     /// One HTTP GET over a fresh connection, read to close: the
@@ -8173,12 +8492,18 @@ mod tests {
     fn dashboard_shows_cycle_and_poll_status() {
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let poll = PollSummary {
-            items: 7,
-            polled_forges: 1,
-            skipped_wrong_response: 1,
-            skipped_out_of_scope: 7,
-            ..Default::default()
+        let poll = PublishedPoll {
+            last_success: Some(LastSuccessfulPoll {
+                at: 1_700_000_300,
+                counters: PollCounters {
+                    items: 7,
+                    polled_forges: 1,
+                    skipped_wrong_response: 1,
+                    skipped_out_of_scope: 7,
+                    ..Default::default()
+                },
+            }),
+            latest: Some(LatestPollAttempt::Succeeded { at: 1_700_000_300 }),
         };
         let html = render_dashboard(
             &snapshot,
@@ -8196,7 +8521,7 @@ mod tests {
         assert!(html.contains("Cycle in progress since"), "got: {html}");
         assert!(html.contains("last cycle finished at"), "got: {html}");
         assert!(
-            html.contains("Last poll: 7 items from 1 forge"),
+            html.contains("Last poll succeeded at 2023-11-14T22:18:20Z: 7 items from 1 forge"),
             "got: {html}"
         );
         // Running after the first cycle, without a start stamp:
@@ -8233,6 +8558,36 @@ mod tests {
         assert!(html.contains("Cycle in progress since"), "got: {html}");
         assert!(!html.contains("cycle finished at"), "got: {html}");
         assert!(html.contains("1 malformed"), "got: {html}");
+        // A failed latest attempt labels the retained counters
+        // with the success's time, not the cycle finish time.
+        let failed = PublishedPoll {
+            last_success: poll.last_success.clone(),
+            latest: Some(LatestPollAttempt::Failed {
+                at: 1_700_000_600,
+                reason: "forge unreachable".to_string(),
+            }),
+        };
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            None,
+            &CycleStatus {
+                in_progress: false,
+                started_at: Some(1_700_000_300),
+                finished_at: Some(1_700_000_900),
+            },
+            Some(&failed),
+        );
+        assert!(
+            html.contains("Last poll failed at 2023-11-14T22:23:20Z: forge unreachable."),
+            "got: {html}"
+        );
+        assert!(
+            html.contains("Last successful poll at 2023-11-14T22:18:20Z: 7 items from 1 forge"),
+            "got: {html}"
+        );
         let html = render_dashboard(
             &snapshot,
             &canned_panel(&snapshot, &config),
@@ -8276,12 +8631,15 @@ mod tests {
             state.publish(
                 &queue_guard,
                 &observer_guard,
-                Some(PollSummary {
-                    items: 7,
-                    polled_forges: 1,
-                    skipped_wrong_response: 1,
-                    skipped_out_of_scope: 7,
-                    ..Default::default()
+                Some(PollAttempt::Succeeded {
+                    at: 1_700_000_100,
+                    counters: PollCounters {
+                        items: 7,
+                        polled_forges: 1,
+                        skipped_wrong_response: 1,
+                        skipped_out_of_scope: 7,
+                        ..Default::default()
+                    },
                 }),
                 CycleStatus {
                     in_progress: true,
@@ -8321,7 +8679,7 @@ mod tests {
             sanitize_for_log(&response)
         );
         assert!(
-            response.contains("Last poll: 7 items from 1 forge"),
+            response.contains("Last poll succeeded at 2023-11-14T22:15:00Z: 7 items from 1 forge"),
             "got: {}",
             sanitize_for_log(&response)
         );
@@ -8339,9 +8697,12 @@ mod tests {
         let body = api.split("\r\n\r\n").nth(1).expect("api body");
         let json: serde_json::Value = serde_json::from_str(body).unwrap();
         assert_eq!(json["cycle"]["in_progress"], true);
-        assert_eq!(json["poll"]["items"], 7);
-        assert_eq!(json["poll"]["skipped_wrong_response"], 1);
-        assert_eq!(json["poll"]["skipped_out_of_scope"], 7);
+        assert_eq!(json["poll"]["latest"]["outcome"], "succeeded");
+        assert_eq!(json["poll"]["latest"]["at"], 1_700_000_100);
+        assert_eq!(json["poll"]["last_success"]["at"], 1_700_000_100);
+        assert_eq!(json["poll"]["last_success"]["items"], 7);
+        assert_eq!(json["poll"]["last_success"]["skipped_wrong_response"], 1);
+        assert_eq!(json["poll"]["last_success"]["skipped_out_of_scope"], 7);
     }
 
     /// The defensive path stays: a UiState that was never seeded

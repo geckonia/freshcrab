@@ -608,6 +608,62 @@ pub struct PollSummary {
     pub marked_terminal: usize,
 }
 
+/// The poll counters the dashboard publishes: the scalar fields
+/// of [`PollSummary`], without its `down` set. The down set is
+/// the daemon's internal dispatch input (which forges to skip
+/// without a gate read); the dashboard never needs it, so the
+/// published state carries only these counters — a read never
+/// clones the internal `DownSet`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PollCounters {
+    pub items: usize,
+    pub polled_forges: usize,
+    pub skipped_down: usize,
+    pub skipped_not_configured: usize,
+    pub skipped_wrong_response: usize,
+    pub upserted: usize,
+    pub updated: usize,
+    pub skipped_unknown: usize,
+    pub truncated_forges: usize,
+    pub skipped_out_of_scope: usize,
+    pub marked_terminal: usize,
+}
+
+impl PollCounters {
+    /// The counters of a finished poll, without its down set.
+    pub fn from_summary(summary: &PollSummary) -> Self {
+        Self {
+            items: summary.items,
+            polled_forges: summary.polled_forges,
+            skipped_down: summary.skipped_down,
+            skipped_not_configured: summary.skipped_not_configured,
+            skipped_wrong_response: summary.skipped_wrong_response,
+            upserted: summary.upserted,
+            updated: summary.updated,
+            skipped_unknown: summary.skipped_unknown,
+            truncated_forges: summary.truncated_forges,
+            skipped_out_of_scope: summary.skipped_out_of_scope,
+            marked_terminal: summary.marked_terminal,
+        }
+    }
+}
+
+/// What the cycle's poll attempt did, for the dashboard: a
+/// successful poll carries its counters with their own time; a
+/// failed or skipped attempt carries when it happened and why,
+/// so the dashboard can label the retained counters with their
+/// original time instead of the newer cycle finish time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollAttempt {
+    /// The poll ran: its counters, stamped when it finished.
+    Succeeded { at: u64, counters: PollCounters },
+    /// The poll ran and failed: the forge error.
+    Failed { at: u64, reason: String },
+    /// The cycle never polled: kill switch, throttled budget, or
+    /// a budget gate that refused the cycle.
+    Skipped { at: u64, reason: String },
+}
+
 /// The poll scope for this cycle, from the config's watch list:
 /// the qualified `packages` entries (`project/package` on OBS,
 /// `owner/repo` on Gitea) are the repositories in scope. Jira
@@ -1669,10 +1725,13 @@ fn pipeline_by_forge_line(
 /// pipeline is logged and retried next cycle. The post-cycle save
 /// persists the ingest (and any pipeline additions the pipeline
 /// did not save itself, e.g. when it failed loudly on an auth
-/// rejection before its own save). Returns the outcome and whether
-/// the queue is clean after this cycle: true unless the post-cycle
+/// rejection before its own save). Returns the outcome, whether
+/// the queue is clean after this cycle (true unless the post-cycle
 /// save failed — an early return (kill switch, budget gate) leaves
-/// the flag as it entered.
+/// the flag as it entered), and what the cycle's poll attempt did:
+/// a skipped or failed attempt is reported as such, so the
+/// dashboard can say so instead of showing the previous
+/// counters as if they were this cycle's.
 #[allow(clippy::too_many_arguments)]
 fn cycle(
     geectl_http: &UreqClient,
@@ -1688,7 +1747,7 @@ fn cycle(
     dry_run: &DryRun,
     testing: &Testing,
     queue_clean: bool,
-) -> (CycleOutcome, bool, Option<PollSummary>) {
+) -> (CycleOutcome, bool, PollAttempt) {
     // The observer caps reload every cycle: a tightened cap
     // applies from this cycle's budget gate, not from the next
     // restart. The ledger, reservations, and carried remainders
@@ -1697,7 +1756,14 @@ fn cycle(
     let now = now_unix();
     if config.kill_switch {
         eprintln!("kill switch is on: daemon paused, nothing polled or filed this cycle");
-        return (CycleOutcome::Paused, queue_clean, None);
+        return (
+            CycleOutcome::Paused,
+            queue_clean,
+            PollAttempt::Skipped {
+                at: now,
+                reason: "kill switch on".to_string(),
+            },
+        );
     }
     // The budget gate runs every cycle, not just at startup: a
     // config reload that flips `report_only` off must not go live
@@ -1716,23 +1782,40 @@ fn cycle(
         return (
             CycleOutcome::StopFailed(format!("budget gate failed: {e}")),
             queue_clean,
-            None,
+            PollAttempt::Skipped {
+                at: now,
+                reason: format!("budget gate failed: {e}"),
+            },
         );
     }
     match budget_headroom(observer) {
         Ok(BudgetDecision::Proceed(_)) => {}
         Ok(BudgetDecision::Throttled { reason }) => {
             eprintln!("budget throttled: {reason}; skipping this cycle");
-            return (CycleOutcome::Continue, queue_clean, None);
+            return (
+                CycleOutcome::Continue,
+                queue_clean,
+                PollAttempt::Skipped {
+                    at: now,
+                    reason: format!("budget throttled: {reason}"),
+                },
+            );
         }
         Ok(BudgetDecision::BudgetExhausted { reason }) => {
-            return (CycleOutcome::Stop(reason), queue_clean, None);
+            return (
+                CycleOutcome::Stop(reason.clone()),
+                queue_clean,
+                PollAttempt::Skipped { at: now, reason },
+            );
         }
         Err(e) => {
             return (
                 CycleOutcome::StopFailed(format!("budget check failed: {e}")),
                 queue_clean,
-                None,
+                PollAttempt::Skipped {
+                    at: now,
+                    reason: format!("budget check failed: {e}"),
+                },
             );
         }
     }
@@ -1743,7 +1826,7 @@ fn cycle(
     // inline and report their failure on the pipeline report),
     // so the failure is carried to the cycle-end save: the flush
     // shortcut below is only safe when nothing failed.
-    let (poll_failed, down_set, poll_summary) = match poll_and_ingest(
+    let (poll_failed, down_set, poll_attempt) = match poll_and_ingest(
         geectl_http,
         http,
         config,
@@ -1763,11 +1846,25 @@ fn cycle(
                     summary.skipped_unknown,
                     summary.skipped_out_of_scope
                 );
-            (false, summary.down.clone(), Some(summary))
+            (
+                false,
+                summary.down.clone(),
+                PollAttempt::Succeeded {
+                    at: now_unix(),
+                    counters: PollCounters::from_summary(&summary),
+                },
+            )
         }
         Err(e) => {
             eprintln!("forge poll failed ({e}): continuing with the queue as-is");
-            (true, DownSet::default(), None)
+            (
+                true,
+                DownSet::default(),
+                PollAttempt::Failed {
+                    at: now_unix(),
+                    reason: e,
+                },
+            )
         }
     };
     let mut last_cycle_changed = false;
@@ -1828,7 +1925,7 @@ fn cycle(
         poll_failed || pipeline_failed || pipeline_save_failed,
         last_cycle_changed,
     );
-    (CycleOutcome::Continue, queue_clean, poll_summary)
+    (CycleOutcome::Continue, queue_clean, poll_attempt)
 }
 
 /// Run the daemon: reclaim stale locks, check the budget is
@@ -2015,7 +2112,7 @@ pub fn run_daemon(
             queue
                 .notifier()
                 .set_ui_base_url(current.ui_base_url.clone());
-            let (outcome, clean, poll) = cycle(
+            let (outcome, clean, poll_attempt) = cycle(
                 geectl_http,
                 http,
                 obs,
@@ -2037,7 +2134,7 @@ pub fn run_daemon(
             ui_state.publish(
                 &queue,
                 &observer,
-                poll,
+                Some(poll_attempt),
                 CycleStatus {
                     in_progress: false,
                     started_at: Some(cycle_started),
