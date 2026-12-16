@@ -312,6 +312,15 @@ const TEST_TMP_OWNERSHIP_MARKER: &str = ".freshcrab-owned";
 /// dropped, never handed out.
 const TEST_TMP_OWNERSHIP_LOCK: &str = ".freshcrab-lock";
 
+/// Whether `name` is one of the ownership files (the marker or the
+/// lock): tests that list a marked directory's contents exclude
+/// these, since they are test-support artifacts, not files the code
+/// under test wrote.
+#[cfg(test)]
+pub(crate) fn is_test_tmp_ownership_entry(name: &str) -> bool {
+    name == TEST_TMP_OWNERSHIP_MARKER || name == TEST_TMP_OWNERSHIP_LOCK
+}
+
 /// Locks held for this process's own test-temp dirs, with the dir
 /// they belong to: the files stay open — and the locks held — while
 /// the dir exists, so a sweep in another process can never acquire
@@ -395,7 +404,18 @@ pub fn test_tmp_mark_owned(dir: &Path) -> std::io::Result<()> {
         }
     };
     if already_held {
-        return Ok(());
+        // The registry says this process holds the lock, but the
+        // directory may have been removed and recreated since: only
+        // trust the fast path when the marker and the lock file are
+        // actually there, and fall through to the marking below
+        // otherwise.
+        let marker_ok = std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_MARKER))
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        let lock_ok = std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_LOCK)).is_ok();
+        if marker_ok && lock_ok {
+            return Ok(());
+        }
     }
     match mark_test_tmp_dir_owned_locked(dir) {
         Ok(()) => Ok(()),
