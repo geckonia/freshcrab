@@ -1111,10 +1111,8 @@ every value is labelled store-read.
   loopback-or-token). The item page shows the recorded decision
   afterwards.
 - Auth: reads are open to anyone who can reach the dashboard —
-  the same trust boundary as the container's shell. The mutation
-  requires loopback or a bearer token (`FRESHCRAB_UI_TOKEN`, env
-  only, never in config.yaml; compared by sha256, empty counts as
-  unset, i.e. loopback-only mutation). Anything else is refused
+  the same trust boundary as the container's shell. Mutations are
+  loopback-only; there is no token. Anything else is refused
   with 403 and logged. A non-loopback bind logs a warning at
   startup: the dashboard has no authentication, so anyone who can
   reach it can read the queue.

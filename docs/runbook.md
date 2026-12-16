@@ -55,8 +55,8 @@ observer budget (`token_cap` and/or `money_cap_micros` in the
 `observer:` section of the config) or the daemon refuses to start;
 see Run the daemon. The full credential set is in Credentials below
 (per-host `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>`, the
-`GEECTL_OBS_*_<ALIAS>` per-instance variables, the provider key,
-`FRESHCRAB_UI_TOKEN`). The image is the same build as the worker
+`GEECTL_OBS_*_<ALIAS>` per-instance variables, the provider key).
+The image is the same build as the worker
 image, so `agent: container_image` can point at the published image
 too.
 
@@ -89,9 +89,8 @@ The dashboard is a read-first view of the queue
 (docs/architecture.md); the writes it offers are the priority
 override and the human decisions (`POST /api/decide` and `POST
 /api/review-decide`, the same decisions as the `freshcrab decide`
-CLI), both needing loopback or the `FRESHCRAB_UI_TOKEN` bearer
-token. In dry-run the decisions validate and report would-do
-instead of writing.
+CLI), both loopback-only. In dry-run the decisions validate and
+report would-do instead of writing.
 
 The default config watches only the packages the acting user maintains
 on OBS (direct or through a group), except the exclusions. To watch all
@@ -965,9 +964,7 @@ review-queue landing, the escalation, the cooldown expiry, and
 the hotfix arrival. Without either URL the run sends no
 notifications.
 
-The UI mutation token is the same shape: pass `FRESHCRAB_UI_TOKEN`
-with `-e`. Empty or unset means the priority mutation is
-loopback-only.
+There is no UI mutation token: mutations are loopback-only.
 
 ## Run the tests
 
