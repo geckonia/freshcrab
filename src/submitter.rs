@@ -2624,19 +2624,20 @@ fn build_forward_input(
             return Ok(None);
         };
         // The git leg reuses this gateway's Gitea instance: a
-        // scmsync URL on another host must not read that
+        // scmsync URL on another endpoint must not read that
         // instance's maintainership for this repo — and must not
         // 404 into an abstain that silently drops the leg. A URL
-        // naming no host cannot be checked and is read as-is,
+        // naming no endpoint cannot be checked and is read as-is,
         // like the hygiene leg. A mismatch abstains the leg, like
         // an unparsable URL: the forward is deferred, never
         // decided on another instance's maintainership.
-        if let (Some(url_host), Some(gateway_host)) =
-            (crate::obs_gateway::scmsync_host(&url), gateway.gitea_host())
-        {
-            if !url_host.eq_ignore_ascii_case(&gateway_host) {
+        if let (Some(url_endpoint), Some(gateway_endpoint)) = (
+            crate::obs_gateway::scmsync_endpoint(&url),
+            gateway.gitea_endpoint(),
+        ) {
+            if url_endpoint != gateway_endpoint {
                 eprintln!(
-                    "warning: scmsync URL host {url_host} does not match Gitea host {gateway_host} for {}/{}; git leg abstains",
+                    "warning: scmsync URL endpoint {url_endpoint} does not match Gitea endpoint {gateway_endpoint} for {}/{}; git leg abstains",
                     candidate.devel_project, candidate.package
                 );
                 return Ok(None);
@@ -8295,9 +8296,9 @@ mod tests {
         );
     }
 
-    /// A scmsync URL on another host than the gateway's Gitea
-    /// instance abstains the git leg: the forward is deferred,
-    /// and neither the maintainership nor the workflow
+    /// A scmsync URL on another endpoint than the gateway's
+    /// Gitea instance abstains the git leg: the forward is
+    /// deferred, and neither the maintainership nor the workflow
     /// reviewers are read through the wrong instance.
     #[test]
     fn scmsync_foreign_host_abstains_without_reading_maintainership() {
@@ -8334,7 +8335,7 @@ mod tests {
         gateway.package_scmsync = Ok(Some(
             "https://src.opensuse.org/devel:languages:python/foo".to_string(),
         ));
-        gateway.gitea_host = Some("other.example.com".to_string());
+        gateway.gitea_endpoint = Some("https://other.example.com:443".to_string());
         gateway.maintainership = Ok(Maintainership {
             version: "1.0".to_string(),
             project: MaintainerInfo {
@@ -8365,9 +8366,9 @@ mod tests {
         );
     }
 
-    /// The same URL on the gateway's own Gitea host reads the
-    /// git leg through it: the endpoint check passes and the
-    /// forward files as before.
+    /// The same URL on the gateway's own Gitea endpoint reads
+    /// the git leg through it: the endpoint check passes and
+    /// the forward files as before.
     #[test]
     fn scmsync_matching_host_reads_maintainership() {
         use geectl::maintainership::{MaintainerInfo, Maintainership};
@@ -8403,7 +8404,146 @@ mod tests {
         gateway.package_scmsync = Ok(Some(
             "https://src.opensuse.org/devel:languages:python/foo".to_string(),
         ));
-        gateway.gitea_host = Some("src.opensuse.org".to_string());
+        gateway.gitea_endpoint = Some("https://src.opensuse.org:443".to_string());
+        gateway.maintainership = Ok(Maintainership {
+            version: "1.0".to_string(),
+            project: MaintainerInfo {
+                users: vec!["carol".to_string()],
+                groups: Vec::new(),
+            },
+            packages: BTreeMap::new(),
+        });
+        gateway.workflow_reviewers = Ok(Vec::new());
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 1);
+        assert_eq!(
+            gateway.maintainership_calls(),
+            vec![("devel:languages:python".to_string(), "foo".to_string())]
+        );
+        assert_eq!(
+            gateway.workflow_reviewers_calls(),
+            vec![("devel:languages:python".to_string(), "foo".to_string())]
+        );
+    }
+
+    /// The same host over http against the gateway's https
+    /// endpoint is a different service: the git leg abstains
+    /// and neither the maintainership nor the workflow
+    /// reviewers are read through the https instance.
+    #[test]
+    fn scmsync_scheme_mismatch_abstains_without_reading_maintainership() {
+        use geectl::maintainership::{MaintainerInfo, Maintainership};
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+        (
+            "devel:languages:python".to_string(),
+            "foo".to_string(),
+            "foo.changes".to_string(),
+        ),
+        "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+            .to_string(),
+    );
+        gateway.package_scmsync = Ok(Some(
+            "http://src.opensuse.org:80/devel:languages:python/foo".to_string(),
+        ));
+        gateway.gitea_endpoint = Some("https://src.opensuse.org:443".to_string());
+        gateway.maintainership = Ok(Maintainership {
+            version: "1.0".to_string(),
+            project: MaintainerInfo {
+                users: vec!["carol".to_string()],
+                groups: Vec::new(),
+            },
+            packages: BTreeMap::new(),
+        });
+        gateway.workflow_reviewers = Ok(Vec::new());
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 0);
+        assert!(
+            gateway.maintainership_calls().is_empty(),
+            "scheme-mismatched maintainership must not be read"
+        );
+        assert!(
+            gateway.workflow_reviewers_calls().is_empty(),
+            "scheme-mismatched workflow reviewers must not be read"
+        );
+    }
+
+    /// A default https port spelled out is the same endpoint as
+    /// the bare host: a scmsync URL on `https://forge:443`
+    /// reads through a client on `https://forge`.
+    #[test]
+    fn scmsync_default_https_port_reads_maintainership() {
+        use geectl::maintainership::{MaintainerInfo, Maintainership};
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+        (
+            "devel:languages:python".to_string(),
+            "foo".to_string(),
+            "foo.changes".to_string(),
+        ),
+        "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+            .to_string(),
+    );
+        gateway.package_scmsync = Ok(Some(
+            "https://src.opensuse.org:443/devel:languages:python/foo".to_string(),
+        ));
+        gateway.gitea_endpoint = Some("https://src.opensuse.org:443".to_string());
         gateway.maintainership = Ok(Maintainership {
             version: "1.0".to_string(),
             project: MaintainerInfo {

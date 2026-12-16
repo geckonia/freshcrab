@@ -1039,7 +1039,7 @@ struct GitProjectMaintained {
 /// group's file, never from the first package's repo.
 #[derive(Debug)]
 struct GitRepoGroup {
-    host: Option<String>,
+    endpoint: Option<String>,
     owner: String,
     repo: String,
     packages: Vec<String>,
@@ -1174,20 +1174,22 @@ fn git_maintained_packages_for_group(
     group_packages.sort();
     group_packages.dedup();
     // The repo must live on the Gitea instance this client talks
-    // to: a scmsync URL on another host would 404 here and read
+    // to: a scmsync URL on another endpoint would 404 here and read
     // as "no file" (abstain), silently dropping the git leg. A
-    // URL naming no host cannot be checked and is read as-is.
-    if let (Some(url_host), Some(client_host)) = (
-        group.host.as_deref(),
-        crate::obs_gateway::scmsync_host(gitea.base_url()),
+    // URL naming no endpoint cannot be checked and is read as-is.
+    if let (Some(url_endpoint), Some(client_endpoint)) = (
+        group.endpoint.as_deref(),
+        crate::obs_gateway::scmsync_endpoint(gitea.base_url()),
     ) {
-        // DNS hosts are case-insensitive: `SRC.opensuse.org` is
-        // the same host as `src.opensuse.org`, so compare folded.
-        if !url_host.eq_ignore_ascii_case(client_host) {
+        // Both endpoints are normalised (lowercase scheme and
+        // host, effective port filled in), so plain equality is
+        // the comparison -- `SRC.opensuse.org` is the same
+        // endpoint as `src.opensuse.org`.
+        if url_endpoint != client_endpoint {
             outcome.partial_failures.push(partial(
                 group_packages.clone(),
                 format!(
-                    "scmsync URL host {url_host} does not match Gitea client host {client_host}"
+                    "scmsync URL endpoint {url_endpoint} does not match Gitea client endpoint {client_endpoint}"
                 ),
             ));
             return outcome;
@@ -1197,7 +1199,7 @@ fn git_maintained_packages_for_group(
     // serve the same owner/repo, and a file read through one
     // must never answer for the other.
     let key = (
-        group.host.clone().unwrap_or_default(),
+        group.endpoint.clone().unwrap_or_default(),
         group.owner.clone(),
         group.repo.clone(),
     );
@@ -1246,11 +1248,17 @@ fn git_maintained_packages_for_group(
     for (name, info) in file.packages.iter() {
         let belongs_elsewhere =
             match factory_name_for_devel(obs, project, name, &group_packages, &mut caches.devel) {
-                Ok(found) if !found.is_empty() => false,
-                _ => match obs.devel_packages_lookup(name) {
+                Ok(mapping) if !mapping.found.is_empty() => false,
+                Ok(_) => match obs.devel_packages_lookup(name) {
                     Ok(Some((other_project, _))) => other_project != project,
                     _ => false,
                 },
+                // A link that cannot be read expands
+                // optimistically: the entry may belong here, and
+                // the matched-names loop records the unreadable
+                // link afterwards. Deferring to the index here
+                // would exclude a rename target on a collision.
+                Err(_) => false,
             };
         if !belongs_elsewhere {
             groups.extend(info.groups.iter().map(|group| group.as_str()));
@@ -1307,6 +1315,8 @@ fn git_maintained_packages_for_group(
     // recorded as its own partial failure, while the aliases
     // that resolved stay in scope.
     let mut mapping_error: Option<String> = None;
+    let mut mapping_failed: Vec<String> = Vec::new();
+    let mut mapping_failed_error: Option<String> = None;
     // The mapping candidates are this group's packages only:
     // a devel name listed in this group's file can only bring
     // in packages syncing from this repo -- a name belonging
@@ -1317,7 +1327,15 @@ fn git_maintained_packages_for_group(
     // can carry several Factory aliases of this repo.
     for devel in matched {
         match factory_name_for_devel(obs, project, &devel, &group_packages, &mut caches.devel) {
-            Ok(factories) => outcome.packages.extend(factories),
+            Ok(mapping) => {
+                outcome.packages.extend(mapping.found);
+                if !mapping.failed.is_empty() {
+                    if mapping_failed_error.is_none() {
+                        mapping_failed_error = mapping.first_error;
+                    }
+                    mapping_failed.extend(mapping.failed);
+                }
+            }
             Err(error) => {
                 if mapping_error.is_none() {
                     mapping_error = Some(error);
@@ -1329,6 +1347,14 @@ fn git_maintained_packages_for_group(
         outcome
             .partial_failures
             .push(partial(group_packages, error));
+    }
+    if !mapping_failed.is_empty() {
+        mapping_failed.sort();
+        mapping_failed.dedup();
+        outcome.partial_failures.push(partial(
+            mapping_failed,
+            mapping_failed_error.unwrap_or_default(),
+        ));
     }
     outcome
 }
@@ -1356,7 +1382,10 @@ fn affected_factory_packages(
     let mut affected: Vec<String> = Vec::new();
     for devel in listed {
         match factory_name_for_devel(obs, project, &devel, group_packages, devel_cache) {
-            Ok(factories) => affected.extend(factories),
+            Ok(mapping) => {
+                affected.extend(mapping.found);
+                affected.extend(mapping.failed);
+            }
             Err(_) => {
                 let mut all = group_packages.to_vec();
                 all.sort();
@@ -1415,6 +1444,16 @@ fn devel_name_for_factory(
     }
 }
 
+/// The result of mapping one devel name back to Factory
+/// packages: the packages it is the devel name of, the
+/// candidates whose devel link could not be read, and the
+/// first link-read error.
+struct DevelMapping {
+    found: Vec<String>,
+    failed: Vec<String>,
+    first_error: Option<String>,
+}
+
 /// Map a maintainership-file package name (a devel name) back
 /// to every Factory package it is the devel name of, within
 /// one repo group of one devel project: a devel name can carry
@@ -1427,20 +1466,23 @@ fn devel_name_for_factory(
 /// meta is read at most once per pass; the scan covers the
 /// group's packages, never the whole project.
 ///
-/// `Ok(vec![])` when no mapped Factory package devel-links to
-/// this name here; `Err` when a mapping cannot be determined
-/// because a resolution failed -- the name may belong to a
-/// package whose meta could not be read, so it is unknown,
-/// never absent. A match on any candidate wins over failures
-/// on the rest: the name is known to belong here, and the
-/// unreadable candidates are other packages' problem.
+/// `Ok` with every Factory package the name maps to, plus the
+/// candidates whose link could not be read and the first
+/// link-read error: a match on any candidate wins over
+/// failures on the rest for the found set, but the failed
+/// candidates are returned for the caller to report -- on the
+/// project-scmsync path nothing else reads their links, so a
+/// silent drop here would leave an alias undetermined with
+/// no trace. `Err` when nothing maps and a resolution failed:
+/// the name may belong to a package whose meta could not be
+/// read, so it is unknown, never absent.
 fn factory_name_for_devel(
     obs: &ObsClient,
     project: &str,
     devel: &str,
     mapped: &[String],
     cache: &mut DevelNameCache,
-) -> Result<Vec<String>, String> {
+) -> Result<DevelMapping, String> {
     // Candidates: the name itself first when it is one of the
     // mapped Factory packages (the unrenamed case), then the
     // rest in sorted order, so the scan is deterministic.
@@ -1451,6 +1493,7 @@ fn factory_name_for_devel(
         candidates.insert(0, first);
     }
     let mut found: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
     let mut first_error: Option<String> = None;
     for factory in candidates {
         match resolve_devel_link(obs, factory, cache) {
@@ -1464,16 +1507,25 @@ fn factory_name_for_devel(
                 if first_error.is_none() {
                     first_error = Some(e);
                 }
+                failed.push(factory.clone());
             }
         }
     }
     if found.is_empty() {
         match first_error {
             Some(error) => Err(error),
-            None => Ok(Vec::new()),
+            None => Ok(DevelMapping {
+                found,
+                failed,
+                first_error: None,
+            }),
         }
     } else {
-        Ok(found)
+        Ok(DevelMapping {
+            found,
+            failed,
+            first_error,
+        })
     }
 }
 
@@ -1511,7 +1563,7 @@ fn resolve_git_repo_groups(
                 return match crate::obs_gateway::scmsync_owner_repo(&url) {
                     Some((owner, repo)) => Ok(GitRepoGroups {
                         groups: vec![GitRepoGroup {
-                            host: crate::obs_gateway::scmsync_host(&url).map(str::to_string),
+                            endpoint: crate::obs_gateway::scmsync_endpoint(&url),
                             owner,
                             repo,
                             packages: packages.to_vec(),
@@ -1548,16 +1600,16 @@ fn resolve_git_repo_groups(
         match obs.package_scmsync(None, project, &devel) {
             Ok(Some(url)) => match crate::obs_gateway::scmsync_owner_repo(&url) {
                 Some((owner, repo)) => {
-                    let host = crate::obs_gateway::scmsync_host(&url).map(str::to_string);
+                    let endpoint = crate::obs_gateway::scmsync_endpoint(&url);
                     let key = (
-                        host.clone().unwrap_or_default(),
+                        endpoint.clone().unwrap_or_default(),
                         owner.clone(),
                         repo.clone(),
                     );
                     by_repo
                         .entry(key)
                         .or_insert_with(|| GitRepoGroup {
-                            host,
+                            endpoint,
                             owner,
                             repo,
                             packages: Vec::new(),
@@ -3007,7 +3059,7 @@ mod tests {
         )
         .unwrap();
         let group = GitRepoGroup {
-            host: Some("host.example:8443".to_string()),
+            endpoint: Some("https://host.example:8443".to_string()),
             owner: "org".to_string(),
             repo: "repo".to_string(),
             packages: vec!["foo".to_string()],
@@ -3106,7 +3158,7 @@ mod tests {
         )
         .unwrap();
         let mut cache = DevelNameCache::new();
-        let found = factory_name_for_devel(
+        let mapping = factory_name_for_devel(
             &obs,
             "devel:bar",
             "bar",
@@ -3114,7 +3166,8 @@ mod tests {
             &mut cache,
         )
         .unwrap();
-        assert_eq!(found, vec!["foo".to_string(), "foo2".to_string()]);
+        assert_eq!(mapping.found, vec!["foo".to_string(), "foo2".to_string()]);
+        assert!(mapping.failed.is_empty());
     }
 
     /// A rename target whose name collides with a Factory
@@ -3164,7 +3217,7 @@ mod tests {
         )
         .unwrap();
         let group = GitRepoGroup {
-            host: Some("host.example".to_string()),
+            endpoint: Some("https://host.example:443".to_string()),
             owner: "org".to_string(),
             repo: "repo".to_string(),
             packages: vec!["foo".to_string()],
@@ -3192,5 +3245,265 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(outcome.packages, vec!["foo".to_string()]);
+    }
+
+    /// A default port spelled out on the scmsync side names
+    /// the same endpoint as the bare client base: a project
+    /// scmsync URL on :443 resolves through a bare client.
+    /// Without effective-port normalisation the leg
+    /// partial-fails on a host mismatch.
+    #[test]
+    fn git_scope_default_port_spelling_resolves_scmsync_side() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://host.example:443/org/repo</scmsync></project>",
+            )
+            .with(
+                "https://host.example/api/v1/repos/org/repo/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"foo": {"users": ["alice"], "groups": []}}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://host.example",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let scope =
+            lookup_git_maintained_packages(&obs, Some(&gitea), None, &["foo".to_string()], "alice");
+        assert!(
+            scope.failures.is_empty(),
+            "failures: {:?}",
+            scope
+                .failures
+                .iter()
+                .map(|failure| failure.error.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(scope.packages, vec!["foo".to_string()]);
+    }
+
+    /// A default port spelled out on the client side names the
+    /// same endpoint as the bare scmsync URL: a bare project
+    /// scmsync URL resolves through a :443 client base.
+    #[test]
+    fn git_scope_default_port_spelling_resolves_client_side() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://host.example/org/repo</scmsync></project>",
+            )
+            .with(
+                "https://host.example:443/api/v1/repos/org/repo/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"foo": {"users": ["alice"], "groups": []}}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://host.example:443",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let scope =
+            lookup_git_maintained_packages(&obs, Some(&gitea), None, &["foo".to_string()], "alice");
+        assert!(
+            scope.failures.is_empty(),
+            "failures: {:?}",
+            scope
+                .failures
+                .iter()
+                .map(|failure| failure.error.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(scope.packages, vec!["foo".to_string()]);
+    }
+
+    /// An alias whose devel link cannot be read is a partial
+    /// failure, not a silent drop: `foo` and `foo2` both
+    /// devel-link to `devel:bar/bar`, the file names `bar` for
+    /// alice, and `foo2`'s Factory meta read 500s. The scope
+    /// keeps `foo` and records `foo2` as failed.
+    #[test]
+    fn git_scope_alias_with_unreadable_link_is_partial_not_silent() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\nfoo2 devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo2/_meta",
+                500,
+                "boom",
+            )
+            .with(
+                "https://host.example/api/v1/repos/org/repo/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["alice"], "groups": []}}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://host.example",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let group = GitRepoGroup {
+            endpoint: Some("https://host.example:443".to_string()),
+            owner: "org".to_string(),
+            repo: "repo".to_string(),
+            packages: vec!["foo".to_string(), "foo2".to_string()],
+        };
+        let mut caches = GitPassCaches {
+            group_members: HashMap::new(),
+            files: HashMap::new(),
+            devel: HashMap::new(),
+        };
+        let outcome = git_maintained_packages_for_group(
+            &obs,
+            &gitea,
+            "devel:bar",
+            &group,
+            "alice",
+            &mut caches,
+        );
+        assert_eq!(outcome.packages, vec!["foo".to_string()]);
+        assert_eq!(outcome.partial_failures.len(), 1);
+        assert_eq!(
+            outcome.partial_failures[0].packages,
+            vec!["foo2".to_string()]
+        );
+    }
+
+    /// A devel-link error in the group-expansion filter expands
+    /// optimistically instead of deferring to the index: `bar`
+    /// is `foo`'s devel name in `devel:bar` and also a Factory
+    /// package of `devel:other`, alice reaches it only through
+    /// the entry's @team-x group, and `foo`'s Factory meta read
+    /// 500s. The group fails closed with `foo` recorded, never
+    /// silently dropped.
+    #[test]
+    fn git_scope_group_filter_link_error_expands_optimistically() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\nbar devel:other\n",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                500,
+                "boom",
+            )
+            .with(
+                "https://host.example/api/v1/repos/org/repo/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": [], "groups": ["team-x"]}}}"#,
+            )
+            .with(
+                "https://api.opensuse.org/group/team-x",
+                "<group><person userid=\"alice\"/></group>",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://host.example",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let group = GitRepoGroup {
+            endpoint: Some("https://host.example:443".to_string()),
+            owner: "org".to_string(),
+            repo: "repo".to_string(),
+            packages: vec!["foo".to_string()],
+        };
+        let mut caches = GitPassCaches {
+            group_members: HashMap::new(),
+            files: HashMap::new(),
+            devel: HashMap::new(),
+        };
+        let outcome = git_maintained_packages_for_group(
+            &obs,
+            &gitea,
+            "devel:bar",
+            &group,
+            "alice",
+            &mut caches,
+        );
+        assert!(outcome.packages.is_empty());
+        assert_eq!(outcome.partial_failures.len(), 1);
+        assert_eq!(
+            outcome.partial_failures[0].packages,
+            vec!["foo".to_string()]
+        );
     }
 }

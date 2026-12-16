@@ -991,6 +991,145 @@ mod tests {
     }
 
     /// A `@`-group on a package outside this project's mapped
+    /// An http scmsync URL on the same host as the https Gitea
+    /// client is a different endpoint: the leg reports partial
+    /// coverage instead of reading the https instance's file
+    /// for the repo. The fake records every bearer GET, so the
+    /// test also proves no maintainership read was attempted
+    /// and nothing was fetched over plain http at all.
+    #[test]
+    fn maintainer_scope_fails_scmsync_scheme_mismatch() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory",
+                "<directory><entry name=\"bar\"/></directory>",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "bar devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>http://src.opensuse.org:80/devel:bar/bar</scmsync></project>",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let factory = crate::factory::FactoryClient::new(&obs);
+        let (scope, _) =
+            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+        assert!(scope.packages.is_empty());
+        assert_eq!(scope.git_failures.len(), 1);
+        assert_eq!(scope.git_failures[0].project, "devel:bar");
+        assert!(
+            scope.git_failures[0].error.contains("does not match"),
+            "error names the endpoint mismatch: {}",
+            scope.git_failures[0].error
+        );
+        assert!(
+            !http
+                .bearer_gets()
+                .iter()
+                .any(|url| url.contains("_maintainership")),
+            "no maintainership read through the wrong endpoint: {:?}",
+            http.bearer_gets()
+        );
+        assert!(
+            !http
+                .bearer_gets()
+                .iter()
+                .any(|url| url.starts_with("http://")),
+            "nothing fetched over plain http: {:?}",
+            http.bearer_gets()
+        );
+    }
+
+    /// A default https port spelled out is the same endpoint as
+    /// the bare host: `https://forge:443` still matches a client
+    /// on `https://forge`, so the leg reads through it.
+    #[test]
+    fn maintainer_scope_matches_scmsync_default_https_port() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27bob%27&limit=1000&offset=0",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory",
+                "<directory><entry name=\"bar\"/></directory>",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "bar devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar/_meta",
+                "<package name=\"bar\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://src.opensuse.org:443/devel:bar/bar</scmsync></project>",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["bob"], "groups": []}}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let factory = crate::factory::FactoryClient::new(&obs);
+        let (scope, _) =
+            resolve_maintainer_scope(&factory, &obs, Some(&gitea), None, "bob").unwrap();
+        assert_eq!(scope.packages, vec!["bar".to_string()]);
+        assert!(scope.git_failures.is_empty());
+    }
+
     /// set is irrelevant: a failed expansion of it must not
     /// fail the project. `other` is not mapped to `devel:bar`,
     /// so its `missing` group is never expanded.

@@ -2278,10 +2278,10 @@ pub struct FakeObsGateway {
     /// username its client would carry. None when the fake
     /// carries no Basic credentials.
     pub acting_login: Option<String>,
-    /// The host this fake's Gitea arm answers for, or None when
-    /// it carries none: `gitea_host()` answers it, so a test
-    /// that needs the endpoint check pins it here.
-    pub gitea_host: Option<String>,
+    /// The endpoint this fake's Gitea arm answers for, or None
+    /// when it carries none: `gitea_endpoint()` answers it, so
+    /// a test that needs the endpoint check pins it here.
+    pub gitea_endpoint: Option<String>,
     /// Per-instance fakes keyed by instance alias: a test that
     /// needs filings to reach different clients per instance
     /// pins one fake per alias here. Empty in every other test,
@@ -2364,7 +2364,7 @@ impl FakeObsGateway {
             maintenance_pool_calls: std::cell::RefCell::new(Vec::new()),
             file_maintenance_update_calls: std::cell::RefCell::new(Vec::new()),
             acting_login: None,
-            gitea_host: None,
+            gitea_endpoint: None,
             by_instance: BTreeMap::new(),
             default_alias: None,
             resolved: None,
@@ -2577,8 +2577,8 @@ impl ObsGateway for FakeObsGateway {
     fn acting_login(&self) -> Option<String> {
         self.acting_login.clone()
     }
-    fn gitea_host(&self) -> Option<String> {
-        self.gitea_host.clone()
+    fn gitea_endpoint(&self) -> Option<String> {
+        self.gitea_endpoint.clone()
     }
     fn branch_subproject_packages(
         &self,
