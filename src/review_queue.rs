@@ -1403,28 +1403,34 @@ impl ReviewRecord {
     /// the head moves whenever the poll carries one, and each
     /// state moves only when its read happened (a non-empty
     /// incoming state), carrying the SHA it was read at. A read
-    /// that did not happen leaves the stored state alone —
-    /// except when the head moved past the SHA the stored state
-    /// was read at: then the stored verdicts belong to the old
-    /// head, not the current one, and the state reads `stale`
-    /// instead of passing the old head's approval off as the
-    /// current head's. A stored state with no SHA — read before
-    /// the field existed — cannot be attributed to any head, so
-    /// a known incoming head marks it `stale` the same way: an
-    /// unknown provenance never reads as the current head's.
-    /// And except when the listing still asks for a review on the
-    /// same head: an outstanding ask dominates a stored approval
-    /// (or `none`), so the state reads `asked_pending` — the ask
-    /// is newer information than the stored verdict, and a failed
-    /// or skipped read must not lose it. The entries stay: they
-    /// carry their reviewed SHAs, so the stale verdict is visible,
-    /// not silently dropped. A missing incoming head cannot prove
-    /// a move, so it never marks anything stale. An incoming state
-    /// without a SHA falls back to the incoming head — the poll
-    /// reads both in the same cycle. The refresh moves the review
-    /// and check entry lists out of `incoming` (leaving them empty
-    /// there), so call it before moving any other field out of the
-    /// incoming record.
+    /// that did not happen leaves the stored verdict alone as a
+    /// verdict — except the asks: the incoming asks are
+    /// authoritative listing state, so they reconcile
+    /// independently of verdict freshness. An outstanding ask
+    /// dominates a stored approval, absence, or stale verdict —
+    /// including after a withdraw-then-re-request on the same
+    /// SHA and when the incoming head is unknown — and a verdict
+    /// read at an older head does not dominate an ask either,
+    /// because the ask is on the current head. Only a changes
+    /// request for the current head still dominates an ask (see
+    /// `collapse_reviews`). A withdrawn ask marks a stored
+    /// `asked_pending` stale instead: the request no longer
+    /// exists, but the current verdict is unknown. And a verdict
+    /// read at a head the poll has moved past reads `stale` —
+    /// it belongs to the old head, not the current one. A stored
+    /// state with no SHA — read before the field existed —
+    /// cannot be attributed to any head, so a known incoming
+    /// head marks it `stale` the same way: an unknown provenance
+    /// never reads as the current head's. The entries stay: they
+    /// carry their reviewed SHAs, so the stale verdict is
+    /// visible, not silently dropped. A missing incoming head
+    /// cannot prove a move, so a head move alone never marks
+    /// anything stale. An incoming state without a SHA falls
+    /// back to the incoming head — the poll reads both in the
+    /// same cycle. The refresh moves the review and check entry
+    /// lists out of `incoming` (leaving them empty there), so
+    /// call it before moving any other field out of the incoming
+    /// record.
     fn refresh_polled_review_state(&mut self, incoming: &mut ReviewRecord) {
         if !incoming.head.is_empty() {
             self.head = incoming.head.clone();
@@ -1442,24 +1448,41 @@ impl ReviewRecord {
             } else {
                 incoming.review_sha.clone()
             };
-        } else if !self.review_state.is_empty()
-            && self.review_state != "stale"
-            && !incoming.head.is_empty()
-        {
-            if self.review_sha != incoming.head {
-                self.review_state = "stale".to_string();
-            } else if (self.review_state == "approved" || self.review_state == "none")
-                && (!incoming.asked_reviewers.is_empty() || !incoming.asked_teams.is_empty())
-            {
-                // The review read failed or was skipped, but the
-                // listing still asks for a review: the ask is newer
-                // information than the stored verdict, and an
-                // outstanding ask dominates an approval (see
-                // `collapse_reviews`), so the state reads
-                // `asked_pending` instead of passing the old
-                // approval off as current. The entries stay: they
-                // carry the approval with its reviewed SHA.
+        } else {
+            // No fresh review read: the stored verdict is
+            // last-known, but the incoming asks are authoritative
+            // listing state — reconcile them independently of
+            // verdict freshness and head knowledge. An outstanding
+            // ask dominates a stored approval, absence, or stale
+            // verdict, including after a withdraw-then-re-request
+            // on the same SHA and when the incoming head is
+            // unknown; a verdict read at an older head does not
+            // dominate an ask either, because the ask is on the
+            // current head. Only a changes request for the
+            // current head still dominates an ask (see
+            // `collapse_reviews`). A withdrawn ask marks a stored
+            // `asked_pending` stale: the request no longer exists,
+            // but the current verdict is unknown. Otherwise a
+            // verdict read at a head the poll has moved past reads
+            // `stale` — it belongs to the old head, not the
+            // current one. The entries stay: they carry their
+            // reviewed SHAs, so the stale verdict is visible, not
+            // silently dropped.
+            let asks = !incoming.asked_reviewers.is_empty() || !incoming.asked_teams.is_empty();
+            let current_verdict = !incoming.head.is_empty() && self.review_sha == incoming.head;
+            if asks && !(self.review_state == "changes_requested" && current_verdict) {
                 self.review_state = "asked_pending".to_string();
+            } else if (!asks && self.review_state == "asked_pending")
+                || (!incoming.head.is_empty()
+                    && !self.review_state.is_empty()
+                    && self.review_sha != incoming.head)
+            {
+                // Either the ask that produced the stored
+                // `asked_pending` is withdrawn, or the stored
+                // verdict belongs to a head the poll has moved
+                // past: in both cases the current state is
+                // unknown, so it reads `stale`.
+                self.review_state = "stale".to_string();
             }
         }
         if !incoming.check_state.is_empty() {
@@ -21099,6 +21122,102 @@ mod tests {
     }
 
     #[test]
+    fn upsert_marks_asked_pending_stale_when_ask_withdrawn_and_read_skipped() {
+        // A stored `asked_pending` survives a withdrawn request
+        // indefinitely when the same-head detail read is skipped:
+        // the ask is gone from the listing, but no fresh read
+        // confirms the current review state, so the stored state
+        // must read `stale` — uncertainty — not a current request
+        // that no longer exists. The entries stay, and the asks
+        // clear (the listing is current).
+        let path = tmp_path("upsert-asked-stale-withdrawn");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "asked_pending".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.asked_reviewers = vec!["plusky".to_string()];
+        record.reviews = vec![ReviewEntry {
+            reviewer: "plusky".to_string(),
+            state: "asked".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        assert!(q.upsert(record));
+        // Same head, the ask withdrawn, the detail read skipped
+        // (empty incoming review state): the listing is current,
+        // the review state is not.
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "aaa1111".to_string();
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "stale");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.reviews.len(), 1);
+        assert!(stored.asked_reviewers.is_empty());
+        assert!(stored.asked_teams.is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_keeps_asked_pending_when_ask_still_listed_and_read_skipped() {
+        // The mirror case: the ask is still in the listing and
+        // the detail read is skipped, so the stored
+        // `asked_pending` is still current — it survives, not
+        // stale. Only a withdrawn ask marks it stale.
+        let path = tmp_path("upsert-asked-kept-reask");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "asked_pending".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.asked_reviewers = vec!["plusky".to_string()];
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "aaa1111".to_string();
+        fresh.asked_reviewers = vec!["plusky".to_string()];
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.review_state, "asked_pending");
+        assert_eq!(stored.asked_reviewers, vec!["plusky".to_string()]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn upsert_demotes_approved_to_asked_pending_when_read_fails_and_listing_reasks_for_human_decided_record(
     ) {
         // The human-decided branch demotes the same way as the
@@ -21182,6 +21301,200 @@ mod tests {
         assert_eq!(stored.review_sha, "aaa1111");
         assert_eq!(stored.reviews.len(), 0);
         assert_eq!(stored.asked_reviewers, vec!["plusky".to_string()]);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_reasks_stale_after_withdraw_on_same_sha_when_read_skipped() {
+        // Withdraw then re-request on the same SHA: the stored
+        // state went `stale` when the ask was withdrawn, but the
+        // listing asks again on the same head and the detail read
+        // is skipped. The ask is authoritative current
+        // information, so the state reads `asked_pending`
+        // instead of staying `stale`.
+        let path = tmp_path("upsert-reask-stale-same-sha");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "stale".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.reviews = vec![ReviewEntry {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "aaa1111".to_string();
+        fresh.asked_reviewers = vec!["plusky".to_string()];
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.review_state, "asked_pending");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.reviews.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_reasks_approved_when_head_missing_and_read_skipped() {
+        // A missing incoming head plus a new ask: the stored
+        // approval is for the last-known head, but the listing
+        // asks and the detail read is skipped. The ask is
+        // authoritative, so the state reads `asked_pending`
+        // instead of passing the old approval off as current.
+        // A missing head never moves the stored head.
+        let path = tmp_path("upsert-reask-approved-missing-head");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "approved".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.reviews = vec![ReviewEntry {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = String::new();
+        fresh.asked_reviewers = vec!["plusky".to_string()];
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "asked_pending");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.reviews.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_reasks_old_changes_requested_on_new_head_when_read_skipped() {
+        // A changes request read at an older head does not
+        // dominate a new ask: the head moved, the detail read
+        // is skipped, and the listing asks on the new head — so
+        // the state reads `asked_pending`, the same answer a
+        // fresh collapse gives for an old-head verdict beside
+        // an outstanding ask.
+        let path = tmp_path("upsert-reask-old-changes-new-head");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "changes_requested".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.reviews = vec![ReviewEntry {
+            reviewer: "plusky".to_string(),
+            state: "changes_requested".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "bbb2222".to_string();
+        fresh.asked_reviewers = vec!["plusky".to_string()];
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "asked_pending");
+        assert_eq!(stored.reviews.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_keeps_current_changes_requested_when_read_skipped_and_listing_reasks() {
+        // A changes request for the CURRENT head still dominates
+        // an outstanding ask: the verdict is current, so the
+        // state stays `changes_requested` even though the
+        // listing re-asks and the detail read is skipped.
+        let path = tmp_path("upsert-keep-current-changes-reask");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "changes_requested".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.reviews = vec![ReviewEntry {
+            reviewer: "plusky".to_string(),
+            state: "changes_requested".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "aaa1111".to_string();
+        fresh.asked_reviewers = vec!["plusky".to_string()];
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.review_state, "changes_requested");
+        assert_eq!(stored.reviews.len(), 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
