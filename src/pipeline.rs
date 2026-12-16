@@ -17531,11 +17531,13 @@ mod tests {
     #[test]
     fn reclaim_keeps_completed_muse_run_parked() {
         let (dir, mut queue, dry, handover_path) = muse_spawn_setup("reclaim-muse-done", 1000);
-        // The worker finished: its completion file is present,
-        // so the next cycle collects it instead of reclaiming
-        // the spawn and the handover away from under it. The
-        // file lives at the claimed variant (Low 1): the watcher
-        // claimed it by rename before the worker finished.
+        // The worker finished and the watcher marked the pair
+        // `completed`, so the next cycle collects it instead of
+        // reclaiming the spawn and the handover away from under
+        // it. The file lives at the claimed variant (Low 1):
+        // the watcher claimed it by rename before the worker
+        // finished. A completion sidecar alone would not park
+        // it — only the watcher-attested state does.
         let claimed = dir.join("handover").join("run-1.claimed.json");
         std::fs::rename(&handover_path, &claimed).unwrap();
         std::fs::write(
@@ -17546,6 +17548,9 @@ mod tests {
             "{}",
         )
         .unwrap();
+        let mut finished = read_muse_handover(&claimed);
+        finished.state = "completed".to_string();
+        std::fs::write(&claimed, serde_json::to_string_pretty(&finished).unwrap()).unwrap();
         let inspector = FakeInspector::new();
         let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
             crate::config::DEFAULT_CLAIM_WINDOW_SECS
@@ -17580,6 +17585,11 @@ mod tests {
             "{}",
         )
         .unwrap();
+        // The run is watcher-completed, not merely sidecarred:
+        // only the attested state earns the exemption.
+        let mut finished = read_muse_handover(&claimed);
+        finished.state = "completed".to_string();
+        std::fs::write(&claimed, serde_json::to_string_pretty(&finished).unwrap()).unwrap();
         queue
             .heartbeat_entry_for("foo", "", None, HandoffProgress::default(), 4600, &dry)
             .unwrap();
