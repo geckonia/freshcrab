@@ -1116,6 +1116,12 @@ mod tests {
     /// the 10 s matches the accept loop's missing-request guard.
     const ACCEPTED_SOCKET_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
+    /// Bound for one capture-server read (head or body): the real
+    /// client sends a short JSON body, so anything past this is a
+    /// misbehaving peer, not a real request. Mirrors webui's
+    /// MAX_REQUEST_BYTES / MAX_BODY_BYTES (64 KiB each).
+    const CAPTURE_MAX_BYTES: usize = 64 * 1024;
+
     /// Accept one connection, polling the non-blocking listener
     /// until the missing-request guard fires.
     fn accept_with_deadline(listener: &std::net::TcpListener) -> std::net::TcpStream {
@@ -2155,6 +2161,10 @@ mod tests {
                     break;
                 }
                 head.push(byte[0]);
+                assert!(
+                    head.len() <= CAPTURE_MAX_BYTES,
+                    "capture head exceeded {CAPTURE_MAX_BYTES} bytes"
+                );
                 if head.ends_with(b"\r\n\r\n") {
                     break;
                 }
@@ -2169,6 +2179,10 @@ mod tests {
                         .and_then(|v| v.trim().parse::<usize>().ok())
                 })
                 .unwrap_or(0);
+            assert!(
+                len <= CAPTURE_MAX_BYTES,
+                "capture body Content-Length {len} exceeds {CAPTURE_MAX_BYTES} bytes"
+            );
             let mut body = vec![0u8; len];
             reader.read_exact(&mut body).unwrap();
             tx.send(text).unwrap();
@@ -2184,6 +2198,10 @@ mod tests {
             .post_json(&format!("http://{addr}/hook"), "{}")
             .unwrap();
         assert_eq!(body, "{}");
+        // The join is bounded: every I/O on the server thread
+        // carries a finite timeout (the DeadlineReader for the
+        // head/body reads, the write timeout for the reply), so
+        // the thread always terminates and the join returns.
         server.join().unwrap();
         let headers = rx.recv().unwrap();
         let content_type = headers.lines().find_map(|line| {
