@@ -88,8 +88,13 @@ podman run --rm \
 `--live --testing` does the real work and files nothing. `--network host`
 shares the host's loopback with the container, which is what makes the
 loopback-bound dashboard (`http://127.0.0.1:8080`) reachable from the
-host. Full detail — credentials, mounts, and the observer budget a live
-run needs — is in `docs/runbook.md` (Run the container).
+host. The image alone does not choose the network: run without
+`--network host` (or the shipped Quadlet unit's `Network=host`) and the
+dashboard stays on the container's own loopback. The
+`http://127.0.0.1:8080` address also assumes the default loopback
+`ui_bind` — a configured `ui_bind` moves the dashboard to that address
+instead. Full detail — credentials, mounts, and the observer budget a
+live run needs — is in `docs/runbook.md` (Run the container).
 
 Build the image and run the watcher in report-only mode:
 

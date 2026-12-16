@@ -33,7 +33,9 @@ NoNewPrivileges=true
 Pull=never
 # Host networking: the dashboard binds the container's loopback, so
 # only the host network makes it reachable from the host — a published
-# port cannot reach a loopback-bound server.
+# port cannot reach a loopback-bound server. The network is this
+# unit's choice, not the image's, and the dashboard is at
+# http://127.0.0.1:8080 only with the default loopback ui_bind.
 Network=host
 # Forge credentials for the deterministic executor only, as
 # environment of the daemon process: the OBS login freshcrab reads
