@@ -267,13 +267,18 @@ use crate::discovery::{
 use crate::dry_run::DryRun;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardDecision;
+use crate::handover::{
+    reap_superseded_review_handovers, retire_unclaimed_review_handovers,
+    review_handover_belongs_to_review, review_handover_path, write_review_handover,
+    HandoverReadError, ReviewHandoverFile, HANDOVER_STATE_COMPLETED, HANDOVER_STATE_FAILED,
+};
 use crate::ident::{forge_of_backend, package_of_target, split_repository};
 use crate::notify::{strip_newlines, Notifier, NotifyEvent};
 use crate::obs_gateway::retry_transient;
 use crate::queue::{
     is_today, now_iso, now_unix, unreadable_wait, DedupChecks, GuardedSave, HandoffDecision,
     HandoffKind, HandoffProgress, HandoffRecord, ItemLock, Queue, QueueEntry, ReclaimReport,
-    UpdateKind, TESTING_REVIEW_STEP,
+    ReviewerDiscoveryRecord, UpdateKind, TESTING_REVIEW_STEP,
 };
 use crate::sources::ForgeKind;
 use crate::target::Target;
@@ -300,6 +305,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 /// Grace periods for the trivial-fix tiers, decided 2026-11-27:
@@ -5600,7 +5606,11 @@ impl<'a> ReviewQueue<'a> {
     /// verdict is dropped and the grade is refused — a first key
     /// is never stamped silently onto reviewed content. A record
     /// with no live verdict records its first grade under the
-    /// grade's key. Returns Ok(false) when no such record exists.
+    /// grade's key — after the key is checked against the
+    /// record's held OBS inputs (see
+    /// `refuse_stale_grade_stamp`): a first grade for content
+    /// that moved is refused, never stamped silently. Returns
+    /// Ok(false) when no such record exists.
     pub fn record_verdict(
         &mut self,
         instance: &str,
@@ -5675,6 +5685,13 @@ impl<'a> ReviewQueue<'a> {
                         "live verdict without a stamp key for {reference} ({instance}): the verdict was recorded without a key the new grade cannot be checked against; re-review what changed"
                     )));
                 }
+                // The stored-key checks above only compare the
+                // grade against what was recorded before; they
+                // say nothing about whether the grade still
+                // describes what OBS holds now. A first grade
+                // with no stored key and no live verdict would
+                // otherwise stamp silently onto a moved head.
+                refuse_stale_grade_stamp(existing, key, instance, reference)?;
                 existing.verdict = Some(verdict.to_string());
                 existing.verdict_role = role.to_string();
                 existing.verdict_grader = grader.to_string();
@@ -5902,6 +5919,16 @@ impl<'a> ReviewQueue<'a> {
                         "live verdict without a stamp key for {reference} ({instance}): the verdict was recorded without a key the new grade cannot be checked against; re-review what changed"
                     )));
                 }
+                // A grade whose key no longer matches the current
+                // OBS inputs is refused like a moved key, not
+                // escalated: escalating it would park the record
+                // on a grade that can never record.
+                refuse_stale_grade_stamp(
+                    &mut self.records[i],
+                    &grade.stamp_key,
+                    instance,
+                    reference,
+                )?;
                 let question = format!(
                     "Grade this {}: is it a FIXABLE low/nit, or does it need a different verdict?",
                     grade.finding.grade
@@ -10527,37 +10554,8 @@ pub fn classify_records(
         }
         if record.status == "escalated" {
             // Parked (step 4): re-classify only when the server
-            // state changed. Learning the target pin is not a
-            // server-state change (see
-            // `classification_fingerprint_matches`). The fingerprint
-            // is over the current
-            // snapshot and the LOADED ruleset version, so a new
-            // ruleset re-opens the record too (the stored
-            // version is the old one — using it would park the
-            // record under the new ruleset forever). No snapshot
-            // cannot prove a change, so the record stays parked;
-            // an unparsable snapshot cannot prove the state is
-            // unchanged, so it re-opens.
-            let parked = match &record.signal_snapshot {
-                None => true,
-                Some(stored) => match serde_json::from_value::<SignalSnapshot>(stored.clone()) {
-                    Ok(snapshot) => {
-                        record
-                            .escalation_fingerprint
-                            .as_deref()
-                            .is_some_and(|stored| {
-                                classification_fingerprint_matches(
-                                    stored,
-                                    &ruleset.version,
-                                    &snapshot,
-                                    &record.binding,
-                                )
-                            })
-                    }
-                    Err(_) => false,
-                },
-            };
-            if parked {
+            // state changed — see `record_is_parked`.
+            if record_is_parked(&record, &ruleset.version) {
                 report.skipped_escalated += 1;
                 continue;
             }
@@ -10849,6 +10847,45 @@ fn classification_fingerprint_matches(
                 snapshot,
                 &binding_without_target_pin(binding),
             )
+}
+
+/// True when the record is still parked after classification
+/// (step 4): it carries an escalation whose fingerprint still
+/// matches its current snapshot under the LOADED ruleset
+/// version, so the server state has not changed since the
+/// escalation. Learning the target pin is not a server-state
+/// change (see `classification_fingerprint_matches`). The
+/// fingerprint is over the current snapshot and the LOADED
+/// ruleset version, so a new ruleset re-opens the record too
+/// (the stored version is the old one — using it would park
+/// the record under the new ruleset forever). No snapshot
+/// cannot prove a change, so the record stays parked; an
+/// unparsable snapshot cannot prove the state is unchanged, so
+/// it re-opens. Classification and the review-handover
+/// dispatch share this one determination: a record parked
+/// here must not be re-dispatched there for the same
+/// unchanged state.
+fn record_is_parked(record: &ReviewRecord, ruleset_version: &str) -> bool {
+    if record.status != "escalated" {
+        return false;
+    }
+    match &record.signal_snapshot {
+        None => true,
+        Some(stored) => match serde_json::from_value::<SignalSnapshot>(stored.clone()) {
+            Ok(snapshot) => record
+                .escalation_fingerprint
+                .as_deref()
+                .is_some_and(|stored| {
+                    classification_fingerprint_matches(
+                        stored,
+                        ruleset_version,
+                        &snapshot,
+                        &record.binding,
+                    )
+                }),
+            Err(_) => false,
+        },
+    }
 }
 
 /// True when `stored` is the content fingerprint of
@@ -11201,6 +11238,75 @@ fn stamp_key_revalidates(record: &ReviewRecord) -> bool {
     ) == *key
 }
 
+/// Whether a grade's stamp key validates against the record's
+/// held OBS inputs: the key the grader derived from fresh forge
+/// reads must equal the key re-derived from the inputs the
+/// refresh last read from OBS. Only OBS-backed records are
+/// checked here: a Gitea record's binding is not the OBS
+/// re-validation (see `stamp_key_revalidates`), and any other
+/// backend carries no OBS inputs to check against. No held
+/// inputs is nothing to check against — and is deliberately
+/// kept that way, not refused: dispatch never sends such a
+/// record for review (it defers on "no held stamp-key
+/// inputs"), so the only grade that can arrive for one is
+/// staged by hand through `record-verdict`, where the grader
+/// derived the key from fresh forge reads; refusing it would
+/// block the operator path until a refresh holds inputs, for
+/// a check the automated producer never needs. A first grade
+/// there records under its own key like before.
+fn grade_stamp_matches_inputs(record: &ReviewRecord, key: &str) -> bool {
+    if record.backend != "obs" {
+        return true;
+    }
+    let Some(inputs) = record
+        .signal_snapshot
+        .as_ref()
+        .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok())
+        .and_then(|snapshot| snapshot.stamp_inputs)
+    else {
+        return true;
+    };
+    obs_stamp_key(
+        &inputs.id,
+        &inputs.creator,
+        &inputs.actions,
+        &inputs.source_srcmd5,
+        &inputs.source_files,
+        inputs.target_exists,
+        &inputs.target_files,
+    ) == key
+}
+
+/// Refuse a grade whose stamp key does not match the key
+/// re-derived from the record's held OBS inputs: the review
+/// named content the server no longer holds — a moved head —
+/// including a first grade with no stored key to check it
+/// against. A live verdict for the moved content is dropped
+/// like a moved key; a first grade is refused with nothing to
+/// drop. The caller saves after refusing, like the moved-key
+/// refusal, so the drop lands.
+fn refuse_stale_grade_stamp(
+    record: &mut ReviewRecord,
+    key: &str,
+    instance: &str,
+    reference: &str,
+) -> Result<(), ReviewQueueError> {
+    if grade_stamp_matches_inputs(record, key) {
+        return Ok(());
+    }
+    if record.verdict.is_some() {
+        let now = now_iso();
+        ReviewQueue::drop_verdict_for_key_change(
+            record,
+            &now,
+            "stamp key no longer matches current OBS inputs; verdict dropped",
+        );
+    }
+    Err(ReviewQueueError(format!(
+        "stamp key does not match the current OBS inputs for {reference} ({instance}): the review named content the server no longer holds; re-review what changed"
+    )))
+}
+
 pub fn route_hotfix_fix_work(
     queue: &mut Queue,
     dry_run: &DryRun,
@@ -11406,6 +11512,897 @@ pub fn route_hotfix_fix_work(
         queue.save(dry_run).map_err(ReviewQueueError::from)?;
     }
     Ok(report)
+}
+
+/// The review-handover dispatch report: how many contributor
+/// reviews were handed over this run, and why the rest were not.
+#[derive(Debug, Default)]
+pub struct ReviewHandoverDispatchReport {
+    /// Review handovers written this run (or would be, in
+    /// dry-run).
+    pub dispatched: usize,
+    /// Records skipped because a handover for the same (record,
+    /// stamp key) is already outstanding — `requested` or claimed
+    /// — so a second file would dispatch the same review twice.
+    /// A terminal file never counts here: a `failed` file, or a
+    /// `completed` file whose outcome never landed on the record,
+    /// is removed and re-dispatched instead — unless a grade for
+    /// the key is staged, in which case the record defers (see
+    /// `deferred`): the outcome landed, it is just not recorded
+    /// yet.
+    pub already_dispatched: usize,
+    /// Records that could not be dispatched this run: no fresh
+    /// reviewer-discovery record, no readable snapshot, a
+    /// snapshot this run did not refresh, no held stamp-key
+    /// inputs, a non-OBS backend, an unreadable existing
+    /// handover file, or a grade staged for the current stamp
+    /// key (in memory, or stored on disk by a CLI save that
+    /// landed after this cycle's verdict stage), or an escalated
+    /// record whose park cannot be proven because the ruleset
+    /// failed to load. A deferred
+    /// record stays eligible: the next cycle retries it.
+    pub deferred: usize,
+    /// Records with nothing to dispatch: terminal records,
+    /// records the discovery buckets do not list, own
+    /// submissions, records already carrying a verdict for
+    /// the current stamp key, and escalated records still parked
+    /// after classification (their escalation fingerprint
+    /// matches the current snapshot).
+    pub skipped: usize,
+    /// Unclaimed `requested` review handover files retired
+    /// this run: the submission closed (or the record went
+    /// terminal, a verdict was recorded for the current stamp
+    /// key, or the record parked after classification) after
+    /// the file was published, so the file is removed instead
+    /// of staying claimable for a review that can no longer
+    /// land. In dry-run this counts the files that would be
+    /// retired.
+    pub retired: usize,
+}
+
+/// Whether a grade for `key` is staged on the record for
+/// (`instance`, `reference`) in the queue file on disk: the
+/// stored grade reconciles what the in-memory queue cannot see
+/// — a CLI save that landed after this cycle's verdict stage.
+/// `None` (no store read, or no such record) is no staged
+/// grade, never an error: the caller still decides from the
+/// in-memory record.
+fn stored_grade_is_pending_for(
+    stored: &Option<Queue>,
+    instance: &str,
+    reference: &str,
+    key: &str,
+) -> bool {
+    stored
+        .as_ref()
+        .and_then(|stored| {
+            stored
+                .reviews()
+                .iter()
+                .find(|stored| stored.instance == instance && stored.reference == reference)
+        })
+        .is_some_and(|stored| {
+            stored
+                .pending_grade
+                .as_ref()
+                .is_some_and(|grade| grade.stamp_key == key)
+        })
+}
+
+/// Whether a grade for `key` is staged on the record for
+/// (`instance`, `reference`) in the queue file on disk,
+/// re-read now: the re-check before a handover is replaced or
+/// a fresh one written, for a CLI save that landed after the
+/// dispatch started. `Some(true)` is a staged grade,
+/// `Some(false)` is none — and `None` is an unreadable store:
+/// the caller defers on `None` too. The re-check guards a
+/// destructive decision (removing the file, or writing a fresh
+/// request for an outcome that already landed), so an unknown
+/// stored state fails closed, never open; a non-destructive
+/// decision — the loop-start re-read — may still fail open. A
+/// deferred record retries next cycle, so a transient read
+/// failure costs one cycle, not a duplicate review.
+fn stored_grade_is_pending_now(
+    queue_path: &str,
+    instance: &str,
+    reference: &str,
+    key: &str,
+) -> Option<bool> {
+    match Queue::open_read(queue_path) {
+        Ok(stored) => Some(stored_grade_is_pending_for(
+            &Some(stored),
+            instance,
+            reference,
+            key,
+        )),
+        Err(e) => {
+            eprintln!(
+                "review queue: review handover dispatch cannot re-check the stored grade ({e}): deferring instead of replacing the handover"
+            );
+            None
+        }
+    }
+}
+
+/// Dispatch contributor submission reviews through the handover:
+/// once per run, after the verdict stage, write a review handover
+/// for every non-terminal, unparked contributor record on a package
+/// the acting user maintains, with no verdict for the current stamp
+/// key. An escalated record whose escalation fingerprint still
+/// matches its current snapshot stays parked (see
+/// `record_is_parked`): the review for this key already happened
+/// and its outcome escalated to a human, so no second review is
+/// requested until the server state changes. It runs after the
+/// verdict stage, so a grade recorded this run suppresses its
+/// handover in the same run. The watcher
+/// claims the file, runs the incoming-review agent, and the agent
+/// stages its PASS/FIXABLE/BLOCK through the existing
+/// `record-verdict` path; the reviewer stage records it
+/// unchanged. Only the handover is new: no accept, decline, or
+/// comment comes from it.
+///
+/// A record is a contributor submission needing review when the
+/// fresh reviewer-discovery record lists its handle in the
+/// buckets for its instance — bucket A proves the acting user
+/// maintains the target (an explicit person `maintainer`), and
+/// buckets B, C, GitHub, and GitLab prove the user was asked to
+/// review it — the same determination the dispatch gate reads
+/// for INCOMING. Own submissions never dispatch: the author
+/// matches the acting OBS login for the instance, or the
+/// snapshot names the submission freshcrab's own filing.
+/// Non-OBS records defer: the daemon derives the current stamp
+/// key from the snapshot's held OBS inputs only — a Gitea key
+/// needs the head and merge-base trees, which the snapshot does
+/// not hold — so a Gitea record waits for a key derivation that
+/// can prove it, never a faked one. A record whose snapshot this
+/// run did not refresh defers the same way: the held inputs
+/// would derive a stale key, and a second handover for the fresh
+/// key would dispatch the same review twice.
+/// A closed submission, a terminal record, a verdict
+/// recorded for the current key, or a record parked after
+/// classification (escalated) retires the published request
+/// instead: the review is over — or, for a parked record,
+/// decided for a human — so an unclaimed `requested` file is
+/// removed rather than left claimable for work that can no
+/// longer land (see `retire_unclaimed_review_handovers`).
+/// The closure is confirmed by a snapshot this run refreshed
+/// — a stale snapshot proves nothing, so the file stays and
+/// the record defers — and the decided-review checks run before
+/// discovery is required at all: a closed submission drops out
+/// of the discovery buckets, and a run with no discovery record
+/// still retires a decided review. Claimed files stay: they are
+/// mid-review, and removing one would not stop the review.
+///
+/// One review handover per (record, stamp key): the file name
+/// carries the full key, so an outstanding file for the same key
+/// — `requested` or claimed — skips the record. A moved head
+/// yields a new key and a new file, and the superseded old-key
+/// files are reaped when the new file is written, so no orphaned
+/// file accumulates per moved head. A terminal file with no
+/// verdict recorded for the key — `failed`, or `completed` whose
+/// outcome never landed — re-dispatches: the stale file is
+/// removed and a fresh `requested` file written, so a terminal
+/// review agent run never blocks the review of that content.
+/// A `completed` file on a record still parked after classification
+/// does not re-dispatch either (see `record_is_parked`): the review
+/// already happened and its outcome escalated to a human, so the
+/// file stays until the server state changes and the park releases.
+/// A `completed` file whose outcome landed as a grade staged
+/// for the key does not re-dispatch: the grade is recorded by
+/// the next cycle's verdict stage, so the record defers
+/// instead. Dry-run removes nothing: it reports the would-write
+/// and the stale file stays on disk. A failure is logged loudly
+/// and the run continues, like the other review stages: one bad
+/// record never blocks the rest.
+/// The server status when the record's snapshot confirms the
+/// submission closed on this run: the snapshot parses, this run
+/// refreshed it (`freshness` matches), and the server status
+/// is neither `open` nor `unknown`. A stale or unparsable
+/// snapshot proves nothing — the submission may have
+/// reopened, or the poll may have failed — so it returns
+/// `None`: the next successful refresh decides.
+fn closed_snapshot_status(record: &ReviewRecord, freshness: &str) -> Option<String> {
+    let Some(stored) = &record.signal_snapshot else {
+        return None;
+    };
+    let Ok(snapshot) = serde_json::from_value::<SignalSnapshot>(stored.clone()) else {
+        return None;
+    };
+    if snapshot.freshness != freshness {
+        return None;
+    }
+    if snapshot.server.status == "open" || snapshot.server.status == "unknown" {
+        return None;
+    }
+    Some(snapshot.server.status)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_review_handovers(
+    queue: &Queue,
+    dry_run: &DryRun,
+    discovery: Option<&ReviewerDiscoveryRecord>,
+    identities: &HashMap<String, (Option<String>, Option<String>)>,
+    freshness: &str,
+    handover_dir: &Path,
+    config_path: &str,
+    ruleset_path: &str,
+    queue_path: &str,
+) -> ReviewHandoverDispatchReport {
+    dispatch_review_handovers_with_guard_hook(
+        queue,
+        dry_run,
+        discovery,
+        identities,
+        freshness,
+        handover_dir,
+        config_path,
+        ruleset_path,
+        queue_path,
+        &mut || {},
+    )
+}
+
+/// The record's signal snapshot when this run refreshed it: the
+/// snapshot parses and its freshness matches. `None` otherwise —
+/// a stale or unparsable snapshot proves nothing about the
+/// current server state. The loop's snapshot guard, reused by the
+/// pre-discovery cleanup so a stale snapshot never retires on a
+/// guess.
+fn fresh_snapshot(record: &ReviewRecord, freshness: &str) -> Option<SignalSnapshot> {
+    let snapshot = record
+        .signal_snapshot
+        .as_ref()
+        .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok())?;
+    if snapshot.freshness != freshness {
+        return None;
+    }
+    Some(snapshot)
+}
+
+/// The current stamp key when the record's snapshot is fresh and
+/// holds stamp-key inputs. `None` otherwise.
+fn fresh_stamp_key(record: &ReviewRecord, freshness: &str) -> Option<String> {
+    let snapshot = fresh_snapshot(record, freshness)?;
+    let inputs = snapshot.stamp_inputs?;
+    Some(obs_stamp_key(
+        &inputs.id,
+        &inputs.creator,
+        &inputs.actions,
+        &inputs.source_srcmd5,
+        &inputs.source_files,
+        inputs.target_exists,
+        &inputs.target_files,
+    ))
+}
+
+/// Retire the unclaimed `requested` files of records whose review
+/// is already decided without discovery: a terminal record, a
+/// record whose fresh snapshot confirms the submission closed, a
+/// record with a verdict recorded for the current stamp key, and a
+/// record still parked after escalation. None of the four needs
+/// the discovery buckets — a terminal record never dispatches
+/// again, a closed submission drops out of the buckets (the
+/// discovery search lists open requests only), a recorded verdict
+/// means the review for this key is done, and a parked record's
+/// outcome already escalated to a human — so this runs before the
+/// discovery requirement in
+/// `dispatch_review_handovers_with_guard_hook`: a run with no
+/// discovery record (an empty instance list, or an enumeration
+/// failure) still retires instead of leaving the file claimable
+/// for a review that can no longer land. Returns the indices of
+/// the records it handled, so the dispatch loop skips them
+/// instead of counting the same retirement twice. Claimed files
+/// stay (see `retire_unclaimed_review_handovers`), and dry-run
+/// removes nothing.
+///
+/// The verdict and parked checks replicate the loop's
+/// snapshot-freshness guard (see `fresh_snapshot`): only a
+/// snapshot this run refreshed proves the key or the park — a
+/// stale or unparsable snapshot leaves the record for the loop,
+/// which defers it. A record the ruleset cannot prove parked is
+/// left for the loop too, which defers it the same way.
+fn retire_decided_review_requests(
+    queue: &Queue,
+    dry_run: &DryRun,
+    freshness: &str,
+    ruleset_version: Option<&str>,
+    handover_dir: &Path,
+    report: &mut ReviewHandoverDispatchReport,
+) -> HashSet<usize> {
+    let mut handled = HashSet::new();
+    for (index, record) in queue.reviews().iter().enumerate() {
+        if record.status == "terminal" {
+            // The review is decided: a `requested` file
+            // published before the record went terminal can
+            // never be claimed for a live review — retire it
+            // instead of leaving it claimable (see
+            // `retire_unclaimed_review_handovers`).
+            report.retired += retire_unclaimed_review_handovers(
+                handover_dir,
+                &record.instance,
+                &record.reference,
+                dry_run.enabled(),
+            );
+            report.skipped += 1;
+            handled.insert(index);
+            continue;
+        }
+        // A submission this run's refresh saw closed never
+        // dispatches again — but a `requested` file published
+        // while it was open is still claimable: the watcher
+        // would review a closed submission. Only a fresh
+        // snapshot confirms the closure — a stale one may
+        // predate a reopen, and the next successful refresh
+        // decides — so this is the closed-state gate itself:
+        // only an open or unknown server state dispatches.
+        if let Some(status) = closed_snapshot_status(record, freshness) {
+            eprintln!(
+                "review queue: review handover skipped for {} ({}): the snapshot reports a closed submission (server status {})",
+                strip_newlines(&record.reference),
+                strip_newlines(&record.instance),
+                strip_newlines(&status),
+            );
+            report.retired += retire_unclaimed_review_handovers(
+                handover_dir,
+                &record.instance,
+                &record.reference,
+                dry_run.enabled(),
+            );
+            report.skipped += 1;
+            handled.insert(index);
+            continue;
+        }
+        // A record still parked after classification: its review
+        // already happened and its outcome escalated to a human —
+        // but a `requested` file published before the park is
+        // still claimable, and the verdict stage refuses nothing
+        // for a parked record, so a watcher claim would stage a
+        // grade onto a record parked for a human decision. Retire
+        // the unclaimed request: on park release dispatch
+        // re-publishes fresh.
+        if record.status == "escalated" {
+            if let Some(version) = ruleset_version {
+                if fresh_snapshot(record, freshness).is_some() && record_is_parked(record, version)
+                {
+                    report.retired += retire_unclaimed_review_handovers(
+                        handover_dir,
+                        &record.instance,
+                        &record.reference,
+                        dry_run.enabled(),
+                    );
+                    eprintln!(
+                        "review queue: review handover skipped for {} ({}): the record is still parked after classification (escalation fingerprint matches the current snapshot)",
+                        strip_newlines(&record.reference),
+                        strip_newlines(&record.instance),
+                    );
+                    report.skipped += 1;
+                    handled.insert(index);
+                    continue;
+                }
+            }
+        }
+        // A verdict recorded for the current key: the review is
+        // done for this key, so a `requested` file published
+        // before the verdict landed can never be claimed for a
+        // live review — and a re-review would overwrite the
+        // recorded verdict — so retire it instead of leaving it
+        // claimable.
+        if let Some(key) = fresh_stamp_key(record, freshness) {
+            if record.verdict.is_some() && record.stamp_key.as_deref() == Some(key.as_str()) {
+                report.retired += retire_unclaimed_review_handovers(
+                    handover_dir,
+                    &record.instance,
+                    &record.reference,
+                    dry_run.enabled(),
+                );
+                report.skipped += 1;
+                handled.insert(index);
+            }
+        }
+    }
+    handled
+}
+
+/// The dispatch with a hook fired the moment the queue writer
+/// guard is taken for a record: production passes a no-op; tests
+/// inject a hook that drives a racing CLI writer deterministically
+/// instead of depending on a scheduling window — the same shape
+/// as `crate::atomic::guard_lock_with_retry_hook`.
+#[allow(clippy::too_many_arguments)]
+fn dispatch_review_handovers_with_guard_hook(
+    queue: &Queue,
+    dry_run: &DryRun,
+    discovery: Option<&ReviewerDiscoveryRecord>,
+    identities: &HashMap<String, (Option<String>, Option<String>)>,
+    freshness: &str,
+    handover_dir: &Path,
+    config_path: &str,
+    ruleset_path: &str,
+    queue_path: &str,
+    on_guard_acquired: &mut dyn FnMut(),
+) -> ReviewHandoverDispatchReport {
+    let mut report = ReviewHandoverDispatchReport::default();
+    // The current ruleset version, for the escalation-park check
+    // in the cleanup below: the park is over the LOADED version,
+    // so a ruleset that cannot be loaded leaves the park unproven
+    // and escalated records defer instead of dispatching on a
+    // guess — the next cycle retries them. Loaded before the
+    // cleanup, which needs it for the parked check; it needs
+    // nothing from discovery.
+    let ruleset_version = match Ruleset::load(ruleset_path) {
+        Ok(ruleset) => Some(ruleset.version),
+        Err(e) => {
+            eprintln!(
+                "review queue: review handover dispatch cannot load the ruleset ({e}): escalated records defer instead of dispatching on an unproven park"
+            );
+            None
+        }
+    };
+    // Decided-review cleanup runs before discovery is required:
+    // a run with no discovery record still retires a `requested`
+    // file otherwise left claimable (see
+    // `retire_decided_review_requests`).
+    let cleaned = retire_decided_review_requests(
+        queue,
+        dry_run,
+        freshness,
+        ruleset_version.as_deref(),
+        handover_dir,
+        &mut report,
+    );
+    let Some(discovery) = discovery else {
+        eprintln!(
+            "review queue: review handover dispatch skipped: no reviewer-discovery record this run"
+        );
+        return report;
+    };
+    // Reconcile the stored grades before replacing anything:
+    // the in-memory queue is reloaded only at a cycle start, so
+    // a CLI save that lands on disk after this cycle's verdict
+    // stage is invisible to the records below — and the verdict
+    // stage itself may have failed to load its ruleset, leaving
+    // a grade staged in memory. Either way the review for the
+    // key is done and its outcome has landed; without this read
+    // the same cycle would remove the completed file and
+    // dispatch the review again. This read covers saves that
+    // landed before dispatch started; a save landing mid-loop
+    // is caught by the re-check under the queue writer guard
+    // immediately before a handover is replaced or a fresh one
+    // written — the completed/failed file branch and the
+    // no-file branch share one guarded check, and the guard is
+    // the one the CLI's guarded save takes, so no save can land
+    // between that check and the publication.
+    // A missing store
+    // reads as empty (nothing stored to reconcile); an
+    // unreadable one logs loudly and the in-memory check below
+    // still applies.
+    let stored = match Queue::open_read(queue_path) {
+        Ok(stored) => Some(stored),
+        Err(e) => {
+            eprintln!(
+                "review queue: review handover dispatch cannot reconcile the stored grades ({e}): deciding from the in-memory queue only"
+            );
+            None
+        }
+    };
+    for (index, record) in queue.reviews().iter().enumerate() {
+        // Handled by the decided-review cleanup above: the
+        // retirement is already counted, so the loop skips these
+        // records instead of counting it twice.
+        if cleaned.contains(&index) {
+            continue;
+        }
+        if record.backend != "obs" {
+            eprintln!(
+                "review queue: review handover deferred for {} ({}): the current stamp key cannot be derived for backend {}",
+                strip_newlines(&record.reference),
+                strip_newlines(&record.instance),
+                strip_newlines(&record.backend),
+            );
+            report.deferred += 1;
+            continue;
+        }
+        let Some(instance) = discovery
+            .instances
+            .iter()
+            .find(|instance| instance.alias == record.instance)
+        else {
+            report.skipped += 1;
+            continue;
+        };
+        let bucket_item = instance
+            .bucket_a
+            .iter()
+            .chain(instance.bucket_b.iter())
+            .chain(instance.bucket_c.iter())
+            .chain(instance.bucket_github.iter())
+            .chain(instance.bucket_gitlab.iter())
+            .chain(
+                instance
+                    .bucket_github_by_host
+                    .values()
+                    .flat_map(|items| items.iter()),
+            )
+            .chain(
+                instance
+                    .bucket_gitlab_by_host
+                    .values()
+                    .flat_map(|items| items.iter()),
+            )
+            .find(|item| item.reference == record.reference);
+        let Some(bucket_item) = bucket_item else {
+            report.skipped += 1;
+            continue;
+        };
+        // Ownership is proven per instance only: a login on
+        // another instance never proves this record is the
+        // acting user's own. OBS compares logins exactly (see
+        // `record_verdict`'s self-grade compare).
+        let is_own = identities
+            .get(&record.instance)
+            .and_then(|(obs_login, _)| obs_login.as_deref())
+            .is_some_and(|login| login == record.author);
+        if is_own {
+            report.skipped += 1;
+            continue;
+        }
+        let snapshot = record
+            .signal_snapshot
+            .as_ref()
+            .and_then(|stored| serde_json::from_value::<SignalSnapshot>(stored.clone()).ok());
+        let Some(snapshot) = snapshot else {
+            eprintln!(
+                "review queue: review handover deferred for {} ({}): no readable snapshot",
+                strip_newlines(&record.reference),
+                strip_newlines(&record.instance),
+            );
+            report.deferred += 1;
+            continue;
+        };
+        if snapshot.freshness != freshness {
+            eprintln!(
+                "review queue: review handover deferred for {} ({}): snapshot not refreshed this run",
+                strip_newlines(&record.reference),
+                strip_newlines(&record.instance),
+            );
+            report.deferred += 1;
+            continue;
+        }
+        // A record still parked after classification stays
+        // parked here: its review already happened and the
+        // outcome escalated to a human, so replacing the
+        // completed file and requesting the same review again
+        // would re-run a review whose outcome is already
+        // decided. A changed fingerprint releases the park —
+        // the record re-opens and dispatches again for the
+        // changed state. Without a loadable ruleset the park
+        // cannot be proven, so the record defers instead of
+        // dispatching on a guess.
+        // A still-parked record never reaches this check: the
+        // pre-discovery cleanup above retires its unclaimed
+        // request and the loop skips it — this check only sees
+        // a released park (dispatch below) or an unprovable one
+        // (defer).
+        if record.status == "escalated" {
+            match ruleset_version.as_deref() {
+                Some(_) => {
+                    // The fingerprint changed: the park released
+                    // and the record re-opens — dispatch below
+                    // for the changed state.
+                }
+                None => {
+                    eprintln!(
+                        "review queue: review handover deferred for {} ({}): the ruleset cannot be loaded, so the escalation park cannot be proven",
+                        strip_newlines(&record.reference),
+                        strip_newlines(&record.instance),
+                    );
+                    report.deferred += 1;
+                    continue;
+                }
+            }
+        }
+        if snapshot.author.is_own_filing == Some(true) {
+            report.skipped += 1;
+            continue;
+        }
+        let Some(inputs) = snapshot.stamp_inputs else {
+            eprintln!(
+                "review queue: review handover deferred for {} ({}): no held stamp-key inputs",
+                strip_newlines(&record.reference),
+                strip_newlines(&record.instance),
+            );
+            report.deferred += 1;
+            continue;
+        };
+        let key = obs_stamp_key(
+            &inputs.id,
+            &inputs.creator,
+            &inputs.actions,
+            &inputs.source_srcmd5,
+            &inputs.source_files,
+            inputs.target_exists,
+            &inputs.target_files,
+        );
+        // A grade staged for this key has not been recorded yet
+        // — the verdict stage failed to load its ruleset, or the
+        // CLI saved after this cycle's verdict stage — but the
+        // review for this key is done and its outcome has landed
+        // as the staged grade. Defer instead of removing the
+        // completed file and requesting another review: the next
+        // cycle's verdict stage records the grade (or refuses
+        // it), and the recorded verdict then suppresses the
+        // handover. Only a same-key grade defers: a grade for an
+        // old key is refused as stale by the stage, and the
+        // review for the current key still has to happen.
+        if record
+            .pending_grade
+            .as_ref()
+            .is_some_and(|grade| grade.stamp_key == key)
+            || stored_grade_is_pending_for(&stored, &record.instance, &record.reference, &key)
+        {
+            eprintln!(
+                "review queue: review handover deferred for {} ({}): a grade is staged for the current stamp key",
+                strip_newlines(&record.reference),
+                strip_newlines(&record.instance),
+            );
+            report.deferred += 1;
+            continue;
+        }
+        let package = if bucket_item.package.is_empty() {
+            snapshot.package.package.clone()
+        } else {
+            bucket_item.package.clone()
+        };
+        let path =
+            match review_handover_path(handover_dir, &record.instance, &record.reference, &key) {
+                Ok(path) => path,
+                Err(e) => {
+                    eprintln!(
+                        "review queue: review handover deferred for {} ({}): {e}",
+                        strip_newlines(&record.reference),
+                        strip_newlines(&record.instance),
+                    );
+                    report.deferred += 1;
+                    continue;
+                }
+            };
+        // Re-check the stored grade before a handover is
+        // replaced or a fresh one written: a CLI save may have
+        // landed after the loop-start re-read above, and the
+        // stored grade it staged is the landed outcome. The
+        // in-memory grade cannot have changed mid-loop (this
+        // loop owns the view), so only the stored grade needs
+        // re-checking. Both write paths share this one check —
+        // the completed/failed file replacement below, and the
+        // fresh write for a record with no file at all, where
+        // the CLI needs no handover file to stage a verdict.
+        // This call is the early screen: it also runs in
+        // dry-run, so a grade staged mid-loop defers instead
+        // of reporting a would-write the live run would not
+        // do. The live run re-checks once more under the queue
+        // writer guard after the reap below — a save landing
+        // after this screen but before the publication is
+        // caught there, under a guard the save cannot cross.
+        // An unreadable store fails closed: the check guards a
+        // destructive decision, so deferring beats removing or
+        // writing on an unreconciled guess. Returns true when
+        // the record defers.
+        let mut defer_for_stored_grade = || -> bool {
+            match stored_grade_is_pending_now(queue_path, &record.instance, &record.reference, &key)
+            {
+                Some(false) => false,
+                staged => {
+                    eprintln!(
+                        "review queue: review handover deferred for {} ({}): {}",
+                        strip_newlines(&record.reference),
+                        strip_newlines(&record.instance),
+                        if staged.is_some() {
+                            "a grade was staged for the current stamp key after the dispatch started"
+                        } else {
+                            "the stored grade cannot be re-checked"
+                        },
+                    );
+                    report.deferred += 1;
+                    true
+                }
+            }
+        };
+        // Replacing a terminal file, or writing a fresh one, is
+        // decided here; the removal and the write itself happen
+        // below, under the queue writer guard — removing the
+        // stale file here would leave a window where a CLI save
+        // lands after the check above but before the write.
+        let mut replace_path: Option<PathBuf> = None;
+        match ReviewHandoverFile::read_live(&path) {
+            Ok((existing_path, existing)) => {
+                // The file at this path must belong to this
+                // review before its state is trusted or it is
+                // replaced: a foreign file (another kind,
+                // instance, handle, or grader — or a stamp key
+                // that disagrees with the path that names it)
+                // defers instead of being read as this review's
+                // terminal state or replaced with a fresh
+                // request. A `failed` file used to bypass even
+                // the key check; both terminal arms now require
+                // the current key.
+                if !review_handover_belongs_to_review(
+                    &existing,
+                    &record.instance,
+                    &record.reference,
+                ) || existing.stamp_key != key
+                {
+                    eprintln!(
+                        "review queue: review handover deferred for {} ({}): existing handover does not belong to this review",
+                        strip_newlines(&record.reference),
+                        strip_newlines(&record.instance),
+                    );
+                    report.deferred += 1;
+                    continue;
+                }
+                if existing.state == HANDOVER_STATE_FAILED
+                    || existing.state == HANDOVER_STATE_COMPLETED
+                {
+                    // Reconcile again before replacing the file
+                    // — see the closure above the match: the
+                    // check runs in dry-run too, so a grade
+                    // staged mid-loop defers instead of
+                    // reporting a would-write the live run would
+                    // not do. The removal itself happens below,
+                    // under the queue writer guard, together
+                    // with the fresh write.
+                    if defer_for_stored_grade() {
+                        continue;
+                    }
+                    // A terminal review agent run with no verdict
+                    // recorded for this key never blocks the
+                    // review of that content: drop the stale
+                    // file, so the fresh `requested` file below
+                    // is the only one. The verdict check above
+                    // already skipped records with a verdict for
+                    // this key, and the staged-grade check above
+                    // already deferred records with a grade staged
+                    // for it — in memory, or stored on disk — so
+                    // a `completed` file here means its outcome
+                    // never landed at all; the watcher already
+                    // terminal-stopped a `failed` one, so nothing
+                    // else reads it. Dry-run removes nothing:
+                    // the would-write branch below reports the
+                    // dispatch and the stale file stays on disk.
+                    replace_path = Some(existing_path);
+                } else {
+                    report.already_dispatched += 1;
+                    continue;
+                }
+            }
+            Err(HandoverReadError::NotFound) => {
+                // No file for this key: the CLI stages through
+                // `record-verdict`, which needs no handover
+                // file, so a manual verdict staged mid-loop
+                // for a file-less record would otherwise write
+                // a fresh `requested` file and dispatch a
+                // second review for an outcome that already
+                // landed. Re-check before falling through to
+                // the write below.
+                if defer_for_stored_grade() {
+                    continue;
+                }
+            }
+            Err(HandoverReadError::Other(e)) => {
+                eprintln!(
+                    "review queue: review handover deferred for {} ({}): existing handover unreadable: {e}",
+                    strip_newlines(&record.reference),
+                    strip_newlines(&record.instance),
+                );
+                report.deferred += 1;
+                continue;
+            }
+        }
+        if dry_run.enabled() {
+            eprintln!(
+                "review queue: would write review handover for {} ({}) at stamp key {}",
+                strip_newlines(&record.reference),
+                strip_newlines(&record.instance),
+                key,
+            );
+            report.dispatched += 1;
+            continue;
+        }
+        // The head moved since the last dispatch: reap the
+        // superseded old-key files before writing the new one,
+        // so the watcher never wastes a review on content whose
+        // grade would be refused as stale, and no orphaned file
+        // accumulates per moved head. Claimed files are
+        // mid-review and stay: their grade is refused as stale
+        // at record time. Dry-run never reaches this branch, so
+        // it reaps nothing. The reap is a directory scan
+        // unrelated to the queue file, so it runs OUTSIDE the
+        // guarded section below: holding the writer guard
+        // across the scan would block CLI saves for the whole
+        // sweep and widen the critical section for no gain.
+        reap_superseded_review_handovers(handover_dir, &record.instance, &record.reference, &key);
+        // Serialize the final grade check and the
+        // replacement/publication it guards with the queue
+        // writer guard (`<queue>.guard.lock`): the CLI's
+        // guarded save takes the same guard inside
+        // `atomic_write_if_unchanged`, so a CLI save cannot
+        // land between the final check and the publication
+        // below — it lands either before the check (seen
+        // here, so the record defers) or after the write
+        // (the next cycle's verdict stage records it). The
+        // guard is held only for one queue read, one file
+        // removal, and one file write: a CLI save blocked
+        // behind it waits out the bounded guard retry and
+        // then lands, never an error in practice. A guard
+        // that cannot be taken defers the record: the
+        // decision is destructive, so an unreconciled guess
+        // fails closed, never open.
+        let _guard = match crate::atomic::guard_lock(Path::new(queue_path)) {
+            Ok(guard) => guard,
+            Err(e) => {
+                eprintln!(
+                    "review queue: review handover deferred for {} ({}): cannot take the queue writer guard ({e}): deferring instead of replacing the handover",
+                    strip_newlines(&record.reference),
+                    strip_newlines(&record.instance),
+                );
+                report.deferred += 1;
+                continue;
+            }
+        };
+        on_guard_acquired();
+        // The final check, under the guard: the early screen
+        // above already deferred grades staged before the
+        // loop reached this record, but a CLI save could have
+        // landed since — after the last `open_read`, before
+        // this guard. Under the guard no save can land, so
+        // this read is the one the publication below trusts.
+        if defer_for_stored_grade() {
+            continue;
+        }
+        // The stale file goes now, under the same guard as
+        // the fresh write below: removing it before the
+        // guard would leave the window the check above just
+        // closed.
+        if let Some(existing_path) = &replace_path {
+            if let Err(e) = std::fs::remove_file(existing_path) {
+                eprintln!(
+                    "review queue: review handover deferred for {} ({}): cannot remove stale handover {}: {e}",
+                    strip_newlines(&record.reference),
+                    strip_newlines(&record.instance),
+                    existing_path.display(),
+                );
+                report.deferred += 1;
+                continue;
+            }
+        }
+        match write_review_handover(
+            handover_dir,
+            &record.instance,
+            &record.reference,
+            &package,
+            &key,
+            config_path,
+            queue_path,
+        ) {
+            Ok(_) => {
+                eprintln!(
+                    "review queue: wrote review handover for {} ({})",
+                    strip_newlines(&record.reference),
+                    strip_newlines(&record.instance),
+                );
+                report.dispatched += 1;
+            }
+            Err(e) => {
+                eprintln!(
+                    "review queue: review handover failed for {} ({}): {e}",
+                    strip_newlines(&record.reference),
+                    strip_newlines(&record.instance),
+                );
+                report.deferred += 1;
+            }
+        }
+    }
+    report
 }
 
 /// One human-tier item in the run report (step 4): the ref, the
@@ -18474,6 +19471,140 @@ mod tests {
     }
 
     #[test]
+    fn record_verdict_refuses_a_first_grade_whose_key_does_not_match_current_obs_inputs() {
+        // The CR case: the head moved after the reviewer derived
+        // the grade, so the record holds inputs for the current
+        // head, no stored key and no previous verdict. The grade
+        // names the old head and must be refused, never stamped
+        // onto the moved content.
+        let path = tmp_path("verdict-first-grade-stale-key");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let (inputs, key) = fixable_stamp_inputs("obs:42");
+        let stale_key = "b".repeat(64);
+        assert_ne!(key, stale_key);
+        let mut record = review_record("obs:42");
+        let mut snapshot = SignalSnapshot::unknown(Vec::new());
+        snapshot.stamp_inputs = Some(inputs);
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        queue.upsert(record);
+        let err = queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "PASS",
+                "ocr",
+                &stale_key,
+            )
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("does not match the current OBS inputs"));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hold);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_records_a_first_grade_whose_key_matches_current_obs_inputs() {
+        // Positive control for the stale-key refusal: the grade's
+        // key is the key the held inputs re-derive, so the review
+        // names exactly what OBS holds and records.
+        let path = tmp_path("verdict-first-grade-matching-key");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let (inputs, key) = fixable_stamp_inputs("obs:42");
+        let mut record = review_record("obs:42");
+        let mut snapshot = SignalSnapshot::unknown(Vec::new());
+        snapshot.stamp_inputs = Some(inputs);
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        queue.upsert(record);
+        assert!(queue
+            .record_verdict("default", "obs:42", "contributor", "PASS", "ocr", &key)
+            .unwrap());
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict.as_deref(), Some("PASS"));
+        assert_eq!(record.stamp_key.as_deref(), Some(key.as_str()));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_verdict_refuses_and_drops_a_live_verdict_whose_key_no_longer_matches_current_inputs()
+    {
+        // The record carries a FIXABLE verdict under a key that
+        // matched the inputs when it was recorded; the head moved
+        // since, so the held inputs re-derive a different key.
+        // A grade under the old key is refused and the standing
+        // verdict is dropped like a moved key.
+        let path = tmp_path("verdict-live-verdict-stale-key");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let record = fixable_record("obs:42", "foo");
+        let stored_key = record.stamp_key.clone().unwrap();
+        let (moved_inputs, moved_key) = fixable_stamp_inputs("obs:43");
+        assert_ne!(moved_key, stored_key);
+        let record = with_held_stamp_inputs(record, moved_inputs);
+        queue.upsert(record);
+        let err = queue
+            .record_verdict(
+                "default",
+                "obs:42",
+                "contributor",
+                "FIXABLE",
+                "ocr",
+                &stored_key,
+            )
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("does not match the current OBS inputs"));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.stamp_key, None);
+        assert!(!record.hold);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn record_graded_verdict_refuses_a_borderline_grade_whose_key_does_not_match_current_inputs() {
+        // A borderline FIXABLE grade for a moved head is refused,
+        // not escalated: escalating it would park the record on a
+        // grade that can never record.
+        let path = tmp_path("verdict-borderline-stale-key");
+        let mut store = Queue::open(&path).unwrap();
+        let mut queue = ReviewQueue::new(&mut store);
+        let (inputs, key) = fixable_stamp_inputs("obs:42");
+        let stale_key = "b".repeat(64);
+        assert_ne!(key, stale_key);
+        let mut record = review_record("obs:42");
+        let mut snapshot = SignalSnapshot::unknown(Vec::new());
+        snapshot.stamp_inputs = Some(inputs);
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        queue.upsert(record);
+        let mut grade = pending_grade("FIXABLE", "nit");
+        grade.finding.borderline = true;
+        grade.stamp_key = stale_key;
+        let err = queue
+            .record_graded_verdict("default", "obs:42", &grade, "fp")
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("does not match the current OBS inputs"));
+        let record = queue.find("default", "obs:42").unwrap();
+        assert_eq!(record.verdict, None);
+        assert_eq!(record.status, "open");
+        assert_eq!(record.escalation_reason, None);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
     fn record_verdict_refuses_case_variant_grader_on_gitlab() {
         let path = tmp_path("verdict-gitlab-case-variant");
         let mut store = Queue::open(&path).unwrap();
@@ -19386,6 +20517,1970 @@ mod tests {
         let report = route_hotfix_fix_work(&mut store, &dry).unwrap();
         assert_eq!(report.routed, 1);
         assert!(store.find("foo").is_none());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    /// A dispatch-eligible review record: OBS, open, no verdict,
+    /// snapshot refreshed this run with held stamp inputs.
+    fn dispatchable_record(reference: &str, package: &str, freshness: &str) -> ReviewRecord {
+        let mut record = review_record(reference);
+        let mut snapshot = SignalSnapshot::unknown(Vec::new());
+        snapshot.package.package = package.to_string();
+        snapshot.freshness = freshness.to_string();
+        let (inputs, _) = fixable_stamp_inputs(reference);
+        snapshot.stamp_inputs = Some(inputs);
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        record
+    }
+
+    /// The fresh reviewer-discovery record for instance
+    /// `default`, with each (`reference`, `package`) in bucket A.
+    fn dispatch_discovery(items: &[(&str, &str)]) -> crate::queue::ReviewerDiscoveryRecord {
+        crate::queue::ReviewerDiscoveryRecord {
+            recorded_at: "2026-12-16T00:00:00Z".to_string(),
+            instances: vec![crate::queue::ReviewerDiscoveryInstance {
+                alias: "default".to_string(),
+                user: "scarabeusiv".to_string(),
+                obs_leg: crate::discovery::LegOutcome::Known,
+                gitea_leg: crate::discovery::LegOutcome::Known,
+                bucket_a: items
+                    .iter()
+                    .map(
+                        |(reference, package)| crate::queue::ReviewerDiscoveryBucketItem {
+                            reference: reference.to_string(),
+                            package: package.to_string(),
+                        },
+                    )
+                    .collect(),
+                ..Default::default()
+            }],
+            unresolved_devel_packages: Vec::new(),
+        }
+    }
+
+    /// The acting identities for the dispatch tests: the OBS
+    /// login `scarabeusiv` on `default`, no Gitea login.
+    fn dispatch_identities() -> HashMap<String, (Option<String>, Option<String>)> {
+        HashMap::from([(
+            "default".to_string(),
+            (Some("scarabeusiv".to_string()), None),
+        )])
+    }
+
+    /// Run the dispatch over `store` with the standard test
+    /// args: freshness `fresh-1`, the daemon's config path,
+    /// `store`'s own queue path, and `handover_dir` for the
+    /// files. The queue path names the store under test, not
+    /// the daemon's: the stored-grade reconciliation reads the
+    /// test store, and the writer guard is per-test — a shared
+    /// fake path would make parallel tests contend on one
+    /// guard file (and `/srv/freshcrab/queue.json` is the live
+    /// daemon's queue on noisynator, not a fake path at all).
+    fn dispatch(
+        store: &Queue,
+        dry_run: &DryRun,
+        discovery: Option<&crate::queue::ReviewerDiscoveryRecord>,
+        handover_dir: &Path,
+    ) -> ReviewHandoverDispatchReport {
+        // The dispatch loads the ruleset for the escalation-park
+        // check: the tests write the minimal one beside the
+        // store under test, so a stale daemon path never leaks
+        // into a test.
+        let ruleset_path = format!("{}-ruleset.json", store.path());
+        write_ruleset(&ruleset_path);
+        let report = dispatch_review_handovers(
+            store,
+            dry_run,
+            discovery,
+            &dispatch_identities(),
+            "fresh-1",
+            handover_dir,
+            "/srv/freshcrab/config.yaml",
+            &ruleset_path,
+            store.path(),
+        );
+        let _ = fs::remove_file(&ruleset_path);
+        report
+    }
+
+    /// Run the dispatch over `store` with the standard test
+    /// args, but reading the stored grades from the real queue
+    /// file at `queue_path`: the stored-grade reconciliation
+    /// only fires when the path names the store under test.
+    fn dispatch_with_queue_path(
+        store: &Queue,
+        dry_run: &DryRun,
+        discovery: Option<&crate::queue::ReviewerDiscoveryRecord>,
+        handover_dir: &Path,
+        queue_path: &str,
+    ) -> ReviewHandoverDispatchReport {
+        let ruleset_path = format!("{queue_path}-ruleset.json");
+        write_ruleset(&ruleset_path);
+        let report = dispatch_review_handovers(
+            store,
+            dry_run,
+            discovery,
+            &dispatch_identities(),
+            "fresh-1",
+            handover_dir,
+            "/srv/freshcrab/config.yaml",
+            &ruleset_path,
+            queue_path,
+        );
+        let _ = fs::remove_file(&ruleset_path);
+        report
+    }
+
+    #[test]
+    fn dispatch_review_handovers_writes_one_file_per_record_and_stamp_key() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-writes-one");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.already_dispatched, 0);
+        assert_eq!(report.deferred, 0);
+        assert_eq!(report.skipped, 0);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let written = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(written.kind, "review");
+        assert_eq!(written.handle, "obs:42");
+        assert_eq!(written.instance, "default");
+        assert_eq!(written.package, "foo");
+        assert_eq!(written.expected_grader, "skill-incoming-review");
+        assert_eq!(written.state, "requested");
+        assert_eq!(written.config_path, "/srv/freshcrab/config.yaml");
+        assert_eq!(written.queue_path, path);
+        assert!(written.created_at.ends_with('Z'));
+        // The stamp key is the current key the snapshot's held
+        // inputs re-derive.
+        let (_, key) = fixable_stamp_inputs("obs:42");
+        assert_eq!(written.stamp_key, key);
+        // A second dispatch writes nothing: the handover is
+        // already outstanding for this (record, stamp key).
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.already_dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_writes_a_new_file_when_the_head_moves() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-head-moves");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        // The head moves: new source md5s, new stamp key.
+        let record = store.reviews_mut().first_mut().unwrap();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        let mut inputs = snapshot.stamp_inputs.take().unwrap();
+        inputs.source_files = BTreeMap::from([("foo.spec".to_string(), "e".repeat(32))]);
+        snapshot.stamp_inputs = Some(inputs);
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        // The superseded old-key file is reaped when the new
+        // file is written: one file, for the new key.
+        let old_files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(old_files.len(), 1);
+        let old_key = ReviewHandoverFile::read_from(&old_files[0])
+            .unwrap()
+            .stamp_key;
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.already_dispatched, 0);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_ne!(files[0], old_files[0]);
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "requested");
+        assert_ne!(back.stamp_key, old_key);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_leaves_a_foreign_superseded_handover() {
+        // Scope sibling of the identity check: the reap that
+        // removes superseded old-key files when the head moves
+        // trusts the file's state too — a file whose content does
+        // not belong to this review must be left alone, not
+        // reaped, even when its name matches this record.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-foreign-superseded");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let old_files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(old_files.len(), 1);
+        // The old-key file belongs to another review now.
+        let mut file = ReviewHandoverFile::read_from(&old_files[0]).unwrap();
+        file.handle = "obs:99".to_string();
+        std::fs::write(&old_files[0], serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        // The head moves: new source md5s, new stamp key.
+        let record = store.reviews_mut().first_mut().unwrap();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        let mut inputs = snapshot.stamp_inputs.take().unwrap();
+        inputs.source_files = BTreeMap::from([("foo.spec".to_string(), "e".repeat(32))]);
+        snapshot.stamp_inputs = Some(inputs);
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 2);
+        let back = ReviewHandoverFile::read_from(&old_files[0]).unwrap();
+        assert_eq!(back.handle, "obs:99");
+        assert_eq!(back.state, "requested");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_skips_own_submissions() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-skips-own");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        // The author is the acting login.
+        let mut own = dispatchable_record("obs:42", "foo", "fresh-1");
+        own.author = "scarabeusiv".to_string();
+        store.reviews_mut().push(own);
+        // A freshcrab filing under another login name still
+        // reads own through the snapshot.
+        let mut own_filing = dispatchable_record("obs:43", "foo", "fresh-1");
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(own_filing.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.author.is_own_filing = Some(true);
+        own_filing.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        store.reviews_mut().push(own_filing);
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo"), ("obs:43", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 2);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_skips_records_outside_the_buckets() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-outside-buckets");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:99", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_dispatches_a_bucket_c_record() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-bucket-c");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let mut discovery = dispatch_discovery(&[]);
+        discovery.instances[0].bucket_c = vec![crate::queue::ReviewerDiscoveryBucketItem {
+            reference: "obs:42".to_string(),
+            package: "foo".to_string(),
+        }];
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_defers_non_obs_records() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-defers-gitea");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut gitea = dispatchable_record("gitea:owner/repo#7", "repo", "fresh-1");
+        gitea.backend = "gitea".to_string();
+        store.reviews_mut().push(gitea);
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("gitea:owner/repo#7", "repo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 1);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_skips_a_verdict_for_the_current_key() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-verdict-current");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut graded = dispatchable_record("obs:42", "foo", "fresh-1");
+        let (_, key) = fixable_stamp_inputs("obs:42");
+        graded.verdict = Some("PASS".to_string());
+        graded.stamp_key = Some(key);
+        store.reviews_mut().push(graded);
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_dispatches_when_the_verdict_is_for_an_old_key() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-verdict-old-key");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut graded = dispatchable_record("obs:42", "foo", "fresh-1");
+        graded.verdict = Some("PASS".to_string());
+        graded.stamp_key = Some("0".repeat(64));
+        store.reviews_mut().push(graded);
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_skips_terminal_records() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-terminal");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut terminal = dispatchable_record("obs:42", "foo", "fresh-1");
+        terminal.status = "terminal".to_string();
+        store.reviews_mut().push(terminal);
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_skips_a_closed_snapshot() {
+        // plusky CR: discovery saw an open request, then the
+        // request closed before the refresh — the fresh snapshot
+        // carries the closed server state and valid stamp inputs,
+        // so without the status gate dispatch writes a handover
+        // for a closed submission.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-closed-snapshot");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut record = dispatchable_record("obs:42", "foo", "fresh-1");
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.server.status = "closed".to_string();
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_retires_an_unclaimed_request_when_the_submission_closes() {
+        // plusky CR: open -> requested -> closed before claim.
+        // The submission closes after dispatch published the
+        // request and the watcher claimed the old-key file but
+        // before it claims the new-key one: the refresh retires
+        // the unclaimed request, and leaves the claimed file,
+        // a completed file, a foreign-content file, and a
+        // foreign record's file alone.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-closed");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:43", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo"), ("obs:43", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 2);
+        // The watcher claims the obs:42 file.
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let old_42 = files
+            .iter()
+            .find(|p| ReviewHandoverFile::read_from(p.as_path()).unwrap().handle == "obs:42")
+            .unwrap()
+            .clone();
+        let claimed_42 = old_42.with_extension("claimed.json");
+        fs::rename(&old_42, &claimed_42).unwrap();
+        // The obs:42 head moves: a new requested file for the
+        // new key, the claimed old file kept.
+        let record = store.reviews_mut().first_mut().unwrap();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        let mut inputs = snapshot.stamp_inputs.take().unwrap();
+        inputs.source_files = BTreeMap::from([("foo.spec".to_string(), "e".repeat(32))]);
+        snapshot.stamp_inputs = Some(inputs);
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.already_dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 3);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        // The claimed file's content still reads `requested`
+        // (claiming renames, it does not rewrite the file), so
+        // the new file is the `requested` one whose name is not
+        // the claimed variant.
+        let new_42 = files
+            .iter()
+            .find(|p| {
+                !p.to_string_lossy().ends_with(".claimed.json")
+                    && ReviewHandoverFile::read_from(p.as_path())
+                        .is_ok_and(|file| file.handle == "obs:42" && file.state == "requested")
+            })
+            .unwrap()
+            .clone();
+        // A completed file for another key of the same record,
+        // and a file whose name matches this record but whose
+        // content belongs to another review: neither is
+        // claimable by this record's watcher, so neither retires.
+        let completed_42 = write_review_handover(
+            &handover_dir,
+            "default",
+            "obs:42",
+            "foo",
+            &"c".repeat(64),
+            "/srv/freshcrab/config.yaml",
+            store.path(),
+        )
+        .unwrap();
+        let mut file = ReviewHandoverFile::read_from(&completed_42).unwrap();
+        file.state = "completed".to_string();
+        std::fs::write(&completed_42, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let foreign_42 = write_review_handover(
+            &handover_dir,
+            "default",
+            "obs:42",
+            "foo",
+            &"d".repeat(64),
+            "/srv/freshcrab/config.yaml",
+            store.path(),
+        )
+        .unwrap();
+        let mut file = ReviewHandoverFile::read_from(&foreign_42).unwrap();
+        file.handle = "obs:99".to_string();
+        std::fs::write(&foreign_42, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        // A `failed` file for another key of the same record:
+        // not claimable either, so it stays like the completed
+        // one.
+        let failed_42 = write_review_handover(
+            &handover_dir,
+            "default",
+            "obs:42",
+            "foo",
+            &"e".repeat(64),
+            "/srv/freshcrab/config.yaml",
+            store.path(),
+        )
+        .unwrap();
+        let mut file = ReviewHandoverFile::read_from(&failed_42).unwrap();
+        file.state = "failed".to_string();
+        std::fs::write(&failed_42, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        // The submission closes before the watcher claims the
+        // new file: the refresh retires the unclaimed request.
+        let record = store.reviews_mut().first_mut().unwrap();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.server.status = "closed".to_string();
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.retired, 1);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.already_dispatched, 1);
+        assert!(!new_42.exists());
+        assert!(claimed_42.exists());
+        assert!(completed_42.exists());
+        assert!(failed_42.exists());
+        assert!(foreign_42.exists());
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 5);
+        assert!(files
+            .iter()
+            .any(|p| { ReviewHandoverFile::read_from(p.as_path()).unwrap().handle == "obs:43" }));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_retires_an_unclaimed_request_when_the_submission_closes_before_discovery(
+    ) {
+        // Area-audit sibling: a closed submission drops out of
+        // the discovery buckets (the discovery search lists
+        // open requests only), so the record skips at the
+        // bucket lookup — the retire must still fire on the
+        // confirmed closure.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-closed-nodiscovery");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let requested = files[0].clone();
+        // The submission closes before this run's discovery:
+        // the fresh discovery no longer lists it.
+        let record = store.reviews_mut().first_mut().unwrap();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.server.status = "closed".to_string();
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        let discovery = dispatch_discovery(&[]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.retired, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(!requested.exists());
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_retires_an_unclaimed_request_for_a_terminal_record() {
+        // The review is decided: a `requested` file published
+        // before the record went terminal is retired, not left
+        // claimable.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-terminal");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let record = store.reviews_mut().first_mut().unwrap();
+        record.status = "terminal".to_string();
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.retired, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(!files[0].exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_retires_a_terminal_record_without_discovery() {
+        // The finding: the dispatch returned before retiring
+        // terminal records when discovery is None (an empty
+        // instance list, or an enumeration failure), leaving a
+        // `requested` file claimable for a review that can no
+        // longer land. The second pass runs with None.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-terminal-nodiscovery");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let requested = files[0].clone();
+        // A claimed file for the same record, another key: the
+        // review is mid-flight, so the cleanup must leave it.
+        let claimed_file = write_review_handover(
+            &handover_dir,
+            "default",
+            "obs:42",
+            "foo",
+            &"b".repeat(64),
+            "/srv/freshcrab/config.yaml",
+            store.path(),
+        )
+        .unwrap();
+        let claimed = claimed_file.with_extension("claimed.json");
+        fs::rename(&claimed_file, &claimed).unwrap();
+        let record = store.reviews_mut().first_mut().unwrap();
+        record.status = "terminal".to_string();
+        let report = dispatch(&store, &live, None, &handover_dir);
+        assert_eq!(report.retired, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(!requested.exists());
+        assert!(claimed.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_retires_a_fresh_closed_submission_without_discovery() {
+        // Same shape as the terminal case, for a record whose
+        // fresh snapshot confirms the submission closed: the
+        // cleanup needs nothing from discovery.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-closed-nodiscovery-none");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let requested = files[0].clone();
+        let record = store.reviews_mut().first_mut().unwrap();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.server.status = "closed".to_string();
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        let report = dispatch(&store, &live, None, &handover_dir);
+        assert_eq!(report.retired, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(!requested.exists());
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_dry_run_retires_nothing_without_discovery() {
+        // Dry-run with no discovery record reports the
+        // would-retire without removing the file.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-closed-dry-run-nodiscovery");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let record = store.reviews_mut().first_mut().unwrap();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.server.status = "closed".to_string();
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        let dry = DryRun::new(true);
+        let report = dispatch(&store, &dry, None, &handover_dir);
+        assert_eq!(report.retired, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(files[0].exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_retires_a_verdict_recorded_request_without_discovery() {
+        // Sibling of the terminal/fresh-closed finding: a verdict
+        // recorded for the current key retires the unclaimed
+        // request, and that retirement needs nothing from
+        // discovery either — the key derives from the record's
+        // own fresh snapshot.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-verdict-nodiscovery");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let requested = files[0].clone();
+        let key = ReviewHandoverFile::read_from(&files[0]).unwrap().stamp_key;
+        let record = store.reviews_mut().first_mut().unwrap();
+        record.verdict = Some("PASS".to_string());
+        record.stamp_key = Some(key);
+        let report = dispatch(&store, &live, None, &handover_dir);
+        assert_eq!(report.retired, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(!requested.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_retires_a_parked_request_without_discovery() {
+        // Sibling of the terminal/fresh-closed finding: a record
+        // parked after escalation retires the unclaimed request,
+        // and that retirement needs nothing from discovery
+        // either — the park is proven from the record's own fresh
+        // snapshot and the loaded ruleset.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-parked-nodiscovery");
+        let ruleset_path = tmp_path("dispatch-retire-parked-nodiscovery-ruleset");
+        write_ruleset(&ruleset_path);
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let requested = files[0].clone();
+        // A borderline FIXABLE grade escalates while the
+        // `requested` file is still unclaimed: the review already
+        // happened and its outcome escalated to a human.
+        let (_, key) = fixable_stamp_inputs("obs:42");
+        let mut grade = pending_grade("FIXABLE", "nit");
+        grade.finding.borderline = true;
+        grade.stamp_key = key;
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            assert!(queue
+                .stage_pending_grade("default", "obs:42", grade)
+                .unwrap());
+            queue.save(&live).unwrap();
+        }
+        let report = record_pending_verdicts(&mut store, &live, &ruleset_path).unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.recorded, 0);
+        {
+            let queue = ReviewQueue::new(&mut store);
+            let record = queue.find("default", "obs:42").unwrap();
+            assert_eq!(record.status, "escalated");
+            assert!(record.escalation_fingerprint.is_some());
+        }
+        let report = dispatch(&store, &live, None, &handover_dir);
+        assert_eq!(report.retired, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(!requested.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(&ruleset_path);
+    }
+
+    #[test]
+    fn dispatch_review_handovers_retires_an_unclaimed_request_when_a_verdict_is_recorded_for_the_key(
+    ) {
+        // Area-audit sibling: a verdict recorded for the
+        // current key while a `requested` file is outstanding
+        // — the review is done, and a re-review would
+        // overwrite the recorded verdict.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-verdict");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let key = ReviewHandoverFile::read_from(&files[0]).unwrap().stamp_key;
+        let record = store.reviews_mut().first_mut().unwrap();
+        record.verdict = Some("PASS".to_string());
+        record.stamp_key = Some(key);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.retired, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(!files[0].exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_dry_run_retires_nothing_when_the_submission_closes() {
+        // A dry run reports the would-retire without removing
+        // the file — the same rule the superseded reap follows.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-closed-dry-run");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let record = store.reviews_mut().first_mut().unwrap();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.server.status = "closed".to_string();
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        let dry = DryRun::new(true);
+        let report = dispatch(&store, &dry, Some(&discovery), &handover_dir);
+        assert_eq!(report.retired, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(files[0].exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_keeps_an_unclaimed_request_when_the_closed_snapshot_is_stale() {
+        // Fail-closed: a closed snapshot this run did not
+        // refresh may predate a reopen, so the file stays and
+        // the record defers — the next successful refresh
+        // decides.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-closed-stale");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let record = store.reviews_mut().first_mut().unwrap();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.server.status = "closed".to_string();
+        snapshot.freshness = "fresh-0".to_string();
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.retired, 0);
+        assert_eq!(report.deferred, 1);
+        assert!(files[0].exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_retires_an_unclaimed_request_for_a_parked_escalation() {
+        // OCR NO-GO sibling on the closure retire: a
+        // `requested` file published while the record was
+        // auto/mid is still on disk when classification
+        // escalates the record and parks it — the parked skip
+        // must retire the unclaimed request, or the watcher
+        // claims it and stages a grade onto a record parked
+        // for a human decision (the verdict stage refuses
+        // nothing for a parked record). On park release
+        // dispatch re-publishes fresh.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-retire-parked");
+        let ruleset_path = tmp_path("dispatch-retire-parked-ruleset");
+        write_ruleset(&ruleset_path);
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        // The grade escalates to a human: the record parks with
+        // the request still unclaimed.
+        let (_, key) = fixable_stamp_inputs("obs:42");
+        let mut grade = pending_grade("FIXABLE", "nit");
+        grade.finding.borderline = true;
+        grade.stamp_key = key;
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            assert!(queue
+                .stage_pending_grade("default", "obs:42", grade)
+                .unwrap());
+            queue.save(&live).unwrap();
+        }
+        let report = record_pending_verdicts(&mut store, &live, &ruleset_path).unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.recorded, 0);
+        {
+            let queue = ReviewQueue::new(&mut store);
+            let record = queue.find("default", "obs:42").unwrap();
+            assert_eq!(record.status, "escalated");
+        }
+        // The parked cycle retires the unclaimed request: no
+        // second review is requested for a parked record.
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.retired, 1);
+        assert_eq!(report.skipped, 1);
+        assert!(!files[0].exists());
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 0);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(&ruleset_path);
+    }
+
+    #[test]
+    fn dispatch_review_handovers_defers_a_stale_snapshot() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-stale-snapshot");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-0"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 1);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_defers_without_held_stamp_inputs() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-no-inputs");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        let mut record = dispatchable_record("obs:42", "foo", "fresh-1");
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        snapshot.stamp_inputs = None;
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        store.reviews_mut().push(record);
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 1);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_skips_without_a_discovery_record() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-no-discovery");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let report = dispatch(&store, &live, None, &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 0);
+        assert_eq!(report.skipped, 0);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_redispatches_a_failed_handover() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-failed-redispatch");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        // The watcher terminal-stopped the review.
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let mut file = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        file.state = "failed".to_string();
+        std::fs::write(&files[0], serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.already_dispatched, 0);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "requested");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_defers_a_failed_handover_for_another_review() {
+        // plusky CR: a `failed` file currently bypasses even the
+        // key check — a failed file that belongs to another review
+        // (foreign handle, foreign grader, stamp key disagreeing
+        // with the path that names it) must defer instead of
+        // being replaced with a fresh request for this review.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-failed-foreign");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let mut file = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        file.state = "failed".to_string();
+        file.handle = "obs:99".to_string();
+        file.instance = "other".to_string();
+        file.expected_grader = "skill-changes-review".to_string();
+        file.stamp_key = "0".repeat(64);
+        std::fs::write(&files[0], serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "failed");
+        assert_eq!(back.handle, "obs:99");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_dry_run_writes_nothing() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-dry-run");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let dry = DryRun::new(true);
+        let report = dispatch(&store, &dry, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_dry_run_keeps_a_failed_handover() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-dry-run-failed");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        // Dispatch once live, then mark the file failed.
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let mut file = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        file.state = "failed".to_string();
+        std::fs::write(&files[0], serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        // Dry-run must report the would-write without touching
+        // the failed file on disk.
+        let dry = DryRun::new(true);
+        let report = dispatch(&store, &dry, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "failed");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_redispatches_a_completed_handover_without_a_verdict() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-completed-redispatch");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        // The review agent completed, but its outcome never
+        // landed on the record: no verdict, same stamp key.
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let mut file = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        file.state = "completed".to_string();
+        std::fs::write(&files[0], serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.already_dispatched, 0);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "requested");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_defers_a_completed_handover_with_a_foreign_grader() {
+        // plusky CR: the existing handover must belong to this
+        // review (kind, instance, handle, grader) before its
+        // state is trusted — a `completed` file carrying another
+        // grader is not this review's outcome, so it must defer
+        // instead of being replaced.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-completed-foreign-grader");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let mut file = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        file.state = "completed".to_string();
+        file.expected_grader = "skill-changes-review".to_string();
+        std::fs::write(&files[0], serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "completed");
+        assert_eq!(back.expected_grader, "skill-changes-review");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_defers_a_completed_handover_with_a_staged_grade() {
+        // plusky CR: a matching grade staged but not recorded
+        // yet — here the verdict stage fails to load its
+        // ruleset — must not remove the completed file and
+        // dispatch the review again. The staged grade is the
+        // landed outcome; the next cycle's verdict stage
+        // records it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-completed-staged");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        // The review agent completed; its outcome is staged on
+        // the record, and the recording pass fails.
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let mut file = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        file.state = "completed".to_string();
+        std::fs::write(&files[0], serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let (_, key) = fixable_stamp_inputs("obs:42");
+        let mut grade = pending_grade("PASS", "");
+        grade.stamp_key = key;
+        {
+            // The view clones the records: save writes the
+            // staged grade back into the store.
+            let mut queue = ReviewQueue::new(&mut store);
+            assert!(queue
+                .stage_pending_grade("default", "obs:42", grade)
+                .unwrap());
+            queue.save(&live).unwrap();
+        }
+        assert!(record_pending_verdicts(&mut store, &live, "/nonexistent/ruleset.json").is_err());
+        {
+            let queue = ReviewQueue::new(&mut store);
+            assert!(queue
+                .find("default", "obs:42")
+                .unwrap()
+                .pending_grade
+                .is_some());
+        }
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "completed");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_defers_a_completed_handover_with_a_grade_staged_on_disk() {
+        // plusky CR: the CLI saves after this cycle's verdict
+        // stage — the grade lands on disk while the in-memory
+        // queue still shows no grade. Dispatch reconciles the
+        // stored grade before replacing the completed file.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-completed-disk-staged");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let mut file = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        file.state = "completed".to_string();
+        std::fs::write(&files[0], serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        // The CLI stages the grade on its own handle and saves
+        // it to disk, after the verdict stage: the daemon's
+        // in-memory queue never sees it this cycle.
+        let (_, key) = fixable_stamp_inputs("obs:42");
+        let mut grade = pending_grade("PASS", "");
+        grade.stamp_key = key;
+        let mut cli = Queue::open_read(&path).unwrap();
+        {
+            // The CLI path: stage on the view, then the guarded
+            // save writes the view's records back and lands the
+            // file — the same `run_review_record_action` shape.
+            // The view clones the records, so saving the bare
+            // queue handle would not carry the staged grade.
+            let mut queue = ReviewQueue::new(&mut cli);
+            assert!(queue
+                .stage_pending_grade("default", "obs:42", grade)
+                .unwrap());
+            assert!(matches!(
+                queue.save_if_unmodified(&live).unwrap(),
+                GuardedSave::Written
+            ));
+        }
+        // The in-memory queue holds no grade: only the stored
+        // read can defer the dispatch.
+        assert!(ReviewQueue::new(&mut store)
+            .find("default", "obs:42")
+            .unwrap()
+            .pending_grade
+            .is_none());
+        let report =
+            dispatch_with_queue_path(&store, &live, Some(&discovery), &handover_dir, &path);
+
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "completed");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_skips_a_parked_escalation() {
+        // plusky CR: a borderline FIXABLE grade escalates and
+        // clears the staged grade, so the next unchanged cycle
+        // must not replace the completed file and request the
+        // same review again: the record is parked until the
+        // server state changes. A changed fingerprint releases
+        // the park and the review dispatches again. Dispatch is
+        // tested in isolation here; in production classification
+        // runs first and re-parks a still-human verdict under
+        // the new fingerprint, so the dispatch release branch
+        // below is the safety net, not the only gate.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-parked-escalation");
+        let ruleset_path = tmp_path("dispatch-parked-ruleset");
+        write_ruleset(&ruleset_path);
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        // The review agent completed; its borderline FIXABLE
+        // grade escalates to a human for the grade.
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let mut file = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        file.state = "completed".to_string();
+        std::fs::write(&files[0], serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let (_, key) = fixable_stamp_inputs("obs:42");
+        let mut grade = pending_grade("FIXABLE", "nit");
+        grade.finding.borderline = true;
+        grade.stamp_key = key;
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            assert!(queue
+                .stage_pending_grade("default", "obs:42", grade)
+                .unwrap());
+            queue.save(&live).unwrap();
+        }
+        let report = record_pending_verdicts(&mut store, &live, &ruleset_path).unwrap();
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.recorded, 0);
+        {
+            let queue = ReviewQueue::new(&mut store);
+            let record = queue.find("default", "obs:42").unwrap();
+            assert_eq!(record.status, "escalated");
+            assert_eq!(record.verdict, None);
+            assert!(record.pending_grade.is_none());
+            assert!(record.escalation_fingerprint.is_some());
+        }
+        // Another unchanged cycle: the park holds, so the
+        // completed file stays and no second review is requested.
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "completed");
+        // A changed fingerprint releases the park: a new review
+        // arrived on the server, so the escalation no longer
+        // describes the current state and the review dispatches
+        // again for the changed content.
+        {
+            let record = store
+                .reviews_mut()
+                .iter_mut()
+                .find(|r| r.reference == "obs:42")
+                .unwrap();
+            let mut snapshot: SignalSnapshot =
+                serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+            snapshot.review.reviews.push(ReviewEntry {
+                reviewer: "someone-else".to_string(),
+                state: "approved".to_string(),
+                when: None,
+                event_id: None,
+                commit_id: None,
+            });
+            record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+            store.save(&live).unwrap();
+        }
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "requested");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(&ruleset_path);
+    }
+
+    #[test]
+    fn dispatch_review_handovers_serializes_the_final_check_with_a_racing_cli_writer() {
+        // plusky CR: a CLI save racing the final grade check
+        // must not land between the check and the publication.
+        // The check, the stale-file removal and the fresh write
+        // run under the queue writer guard, which the CLI's
+        // guarded save takes too — so the save lands either
+        // before the check (the record defers, covered by the
+        // disk-staged test above) or after the publication
+        // (this test). The barrier is deterministic: the hook
+        // fires the moment the dispatch takes the guard, and
+        // only then does the writer attempt its save — its
+        // rename needs the guard, so it cannot land before
+        // the publication in any interleaving.
+        use std::sync::mpsc;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-race-guard");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let (_, key) = fixable_stamp_inputs("obs:42");
+        let mut grade = pending_grade("PASS", "");
+        grade.stamp_key = key.clone();
+        // The CLI writer: loads the queue, stages the grade
+        // for the current key in memory, and waits for the
+        // dispatch to take the guard before attempting its
+        // guarded save.
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<Result<bool, String>>();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            let mut cli = Queue::open_read(&writer_path).unwrap();
+            let mut queue = ReviewQueue::new(&mut cli);
+            assert!(queue
+                .stage_pending_grade("default", "obs:42", grade)
+                .unwrap());
+            go_rx.recv().unwrap();
+            let saved = queue
+                .save_if_unmodified(&crate::test_support::live())
+                .map(|saved| matches!(saved, GuardedSave::Written));
+            let _ = done_tx.send(saved.map_err(|e| e.to_string()));
+        });
+        // The hook fires the moment the dispatch takes the
+        // guard for this record: release the writer, whose
+        // save then contends for the guard the dispatch holds.
+        let ruleset_path = format!("{path}-ruleset.json");
+        write_ruleset(&ruleset_path);
+        let report = dispatch_review_handovers_with_guard_hook(
+            &store,
+            &live,
+            Some(&discovery),
+            &dispatch_identities(),
+            "fresh-1",
+            &handover_dir,
+            "/srv/freshcrab/config.yaml",
+            &ruleset_path,
+            &path,
+            &mut || {
+                let _ = go_tx.send(());
+            },
+        );
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.deferred, 0);
+        // The writer's save lands after the publication: the
+        // guard it needs is released only once the handover
+        // is written.
+        assert!(done_rx.recv().unwrap().unwrap());
+        writer.join().unwrap();
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        // The grade is durable on disk — staged after the
+        // publication, for the next cycle's verdict stage.
+        let stored = Queue::open_read(&path).unwrap();
+        assert!(stored_grade_is_pending_for(
+            &Some(stored),
+            "default",
+            "obs:42",
+            &key
+        ));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(format!("{path}.guard.lock"));
+        let _ = fs::remove_file(&ruleset_path);
+    }
+
+    #[test]
+    fn dispatch_review_handovers_defers_when_the_writer_guard_is_held() {
+        // The guarded final check fails closed: a guard the
+        // dispatch cannot take — a CLI writer holding it past
+        // the bounded retry — defers the record instead of
+        // replacing the handover on an unreconciled guess. The
+        // record retries next cycle.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-guard-held");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        // Hold the writer guard for the whole dispatch: the
+        // dispatch's acquisition retries the bounded window
+        // and then defers the record.
+        let _held = crate::atomic::guard_lock(Path::new(&path)).unwrap();
+        let report =
+            dispatch_with_queue_path(&store, &live, Some(&discovery), &handover_dir, &path);
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 1);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = fs::remove_file(format!("{path}.guard.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_defers_when_the_stored_grade_cannot_be_rechecked() {
+        // Re-OCR #2 nit: the removal-branch re-check fails
+        // closed on a read error — deferring beats removing
+        // the completed file on an unreconciled guess. The
+        // store is a directory here, so every stored read
+        // fails; the loop-start re-read fails open, the
+        // re-check before the replacement fails closed.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-completed-unreadable-store");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let mut file = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        file.state = "completed".to_string();
+        std::fs::write(&files[0], serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let report = dispatch_with_queue_path(
+            &store,
+            &live,
+            Some(&discovery),
+            &handover_dir,
+            dir.path().to_str().unwrap(),
+        );
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "completed");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_defers_a_fileless_record_when_the_stored_grade_cannot_be_rechecked(
+    ) {
+        // Re-OCR #2 low: the no-file branch shares the
+        // re-check — a grade staged mid-loop for a file-less
+        // record must not write a fresh `requested` file. The
+        // staged-grade half cannot be pinned without a hook:
+        // the single-threaded loop cannot land a save between
+        // the loop-start read and the write — so this pins the
+        // fail-closed half: an unreadable store defers the
+        // fresh write instead of dispatching on a guess.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-fileless-unreadable-store");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch_with_queue_path(
+            &store,
+            &live,
+            Some(&discovery),
+            &handover_dir,
+            dir.path().to_str().unwrap(),
+        );
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 1);
+        assert_eq!(
+            fs::read_dir(&handover_dir).map(|d| d.count()).unwrap_or(0),
+            0
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn stored_grade_is_pending_now_reads_the_stored_grade() {
+        // The re-check before a handover is replaced or a
+        // fresh one written: a grade staged on disk after the
+        // dispatch started still blocks the write. Pinned at
+        // the helper because the dispatch loop is
+        // single-threaded — no test can land a save mid-loop
+        // without a hook — so the helper carries the check and
+        // the wiring is the shared closure at the write paths.
+        let path = tmp_path("stored-grade-pending-now");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let (_, key) = fixable_stamp_inputs("obs:42");
+        assert_eq!(
+            stored_grade_is_pending_now(&path, "default", "obs:42", &key),
+            Some(false)
+        );
+        assert_eq!(
+            stored_grade_is_pending_now(&path, "default", "obs:999", &key),
+            Some(false)
+        );
+        // A grade staged on disk (the CLI path) is visible to
+        // a fresh read.
+        let mut grade = pending_grade("PASS", "");
+        grade.stamp_key = key.clone();
+        let mut cli = Queue::open_read(&path).unwrap();
+        {
+            let mut queue = ReviewQueue::new(&mut cli);
+            assert!(queue
+                .stage_pending_grade("default", "obs:42", grade)
+                .unwrap());
+            assert!(matches!(
+                queue.save_if_unmodified(&live).unwrap(),
+                GuardedSave::Written
+            ));
+        }
+        assert_eq!(
+            stored_grade_is_pending_now(&path, "default", "obs:42", &key),
+            Some(true)
+        );
+        // A grade for another key does not block this one.
+        assert_eq!(
+            stored_grade_is_pending_now(&path, "default", "obs:42", &"0".repeat(64)),
+            Some(false)
+        );
+        // An unreadable store fails closed: a directory in
+        // place of the queue file reads as unknown, not as
+        // "no grade staged".
+        let unreadable = crate::test_support::test_tempdir().unwrap();
+        assert_eq!(
+            stored_grade_is_pending_now(
+                unreadable.path().to_str().unwrap(),
+                "default",
+                "obs:42",
+                &key
+            ),
+            None
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_dispatches_when_the_staged_grade_is_for_an_old_key() {
+        // Only a same-key staged grade defers: a grade for an
+        // old key is refused as stale by the verdict stage, and
+        // the review for the current key still has to happen.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-completed-old-key-staged");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1);
+        let mut file = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        file.state = "completed".to_string();
+        std::fs::write(&files[0], serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let mut grade = pending_grade("PASS", "");
+        grade.stamp_key = "0".repeat(64);
+        {
+            // The view clones the records: save writes the
+            // staged grade back into the store.
+            let mut queue = ReviewQueue::new(&mut store);
+            assert!(queue
+                .stage_pending_grade("default", "obs:42", grade)
+                .unwrap());
+            queue.save(&live).unwrap();
+        }
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.deferred, 0);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "requested");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_reaps_superseded_handover_files_when_the_head_moves() {
+        // The head moves: dispatch writes a new file for the new
+        // key and reaps the superseded old-key files — a
+        // completed one here — while a file for another record
+        // stays untouched.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-reap-superseded");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:43", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo"), ("obs:43", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 2);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 2);
+        // The obs:42 review completed; the obs:43 file stays
+        // requested.
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let old_42 = files
+            .iter()
+            .find(|p| ReviewHandoverFile::read_from(p.as_path()).unwrap().handle == "obs:42")
+            .unwrap()
+            .clone();
+        let mut file = ReviewHandoverFile::read_from(&old_42).unwrap();
+        file.state = "completed".to_string();
+        std::fs::write(&old_42, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        // The obs:42 head moves: new source md5s, new stamp key.
+        let record = store.reviews_mut().first_mut().unwrap();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        let mut inputs = snapshot.stamp_inputs.take().unwrap();
+        inputs.source_files = BTreeMap::from([("foo.spec".to_string(), "e".repeat(32))]);
+        snapshot.stamp_inputs = Some(inputs);
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(report.already_dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 2);
+        assert!(!old_42.exists());
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let new_42 = files
+            .iter()
+            .find(|p| ReviewHandoverFile::read_from(p.as_path()).unwrap().handle == "obs:42")
+            .unwrap();
+        assert_eq!(
+            ReviewHandoverFile::read_from(new_42).unwrap().state,
+            "requested"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_dry_run_reaps_nothing_when_the_head_moves() {
+        // The head moves; a dry run reports the would-write
+        // without reaping the superseded file.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-dry-run-reap");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let discovery = dispatch_discovery(&[("obs:42", "foo")]);
+        let report = dispatch(&store, &live, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let record = store.reviews_mut().first_mut().unwrap();
+        let mut snapshot: SignalSnapshot =
+            serde_json::from_value(record.signal_snapshot.clone().unwrap()).unwrap();
+        let mut inputs = snapshot.stamp_inputs.take().unwrap();
+        inputs.source_files = BTreeMap::from([("foo.spec".to_string(), "e".repeat(32))]);
+        snapshot.stamp_inputs = Some(inputs);
+        record.signal_snapshot = Some(serde_json::to_value(snapshot).unwrap());
+        let dry = DryRun::new(true);
+        let report = dispatch(&store, &dry, Some(&discovery), &handover_dir);
+        assert_eq!(report.dispatched, 1);
+        assert_eq!(fs::read_dir(&handover_dir).unwrap().count(), 1);
+        let files: Vec<_> = fs::read_dir(&handover_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        let back = ReviewHandoverFile::read_from(&files[0]).unwrap();
+        assert_eq!(back.state, "requested");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

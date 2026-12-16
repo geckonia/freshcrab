@@ -24,7 +24,7 @@ use crate::queue::{
     now_unix, HandoffDecision, HandoffProgress, HandoffRecord, SpawnRecord, UpdateKind,
 };
 use crate::target::Target;
-use crate::worker::{Execution, UpdateExecutor, UpdatePlan};
+use crate::worker::{Execution, SkillVerdictSource, UpdateExecutor, UpdatePlan};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -212,6 +212,524 @@ impl HandoverFile {
                 Err(WorkdirReadError::NotFound(_)) => Err(HandoverReadError::NotFound),
                 Err(e) => Err(HandoverReadError::Other(e.to_string())),
             },
+            Err(e) => Err(HandoverReadError::Other(e.to_string())),
+        }
+    }
+}
+
+/// The review handover's `kind` discriminator: a review
+/// handover and an update handover share `<data-dir>/handover`,
+/// so the watcher tells them apart by this field, never by file
+/// name.
+pub const REVIEW_HANDOVER_KIND: &str = "review";
+
+/// One review handover: the exact JSON the daemon writes to
+/// `<data-dir>/handover/review-<instance>-<handle>-<stamp-key>.json`
+/// and the watcher reads. Field names are the schema (see
+/// `docs/handover-watcher.md`); a missing or mistyped field fails
+/// the reader fail-closed, so the shape is pinned by the schema
+/// test below, not by convention. The review agent reviews the
+/// submission the handle names at the content the stamp key pins,
+/// and stages its verdict through `record-verdict` with the
+/// expected grader — it never accepts, declines, or comments. The
+/// file carries no workdir, completion, or verdict path: the
+/// review agent writes no completion file and no sidecar — the
+/// staged grade is the result, and the daemon reviewer stage
+/// records it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewHandoverFile {
+    /// `review`: the discriminator against update handovers.
+    pub kind: String,
+    /// The pull-request handle: `obs:<id>` or
+    /// `gitea:<owner>/<repo>#<number>`.
+    pub handle: String,
+    /// The instance the handle lives on: the geectl config alias.
+    pub instance: String,
+    /// The target package the submission updates, for the
+    /// watcher's per-package session. Empty when the target
+    /// could not be read.
+    pub package: String,
+    /// The sha256 key the verdict binds to (see `obs_stamp_key`):
+    /// the current stamp key at dispatch time.
+    pub stamp_key: String,
+    /// The grader string the staged verdict must carry
+    /// (`skill-incoming-review`): the watcher hands this string
+    /// to the review agent, which writes it verbatim.
+    pub expected_grader: String,
+    /// The daemon's config path, absolute: the review agent runs
+    /// `record-verdict` against the same config.
+    pub config_path: String,
+    /// The daemon's queue path, absolute, as above.
+    pub queue_path: String,
+    /// `requested` when the daemon writes it; the watcher writes
+    /// the rest (`claimed` by rename, `completed`, `failed`).
+    pub state: String,
+    /// When the daemon wrote the file (RFC 3339 UTC).
+    pub created_at: String,
+}
+
+/// True when `file` is a handover for this review: the kind,
+/// instance, handle, and expected grader all name this review.
+/// The dispatch checks this before trusting a handover file's
+/// state or replacing it — a file at a computed path is not
+/// proof it belongs to the review the path names: a foreign
+/// file (another kind, instance, handle, or grader) defers
+/// instead of being read as this review's terminal state or
+/// replaced with a fresh request. The superseded-file reap uses
+/// the same check before removing a file.
+pub fn review_handover_belongs_to_review(
+    file: &ReviewHandoverFile,
+    instance: &str,
+    reference: &str,
+) -> bool {
+    file.kind == REVIEW_HANDOVER_KIND
+        && file.instance == instance
+        && file.handle == reference
+        && file.expected_grader == SkillVerdictSource::IncomingReview.grader()
+}
+
+/// Sanitize one review-handover file-name segment into an
+/// injective encoding: alphanumerics, `.`, and `_` stay; `-`
+/// becomes `--`; any other byte becomes `-` followed by its two
+/// lowercase hex digits. Distinct inputs always name distinct
+/// segments — two instance aliases such as `a/b` and `a-b` no
+/// longer collide — so the file name still dedupes by existence
+/// without ever merging two records into one file. The encoding
+/// is byte-wise, so non-ASCII input encodes losslessly too.
+fn sanitize_review_handover_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for &b in value.as_bytes() {
+        if b.is_ascii_alphanumeric() || b == b'.' || b == b'_' {
+            out.push(b as char);
+        } else if b == b'-' {
+            out.push_str("--");
+        } else {
+            out.push_str(&format!("-{b:02x}"));
+        }
+    }
+    out
+}
+
+/// The review handover file name for (`instance`, `reference`,
+/// `stamp_key`): deterministic, so the dispatch dedupes by
+/// existence — a file already there names an outstanding handover
+/// for the same (record, stamp key). The full stamp key rides the
+/// name: a moved head names a new file. The instance and
+/// reference segments use the injective encoding in
+/// `sanitize_review_handover_segment`, so distinct aliases and
+/// handles encode distinctly; the `-` separators cannot merge
+/// with an encoded dash for the inputs this function receives
+/// (`obs:`/`gitea:` handles and instance aliases never start
+/// with `-`).
+/// Refuses a malformed key instead of naming a file for content
+/// the key cannot pin.
+pub fn review_handover_file_name(
+    instance: &str,
+    reference: &str,
+    stamp_key: &str,
+) -> Result<String, String> {
+    if stamp_key.len() != 64
+        || !stamp_key
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(format!(
+            "invalid stamp key for review handover {reference} ({instance}): expected 64 lowercase hex characters"
+        ));
+    }
+    Ok(format!(
+        "review-{}-{}-{}.json",
+        sanitize_review_handover_segment(instance),
+        sanitize_review_handover_segment(reference),
+        stamp_key
+    ))
+}
+
+/// The review handover path under `dir`.
+pub fn review_handover_path(
+    dir: &Path,
+    instance: &str,
+    reference: &str,
+    stamp_key: &str,
+) -> Result<PathBuf, String> {
+    Ok(dir.join(review_handover_file_name(instance, reference, stamp_key)?))
+}
+
+/// Write a review handover file under `dir` for (`instance`,
+/// `reference`) at `stamp_key`, carrying `package` and the
+/// daemon's config and queue paths: the `requested` file the
+/// watcher claims. The write is atomic, so the watcher never
+/// reads a half-written file. The expected grader is the
+/// incoming-review agent identity, fixed here — the handover file
+/// is the one place that names it, like the update handover's
+/// `expected_grader`. The config and queue paths are absolutized
+/// at write time: the watcher runs in another working directory,
+/// whose cwd is not the daemon's, so a relative path (the CLI
+/// defaults are `config.yaml` / `queue.json`) would be
+/// unresolvable there — the same rule the update handover's
+/// executor applies. Returns the path written.
+pub fn write_review_handover(
+    dir: &Path,
+    instance: &str,
+    reference: &str,
+    package: &str,
+    stamp_key: &str,
+    config_path: &str,
+    queue_path: &str,
+) -> Result<PathBuf, String> {
+    let name = review_handover_file_name(instance, reference, stamp_key)?;
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("cannot create handover dir {}: {e}", dir.display()))?;
+    // The handover file carries the daemon's config and queue
+    // paths for a watcher in another working directory, whose
+    // cwd is not the daemon's: a relative path (the CLI defaults
+    // are `config.yaml` / `queue.json`) would be unresolvable
+    // there, so both are absolutized here, at write time — the
+    // same rule the update handover's executor applies. A
+    // `current_dir()` failure refuses the handover instead of
+    // handing over a file the watcher cannot use.
+    // Empty paths are refused before resolving: an empty string
+    // must never become the working directory, and the absolute
+    // check below would not catch it — the resolved empty path
+    // is the cwd itself, which is absolute.
+    if config_path.is_empty() {
+        return Err(format!(
+            "cannot resolve absolute config path for review handover of {reference} ({instance}): the config path is empty"
+        ));
+    }
+    if queue_path.is_empty() {
+        return Err(format!(
+            "cannot resolve absolute queue path for review handover of {reference} ({instance}): the queue path is empty"
+        ));
+    }
+    let config_path = crate::absolute_path(config_path);
+    if !config_path.is_absolute() {
+        return Err(format!(
+            "cannot resolve absolute config path for review handover of {reference} ({instance}): the current directory is gone"
+        ));
+    }
+    let queue_path = crate::absolute_path(queue_path);
+    if !queue_path.is_absolute() {
+        return Err(format!(
+            "cannot resolve absolute queue path for review handover of {reference} ({instance}): the current directory is gone"
+        ));
+    }
+    let config_path = config_path.to_string_lossy().into_owned();
+    let queue_path = queue_path.to_string_lossy().into_owned();
+    let file = ReviewHandoverFile {
+        kind: REVIEW_HANDOVER_KIND.to_string(),
+        handle: reference.to_string(),
+        instance: instance.to_string(),
+        package: package.to_string(),
+        stamp_key: stamp_key.to_string(),
+        expected_grader: SkillVerdictSource::IncomingReview.grader().to_string(),
+        config_path,
+        queue_path,
+        state: HANDOVER_STATE_REQUESTED.to_string(),
+        created_at: rfc3339_from_unix(now_unix()),
+    };
+    let text = serde_json::to_string_pretty(&file).map_err(|e| {
+        format!("cannot serialize review handover for {reference} ({instance}): {e}")
+    })?;
+    let path = dir.join(name);
+    atomic_write(&path, &text)?;
+    Ok(path)
+}
+
+/// Reap superseded review handover files for (`instance`,
+/// `reference`): when the head moves, dispatch writes a new file
+/// for the new key and the old-key file stays outstanding — the
+/// watcher would waste a review on superseded content (its grade
+/// is refused as stale at record time), and one orphaned file
+/// accumulates per moved head. Remove the unclaimed files for
+/// other keys in a terminal-or-outstanding state (`requested`,
+/// `completed`, `failed`) when dispatching for the new key. A
+/// claimed file is mid-review and stays: removing it would not
+/// stop the review (the watcher already holds the content), and
+/// its completion write would recreate it. A file in any other
+/// state, an unparsable file, or a name that is not a review
+/// handover for this record is left alone. Returns how many
+/// files were removed; a removal failure is logged and the
+/// dispatch continues.
+pub fn reap_superseded_review_handovers(
+    dir: &Path,
+    instance: &str,
+    reference: &str,
+    stamp_key: &str,
+) -> usize {
+    let prefix = format!(
+        "review-{}-{}-",
+        sanitize_review_handover_segment(instance),
+        sanitize_review_handover_segment(reference)
+    );
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return 0,
+    };
+    let mut reaped = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(key) = rest.strip_suffix(".json") else {
+            continue;
+        };
+        // A claimed file is `<name>.claimed.json`, not
+        // `<name>.json`: the key parse below would swallow the
+        // `.claimed` suffix, so claimed files are excluded up
+        // front.
+        if key.ends_with(".claimed") {
+            continue;
+        }
+        if key == stamp_key
+            || key.len() != 64
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let file = match ReviewHandoverFile::read_from(&path) {
+            Ok(file) => file,
+            Err(e) => {
+                eprintln!(
+                    "review queue: superseded review handover {} unreadable, leaving it: {e}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        // A file whose content does not belong to this review
+        // is not a superseded handover for it, whatever its
+        // name says: leave it, like an unparsable one.
+        if !review_handover_belongs_to_review(&file, instance, reference) {
+            eprintln!(
+                "review queue: superseded review handover {} does not belong to this review, leaving it",
+                path.display()
+            );
+            continue;
+        }
+        let state = file.state;
+        if state != HANDOVER_STATE_REQUESTED
+            && state != HANDOVER_STATE_COMPLETED
+            && state != HANDOVER_STATE_FAILED
+        {
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                eprintln!(
+                    "review queue: removed superseded review handover {} (stamp key {})",
+                    path.display(),
+                    key
+                );
+                reaped += 1;
+            }
+            Err(e) => {
+                eprintln!(
+                    "review queue: cannot remove superseded review handover {}: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
+    reaped
+}
+
+/// Retire the unclaimed review handover requests for
+/// (`instance`, `reference`) when the review can no longer
+/// land: the submission closed, the record went terminal, a
+/// verdict was recorded for the current key, or the record
+/// parked after classification (escalated). A `requested`
+/// file published while the review was live is still
+/// claimable after that — the watcher would waste a review
+/// on work whose grade is refused as stale, or recorded onto
+/// a record parked for a human decision — and the dispatch
+/// never revisits a closed, terminal, verdict-recorded, or
+/// parked record to reap it (the only reap runs during new
+/// dispatch and targets superseded keys). Remove only
+/// `requested` files:
+/// a claimed file is mid-review and stays (removing it
+/// would not stop the review, and its completion write
+/// would recreate it), and `completed`/`failed` files are
+/// not claimable — the dispatch's replace path handles them
+/// if the submission reopens and dispatches again. A file
+/// in any other state, an unparsable file, or a name that is
+/// not a review handover for this record is left alone. In
+/// dry-run nothing is removed: the would-retire count is
+/// returned. Returns how many files were removed (or would
+/// be, in dry-run); a removal failure is logged and the
+/// retire continues.
+pub fn retire_unclaimed_review_handovers(
+    dir: &Path,
+    instance: &str,
+    reference: &str,
+    dry_run: bool,
+) -> usize {
+    let prefix = format!(
+        "review-{}-{}-",
+        sanitize_review_handover_segment(instance),
+        sanitize_review_handover_segment(reference)
+    );
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return 0,
+    };
+    let mut retired = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some(key) = rest.strip_suffix(".json") else {
+            continue;
+        };
+        // A claimed file is `<name>.claimed.json`, not
+        // `<name>.json`: the key parse below would swallow the
+        // `.claimed` suffix, so claimed files are excluded up
+        // front — the same guard the superseded reap uses.
+        if key.ends_with(".claimed") {
+            continue;
+        }
+        if key.len() != 64
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            continue;
+        }
+        let path = entry.path();
+        let file = match ReviewHandoverFile::read_from(&path) {
+            Ok(file) => file,
+            Err(e) => {
+                eprintln!(
+                    "review queue: unclaimed review handover {} unreadable, leaving it: {e}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        // A file whose content does not belong to this review
+        // is not a closed handover for it, whatever its name
+        // says: leave it, like an unparsable one.
+        if !review_handover_belongs_to_review(&file, instance, reference) {
+            eprintln!(
+                "review queue: unclaimed review handover {} does not belong to this review, leaving it",
+                path.display()
+            );
+            continue;
+        }
+        // Only an unclaimed request is retired: a `completed`
+        // or `failed` file is not claimable, and a file in any
+        // other state is left for its own path.
+        if file.state != HANDOVER_STATE_REQUESTED {
+            continue;
+        }
+        if dry_run {
+            eprintln!(
+                "review queue: would retire unclaimed review handover {} (stamp key {})",
+                path.display(),
+                key
+            );
+            retired += 1;
+            continue;
+        }
+        match std::fs::remove_file(&path) {
+            Ok(()) => {
+                eprintln!(
+                    "review queue: retired unclaimed review handover {} (stamp key {})",
+                    path.display(),
+                    key
+                );
+                retired += 1;
+            }
+            Err(e) => {
+                eprintln!(
+                    "review queue: cannot retire unclaimed review handover {}: {e}",
+                    path.display()
+                );
+            }
+        }
+    }
+    retired
+}
+
+impl ReviewHandoverFile {
+    /// Read and parse the review handover file at `path`: the
+    /// same bounded, symlink-safe read the update handover uses
+    /// — the file is watcher-written, so a missing, unparsable,
+    /// over-cap, or non-regular file fails here.
+    pub fn read_from(path: &Path) -> Result<Self, WorkdirReadError> {
+        let (parent, name) = handover_parent_and_name(path).map_err(WorkdirReadError::Other)?;
+        let text = read_workdir_file(parent, name, "review handover file")?;
+        serde_json::from_str(&text).map_err(|e| {
+            WorkdirReadError::Other(format!(
+                "cannot parse review handover file {}: {e}",
+                path.display()
+            ))
+        })
+    }
+
+    /// Read the live review handover at its path: the watcher
+    /// claims by renaming `<name>.json` to
+    /// `<name>.claimed.json`, so the daemon's recorded path is
+    /// gone after claim and reading it directly strands every
+    /// claimed handover. Read the claimed variant first, falling
+    /// back to the recorded path when it is absent — a read
+    /// attempt, not an `exists()` probe, so a permission-denied
+    /// read is an error, not a silent fall-through to a gone
+    /// path. Only absence of both variants is `NotFound`; any
+    /// other read or parse failure is `Other`. Both missing is
+    /// reported only after a second attempt at the claimed path:
+    /// a claim landing between the first two attempts is caught
+    /// by that re-attempt, and without it both reads miss with
+    /// `NotFound` and dispatch publishes another request for a
+    /// handover the watcher already claimed. The claim is a
+    /// single one-way rename, so the re-attempt narrows the
+    /// window to a rename landing after the final claimed-path
+    /// read — it does not close it: a rename landing there
+    /// still misses both names, and dispatch publishes another
+    /// request for the same key, so two reviews of the same
+    /// content race and the later grade replaces the earlier
+    /// staged one. Returns the path actually read alongside the
+    /// file, so the caller can remove a failed claimed file
+    /// before re-dispatching.
+    pub fn read_live(path: &Path) -> Result<(PathBuf, Self), HandoverReadError> {
+        Self::read_live_with_hook(path, &mut || {})
+    }
+
+    /// The `read_live` implementation, with a test seam:
+    /// `on_first_miss` runs after the claimed path misses and
+    /// before the recorded path is read, so a test can land the
+    /// claim between the reads and prove the re-attempt finds it
+    /// (the `Queue::open_with_retry_hook` seam in queue.rs is
+    /// the same shape). Production passes a no-op.
+    fn read_live_with_hook(
+        path: &Path,
+        on_first_miss: &mut dyn FnMut(),
+    ) -> Result<(PathBuf, Self), HandoverReadError> {
+        let claimed = claimed_handover_path(path);
+        match Self::read_from(&claimed) {
+            Ok(file) => Ok((claimed, file)),
+            Err(WorkdirReadError::NotFound(_)) => {
+                on_first_miss();
+                match Self::read_from(path) {
+                    Ok(file) => Ok((path.to_path_buf(), file)),
+                    Err(WorkdirReadError::NotFound(_)) => {
+                        // The claim may have landed between the
+                        // two reads: try the claimed path once
+                        // more before reporting the handover gone.
+                        match Self::read_from(&claimed) {
+                            Ok(file) => Ok((claimed, file)),
+                            Err(WorkdirReadError::NotFound(_)) => Err(HandoverReadError::NotFound),
+                            Err(e) => Err(HandoverReadError::Other(e.to_string())),
+                        }
+                    }
+                    Err(e) => Err(HandoverReadError::Other(e.to_string())),
+                }
+            }
             Err(e) => Err(HandoverReadError::Other(e.to_string())),
         }
     }
@@ -4124,6 +4642,190 @@ always `null`
             .brief_text
             .contains("--queue '/srv/freshcrab/queue.json.tmux-staged' --live heartbeat"));
         assert!(!back.brief_text.contains("<data-dir>/queue.json"));
+    }
+
+    #[test]
+    fn review_handover_read_live_rechecks_the_claimed_name_after_a_rename_between_reads() {
+        // The claim race: the watcher renames the recorded file
+        // to the claimed name between the two reads, so both
+        // reads miss and dispatch would publish another request
+        // for a handover already claimed. The hook lands the
+        // claim after the first claimed-path miss, before the
+        // recorded-path read; the re-attempt must find it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let key = "a".repeat(64);
+        let path = write_review_handover(
+            &handover_dir,
+            "default",
+            "obs:42",
+            "foo",
+            &key,
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        let claimed = claimed_handover_path(&path);
+        let (read_path, file) = ReviewHandoverFile::read_live_with_hook(&path, &mut || {
+            std::fs::rename(&path, &claimed).unwrap();
+        })
+        .unwrap();
+        assert_eq!(read_path, claimed);
+        assert_eq!(file.handle, "obs:42");
+        assert_eq!(file.stamp_key, key);
+    }
+
+    #[test]
+    fn write_review_handover_absolutizes_relative_config_and_queue_paths() {
+        // The watcher runs in another working directory, whose
+        // cwd is not the daemon's: relative CLI defaults stored
+        // verbatim would be unresolvable there. The write
+        // absolutizes them against the daemon's cwd, like the
+        // update handover's executor. The test never mutates the
+        // process cwd; cargo test's cwd is the package root.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let key = "a".repeat(64);
+        let path = write_review_handover(
+            &handover_dir,
+            "default",
+            "obs:42",
+            "foo",
+            &key,
+            "config.yaml",
+            "queue.json",
+        )
+        .unwrap();
+        let back = ReviewHandoverFile::read_from(&path).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            back.config_path,
+            cwd.join("config.yaml").to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            back.queue_path,
+            cwd.join("queue.json").to_string_lossy().into_owned()
+        );
+    }
+
+    #[test]
+    fn write_review_handover_refuses_empty_config_and_queue_paths() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let key = "a".repeat(64);
+        assert!(write_review_handover(
+            &handover_dir,
+            "default",
+            "obs:42",
+            "foo",
+            &key,
+            "",
+            "/srv/freshcrab/queue.json",
+        )
+        .is_err());
+        assert!(write_review_handover(
+            &handover_dir,
+            "default",
+            "obs:42",
+            "foo",
+            &key,
+            "/srv/freshcrab/config.yaml",
+            "",
+        )
+        .is_err());
+        // Nothing was written for either refused handover.
+        assert!(std::fs::read_dir(&handover_dir).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn review_handover_write_read_roundtrip_pins_the_schema() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let key = "a".repeat(64);
+        let path = write_review_handover(
+            &handover_dir,
+            "default",
+            "obs:42",
+            "foo",
+            &key,
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert_eq!(
+            path.file_name().unwrap().to_str().unwrap(),
+            format!("review-default-obs-3a42-{key}.json")
+        );
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(value["kind"], "review");
+        assert_eq!(value["handle"], "obs:42");
+        assert_eq!(value["instance"], "default");
+        assert_eq!(value["package"], "foo");
+        assert_eq!(value["stamp_key"], key);
+        assert_eq!(value["expected_grader"], "skill-incoming-review");
+        assert_eq!(value["config_path"], "/srv/freshcrab/config.yaml");
+        assert_eq!(value["queue_path"], "/srv/freshcrab/queue.json");
+        assert_eq!(value["state"], "requested");
+        assert!(value["created_at"].as_str().unwrap().ends_with('Z'));
+        // The file deserializes through the schema, not just JSON.
+        let back = ReviewHandoverFile::read_from(&path).unwrap();
+        assert_eq!(back.kind, "review");
+        assert_eq!(back.handle, "obs:42");
+        assert_eq!(back.stamp_key, key);
+        assert_eq!(back.expected_grader, "skill-incoming-review");
+    }
+
+    #[test]
+    fn review_handover_file_name_sanitizes_and_refuses_a_malformed_key() {
+        let key = "b".repeat(64);
+        assert_eq!(
+            review_handover_file_name("default", "gitea:owner/repo#7", &key).unwrap(),
+            format!("review-default-gitea-3aowner-2frepo-237-{key}.json")
+        );
+        assert!(review_handover_file_name("default", "obs:42", "xyz").is_err());
+        assert!(review_handover_file_name("default", "obs:42", &"c".repeat(63)).is_err());
+        assert!(review_handover_file_name("default", "obs:42", &"G".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn review_handover_file_name_keeps_distinct_aliases_apart() {
+        let key = "b".repeat(64);
+        let slash = review_handover_file_name("a/b", "obs:42", &key).unwrap();
+        let dash = review_handover_file_name("a-b", "obs:42", &key).unwrap();
+        assert_ne!(slash, dash);
+        // The dash alias keeps its readable form; the slash
+        // alias encodes the separator instead of merging into it.
+        assert_eq!(dash, format!("review-a--b-obs-3a42-{key}.json"));
+        assert_eq!(slash, format!("review-a-2fb-obs-3a42-{key}.json"));
+    }
+
+    #[test]
+    fn review_handover_read_live_reads_the_claimed_variant() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let key = "d".repeat(64);
+        let path = write_review_handover(
+            &handover_dir,
+            "default",
+            "obs:42",
+            "foo",
+            &key,
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        let claimed = claimed_handover_path(&path);
+        std::fs::rename(&path, &claimed).unwrap();
+        let (read_path, back) = ReviewHandoverFile::read_live(&path).unwrap();
+        assert_eq!(read_path, claimed);
+        assert_eq!(back.handle, "obs:42");
+        assert_eq!(back.stamp_key, key);
+        // The recorded path alone reads as gone once claimed.
+        assert!(matches!(
+            ReviewHandoverFile::read_from(&path),
+            Err(WorkdirReadError::NotFound(_))
+        ));
     }
 
     #[test]

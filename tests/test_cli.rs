@@ -2341,3 +2341,95 @@ fn decide_graduation_refuses_ineligible_package() {
     assert!(!queue.find("foo").unwrap().testing_graduated);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn record_verdict_succeeds_while_the_daemon_holds_the_queue() {
+    // The CR case: the daemon holds Queue::open for its whole
+    // run, so the exclusive lock the record-verdict path used to
+    // take always failed while the daemon ran. The test holds
+    // the lock exactly the way the daemon does and spawns the
+    // real binary: the grade must land.
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
+        "freshcrab-test-cli-record-verdict-locked-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "").unwrap();
+    let queue_path = dir.join("queue.json");
+    let mut store = freshcrab::queue::Queue::open(queue_path.to_str().unwrap()).unwrap();
+    {
+        let mut queue = freshcrab::review_queue::ReviewQueue::new(&mut store);
+        queue.upsert(freshcrab::review_queue::ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        queue.save(&freshcrab::dry_run::DryRun::new(false)).unwrap();
+    }
+    // Hold the queue open, like the daemon holding it across
+    // cycles: the flock is held for the whole scope.
+    let key = "a".repeat(64);
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args([
+            "--live",
+            "record-verdict",
+            "default",
+            "obs:42",
+            "contributor",
+            "PASS",
+            "ocr",
+            "--stamp-key",
+            key.as_str(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let saved = std::fs::read_to_string(&queue_path).unwrap();
+    assert!(saved.contains("\"pending_grade\""), "{saved}");
+    assert!(saved.contains("\"verdict\": \"PASS\""), "{saved}");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn review_decide_succeeds_while_the_daemon_holds_the_queue() {
+    // The sibling of the record-verdict lock fix: --review-decide
+    // shared the exclusive open, so it failed the same way while
+    // the daemon held the queue.
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
+        "freshcrab-test-cli-review-decide-locked-{}.d",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.yaml"), "").unwrap();
+    let queue_path = dir.join("queue.json");
+    let mut store = freshcrab::queue::Queue::open(queue_path.to_str().unwrap()).unwrap();
+    {
+        let mut queue = freshcrab::review_queue::ReviewQueue::new(&mut store);
+        queue.upsert(freshcrab::review_queue::ReviewRecord::new(
+            "obs:42", "default", "obs", "bump foo", "someone", None,
+        ));
+        queue.save(&freshcrab::dry_run::DryRun::new(false)).unwrap();
+    }
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["--live", "--review-decide", "default", "obs:42", "approved"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let saved = std::fs::read_to_string(&queue_path).unwrap();
+    assert!(
+        saved.contains("\"human_decision\": \"approved\""),
+        "{saved}"
+    );
+    assert!(saved.contains("\"status\": \"terminal\""), "{saved}");
+    drop(store);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -292,3 +292,69 @@ action-unit model, never at the agent-reported model.
 - A verdict for a tree the review agent did not grade is
   never written; a missing verdict parks the run, a wrong
   one files a bogus SR.
+
+## Review handovers
+
+A review handover hands one contributor submission to the
+watcher for review. The daemon writes
+`<data-dir>/handover/review-<instance>-<handle>-<stamp-key>.json`
+— one file per (record, stamp key) — when a non-terminal
+contributor record on a package the acting user maintains has no
+verdict for the current stamp key. Only OBS records dispatch: the
+stamp key is re-derived from the snapshot's held inputs, and a
+Gitea key needs trees the daemon does not hold.
+
+The file carries the handle (`obs:<id>` or
+`gitea:<owner>/<repo>#<number>`), the instance alias, the target
+package, the stamp key, the expected grader
+(`skill-incoming-review`), the daemon's config and queue paths
+(absolute), the state, and the creation time. The field names in
+`src/handover.rs` (`ReviewHandoverFile`) are the contract, and a
+missing or mistyped field fails the reader fail-closed. `kind`
+is `review`, which tells a review handover from an update
+handover in the same directory.
+
+The states and the claim are the update handover's: the daemon
+writes `requested`, the watcher claims by renaming the file to
+`<name>.claimed.json`, and transitions it to `completed` (the
+verdict was staged) or `failed` (the review stopped terminally
+without staging one) and nothing else. The daemon never collects
+a review handover: the verdict arrives through `record-verdict`,
+and the reviewer stage records it. A `failed` file re-dispatches
+— the daemon removes it and writes a fresh `requested` file for
+the same (record, stamp key) — so a failed review agent run never
+blocks the review of that content. A `completed` file whose verdict
+never landed on the record re-dispatches the same way — unless a
+grade for the key is staged on the record, in memory or stored on
+disk: the outcome landed, it is just not recorded yet, so the
+record defers until the next cycle's verdict stage records it.
+A `completed` file on a record still parked after classification —
+escalated, with its escalation fingerprint matching the current
+snapshot — never re-dispatches: the review already happened and its
+outcome escalated to a human, so the file stays until the server
+state changes and the park releases. A fresh snapshot that reports
+a closed submission never dispatches either — discovery saw an open
+request, but the request closed before the refresh, so the same
+open-or-unknown server-status gate that governs classification
+governs dispatch too, and no existing file is replaced for a closed
+submission. And an existing file is trusted only when it belongs
+to this review: kind, instance, handle, and expected grader must
+all match, and the stamp key must be the current one — a foreign
+file defers instead of being replaced, and the reap leaves a
+foreign superseded file alone.
+
+The watcher runs the incoming-review agent for the handle at the
+content the stamp key pins. The agent re-derives the key from
+fresh forge reads and stages its verdict with the expected grader,
+verbatim, through the CLI:
+
+`freshcrab --config <config_path> --queue <queue_path> --live record-verdict <instance> <handle> contributor PASS|FIXABLE|BLOCK skill-incoming-review --stamp-key <stamp_key> [--grade low|nit]`
+
+The role is always `contributor`: the review is ternary
+PASS/FIXABLE/BLOCK, never binary. A FIXABLE verdict carries its
+grade (`low` or `nit`); a PASS or BLOCK carries none. The agent
+never accepts, declines, or comments — the handover dispatches
+the review only, and the daemon's later stages decide what the
+verdict does. A verdict whose key moved refuses the recording,
+so the agent re-reviews what changed instead of recording onto
+new content.
