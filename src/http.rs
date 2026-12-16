@@ -295,17 +295,62 @@ fn validator(headers: &HeaderMap) -> Option<(&'static str, &str)> {
     .then_some(("if-modified-since", date))
 }
 
+/// Counters for the public-PyPI revalidation cache: what a sweep
+/// reused, what it refetched, and what the 128-slot cap turned away.
+/// The counters are the measurement behind the cache-turnover
+/// question — hit rate after watch-list churn, duplicate fetches
+/// under concurrent same-URL requests, and unconditional retries
+/// after a conditional leg — so an eviction or timeout policy can be
+/// chosen from numbers instead of guesses. The cache itself is
+/// unchanged: still 128 slots, still no eviction, still one timeout
+/// per request leg.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PypiCacheStats {
+    /// `get_pypi` calls.
+    pub requests: u64,
+    /// 304s that reused the cached body.
+    pub hits: u64,
+    /// Calls with no cached entry (unconditional fetch).
+    pub misses: u64,
+    /// Conditional requests answered with a 2xx status (the cached
+    /// validator no longer validates, so the body is replaced).
+    /// HTTP error statuses never count here: ureq surfaces 4xx/5xx
+    /// as `Err(StatusCode)` and `get_pypi` returns them as errors.
+    pub stale: u64,
+    /// Unconditional retries issued after the conditional leg did
+    /// not reuse the cache: a 412, a redirect, or a 304 whose
+    /// validator does not match — including a 304 whose `Vary`
+    /// lists a field this client never varies on.
+    pub retries: u64,
+    /// `remember` calls turned away because the cache is full.
+    pub refused: u64,
+}
+
+impl PypiCacheStats {
+    /// Share of requests served from the cache (`hits / requests`);
+    /// 0.0 before the first request.
+    pub fn hit_rate(&self) -> f64 {
+        if self.requests == 0 {
+            0.0
+        } else {
+            self.hits as f64 / self.requests as f64
+        }
+    }
+}
+
 /// The real client, backed by ureq. Holds one agent (built once, with a
 /// 30s global timeout) so connections are reused across requests.
 pub struct UreqClient {
     agent: ureq::Agent,
     pypi: Mutex<HashMap<String, ValidatedBody>>,
+    stats: Mutex<PypiCacheStats>,
 }
 
 impl UreqClient {
     pub fn new() -> Self {
         UreqClient {
             pypi: Mutex::default(),
+            stats: Mutex::default(),
             agent: ureq::Agent::config_builder()
                 .timeout_global(Some(std::time::Duration::from_secs(30)))
                 .build()
@@ -313,7 +358,13 @@ impl UreqClient {
         }
     }
 
+    /// A snapshot of the PyPI cache counters (see [`PypiCacheStats`]).
+    pub fn pypi_cache_stats(&self) -> PypiCacheStats {
+        *self.stats.lock().unwrap()
+    }
+
     fn get_pypi(&self, url: &str) -> Result<String, HttpError> {
+        self.stats.lock().unwrap().requests += 1;
         let request = || self.agent.get(url).header("User-Agent", USER_AGENT);
         let unconditional = || {
             request()
@@ -334,6 +385,7 @@ impl UreqClient {
                 .call()
             {
                 Ok(r) if r.status() == 304 && entry.matches(r.headers()) => {
+                    self.stats.lock().unwrap().hits += 1;
                     if !storable(r.headers()) {
                         return Ok(entry.body);
                     }
@@ -341,11 +393,18 @@ impl UreqClient {
                     self.remember(url, entry);
                     return Ok(body);
                 }
-                Ok(r) if !r.status().is_redirection() => r,
-                Ok(_) | Err(ureq::Error::StatusCode(412)) => unconditional()?,
+                Ok(r) if !r.status().is_redirection() => {
+                    self.stats.lock().unwrap().stale += 1;
+                    r
+                }
+                Ok(_) | Err(ureq::Error::StatusCode(412)) => {
+                    self.stats.lock().unwrap().retries += 1;
+                    unconditional()?
+                }
                 Err(e) => return Err(map_ureq_error(e)),
             }
         } else {
+            self.stats.lock().unwrap().misses += 1;
             unconditional()?
         };
         if response.status() == 304 {
@@ -379,6 +438,8 @@ impl UreqClient {
         let mut cache = self.pypi.lock().unwrap();
         if cache.len() < 128 {
             cache.insert(url.to_owned(), entry);
+        } else {
+            self.stats.lock().unwrap().refused += 1;
         }
     }
 }
@@ -1040,8 +1101,56 @@ impl geectl::http::HttpClient for FakeHttpClient {
 mod tests {
     use super::*;
 
+    /// Read one request's headers off an accepted socket, bounded
+    /// by a 10s read timeout (the same bound as the accept loops): a
+    /// client that connects but never sends a complete request must
+    /// fail the test, not hang the server thread past the join.
+    ///
+    /// Accepted sockets inherit the listener's nonblocking mode on
+    /// macOS, and a read timeout does not restore blocking: with
+    /// O_NONBLOCK set, reads fail with WouldBlock instead of
+    /// waiting out the timeout. Restore blocking mode before
+    /// reading, and bound the reply write with the same timeout —
+    /// every socket these servers write to has been read here
+    /// first, so the bound applies before any write.
+    fn read_request_headers(socket: &std::net::TcpStream) -> String {
+        use std::io::{BufRead, BufReader};
+        socket.set_nonblocking(false).unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        socket
+            .set_write_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        BufReader::new(socket)
+            .lines()
+            .map(Result::unwrap)
+            .take_while(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn scripted_gets(replies: &[&str], run: impl FnOnce(&UreqClient, &str)) -> Vec<String> {
-        use std::io::{BufRead, BufReader, Write};
+        scripted_gets_timed(
+            &replies
+                .iter()
+                .map(|reply| (*reply, std::time::Duration::ZERO))
+                .collect::<Vec<_>>(),
+            None,
+            run,
+        )
+    }
+
+    /// Like [`scripted_gets`], but each reply is sent after its delay
+    /// and the client agent carries `timeout` as its global timeout
+    /// (None leaves the agent without one). A reply is written
+    /// best-effort: a client that timed out has already gone away.
+    fn scripted_gets_timed(
+        replies: &[(&str, std::time::Duration)],
+        timeout: Option<std::time::Duration>,
+        run: impl FnOnce(&UreqClient, &str),
+    ) -> Vec<String> {
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/pkg", listener.local_addr().unwrap());
         std::thread::scope(|scope| {
@@ -1050,7 +1159,7 @@ mod tests {
                 let start = std::time::Instant::now();
                 replies
                     .iter()
-                    .map(|reply| {
+                    .map(|(reply, delay)| {
                         let (mut socket, _) = loop {
                             match listener.accept() {
                                 Ok(pair) => break pair,
@@ -1061,17 +1170,80 @@ mod tests {
                                 Err(e) => panic!("{e}"),
                             }
                         };
-                        let request = BufReader::new(&socket)
-                            .lines()
-                            .map(Result::unwrap)
-                            .take_while(|line| !line.is_empty())
-                            .collect::<Vec<_>>()
-                            .join("\n");
+                        let request = read_request_headers(&socket);
+                        std::thread::sleep(*delay);
                         let (status, rest) = reply.split_once("\r\n").unwrap();
-                        write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\n{rest}").unwrap();
+                        let _ = write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\n{rest}");
                         request.to_ascii_lowercase()
                     })
                     .collect()
+            });
+            let client = UreqClient {
+                agent: ureq::Agent::config_builder()
+                    .proxy(None)
+                    .timeout_global(timeout)
+                    .build()
+                    .into(),
+                ..UreqClient::new()
+            };
+            run(&client, &url);
+            server.join().unwrap()
+        })
+    }
+
+    /// Like [`scripted_gets`], but the server reads all `threads`
+    /// requests before answering any of them with a 200, then answers
+    /// one follow-up request with a 304. No thread can finish — and
+    /// store an entry — before every sibling has issued its request,
+    /// so the burst measures concurrent same-URL behaviour with no
+    /// scheduling luck involved.
+    fn scripted_concurrent_gets(
+        threads: usize,
+        run: impl FnOnce(&UreqClient, &str),
+    ) -> Vec<String> {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/pkg", listener.local_addr().unwrap());
+        std::thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let start = std::time::Instant::now();
+                let accept = || loop {
+                    match listener.accept() {
+                        Ok(pair) => break pair,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(start.elapsed().as_secs() < 10, "missing test request");
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                let read_request = |socket: &std::net::TcpStream| {
+                    read_request_headers(socket).to_ascii_lowercase()
+                };
+                let mut sockets = Vec::with_capacity(threads);
+                for _ in 0..threads {
+                    sockets.push(accept());
+                }
+                let mut requests = Vec::with_capacity(threads + 1);
+                for (socket, _) in &sockets {
+                    requests.push(read_request(socket));
+                }
+                for (mut socket, _) in sockets {
+                    write!(
+                        socket,
+                        "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"a\"\r\n\r\none"
+                    )
+                    .unwrap();
+                }
+                let (mut socket, _) = accept();
+                requests.push(read_request(&socket));
+                write!(
+                    socket,
+                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"a\"\r\n\r\n"
+                )
+                .unwrap();
+                requests
             });
             let client = UreqClient {
                 agent: ureq::Agent::config_builder().proxy(None).build().into(),
@@ -1194,6 +1366,213 @@ mod tests {
         assert!(requests[2].starts_with("get /pkg "));
         assert!(requests[3].starts_with("get /other "));
         assert!(requests[2..].iter().all(|r| !r.contains("if-")));
+    }
+
+    #[test]
+    fn pypi_cache_hit_rate_after_watch_list_churn() {
+        // #696: the cache holds 128 entries and never evicts, so once
+        // it is full a churned watch list refetches every new URL
+        // while the retained entries keep hitting. First visits are
+        // cold regardless of policy, so the measurement revisits the
+        // 64 new URLs: they miss again — and are refused again —
+        // because the full cache never stored them, while the
+        // retained entries keep hitting. The counters pin that:
+        // 0% on the churned set across both visits, 100% on the
+        // retained set, occupancy stuck at 128.
+        let mut replies: Vec<String> = Vec::with_capacity(256);
+        for i in 0..64 {
+            replies.push(format!("200 OK\r\nETag: \"n{i}\"\r\n\r\nnew-{i}"));
+        }
+        for i in 0..64 {
+            replies.push(format!("200 OK\r\nETag: \"n{i}\"\r\n\r\nnew-{i}"));
+        }
+        for _ in 0..128 {
+            replies.push("304 Not Modified\r\nETag: \"old\"\r\n\r\n".to_string());
+        }
+        let refs: Vec<&str> = replies.iter().map(String::as_str).collect();
+        scripted_gets(&refs, |client, url| {
+            for i in 0..128 {
+                client.remember(
+                    &format!("{url}/{i}"),
+                    ValidatedBody {
+                        header: "if-none-match",
+                        validator: "\"old\"".into(),
+                        body: "old".into(),
+                    },
+                );
+            }
+            // A churned watch list: 64 URLs the cache has never seen.
+            for i in 0..64 {
+                assert_eq!(
+                    client.get_pypi(&format!("{url}/new-{i}")).unwrap(),
+                    format!("new-{i}")
+                );
+            }
+            let stats = client.pypi_cache_stats();
+            assert_eq!(stats.requests, 64);
+            assert_eq!(stats.misses, 64);
+            assert_eq!(stats.refused, 64);
+            assert_eq!(stats.hits, 0);
+            assert_eq!(stats.hit_rate(), 0.0);
+            assert_eq!(client.pypi.lock().unwrap().len(), 128);
+            // The same 64 URLs again: still cold, because the full
+            // cache refused to store them on the first visit.
+            for i in 0..64 {
+                assert_eq!(
+                    client.get_pypi(&format!("{url}/new-{i}")).unwrap(),
+                    format!("new-{i}")
+                );
+            }
+            let stats = client.pypi_cache_stats();
+            assert_eq!(stats.requests, 128);
+            assert_eq!(stats.misses, 128);
+            assert_eq!(stats.refused, 128);
+            assert_eq!(stats.hits, 0);
+            assert_eq!(stats.hit_rate(), 0.0);
+            assert_eq!(client.pypi.lock().unwrap().len(), 128);
+            // The retained watch list still hits on every entry.
+            for i in 0..128 {
+                assert_eq!(client.get_pypi(&format!("{url}/{i}")).unwrap(), "old");
+            }
+            let stats = client.pypi_cache_stats();
+            assert_eq!(stats.requests, 256);
+            assert_eq!(stats.hits, 128);
+            assert_eq!(stats.refused, 128);
+            assert_eq!(stats.hit_rate(), 0.5);
+            assert_eq!(client.pypi.lock().unwrap().len(), 128);
+        });
+    }
+
+    #[test]
+    fn pypi_cache_concurrent_same_url_requests_are_not_coalesced() {
+        // #696: concurrent same-URL requests each fetch
+        // unconditionally — there is no in-flight dedup, so a burst of
+        // parallel checks for one package costs one transfer per
+        // thread. The follow-up sequential check revalidates the
+        // single stored entry.
+        const THREADS: usize = 8;
+        let requests = scripted_concurrent_gets(THREADS, |client, url| {
+            let barrier = std::sync::Barrier::new(THREADS);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(THREADS);
+                for _ in 0..THREADS {
+                    handles.push(scope.spawn(|| {
+                        barrier.wait();
+                        client.get_pypi(url).unwrap()
+                    }));
+                }
+                for handle in handles {
+                    assert_eq!(handle.join().unwrap(), "one");
+                }
+            });
+            let stats = client.pypi_cache_stats();
+            assert_eq!(stats.requests, THREADS as u64);
+            assert_eq!(stats.misses, THREADS as u64);
+            assert_eq!(stats.hits, 0);
+            assert_eq!(stats.retries, 0);
+            assert_eq!(client.get_pypi(url).unwrap(), "one");
+            assert_eq!(client.pypi_cache_stats().hits, 1);
+        });
+        assert_eq!(requests.len(), THREADS + 1);
+        assert!(requests[..THREADS].iter().all(|r| !r.contains("if-")));
+        assert!(requests[THREADS].contains("if-none-match: \"a\""));
+    }
+
+    #[test]
+    fn pypi_unconditional_retry_has_no_combined_deadline() {
+        // #696: one `get_pypi` call can issue two requests — a
+        // conditional one, then an unconditional retry after a 412 —
+        // and each leg carries its own global timeout. There is no
+        // combined deadline: the retry leg gets a fresh timeout after
+        // the conditional leg has already consumed most of one. The
+        // proof is a success, not an error classification: the
+        // conditional leg answers 412 after 200ms and the retry leg
+        // answers 200 after a further 300ms, so the second call
+        // takes ~500ms and still succeeds — past a hypothetical
+        // combined 400ms deadline — because each leg gets its own
+        // 400ms timeout. The timer starts immediately before the
+        // second call, so listener setup and the warm-up GET cannot
+        // pad it, and no error variant is read as a timeout.
+        let timeout = std::time::Duration::from_millis(400);
+        let requests = scripted_gets_timed(
+            &[
+                (
+                    "200 OK\r\nETag: \"a\"\r\n\r\none",
+                    std::time::Duration::ZERO,
+                ),
+                (
+                    "412 Precondition Failed\r\n\r\n",
+                    std::time::Duration::from_millis(200),
+                ),
+                (
+                    "200 OK\r\nETag: \"a\"\r\n\r\none",
+                    std::time::Duration::from_millis(300),
+                ),
+            ],
+            Some(timeout),
+            |client, url| {
+                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                let start = std::time::Instant::now();
+                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                assert!(start.elapsed() >= std::time::Duration::from_millis(500));
+                let stats = client.pypi_cache_stats();
+                assert_eq!(stats.requests, 2);
+                assert_eq!(stats.retries, 1);
+            },
+        );
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].contains("if-none-match: \"a\""));
+        assert!(!requests[2].contains("if-"));
+    }
+
+    #[test]
+    fn incompatible_vary_304_retries() {
+        // #696: a 304 whose `Vary` lists a field this client never
+        // varies on does not match the cached entry, so the
+        // conditional leg retries unconditionally instead of reusing
+        // the body — the `retries` counter includes this case.
+        let requests = scripted_gets(
+            &[
+                "200 OK\r\nETag: \"a\"\r\n\r\none",
+                "304 Not Modified\r\nETag: \"a\"\r\nVary: Cookie\r\n\r\n",
+                "200 OK\r\nETag: \"a\"\r\n\r\none",
+            ],
+            |client, url| {
+                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                let stats = client.pypi_cache_stats();
+                assert_eq!(stats.requests, 2);
+                assert_eq!(stats.hits, 0);
+                assert_eq!(stats.retries, 1);
+            },
+        );
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].contains("if-none-match: \"a\""));
+        assert!(!requests[2].contains("if-"));
+    }
+
+    #[test]
+    fn http_error_on_conditional_leg_is_not_stale() {
+        // #696: an HTTP error on the conditional leg never counts as
+        // `stale` — ureq surfaces 4xx/5xx as errors, so the call
+        // fails with the mapped variant. The entry the lookup
+        // removed is not restored on the error path, so the cache
+        // is empty afterwards.
+        let requests = scripted_gets(
+            &["200 OK\r\nETag: \"a\"\r\n\r\none", "404 Not Found\r\n\r\n"],
+            |client, url| {
+                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                assert!(client.get_pypi(url).unwrap_err().is_not_found());
+                let stats = client.pypi_cache_stats();
+                assert_eq!(stats.requests, 2);
+                assert_eq!(stats.hits, 0);
+                assert_eq!(stats.stale, 0);
+                assert_eq!(stats.retries, 0);
+                assert_eq!(client.pypi.lock().unwrap().len(), 0);
+            },
+        );
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("if-none-match: \"a\""));
     }
 
     #[test]
