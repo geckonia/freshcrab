@@ -102,7 +102,10 @@ use crate::daemon::{effective_dry_run, PollSummary};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
-use crate::observer::{civil_from_days, BudgetSnapshot, Observer};
+use crate::observer::{
+    civil_from_days, package_totals, BudgetSnapshot, Observer, PackageTotal, PackageTotalsOverflow,
+    TokenAttribution,
+};
 use crate::queue::{
     day_key, day_of_epoch, day_start, now_unix, parse_day, sr_filed_in_range,
     testing_graduation_fingerprint_for, ts_in_range, HandoffDecision, LastCycleDispatch, Queue,
@@ -2120,6 +2123,7 @@ fn route(
                     panel,
                     config,
                     &ListQuery::from_query(&request.query),
+                    &BudgetQuery::from_query(&request.query, false),
                     present.as_ref(),
                     &dashboard.cycle,
                     dashboard.poll.as_ref(),
@@ -2158,7 +2162,10 @@ fn route(
             });
             Response::json(&body)
         }
-        "/api/budget" => Response::json(&budget_json(panel)),
+        "/api/budget" => Response::json(&budget_json(
+            panel,
+            &BudgetQuery::from_query(&request.query, true),
+        )),
         "/activity" => {
             let now = now_unix();
             Response::ok(
@@ -2301,6 +2308,99 @@ const ACTIVITY_VALUES: &[&str] = &[
 /// string: the queue, the state, the forge/instance, the kind,
 /// the text search, the needs-a-human preset, and the page.
 /// Every filter is optional; an empty value means "any".
+/// One budget period: the totals table and the breakdown it
+/// links to show one period at a time, never today added to
+/// month.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum BudgetPeriod {
+    #[default]
+    Today,
+    Month,
+}
+
+impl BudgetPeriod {
+    fn as_str(&self) -> &'static str {
+        match self {
+            BudgetPeriod::Today => "today",
+            BudgetPeriod::Month => "month",
+        }
+    }
+}
+
+/// The budget view's query: which period the package totals
+/// table shows, which page of it, and an optional package
+/// filter that narrows the totals table and the breakdown rows
+/// to one package. Parsed from the same request query as the
+/// list filters. The dashboard names are `budget_period`,
+/// `budget_page` and `budget_package`; the API also accepts the
+/// bare `period`, `page` and `package` (`api` selects that).
+/// The bare `page` is never read on the dashboard: it is the
+/// queue list's page, and the totals table has its own.
+/// Unknown values are ignored, like the list filters: a bad
+/// period reads today, a bad page reads page 1.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct BudgetQuery {
+    period: BudgetPeriod,
+    page: usize,
+    package: Option<String>,
+}
+
+impl Default for BudgetQuery {
+    fn default() -> Self {
+        Self {
+            period: BudgetPeriod::Today,
+            page: 1,
+            package: None,
+        }
+    }
+}
+
+impl BudgetQuery {
+    fn from_query(query: &[(String, String)], api: bool) -> Self {
+        let mut budget = Self {
+            period: BudgetPeriod::Today,
+            page: 1,
+            package: None,
+        };
+        for (key, value) in query {
+            match key.as_str() {
+                "budget_period" | "period" if api || key == "budget_period" => {
+                    budget.period = match value.as_str() {
+                        "month" => BudgetPeriod::Month,
+                        _ => BudgetPeriod::Today,
+                    };
+                }
+                "budget_page" | "page" if api || key == "budget_page" => {
+                    if let Ok(page) = value.parse::<usize>() {
+                        if page >= 1 {
+                            budget.page = page;
+                        }
+                    }
+                }
+                "budget_package" | "package"
+                    if (api || key == "budget_package") && !value.is_empty() =>
+                {
+                    budget.package = Some(value.clone());
+                }
+                _ => {}
+            }
+        }
+        budget
+    }
+
+    /// The query parts for this view at `page`, without the
+    /// leading `?`, so dashboard links can carry the budget view
+    /// alongside the list filters.
+    fn to_query_parts(&self, page: usize) -> Vec<String> {
+        let mut parts = vec![format!("budget_period={}", self.period.as_str())];
+        if let Some(package) = &self.package {
+            parts.push(format!("budget_package={}", encode_query_value(package)));
+        }
+        parts.push(format!("budget_page={page}"));
+        parts
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ListQuery {
     queue: Option<String>,
@@ -2362,10 +2462,10 @@ impl ListQuery {
         list
     }
 
-    /// The query string for a link to this filter set at `page`,
-    /// with the values encoded, so the page navigation keeps the
-    /// active filters.
-    fn to_query_string(&self, page: usize) -> String {
+    /// The query parts for this filter set, without the page,
+    /// so a dashboard link can carry the list filters alongside
+    /// another view's query (the budget totals table).
+    fn to_query_parts(&self) -> Vec<String> {
         let mut parts: Vec<String> = Vec::new();
         if let Some(queue) = &self.queue {
             parts.push(format!("queue={}", encode_query_value(queue)));
@@ -2391,6 +2491,14 @@ impl ListQuery {
         if let Some(activity) = &self.activity {
             parts.push(format!("activity={}", encode_query_value(activity)));
         }
+        parts
+    }
+
+    /// The query string for a link to this filter set at `page`,
+    /// with the values encoded, so the page navigation keeps the
+    /// active filters.
+    fn to_query_string(&self, page: usize) -> String {
+        let mut parts = self.to_query_parts();
         parts.push(format!("page={page}"));
         format!("?{}", parts.join("&"))
     }
@@ -2750,6 +2858,20 @@ fn paginate(rows: Vec<QueueRow>, page: usize) -> (Vec<QueueRow>, usize) {
     (rows[start..end].to_vec(), page)
 }
 
+/// One bounded page of a slice: the page's items, the page as
+/// requested (clamped to at least 1), and the page count (0 when
+/// the slice is empty). A page past the end yields no items —
+/// the caller says so instead of inventing a page. The same
+/// shape as `paginate`, for lists that are not queue rows.
+fn paginate_slice<T: Clone>(items: &[T], page: usize, per_page: usize) -> (Vec<T>, usize, usize) {
+    let page = page.max(1);
+    let total = items.len();
+    let pages = total.div_ceil(per_page.max(1));
+    let start = (page - 1).saturating_mul(per_page).min(total);
+    let end = (start + per_page).min(total);
+    (items[start..end].to_vec(), page, pages)
+}
+
 /// Escape the five HTML-significant characters, so a store value
 /// can never break out of the markup it renders in.
 fn escape_html(value: &str) -> String {
@@ -2828,11 +2950,13 @@ fn forge_link_entry(entry: &QueueEntry) -> Option<String> {
 /// the warning): the present set is partial then — hosts known
 /// only via config are missing — and a wrong section is worse
 /// than none, the same suppression the status view applies.
+#[allow(clippy::too_many_arguments)]
 fn render_dashboard(
     snapshot: &QueueSnapshot,
     panel: &BudgetPanel,
     config: &Config,
     query: &ListQuery,
+    budget: &BudgetQuery,
     present: Option<&HashSet<String>>,
     cycle: &CycleStatus,
     poll: Option<&PollSummary>,
@@ -3009,7 +3133,7 @@ fn render_dashboard(
         ));
     }
     out.push_str("</p>\n");
-    out.push_str(&render_budget_panel(panel));
+    out.push_str(&render_budget_panel(panel, budget, query));
     out.push_str(&render_held_section(snapshot));
     out.push_str(&render_escalated_section(snapshot));
     out.push_str(&render_in_progress_section(snapshot));
@@ -3374,14 +3498,95 @@ impl BudgetPanel {
     }
 }
 
+/// The dashboard link for a budget view: the list filters at
+/// the list's page, plus the budget view at `page`. One link
+/// builder, so the totals pager, the period switch and the
+/// package filter can never disagree about what they preserve.
+fn dashboard_budget_link(list: &ListQuery, budget: &BudgetQuery, page: usize) -> String {
+    let mut parts = list.to_query_parts();
+    parts.push(format!("page={}", list.page));
+    parts.extend(budget.to_query_parts(page));
+    format!("?{}", parts.join("&"))
+}
+
+/// The package totals for one request: both periods' totals
+/// (or the overflow error), plus the selected view — one
+/// period, optionally one package, one page. Computed once per
+/// request from the panel snapshot, so the HTML table and the
+/// JSON API read the same values.
+struct PackageTotalsView {
+    today: Result<Vec<PackageTotal>, PackageTotalsOverflow>,
+    month: Result<Vec<PackageTotal>, PackageTotalsOverflow>,
+    period: BudgetPeriod,
+    page: usize,
+    pages: usize,
+    total: usize,
+    rows: Vec<PackageTotal>,
+    /// False when the selected period has no attributed rows at
+    /// all, or when the projection overflowed: totals are
+    /// unavailable, never zeros.
+    available: bool,
+    /// The selected period's overflow, if any: what the HTML
+    /// reports. The per-period errors below feed the JSON
+    /// `package_totals_error`, which names an overflow in
+    /// either period — a null list in one period must never sit
+    /// next to a null error.
+    error: Option<PackageTotalsOverflow>,
+    today_error: Option<PackageTotalsOverflow>,
+    month_error: Option<PackageTotalsOverflow>,
+}
+
+fn package_totals_view(snapshot: &BudgetSnapshot, budget: &BudgetQuery) -> PackageTotalsView {
+    let today = package_totals(&snapshot.attribution_today);
+    let month = package_totals(&snapshot.attribution_month);
+    let selected = match budget.period {
+        BudgetPeriod::Today => &today,
+        BudgetPeriod::Month => &month,
+    };
+    let today_error = today.as_ref().err().copied();
+    let month_error = month.as_ref().err().copied();
+    let (rows, page, pages, total, available, error) = match selected {
+        Ok(totals) => {
+            let filtered: Vec<PackageTotal> = match &budget.package {
+                Some(package) => totals
+                    .iter()
+                    .filter(|total| total.package == *package)
+                    .cloned()
+                    .collect(),
+                None => totals.clone(),
+            };
+            let available = !totals.is_empty();
+            let (rows, page, pages) = paginate_slice(&filtered, budget.page, PAGE_SIZE);
+            (rows, page, pages, filtered.len(), available, None)
+        }
+        Err(error) => (Vec::new(), 1, 0, 0, false, Some(*error)),
+    };
+    PackageTotalsView {
+        today,
+        month,
+        period: budget.period,
+        page,
+        pages,
+        total,
+        rows,
+        available,
+        error,
+        today_error,
+        month_error,
+    }
+}
+
 /// Render the budget panel (§2.5) as HTML: the month and today
 /// lines, the pacing line, live reservations, the review-action
 /// caps with cap-reached marking, the daily SR cap, the degraded
 /// warning when the observer is degraded, and the last-cycle
 /// dispatch. The money wording mirrors `render_budget_section`
 /// in status.rs, so the dashboard and `freshcrab status` can
-/// never disagree about the numbers.
-fn render_budget_panel(panel: &BudgetPanel) -> String {
+/// never disagree about the numbers. The package spend totals
+/// table (§2.5, #740) shows one period's additive totals, cost
+/// descending, with a period selector and bounded pagination;
+/// each total links to the filtered view for that package.
+fn render_budget_panel(panel: &BudgetPanel, budget: &BudgetQuery, list: &ListQuery) -> String {
     let snapshot = &panel.snapshot;
     let mut out = String::new();
     out.push_str(&format!(
@@ -3426,14 +3631,47 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
             format_micros(reserved_micros)
         ));
     }
+    // A package filter narrows the breakdown rows and the
+    // totals table below to one package; the clear link drops
+    // the filter and keeps the period.
+    if let Some(package) = &budget.package {
+        let mut cleared = budget.clone();
+        cleared.package = None;
+        cleared.page = 1;
+        out.push_str(&format!(
+            "<p>Showing spend for {} only — <a href=\"{}\">show all packages</a></p>\n",
+            escape_html(package),
+            escape_html(&dashboard_budget_link(list, &cleared, 1))
+        ));
+    }
     // The metered-use breakdown by package and phase, same
     // wording as `render_budget_section` in status.rs, so the
     // dashboard and `freshcrab status` can never disagree:
     // today's rows under today's total, the month's under the
     // month's.
-    if !snapshot.attribution_today.is_empty() {
+    let attribution_today: Vec<&TokenAttribution> = snapshot
+        .attribution_today
+        .iter()
+        .filter(|row| {
+            budget
+                .package
+                .as_deref()
+                .is_none_or(|package| row.package == package)
+        })
+        .collect();
+    let attribution_month: Vec<&TokenAttribution> = snapshot
+        .attribution_month
+        .iter()
+        .filter(|row| {
+            budget
+                .package
+                .as_deref()
+                .is_none_or(|package| row.package == package)
+        })
+        .collect();
+    if !attribution_today.is_empty() {
         out.push_str("<h3>By package and phase today (metered use)</h3>\n<ul>\n");
-        for row in &snapshot.attribution_today {
+        for row in &attribution_today {
             out.push_str(&format!(
                 "<li>{} {} {}/{}: {} fresh + {} cached tokens ({})</li>\n",
                 escape_html(&row.package),
@@ -3447,9 +3685,9 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
         }
         out.push_str("</ul>\n");
     }
-    if !snapshot.attribution_month.is_empty() {
+    if !attribution_month.is_empty() {
         out.push_str("<h3>By package and phase (metered use)</h3>\n<ul>\n");
-        for row in &snapshot.attribution_month {
+        for row in &attribution_month {
             out.push_str(&format!(
                 "<li>{} {} {}/{}: {} fresh + {} cached tokens ({})</li>\n",
                 escape_html(&row.package),
@@ -3462,6 +3700,96 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
             ));
         }
         out.push_str("</ul>\n");
+    }
+    // The package spend totals (#740): one period's additive
+    // totals, cost descending with the package name breaking
+    // ties, one page at a time. The same view the JSON API
+    // reports, so the table and `GET /api/budget` cannot
+    // disagree.
+    let view = package_totals_view(snapshot, budget);
+    let other_period = match view.period {
+        BudgetPeriod::Today => BudgetPeriod::Month,
+        BudgetPeriod::Month => BudgetPeriod::Today,
+    };
+    let mut switched = budget.clone();
+    switched.period = other_period;
+    switched.page = 1;
+    out.push_str(&format!(
+        "<h3>Package spend totals — {}</h3>\n",
+        view.period.as_str()
+    ));
+    out.push_str(&format!(
+        "<p>Period: {} — <a href=\"{}\">show {}</a></p>\n",
+        view.period.as_str(),
+        escape_html(&dashboard_budget_link(list, &switched, 1)),
+        other_period.as_str()
+    ));
+    out.push_str("<p>Attributed metered rows only. Totals combine all runs and instances for a package — the attribution key carries no instance or run, so no total is a per-run or per-instance cost. Live reservations are shown separately above; a package with no attributed rows has no total here, and totals do not reconcile to ledger spend by design.</p>\n");
+    if let Some(error) = &view.error {
+        out.push_str(&format!(
+            "<p>Package spend totals unavailable: {}.</p>\n",
+            escape_html(&error.to_string())
+        ));
+    } else if !view.available {
+        out.push_str(
+            "<p>Package spend totals unavailable — no attributed rows in this period.</p>\n",
+        );
+    } else if view.total == 0 {
+        out.push_str(&format!(
+            "<p>No spend totals for {} in this period.</p>\n",
+            escape_html(budget.package.as_deref().unwrap_or(""))
+        ));
+    } else {
+        out.push_str("<table><thead><tr><th>Package</th><th>Input</th><th>Output</th><th>Cache read</th><th>Cache write</th><th>Cost</th><th>Rows</th></tr></thead>\n<tbody>\n");
+        for total in &view.rows {
+            let mut filtered = budget.clone();
+            filtered.package = Some(total.package.clone());
+            filtered.page = 1;
+            out.push_str(&format!(
+                "<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                escape_html(&dashboard_budget_link(list, &filtered, 1)),
+                escape_html(&total.package),
+                total.input,
+                total.output,
+                total.cache_read,
+                total.cache_write,
+                format_micros(total.cost_micros),
+                total.rows
+            ));
+        }
+        out.push_str("</tbody></table>\n");
+        out.push_str(&format!(
+            "<p>{} of {} shown (page {} of {})</p>\n",
+            view.rows.len(),
+            view.total,
+            view.page,
+            view.pages
+        ));
+        if view.rows.is_empty() {
+            out.push_str(&format!(
+                "<p>Page {} is past the end of the list — {} packages in total.</p>\n",
+                view.page, view.total
+            ));
+        }
+        out.push_str("<p>");
+        if view.page > 1 {
+            out.push_str(&format!(
+                "<a href=\"{}\">Previous</a> ",
+                escape_html(&dashboard_budget_link(list, budget, view.page - 1))
+            ));
+        }
+        if view
+            .rows
+            .len()
+            .saturating_add((view.page - 1).saturating_mul(PAGE_SIZE))
+            < view.total
+        {
+            out.push_str(&format!(
+                "<a href=\"{}\">Next</a>",
+                escape_html(&dashboard_budget_link(list, budget, view.page + 1))
+            ));
+        }
+        out.push_str("</p>\n");
     }
     let mut kinds = String::new();
     for row in &panel.caps {
@@ -3536,13 +3864,35 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
 /// The budget panel as JSON (`GET /api/budget`): the same values
 /// the HTML panel renders, so the API and the page can never
 /// disagree. Caps and allowances are `null` when unlimited; the
-/// warning is `null` unless the observer is degraded.
-fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
+/// warning is `null` unless the observer is degraded. The
+/// package totals (#740) are the same pure projection the HTML
+/// table renders, keyed by period, plus the selected view — one
+/// period, optionally one package, one page — so a client paging
+/// the table sees the same rows as the page.
+fn budget_json(panel: &BudgetPanel, budget: &BudgetQuery) -> serde_json::Value {
     let snapshot = &panel.snapshot;
+    let view = package_totals_view(snapshot, budget);
     serde_json::json!({
         "snapshot_at": panel.snapshot_at,
         "queue_snapshot_at": panel.queue_snapshot_at,
         "month": snapshot.month.clone(),
+        "package_totals": {
+            "today": view.today.as_ref().ok(),
+            "month": view.month.as_ref().ok(),
+        },
+        "package_totals_error": view
+            .today_error
+            .or(view.month_error)
+            .map(|error| error.to_string()),
+        "package_totals_view": {
+            "period": view.period.as_str(),
+            "page": view.page,
+            "per_page": PAGE_SIZE,
+            "total": view.total,
+            "pages": view.pages,
+            "available": view.available,
+            "rows": view.rows,
+        },
         "spent_month": {"tokens": snapshot.spent_month.0, "micros": snapshot.spent_month.1},
         "month_caps": {"tokens": snapshot.month_caps.0, "micros": snapshot.month_caps.1},
         "spent_today": {"tokens": snapshot.spent_today.0, "micros": snapshot.spent_today.1},
@@ -3660,6 +4010,17 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                     escape_html(&link)
                 ));
             }
+            // The package spend totals, filtered to this
+            // package for the month: the same filtered view the
+            // totals table links to.
+            out.push_str(&format!(
+                "<p>Package spend: <a href=\"{}\">spend totals for {}</a></p>\n",
+                escape_html(&format!(
+                    "/?budget_period=month&budget_package={}",
+                    encode_query_value(&entry.package)
+                )),
+                escape_html(&entry.package)
+            ));
             let json = Response::pretty_json(entry);
             out.push_str("<h2>Full record (store-read)</h2>\n<pre>");
             out.push_str(&escape_html(&json));
@@ -5349,6 +5710,7 @@ mod tests {
             &canned_panel(&snapshot, &config),
             &config,
             &ListQuery::from_query(&parse_query("page=99")),
+            &BudgetQuery::default(),
             Some(&HashSet::new()),
             &CycleStatus::default(),
             None,
@@ -5388,6 +5750,7 @@ mod tests {
             &canned_panel(&snapshot, &config),
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             None,
             &CycleStatus::default(),
             None,
@@ -5405,6 +5768,7 @@ mod tests {
             &canned_panel(&snapshot, &config),
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             Some(&present),
             &CycleStatus::default(),
             None,
@@ -5484,6 +5848,7 @@ mod tests {
             &panel,
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             Some(&present),
             &CycleStatus::default(),
             None,
@@ -5536,7 +5901,11 @@ mod tests {
     fn budget_panel_pins_rendered_values() {
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let html = render_budget_panel(&canned_panel(&snapshot, &config));
+        let html = render_budget_panel(
+            &canned_panel(&snapshot, &config),
+            &BudgetQuery::default(),
+            &ListQuery::default(),
+        );
         assert!(html.contains("<h2>Budget — 2026-12</h2>"), "got: {html}");
         assert!(
             html.contains("month 1000/100000 tokens, $2.00/$50.00"),
@@ -5615,7 +5984,7 @@ mod tests {
         };
         let panel = canned_panel(&snapshot, &config);
         assert!(!panel.daily_sr_cap_reached);
-        let html = render_budget_panel(&panel);
+        let html = render_budget_panel(&panel, &BudgetQuery::default(), &ListQuery::default());
         assert!(
             html.contains("Daily SR cap: 10 filed today / unlimited"),
             "got: {html}"
@@ -5635,7 +6004,7 @@ mod tests {
         assert_eq!(config.daily_sr_cap, Some(10));
         let panel = canned_panel(&snapshot, &config);
         assert!(panel.daily_sr_cap_reached);
-        let html = render_budget_panel(&panel);
+        let html = render_budget_panel(&panel, &BudgetQuery::default(), &ListQuery::default());
         assert!(
             html.contains("Daily SR cap: 10 filed today / 10 (cap reached)"),
             "got: {html}"
@@ -5658,7 +6027,11 @@ mod tests {
                 counts.cap_stopped = 3;
             }
         }
-        let html = render_budget_panel(&canned_panel(&snapshot, &config));
+        let html = render_budget_panel(
+            &canned_panel(&snapshot, &config),
+            &BudgetQuery::default(),
+            &ListQuery::default(),
+        );
         assert!(
             html.contains("obs/default: 2 dispatched, 1 skipped, 3 cap-stopped"),
             "got: {html}"
@@ -5696,7 +6069,11 @@ mod tests {
         let mut config = canned_config();
         config.max_comment_actions_per_day = Some(2);
         config.max_review_actions_per_day = Some(2);
-        let html = render_budget_panel(&canned_panel(&snapshot, &config));
+        let html = render_budget_panel(
+            &canned_panel(&snapshot, &config),
+            &BudgetQuery::default(),
+            &ListQuery::default(),
+        );
         assert!(html.contains("comment 2/2 (cap reached)"), "got: {html}");
         assert!(html.contains("total 2/2 (cap reached)"), "got: {html}");
     }
@@ -5708,7 +6085,7 @@ mod tests {
         let mut budget = canned_budget();
         budget.degraded = Some("cannot save budget ledger /tmp/budget.json: disk full".to_string());
         let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-        let html = render_budget_panel(&panel);
+        let html = render_budget_panel(&panel, &BudgetQuery::default(), &ListQuery::default());
         assert!(
             html.contains(
                 "warning: budget ledger degraded: cannot save budget ledger /tmp/budget.json"
@@ -5726,12 +6103,12 @@ mod tests {
             &config,
             Some("no such file"),
         );
-        let html = render_budget_panel(&panel);
+        let html = render_budget_panel(&panel, &BudgetQuery::default(), &ListQuery::default());
         assert!(
             html.contains("warning: config unreadable: no such file (showing defaults)"),
             "got: {html}"
         );
-        let json = budget_json(&panel);
+        let json = budget_json(&panel, &BudgetQuery::default());
         assert_eq!(
             json["config_warning"],
             "config unreadable: no such file (showing defaults)"
@@ -5747,7 +6124,7 @@ mod tests {
         budget.snapshot.daily_allowances = (None, None);
         budget.snapshot.pacing = (None, None, 20);
         let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-        let html = render_budget_panel(&panel);
+        let html = render_budget_panel(&panel, &BudgetQuery::default(), &ListQuery::default());
         assert!(
             html.contains("month 1000/unlimited tokens, $2.00/unlimited"),
             "got: {html}"
@@ -5774,7 +6151,7 @@ mod tests {
             BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &canned_config(), None);
         assert_eq!(panel.snapshot_at, 1_700_000_000);
         assert_eq!(panel.queue_snapshot_at, 1_700_000_100);
-        let json = budget_json(&panel);
+        let json = budget_json(&panel, &BudgetQuery::default());
         assert_eq!(json["snapshot_at"], 1_700_000_000);
         assert_eq!(json["queue_snapshot_at"], 1_700_000_100);
         let response = route_test_with_budget(&get("/"), &snapshot, &budget, &canned_config());
@@ -5876,6 +6253,7 @@ mod tests {
             &panel,
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             Some(&present),
             &CycleStatus::default(),
             None,
@@ -5893,6 +6271,7 @@ mod tests {
             &panel,
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             Some(&present),
             &CycleStatus::default(),
             None,
@@ -5918,6 +6297,7 @@ mod tests {
             &panel,
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             None,
             &CycleStatus::default(),
             None,
@@ -5930,6 +6310,7 @@ mod tests {
             &panel,
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             None,
             &CycleStatus::default(),
             None,
@@ -5947,6 +6328,7 @@ mod tests {
             &canned_panel(&snapshot, &config),
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             None,
             &CycleStatus::default(),
             None,
@@ -5969,6 +6351,7 @@ mod tests {
             &canned_panel(&snapshot, &canned_config()),
             &canned_config(),
             &ListQuery::default(),
+            &BudgetQuery::default(),
             Some(&HashSet::new()),
             &CycleStatus::default(),
             None,
@@ -7950,14 +8333,385 @@ mod tests {
         let snapshot = canned_snapshot();
         let config = canned_config();
         let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-        let json = budget_json(&panel);
+        let json = budget_json(&panel, &BudgetQuery::default());
         assert_eq!(json["attribution_today"][0]["package"], "foo");
         assert_eq!(json["attribution_today"][0]["cache_read"], 20);
         assert_eq!(json["attribution_month"][0]["step"], "build");
-        let html = render_budget_panel(&panel);
+        let html = render_budget_panel(&panel, &BudgetQuery::default(), &ListQuery::default());
         assert!(html.contains("By package and phase today (metered use)"));
         assert!(html.contains("By package and phase (metered use)"));
         assert!(html.contains("foo build test-model/opencode: 150 fresh + 25 cached tokens"));
+        // The same rows reach the package totals: one total per
+        // package in each period, plus the selected view.
+        assert_eq!(json["package_totals"]["today"][0]["package"], "foo");
+        assert_eq!(json["package_totals"]["today"][0]["cost_micros"], 225);
+        assert_eq!(json["package_totals"]["today"][0]["rows"], 1);
+        assert_eq!(json["package_totals"]["month"][0]["package"], "foo");
+        assert_eq!(json["package_totals_view"]["period"], "today");
+        assert_eq!(json["package_totals_view"]["total"], 1);
+        assert_eq!(json["package_totals_view"]["rows"][0]["package"], "foo");
+        assert!(json["package_totals_error"].is_null());
+        assert!(html.contains("Package spend totals — today"));
+        assert!(html.contains("1 of 1 shown (page 1 of 1)"));
+    }
+
+    fn attribution_row(
+        package: &str,
+        step: &str,
+        model: &str,
+        cost_micros: u64,
+    ) -> TokenAttribution {
+        TokenAttribution {
+            package: package.to_string(),
+            step: step.to_string(),
+            model: model.to_string(),
+            backend: "opencode".to_string(),
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cost_micros,
+        }
+    }
+
+    fn budget_with_attribution(
+        today: Vec<TokenAttribution>,
+        month: Vec<TokenAttribution>,
+    ) -> BudgetTake {
+        let mut budget = canned_budget();
+        budget.snapshot.attribution_today = today;
+        budget.snapshot.attribution_month = month;
+        budget
+    }
+
+    #[test]
+    fn package_totals_table_orders_by_cost_then_package() {
+        // Cost descending in the totals table; ties break on the
+        // package name. The `budget_package=` links exist only
+        // in the table, so their order is the table's order —
+        // the breakdown list below is key order, not cost order.
+        let month = vec![
+            attribution_row("alpha", "build", "model-a", 200),
+            attribution_row("mid", "build", "model-a", 200),
+            attribution_row("zeta", "build", "model-a", 300),
+        ];
+        let budget = budget_with_attribution(Vec::new(), month);
+        let response = route_test_with_budget(
+            &get("/?budget_period=month"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        let zeta = response.body.find("budget_package=zeta").unwrap();
+        let alpha = response.body.find("budget_package=alpha").unwrap();
+        let mid = response.body.find("budget_package=mid").unwrap();
+        assert!(zeta < alpha && alpha < mid, "got: {}", response.body);
+        assert!(response.body.contains("3 of 3 shown (page 1 of 1)"));
+    }
+
+    #[test]
+    fn package_totals_table_paginates() {
+        // 101 packages, one page of 100: page 2 holds only the
+        // cheapest, and the page-1 links never name it.
+        let month: Vec<TokenAttribution> = (0..101)
+            .map(|i| attribution_row(&format!("pkg{i:03}"), "build", "model-a", 1000 - i))
+            .collect();
+        let budget = budget_with_attribution(Vec::new(), month);
+        let first = route_test_with_budget(
+            &get("/?budget_period=month"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        assert_eq!(first.status, 200);
+        assert!(first.body.contains("100 of 101 shown (page 1 of 2)"));
+        assert!(!first.body.contains("budget_package=pkg100"));
+        assert!(first.body.contains("budget_package=pkg000"));
+        let second = route_test_with_budget(
+            &get("/?budget_period=month&budget_page=2"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        assert_eq!(second.status, 200);
+        assert!(second.body.contains("1 of 101 shown (page 2 of 2)"));
+        assert!(second.body.contains("budget_package=pkg100"));
+        assert!(!second.body.contains("budget_package=pkg000"));
+    }
+
+    #[test]
+    fn package_totals_filtered_view_shows_one_package() {
+        let today = vec![
+            attribution_row("foo", "build", "model-a", 300),
+            attribution_row("bar", "build", "model-a", 100),
+        ];
+        let budget = budget_with_attribution(today, Vec::new());
+        let response = route_test_with_budget(
+            &get("/?budget_package=foo"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("Showing spend for foo only"));
+        assert!(response.body.contains("show all packages"));
+        assert!(response.body.contains("budget_package=foo"));
+        assert!(!response.body.contains("budget_package=bar"));
+        assert!(response.body.contains("foo build model-a/opencode"));
+        assert!(!response.body.contains("bar build model-a/opencode"));
+        assert!(response.body.contains("1 of 1 shown (page 1 of 1)"));
+    }
+
+    #[test]
+    fn package_totals_filtered_view_miss_reports_no_totals() {
+        let today = vec![attribution_row("foo", "build", "model-a", 300)];
+        let budget = budget_with_attribution(today, Vec::new());
+        let response = route_test_with_budget(
+            &get("/?budget_package=nobody"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        assert!(response
+            .body
+            .contains("No spend totals for nobody in this period."));
+        assert!(!response.body.contains("By package and phase today"));
+    }
+
+    #[test]
+    fn package_totals_html_escapes_package_names() {
+        let today = vec![attribution_row("<b>&\"evil\"", "build", "model-a", 300)];
+        let budget = budget_with_attribution(today.clone(), Vec::new());
+        let response =
+            route_test_with_budget(&get("/"), &canned_snapshot(), &budget, &canned_config());
+        assert_eq!(response.status, 200);
+        assert!(
+            !response.body.contains("<b>&\"evil\""),
+            "got: {}",
+            response.body
+        );
+        assert!(response.body.contains("&lt;b&gt;&amp;&quot;evil&quot;"));
+        // The JSON carries the raw name; JSON escaping, not HTML.
+        let api = route_test_with_budget(
+            &get("/api/budget"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        let json: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+        assert_eq!(
+            json["package_totals"]["today"][0]["package"],
+            "<b>&\"evil\""
+        );
+    }
+
+    #[test]
+    fn package_totals_unavailable_without_attribution() {
+        // No attributed rows means unavailable, never zeros.
+        let response = route_test(&get("/"), &canned_snapshot(), &canned_config());
+        assert_eq!(response.status, 200);
+        assert!(response
+            .body
+            .contains("Package spend totals unavailable — no attributed rows in this period."));
+        let api = route_test(&get("/api/budget"), &canned_snapshot(), &canned_config());
+        let json: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+        assert_eq!(json["package_totals"]["today"], serde_json::json!([]));
+        assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
+        assert_eq!(json["package_totals_view"]["available"], false);
+        assert!(json["package_totals_error"].is_null());
+    }
+
+    #[test]
+    fn package_totals_overflow_is_reported() {
+        let today = vec![
+            attribution_row("foo", "build", "model-a", u64::MAX),
+            attribution_row("foo", "test", "model-a", 1),
+        ];
+        let budget = budget_with_attribution(today, Vec::new());
+        let api = route_test_with_budget(
+            &get("/api/budget?page=3"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        let json: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+        assert_eq!(json["package_totals"]["today"], serde_json::Value::Null);
+        assert_eq!(
+            json["package_totals_error"],
+            "integer overflow summing attributed costs"
+        );
+        assert_eq!(json["package_totals_view"]["available"], false);
+        // The error arm has no pages: the view reports page 1
+        // of 0, never the requested page of 0.
+        assert_eq!(json["package_totals_view"]["page"], 1);
+        assert_eq!(json["package_totals_view"]["pages"], 0);
+        let page = route_test_with_budget(
+            &get("/?budget_page=3"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        assert!(page.body.contains(
+            "Package spend totals unavailable: integer overflow summing attributed costs."
+        ));
+    }
+
+    #[test]
+    fn package_totals_error_names_an_overflow_in_either_period() {
+        // The month overflows while today is selected: the
+        // month list is null, but the error is still reported —
+        // a null list never sits next to a null error. Today
+        // stays intact and the view stays available.
+        let today = vec![attribution_row("foo", "build", "model-a", 100)];
+        let month = vec![
+            attribution_row("foo", "build", "model-a", u64::MAX),
+            attribution_row("foo", "test", "model-a", 1),
+        ];
+        let budget = budget_with_attribution(today, month);
+        let api = route_test_with_budget(
+            &get("/api/budget"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        let json: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+        assert_eq!(json["package_totals"]["today"][0]["package"], "foo");
+        assert_eq!(json["package_totals"]["month"], serde_json::Value::Null);
+        assert_eq!(
+            json["package_totals_error"],
+            "integer overflow summing attributed costs"
+        );
+        assert_eq!(json["package_totals_view"]["available"], true);
+        // The page still renders today's table: the month
+        // overflow is not today's error.
+        let page = route_test_with_budget(&get("/"), &canned_snapshot(), &budget, &canned_config());
+        assert!(page.body.contains("Package spend totals — today"));
+        assert!(!page.body.contains("unavailable: integer overflow"));
+    }
+
+    #[test]
+    fn package_totals_page_past_the_end_says_so() {
+        let today = vec![attribution_row("foo", "build", "model-a", 100)];
+        let budget = budget_with_attribution(today, Vec::new());
+        let response = route_test_with_budget(
+            &get("/?budget_page=2"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("0 of 1 shown (page 2 of 1)"));
+        assert!(response
+            .body
+            .contains("Page 2 is past the end of the list — 1 packages in total."));
+    }
+
+    #[test]
+    fn package_totals_api_and_html_agree_on_the_selected_period() {
+        let today = vec![attribution_row("foo", "build", "model-a", 100)];
+        let month = vec![
+            attribution_row("foo", "build", "model-a", 150),
+            attribution_row("bar", "build", "model-a", 50),
+        ];
+        let budget = budget_with_attribution(today, month);
+        let api = route_test_with_budget(
+            &get("/api/budget?period=month"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        let json: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+        assert_eq!(json["package_totals_view"]["period"], "month");
+        assert_eq!(json["package_totals_view"]["total"], 2);
+        assert_eq!(json["package_totals_view"]["rows"][0]["package"], "foo");
+        assert_eq!(json["package_totals_view"]["rows"][0]["cost_micros"], 150);
+        let page = route_test_with_budget(
+            &get("/?budget_period=month"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        assert!(page.body.contains("Package spend totals — month"));
+        let foo = page.body.find("budget_package=foo").unwrap();
+        let bar = page.body.find("budget_package=bar").unwrap();
+        assert!(foo < bar);
+    }
+
+    #[test]
+    fn package_totals_month_does_not_double_count_today() {
+        // Today's rows sit inside the month list; the month
+        // projection sums them once, as part of the month.
+        let today = vec![attribution_row("foo", "build", "model-a", 100)];
+        let month = vec![
+            attribution_row("foo", "build", "model-a", 100),
+            attribution_row("foo", "build", "model-a", 50),
+            attribution_row("bar", "test", "model-b", 7),
+        ];
+        let budget = budget_with_attribution(today, month);
+        let api = route_test_with_budget(
+            &get("/api/budget?period=month"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        let json: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+        assert_eq!(json["package_totals"]["month"][0]["package"], "foo");
+        assert_eq!(json["package_totals"]["month"][0]["cost_micros"], 150);
+        assert_eq!(json["package_totals"]["month"][1]["package"], "bar");
+        assert_eq!(json["package_totals"]["month"][1]["cost_micros"], 7);
+        let today_api = route_test_with_budget(
+            &get("/api/budget?period=today"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        let today_json: serde_json::Value = serde_json::from_str(&today_api.body).unwrap();
+        assert_eq!(today_json["package_totals"]["today"][0]["cost_micros"], 100);
+    }
+
+    #[test]
+    fn package_totals_query_ignores_bad_values() {
+        // A bad period reads today, a bad page reads page 1,
+        // and the dashboard's queue `page` never moves the
+        // totals table.
+        let today = vec![attribution_row("foo", "build", "model-a", 100)];
+        let budget = budget_with_attribution(today, Vec::new());
+        let api = route_test_with_budget(
+            &get("/api/budget?period=bogus&page=0"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        let json: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+        assert_eq!(json["package_totals_view"]["period"], "today");
+        assert_eq!(json["package_totals_view"]["page"], 1);
+        let page = route_test_with_budget(
+            &get("/?page=2"),
+            &canned_snapshot(),
+            &budget,
+            &canned_config(),
+        );
+        assert!(page.body.contains("1 of 1 shown (page 1 of 1)"));
+    }
+
+    #[test]
+    fn item_page_links_to_package_spend_totals() {
+        let response = route_test(
+            &get("/item?kind=updater&package=alpha"),
+            &canned_snapshot(),
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        assert!(
+            response
+                .body
+                .contains("href=\"/?budget_period=month&amp;budget_package=alpha\""),
+            "got: {}",
+            response.body
+        );
+        assert!(response.body.contains("spend totals for alpha"));
     }
 
     #[test]
@@ -8185,6 +8939,7 @@ mod tests {
             &canned_panel(&snapshot, &config),
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             None,
             &CycleStatus {
                 in_progress: true,
@@ -8206,6 +8961,7 @@ mod tests {
             &canned_panel(&snapshot, &config),
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             None,
             &CycleStatus {
                 in_progress: true,
@@ -8222,6 +8978,7 @@ mod tests {
             &canned_panel(&snapshot, &config),
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             None,
             &CycleStatus {
                 in_progress: true,
@@ -8238,6 +8995,7 @@ mod tests {
             &canned_panel(&snapshot, &config),
             &config,
             &ListQuery::default(),
+            &BudgetQuery::default(),
             None,
             &CycleStatus::default(),
             None,

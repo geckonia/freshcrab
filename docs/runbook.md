@@ -92,6 +92,35 @@ override and the human decisions (`POST /api/decide` and `POST
 CLI), both loopback-only. In dry-run the decisions validate and
 report would-do instead of writing.
 
+### Package spend totals
+
+The dashboard's budget panel answers "what did this package
+cost?" from the attributed metered rows: a cost-descending table
+of additive package totals, one page at a time, for today or the
+month. The same totals are in `GET /api/budget` under
+`package_totals` (keyed by `today` and `month`), with the
+selected page under `package_totals_view`. Each total links to
+the package's row breakdown, and each updater item page links to
+the package's filtered totals view.
+
+```sh
+curl 'http://127.0.0.1:8080/api/budget?period=month'
+```
+
+From outside the container host, reach the dashboard through an
+SSH tunnel (`ssh -L 8080:127.0.0.1:8080 <host>`, then
+`http://localhost:8080/?budget_period=month`).
+
+Limitations: totals cover attributed metered rows only — a
+package with no attributed rows has no total, never a zero.
+Totals combine all runs and instances for a package; the
+attribution key carries no instance or run, so no total is a
+per-run or per-instance cost. Live reservations are shown
+separately and are not part of the totals. Totals sum recorded
+integer costs and never reprice, so they do not reconcile to
+ledger spend by design. A sum that overflows is reported as
+unavailable, never wrapped.
+
 The default config watches only the packages the acting user maintains
 on OBS (direct or through a group), except the exclusions. To watch all
 of Factory instead, set `watch_all_packages: true` — a full run then

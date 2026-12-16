@@ -370,6 +370,90 @@ fn merge_attribution_rows<'a>(
     merged.into_values().collect()
 }
 
+/// The projection failed: a checked sum overflowed. The caller
+/// reports it; package totals are unavailable, never wrapped or
+/// saturated — a wrapped total would silently understate spend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PackageTotalsOverflow;
+
+impl std::fmt::Display for PackageTotalsOverflow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("integer overflow summing attributed costs")
+    }
+}
+
+/// One package's additive totals over one `BudgetSnapshot`
+/// period (#740): the metered fields summed over every
+/// attribution row for the exact package name, plus how many
+/// (step, model, backend) rows merged into the total. The
+/// attribution key carries no instance or run, so a total
+/// combines all runs and instances for the package — never a
+/// per-run or per-instance cost.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageTotal {
+    pub package: String,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_micros: u64,
+    pub rows: usize,
+}
+
+/// Group attribution rows by exact package, summing each metered
+/// field with checked arithmetic: one pure projection over a
+/// single period's rows. Never reprices, never adds today to
+/// month — the caller picks one period's rows, so today's rows
+/// inside the month list count once, as part of the month.
+/// Sorted by cost descending, package ascending on ties.
+/// Returns `Err` on overflow rather than wrapping.
+pub fn package_totals(
+    rows: &[TokenAttribution],
+) -> Result<Vec<PackageTotal>, PackageTotalsOverflow> {
+    let mut totals: BTreeMap<&str, PackageTotal> = BTreeMap::new();
+    for row in rows {
+        let total = totals
+            .entry(row.package.as_str())
+            .or_insert_with(|| PackageTotal {
+                package: row.package.clone(),
+                input: 0,
+                output: 0,
+                cache_read: 0,
+                cache_write: 0,
+                cost_micros: 0,
+                rows: 0,
+            });
+        total.input = total
+            .input
+            .checked_add(row.input)
+            .ok_or(PackageTotalsOverflow)?;
+        total.output = total
+            .output
+            .checked_add(row.output)
+            .ok_or(PackageTotalsOverflow)?;
+        total.cache_read = total
+            .cache_read
+            .checked_add(row.cache_read)
+            .ok_or(PackageTotalsOverflow)?;
+        total.cache_write = total
+            .cache_write
+            .checked_add(row.cache_write)
+            .ok_or(PackageTotalsOverflow)?;
+        total.cost_micros = total
+            .cost_micros
+            .checked_add(row.cost_micros)
+            .ok_or(PackageTotalsOverflow)?;
+        total.rows += 1;
+    }
+    let mut totals: Vec<PackageTotal> = totals.into_values().collect();
+    totals.sort_by(|a, b| {
+        b.cost_micros
+            .cmp(&a.cost_micros)
+            .then_with(|| a.package.cmp(&b.package))
+    });
+    Ok(totals)
+}
+
 /// One UTC day's spend, per client.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct DaySpend {
@@ -4850,6 +4934,176 @@ mod tests {
         // Cache tokens price at the input price: 800 + 20 + 5
         // @ $1.00, 100 @ $2.00.
         assert_eq!(rows[0].cost_micros, 1025);
+    }
+
+    /// One attribution row for the totals tests: the numbers
+    /// ride as one tuple, (input, output, cache read, cache
+    /// write, cost micros), in field order.
+    fn attribution_row(
+        package: &str,
+        step: &str,
+        model: &str,
+        split: (u64, u64, u64, u64, u64),
+    ) -> TokenAttribution {
+        TokenAttribution {
+            package: package.to_string(),
+            step: step.to_string(),
+            model: model.to_string(),
+            backend: "opencode".to_string(),
+            input: split.0,
+            output: split.1,
+            cache_read: split.2,
+            cache_write: split.3,
+            cost_micros: split.4,
+        }
+    }
+
+    #[test]
+    fn package_totals_aggregate_steps_and_models_once() {
+        // Two steps and two models for one package aggregate
+        // once, each metered field summed separately.
+        let rows = vec![
+            attribution_row("foo", "build", "model-a", (100, 50, 20, 5, 225)),
+            attribution_row("foo", "test", "model-a", (10, 5, 2, 1, 30)),
+            attribution_row("foo", "build", "model-b", (7, 3, 0, 0, 17)),
+            attribution_row("foo", "test", "model-b", (1, 1, 1, 1, 5)),
+        ];
+        let totals = package_totals(&rows).unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].package, "foo");
+        assert_eq!(totals[0].input, 118);
+        assert_eq!(totals[0].output, 59);
+        assert_eq!(totals[0].cache_read, 23);
+        assert_eq!(totals[0].cache_write, 7);
+        assert_eq!(totals[0].cost_micros, 277);
+        assert_eq!(totals[0].rows, 4);
+    }
+
+    #[test]
+    fn package_totals_reconcile_to_selected_rows() {
+        // Totals reconcile to the selected rows down to one
+        // micro-unit: the sum over totals equals the sum over
+        // rows, per field, exactly.
+        let rows = vec![
+            attribution_row("foo", "build", "model-a", (100, 50, 20, 5, 225)),
+            attribution_row("bar", "build", "model-a", (40, 10, 0, 0, 70)),
+            attribution_row("bar", "test", "model-b", (1, 2, 3, 4, 9)),
+        ];
+        let totals = package_totals(&rows).unwrap();
+        for (field, sum_rows, sum_totals) in [
+            ("input", 141, totals.iter().map(|t| t.input).sum::<u64>()),
+            ("output", 62, totals.iter().map(|t| t.output).sum::<u64>()),
+            (
+                "cache_read",
+                23,
+                totals.iter().map(|t| t.cache_read).sum::<u64>(),
+            ),
+            (
+                "cache_write",
+                9,
+                totals.iter().map(|t| t.cache_write).sum::<u64>(),
+            ),
+            (
+                "cost_micros",
+                304,
+                totals.iter().map(|t| t.cost_micros).sum::<u64>(),
+            ),
+        ] {
+            assert_eq!(sum_rows, sum_totals, "{field}");
+        }
+    }
+
+    #[test]
+    fn package_totals_order_by_cost_then_package() {
+        // Cost descending; ties break on the package name
+        // ascending, so the order is deterministic.
+        let rows = vec![
+            attribution_row("zeta", "build", "model-a", (0, 0, 0, 0, 100)),
+            attribution_row("alpha", "build", "model-a", (0, 0, 0, 0, 100)),
+            attribution_row("mid", "build", "model-a", (0, 0, 0, 0, 50)),
+            attribution_row("top", "build", "model-a", (0, 0, 0, 0, 200)),
+        ];
+        let totals = package_totals(&rows).unwrap();
+        let packages: Vec<&str> = totals.iter().map(|t| t.package.as_str()).collect();
+        assert_eq!(packages, vec!["top", "alpha", "zeta", "mid"]);
+    }
+
+    #[test]
+    fn package_totals_same_name_rows_combine() {
+        // Same-name rows from different steps and models combine
+        // into one total: the key carries no instance or run, so
+        // a total is combined across them by construction.
+        let rows = vec![
+            attribution_row("foo", "build", "model-a", (10, 0, 0, 0, 10)),
+            attribution_row("foo", "test", "model-b", (20, 0, 0, 0, 20)),
+        ];
+        let totals = package_totals(&rows).unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].input, 30);
+        assert_eq!(totals[0].cost_micros, 30);
+        assert_eq!(totals[0].rows, 2);
+    }
+
+    #[test]
+    fn package_totals_explicit_zero_row_is_a_total() {
+        // An explicit zero row is a total with zeros, not a
+        // missing package: zero spend is evidence, not absence.
+        let rows = vec![attribution_row("foo", "build", "model-a", (0, 0, 0, 0, 0))];
+        let totals = package_totals(&rows).unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].package, "foo");
+        assert_eq!(totals[0].cost_micros, 0);
+        assert_eq!(totals[0].rows, 1);
+    }
+
+    #[test]
+    fn package_totals_overflow_is_reported_not_wrapped() {
+        // A checked sum that overflows reports the failure; the
+        // totals are unavailable, never wrapped.
+        let rows = vec![
+            attribution_row("foo", "build", "model-a", (0, 0, 0, 0, u64::MAX)),
+            attribution_row("foo", "test", "model-a", (0, 0, 0, 0, 1)),
+        ];
+        assert_eq!(package_totals(&rows), Err(PackageTotalsOverflow));
+        assert_eq!(
+            PackageTotalsOverflow.to_string(),
+            "integer overflow summing attributed costs"
+        );
+    }
+
+    #[test]
+    fn package_totals_empty_rows_are_empty() {
+        assert_eq!(package_totals(&[]), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn package_totals_month_rows_count_once() {
+        // The projection sums exactly the rows it is given: the
+        // month list holds today's rows plus older ones, and each
+        // counts once. Today is never added to month by the
+        // projection — the caller picks one period's rows.
+        let today = vec![attribution_row(
+            "foo",
+            "build",
+            "model-a",
+            (100, 0, 0, 0, 100),
+        )];
+        let mut month = today.clone();
+        month.push(attribution_row(
+            "foo",
+            "build",
+            "model-a",
+            (50, 0, 0, 0, 50),
+        ));
+        month.push(attribution_row("bar", "test", "model-b", (7, 0, 0, 0, 7)));
+        let today_totals = package_totals(&today).unwrap();
+        assert_eq!(today_totals[0].cost_micros, 100);
+        let month_totals = package_totals(&month).unwrap();
+        assert_eq!(month_totals.len(), 2);
+        assert_eq!(month_totals[0].package, "foo");
+        assert_eq!(month_totals[0].cost_micros, 150);
+        assert_eq!(month_totals[1].package, "bar");
+        assert_eq!(month_totals[1].cost_micros, 7);
     }
 
     #[test]
