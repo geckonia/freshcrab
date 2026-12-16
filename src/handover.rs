@@ -4271,7 +4271,11 @@ always `null`
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap_err();
         assert!(err.contains("grader_prefix"), "{err}");
-        assert!(dir.path().read_dir().unwrap().next().is_none());
+        assert!(
+            crate::test_support::test_tempdir_unowned_entry_names(dir.path())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
