@@ -173,6 +173,37 @@ pub(crate) fn file_is_readable(path: &Path) -> bool {
     std::fs::File::open(path).is_ok()
 }
 
+/// Run one test in a child process (the test binary itself) and
+/// return its output: the child runs exactly one test (`--exact`,
+/// qualified name) with output uncaptured, so a log line reaches
+/// its stderr. The run-count assertion guards against a vacuous
+/// run — a filter matching nothing still exits 0, so a
+/// stderr-absence assertion would pass without ever running the
+/// test.
+#[cfg(test)]
+pub(crate) fn run_child_test(test: &str) -> std::process::Output {
+    let exe = std::env::current_exe().expect("test binary path");
+    let out = std::process::Command::new(exe)
+        .arg("--exact")
+        .arg(test)
+        .arg("--nocapture")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("spawn test subprocess");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "child test {test} failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("1 passed"),
+        "child ran no test ({test})\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    out
+}
+
 /// A self-cleaning temp dir for tests, rooted at `test_tmp_root()`:
 /// the `tempfile::TempDir` family defaults to the system temp dir, so
 /// tests use this instead of `TempDir::new()` / `tempfile::tempdir()`.
@@ -2112,13 +2143,7 @@ mod tests {
         // child runs; a privileged container (root / DAC override)
         // can still create files under a 0555 dir, so a successful
         // probe skips only this case.
-        let probe = target_root.join(".fixture-probe");
-        if std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&probe)
-            .is_ok()
-        {
+        if super::dir_is_writable(&target_root) {
             eprintln!("skipping: chmod 0555 did not deny writes (running as root?)");
             return;
         }
@@ -2161,6 +2186,15 @@ mod tests {
             stdout.contains("1 passed"),
             "child ran no test\nstdout:\n{stdout}\nstderr:\n{stderr}"
         );
+    }
+
+    /// The driver helper refuses a vacuous run: a filter
+    /// matching nothing exits 0, so the helper must fail when
+    /// the child runs zero tests.
+    #[test]
+    #[should_panic(expected = "ran no test")]
+    fn run_child_test_rejects_a_vacuous_run() {
+        super::run_child_test("test_support::tests::no_such_test_runs_here");
     }
 
     /// No test writes artifacts to the system temp dir directly: every

@@ -9920,20 +9920,8 @@ mod tests {
         // and assert its stderr carries the warning. The child runs
         // exactly one test (--exact, qualified name) with
         // output uncaptured, so the warning reaches its stderr.
-        let exe = std::env::current_exe().unwrap();
-        let out = std::process::Command::new(exe)
-            .arg("--exact")
-            .arg("queue::tests::record_pending_filing_preserving_unreadable_backoff_warns")
-            .arg("--nocapture")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "warning test failed in child\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+        let out = crate::test_support::run_child_test(
+            "queue::tests::record_pending_filing_preserving_unreadable_backoff_warns",
         );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
