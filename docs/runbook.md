@@ -805,6 +805,48 @@ queue twice) fails fast with a lock error and exits 1 — that run is
 skipped, not partial, and nothing is lost. Just re-run it; the next
 scheduled run picks the packages up.
 
+## Cohort tracking on /activity
+
+`/activity` tracks two historical cohorts alongside the reviewer
+metrics: updater runs started in range (unique instance + run id)
+and outgoing devel filings created in range (unique instance +
+forge + submission id). A retry is a new attempt; held
+ready-to-file is not submitted.
+
+```sh
+curl 'http://127.0.0.1:8080/api/activity?range=30'
+```
+
+The page shows, per cohort, the counts by terminal outcome and
+one percentage each: updater runs use ready / (ready + failed),
+outgoing devel filings use accepted / (accepted + declined).
+Pending, cancelled, skipped and unknown runs sit outside the
+ready denominator; open, superseded, revoked and unknown filings
+sit outside the accepted denominator. A zero denominator reads
+"n/a", never 0%. The per-day table carries the same counts with
+drill-down links (`updater-ready`, `devel-accepted`, and the other
+outcome legs in the list `activity` filter); the totals, the
+graph and the drill-down all fold the same buckets, so they agree.
+The graph plots the two percentages per day, with a gap on days
+with no denominator.
+
+Limitations:
+
+- Cohorts cover the last 90 days only; the page names the
+  coverage start. Older records are pruned when new outcomes are
+  recorded and when the queue is saved.
+- Missing evidence reads unknown, never success: a run with no
+  outcome is pending only while a live entry still holds its
+  spawn, unknown otherwise; a filing with no outcome is open
+  only while the delta-watch baseline still lists it, unknown
+  once it does not. Acceptance is never inferred from a filing
+  disappearing.
+- A late outcome cohorts to the filing's creation day, not the
+  day the outcome arrived.
+- The page is store-read like the dashboard: it reads the durable
+  outcome projection in the queue file, never a forge, provider,
+  Podman or worktree.
+
 ## Hotfix arrivals
 
 A hotfix arrival means a review record was graded FIXABLE: an

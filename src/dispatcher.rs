@@ -96,7 +96,7 @@ use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use crate::observer::{BudgetDecision, Observer, Reservation};
 use crate::queue::{
     now_iso, now_unix, DecisionRecord, HandoffKind, HandoffRecord, PendingFiling, Queue,
-    QueueEntry, QueueError, SpawnRecord, UpdateKind, OCR_REVIEW_STEP,
+    QueueEntry, QueueError, RunOutcome, SpawnRecord, UpdateKind, OCR_REVIEW_STEP,
 };
 use crate::sources::registry::{DownMatch, DownSet};
 use crate::sources::ForgeKind;
@@ -454,6 +454,51 @@ pub(crate) fn record_dispatch_outcome(
     queue.save_and_flush_last(dry_run)
 }
 
+/// The stable key of the run attempt `entry` belongs to, for the
+/// cohort projection (#745): the live spawn's (run_id, started_at)
+/// wins; a synchronous worker run holds the lock from dispatch
+/// start, so its key is (inline-<package>-<locked_at>, locked_at).
+/// None when the entry carries neither — a bare entry in a test,
+/// or an outcome routed without a run — and then there is no
+/// attempt to record. The package is in the inline key because
+/// (instance, run_id) alone could collide across packages locked
+/// in the same second.
+fn run_attempt_key(entry: &QueueEntry) -> Option<(String, u64)> {
+    if let Some(spawn) = &entry.spawn_record {
+        let started_at = spawn
+            .started_at
+            .parse::<u64>()
+            .unwrap_or_else(|_| now_unix());
+        return Some((spawn.run_id.clone(), started_at));
+    }
+    let lock = entry.lock.as_ref()?;
+    let locked_at = lock.locked_at.parse::<u64>().unwrap_or_else(|_| now_unix());
+    Some((format!("inline-{}-{locked_at}", entry.package), locked_at))
+}
+
+/// Record `entry`'s run attempt as terminal with `outcome` in the
+/// cohort projection (#745): first terminal wins, so a re-route
+/// of the same attempt (re-poll, crash replay) is a no-op. In
+/// dry-run, changes nothing. A missing key records nothing.
+fn record_run_terminal(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    outcome: RunOutcome,
+    dry_run: &DryRun,
+) -> Result<(), QueueError> {
+    let Some((run_id, started_at)) = run_attempt_key(entry) else {
+        return Ok(());
+    };
+    queue.record_run_outcome(
+        &entry.instance,
+        &run_id,
+        &entry.package,
+        started_at,
+        outcome,
+        dry_run,
+    )
+}
+
 /// Route a handoff record by its kind and its remaining budget.
 /// One record, one path — the kind is what tells the dispatcher
 /// which target the escalation is for:
@@ -643,6 +688,9 @@ fn route_ready_to_file(
             dry_run,
             report.outcomes.last().expect("outcome just pushed"),
         )?;
+        // The run ended here: the verdict graded another tree, so
+        // the attempt failed — no filing was ever recorded for it.
+        record_run_terminal(queue, entry, RunOutcome::Failed, dry_run)?;
         return Ok(ReadyToFileRoute::TreeMismatchEscalated);
     }
     queue.record_ocr_verdict(
@@ -695,6 +743,12 @@ fn route_ready_to_file(
     // so it is reported at once, not only on the success path.
     *slot_reserved = reserved;
     queue.record_pending_filing_for(&entry.package, &entry.instance, filing, dry_run)?;
+    // The run reached ready-to-file: the attempt is terminal
+    // Ready. A filing the testing hold withholds still records
+    // Ready — the run did its work; held is not submitted, and
+    // the filing projection only records at `mark_filed_for`,
+    // so no held filing ever counts as a filing.
+    record_run_terminal(queue, entry, RunOutcome::Ready, dry_run)?;
     if testing {
         queue.mark_testing_for(&entry.package, &entry.instance, dry_run)?;
     }
@@ -761,6 +815,10 @@ impl<'a> CollectRouter<'a> {
                 // targets it): nothing to file, mark done. The cap
                 // is not consumed — no SR was filed.
                 queue.set_status_for(&entry.package, &entry.instance, "done", self.dry_run)?;
+                // Already handled, nothing to file: a terminal
+                // attempt that correctly filed nothing — Skipped,
+                // not Ready and not Failed.
+                record_run_terminal(queue, entry, RunOutcome::Skipped, self.dry_run)?;
                 report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
@@ -784,6 +842,7 @@ impl<'a> CollectRouter<'a> {
                     "no devel project for this package",
                     self.dry_run,
                 )?;
+                record_run_terminal(queue, entry, RunOutcome::Failed, self.dry_run)?;
                 report.escalated += 1;
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
@@ -802,6 +861,7 @@ impl<'a> CollectRouter<'a> {
             }
             WorkerOutcome::NotMaintained { reason } => {
                 queue.escalate_for(&entry.package, &entry.instance, &reason, self.dry_run)?;
+                record_run_terminal(queue, entry, RunOutcome::Failed, self.dry_run)?;
                 report.escalated += 1;
                 report.outcomes.push(DispatchEntryOutcome {
                     package: entry.package.clone(),
@@ -848,6 +908,7 @@ impl<'a> CollectRouter<'a> {
                     &mut outage_packages,
                     report,
                 )?;
+                record_run_terminal(queue, entry, RunOutcome::Failed, self.dry_run)?;
             }
             WorkerOutcome::Escalated { reason, handoff } => match handoff {
                 Some(handoff) => {
@@ -864,11 +925,13 @@ impl<'a> CollectRouter<'a> {
                         &mut outage_packages,
                         report,
                     )?;
+                    record_run_terminal(queue, entry, RunOutcome::Failed, self.dry_run)?;
                 }
                 None => {
                     // No handoff record, but still an escalation,
                     // not a clean completion.
                     queue.escalate_for(&entry.package, &entry.instance, &reason, self.dry_run)?;
+                    record_run_terminal(queue, entry, RunOutcome::Failed, self.dry_run)?;
                     report.escalated += 1;
                     report.outcomes.push(DispatchEntryOutcome {
                         package: entry.package.clone(),
@@ -892,7 +955,9 @@ impl<'a> CollectRouter<'a> {
                 // per-package problem: fail the run loudly instead
                 // of escalating package by package. The entry stays
                 // pending — the next run retries it once the
-                // credentials are fixed.
+                // credentials are fixed. This attempt failed, even
+                // though the entry will retry with a new one.
+                record_run_terminal(queue, entry, RunOutcome::Failed, self.dry_run)?;
                 return Err(QueueError(match forge {
                     AuthForge::Obs => format!(
                         "OBS authentication rejected ({reason}); stopping collect — check {OBS_CREDENTIAL_SOURCES}"
@@ -2064,6 +2129,7 @@ impl<'a> Dispatcher<'a> {
                             "done",
                             self.dry_run,
                         )?;
+                        record_run_terminal(queue, &entry, RunOutcome::Skipped, self.dry_run)?;
                         report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
@@ -2086,6 +2152,7 @@ impl<'a> Dispatcher<'a> {
                             "no devel project for this package",
                             self.dry_run,
                         )?;
+                        record_run_terminal(queue, &entry, RunOutcome::Failed, self.dry_run)?;
                         report.escalated += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
@@ -2108,6 +2175,7 @@ impl<'a> Dispatcher<'a> {
                             &reason,
                             self.dry_run,
                         )?;
+                        record_run_terminal(queue, &entry, RunOutcome::Failed, self.dry_run)?;
                         report.escalated += 1;
                         report.outcomes.push(DispatchEntryOutcome {
                             package: entry.package.clone(),
@@ -2261,6 +2329,7 @@ impl<'a> Dispatcher<'a> {
                             &mut outage_packages,
                             &mut report,
                         )?;
+                        record_run_terminal(queue, &entry, RunOutcome::Failed, self.dry_run)?;
                     }
                     WorkerOutcome::Escalated { reason, handoff } => {
                         match handoff {
@@ -2280,6 +2349,12 @@ impl<'a> Dispatcher<'a> {
                                     &mut outage_packages,
                                     &mut report,
                                 )?;
+                                record_run_terminal(
+                                    queue,
+                                    &entry,
+                                    RunOutcome::Failed,
+                                    self.dry_run,
+                                )?;
                             }
                             None => {
                                 // No handoff record, but still an
@@ -2290,6 +2365,12 @@ impl<'a> Dispatcher<'a> {
                                     &entry.package,
                                     &entry.instance,
                                     &reason,
+                                    self.dry_run,
+                                )?;
+                                record_run_terminal(
+                                    queue,
+                                    &entry,
+                                    RunOutcome::Failed,
                                     self.dry_run,
                                 )?;
                                 report.escalated += 1;
@@ -2326,6 +2407,10 @@ impl<'a> Dispatcher<'a> {
                         // recorded, so its spend is not claimed either:
                         // the shared cleanup below releases the
                         // reservation and the lock.
+                        // This attempt failed on auth, even though
+                        // the entry stays pending for a retry with
+                        // a new attempt.
+                        record_run_terminal(queue, &entry, RunOutcome::Failed, self.dry_run)?;
                         queue.set_scan_cursor(prev_cursor.clone());
                         self.flush_on_abort(queue);
                         return Err(QueueError(match forge {

@@ -51,10 +51,10 @@ use crate::notify::strip_newlines;
 use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use crate::observer::Observer;
 use crate::queue::{
-    now_iso, now_unix, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue, QueueEntry,
-    QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
-    ReviewerDiscoveryRecord, SpawnRecord, StoredUnknownItem, SubmissionBaseline, UnknownItemRecord,
-    DAILY_SR_CAP_REASON,
+    now_iso, now_unix, DedupChecks, FilingOutcome, HandoffKind, HandoffProgress, HandoffRecord,
+    Queue, QueueEntry, QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem,
+    ReviewerDiscoveryInstance, ReviewerDiscoveryRecord, SpawnRecord, StoredUnknownItem,
+    SubmissionBaseline, UnknownItemRecord, DAILY_SR_CAP_REASON,
 };
 use crate::review_queue::{
     act_accept_trivial, act_follow_up, acting_login, classify_records, discover,
@@ -5245,11 +5245,42 @@ fn run_delta_watch(
                 continue;
             };
             let client = PullRequestClient::new(Some(client_obs), None);
-            for (id, state) in fetch_final_states(&client, &ids) {
+            for (id, state, kind) in fetch_final_states(&client, &ids) {
                 eprintln!(
                     "delta watch: RESOLVE outgoing obs:{id}: {}",
                     strip_newlines(&state)
                 );
+                // A terminal kind records the filing's outcome in
+                // the cohort projection (#745): first terminal
+                // wins, and the record keeps its original creation
+                // cohort — a late acceptance counts in the creation
+                // day, never the outcome day. A filing with no
+                // creation record (legacy) cohorts to the filing
+                // time the entry still carries, else the outcome
+                // day; a filing with no terminal kind records
+                // nothing, and reads open or unknown at stats time.
+                if let Some(kind) = kind {
+                    let outcome = match kind {
+                        geectl::obs::RequestState::Accepted => FilingOutcome::Accepted,
+                        geectl::obs::RequestState::Declined => FilingOutcome::Declined,
+                        geectl::obs::RequestState::Superseded => FilingOutcome::Superseded,
+                        geectl::obs::RequestState::Revoked => FilingOutcome::Revoked,
+                        _ => continue,
+                    };
+                    let created_at = queue.filed_at_for(&instance, &id.to_string());
+                    if let Err(error) = queue.record_filing_outcome(
+                        &instance,
+                        "obs",
+                        &id.to_string(),
+                        outcome,
+                        created_at,
+                        dry_run,
+                    ) {
+                        eprintln!(
+                            "delta watch: cannot record filing outcome for obs:{id}: {error}"
+                        );
+                    }
+                }
             }
         }
     }

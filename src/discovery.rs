@@ -2443,36 +2443,49 @@ fn is_maintenance(handle: &str) -> bool {
 /// A fetch failure for one id reads "final state unknown", never
 /// a fabricated outcome. PR RESOLVE lines never fetch, and NEW
 /// INCOMING lines never fetch anything.
-pub fn fetch_final_states(source: &dyn PullRequestSource, ids: &[u64]) -> Vec<(u64, String)> {
+/// The third tuple element is the terminal kind for the cohort
+/// projection (#745): Some for accepted/declined/superseded/
+/// revoked, None for any other state or fetch failure — a
+/// missing final state is never an outcome.
+pub fn fetch_final_states(
+    source: &dyn PullRequestSource,
+    ids: &[u64],
+) -> Vec<(u64, String, Option<geectl::obs::RequestState>)> {
     let mut states = Vec::new();
     for id in ids {
         match source.obs_request(*id) {
             Ok(request) => {
                 let state = &request.state;
-                let rendered = match state.name {
-                    geectl::obs::RequestState::Accepted => {
-                        format!("accepted by {}", state.who)
-                    }
+                let (rendered, kind) = match state.name {
+                    geectl::obs::RequestState::Accepted => (
+                        format!("accepted by {}", state.who),
+                        Some(geectl::obs::RequestState::Accepted),
+                    ),
                     geectl::obs::RequestState::Declined => {
-                        if state.comment.is_empty() {
+                        let rendered = if state.comment.is_empty() {
                             format!("declined by {}", state.who)
                         } else {
                             format!("declined by {}: {:?}", state.who, state.comment)
-                        }
+                        };
+                        (rendered, Some(geectl::obs::RequestState::Declined))
                     }
-                    geectl::obs::RequestState::Superseded => match state.superseded_by {
-                        Some(by) => format!("superseded by #{by}"),
-                        None => "superseded".to_string(),
-                    },
-                    geectl::obs::RequestState::Revoked => {
-                        format!("revoked by {}", state.who)
+                    geectl::obs::RequestState::Superseded => {
+                        let rendered = match state.superseded_by {
+                            Some(by) => format!("superseded by #{by}"),
+                            None => "superseded".to_string(),
+                        };
+                        (rendered, Some(geectl::obs::RequestState::Superseded))
                     }
-                    other => format!("state {}", other.as_str()),
+                    geectl::obs::RequestState::Revoked => (
+                        format!("revoked by {}", state.who),
+                        Some(geectl::obs::RequestState::Revoked),
+                    ),
+                    other => (format!("state {}", other.as_str()), None),
                 };
-                states.push((*id, rendered));
+                states.push((*id, rendered, kind));
             }
             Err(error) => {
-                states.push((*id, format!("final state unknown: {error}")));
+                states.push((*id, format!("final state unknown: {error}"), None));
             }
         }
     }

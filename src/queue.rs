@@ -2541,6 +2541,110 @@ pub struct DecisionRecord {
 /// The decision ledger cap: the newest entries are kept.
 pub const DECISION_LEDGER_CAP: usize = 1000;
 
+/// The terminal outcome of one updater run attempt, for the
+/// cohort projection (#745): what the attempt ended as. `Skipped`
+/// is a terminal attempt that correctly filed nothing (the update
+/// was already handled); it counts in terminal attempts but sits
+/// outside the ready/(ready+failed) denominator like pending,
+/// cancelled and unknown do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    Ready,
+    Failed,
+    Cancelled,
+    Skipped,
+}
+
+/// The terminal outcome of one outgoing devel filing, for the
+/// cohort projection (#745): the final OBS state the delta watch
+/// read for the submission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilingOutcome {
+    Accepted,
+    Declined,
+    Superseded,
+    Revoked,
+}
+
+/// One updater run attempt in the cohort projection (#745):
+/// keyed by (instance, run_id) — a retry is a new attempt with a
+/// new run id — and cohorted by its start day. The outcome is
+/// None until terminal evidence arrives; a record with no outcome
+/// and no live spawn reads unknown at stats time, never success.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunAttemptRecord {
+    pub instance: String,
+    pub run_id: String,
+    pub package: String,
+    pub started_at: u64,
+    #[serde(default)]
+    pub outcome: Option<RunOutcome>,
+    #[serde(default)]
+    pub outcome_at: Option<u64>,
+}
+
+/// One outgoing devel filing in the cohort projection (#745):
+/// keyed by (instance, forge, submission_id) and cohorted by its
+/// creation day. The outcome is None until the delta watch reads
+/// a final state for the submission; a record with no outcome
+/// reads open while the delta-watch baseline still lists it, else
+/// unknown — never accepted by disappearance.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutgoingFilingRecord {
+    pub instance: String,
+    pub forge: String,
+    pub submission_id: String,
+    pub package: String,
+    pub created_at: u64,
+    #[serde(default)]
+    pub outcome: Option<FilingOutcome>,
+    #[serde(default)]
+    pub outcome_at: Option<u64>,
+}
+
+/// The bounded durable outcome projection (#745): updater run
+/// attempts and outgoing devel filings for the last
+/// `TERMINAL_RETENTION_DAYS` days, independent of queue row
+/// replacement — a refreshed entry never takes its outcomes with
+/// it. Records are deduplicated by their stable key, so a re-poll
+/// or a crash replay never counts twice; a terminal outcome, once
+/// recorded, never moves (first terminal wins). Old records prune
+/// at record time and at save, and the vecs cap at
+/// `COHORT_OUTCOME_CAP` as a backstop.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CohortOutcomes {
+    #[serde(default)]
+    pub runs: Vec<RunAttemptRecord>,
+    #[serde(default)]
+    pub filings: Vec<OutgoingFilingRecord>,
+}
+
+/// The backstop cap per cohort vec: the 90-day retention is the
+/// real bound; the cap only stops a runaway recorder from
+/// growing the store file without bound.
+pub const COHORT_OUTCOME_CAP: usize = 10_000;
+
+impl CohortOutcomes {
+    /// Drop records past retention: runs by start day, filings by
+    /// creation day. The save path prunes the written copy too, so
+    /// an idle daemon's file still bounds itself.
+    pub fn prune(&mut self, now: u64) {
+        let cutoff = now.saturating_sub(crate::review_queue::TERMINAL_RETENTION_DAYS * 86_400);
+        self.runs.retain(|r| r.started_at >= cutoff);
+        self.filings.retain(|f| f.created_at >= cutoff);
+        if self.runs.len() > COHORT_OUTCOME_CAP {
+            let excess = self.runs.len() - COHORT_OUTCOME_CAP;
+            self.runs.drain(..excess);
+        }
+        if self.filings.len() > COHORT_OUTCOME_CAP {
+            let excess = self.filings.len() - COHORT_OUTCOME_CAP;
+            self.filings.drain(..excess);
+        }
+    }
+}
+
 /// The queue store file: the updater entries plus the review
 /// records, in one file, under one lock, saved atomically together.
 /// A legacy bare-array file (updater entries only, from before the
@@ -2683,6 +2787,11 @@ struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
     /// pass has recorded yet).
     #[serde(default)]
     last_cycle_dispatch: Option<LastCycleDispatch>,
+    /// The cohort outcome projection (#745). Queue files without
+    /// the field load with an empty projection (no attempt or
+    /// filing recorded yet).
+    #[serde(default)]
+    cohort_outcomes: CohortOutcomes,
 }
 
 /// The last pipeline pass's per-forge dispatch counts: what the cycle
@@ -2821,6 +2930,10 @@ pub struct Queue {
     /// before the first pass has recorded.
     /// Persisted with the store (see `QueueStoreFile`).
     last_cycle_dispatch: Option<LastCycleDispatch>,
+    /// The cohort outcome projection (#745): updater run attempts
+    /// and outgoing devel filings. Persisted with the store (see
+    /// `QueueStoreFile`).
+    cohort_outcomes: CohortOutcomes,
     /// Daily-SR-cap slots the dispatcher has reserved for handoffs
     /// this run. In-memory only, never persisted (see
     /// `QueueStoreFile`): a restart starts with none reserved, and
@@ -3043,6 +3156,7 @@ impl Queue {
             unknown_items: Vec::new(),
             submission_baseline: None,
             decisions: Vec::new(),
+            cohort_outcomes: CohortOutcomes::default(),
             scan_cursor: None,
             cleanup_hygiene_first_seen: BTreeMap::new(),
             llm_backend_outage: None,
@@ -3115,6 +3229,7 @@ impl Queue {
                 unknown_items: Vec::new(),
                 submission_baseline: None,
                 decisions: Vec::new(),
+                cohort_outcomes: CohortOutcomes::default(),
                 scan_cursor: None,
                 cleanup_hygiene_first_seen: BTreeMap::new(),
                 llm_backend_outage: None,
@@ -3166,6 +3281,7 @@ impl Queue {
         self.unknown_items = store.unknown_items;
         self.submission_baseline = store.submission_baseline;
         self.decisions = store.decisions;
+        self.cohort_outcomes = store.cohort_outcomes;
         self.scan_cursor = store.scan_cursor;
         self.cleanup_hygiene_first_seen = store.cleanup_hygiene_first_seen;
         self.llm_backend_outage = store.llm_backend_outage;
@@ -3799,6 +3915,11 @@ impl Queue {
             unknown_items: self.unknown_items.clone(),
             submission_baseline: self.submission_baseline.clone(),
             decisions: self.decisions.clone(),
+            cohort_outcomes: {
+                let mut outcomes = self.cohort_outcomes.clone();
+                outcomes.prune(now);
+                outcomes
+            },
             scan_cursor: self.scan_cursor.clone(),
             cleanup_hygiene_first_seen: self.cleanup_hygiene_first_seen.clone(),
             llm_backend_outage: self.llm_backend_outage.clone(),
@@ -4963,6 +5084,21 @@ impl Queue {
         if !dry_run.allow(&format!("record filed SR {sr_id} for {package}")) {
             return Ok(());
         }
+        // The filing exists now: record its creation in the cohort
+        // projection (#745) before the mutation below, so a crash
+        // after the filing lands cannot lose the cohort record.
+        // The forge is OBS: `mark_filed_for` records submit
+        // requests only; a Gitea pull request never lands here.
+        // The existence check first: the lookup below cannot fail
+        // after it, so a record never lands for a missing entry.
+        if !self
+            .entries
+            .iter()
+            .any(|e| e.matches_identity(package, instance))
+        {
+            return Err(Self::no_entry_error(package, instance));
+        }
+        self.record_filing_created(instance, "obs", sr_id, package, now_unix(), dry_run)?;
         let entry = self
             .entries
             .iter_mut()
@@ -5119,8 +5255,18 @@ impl Queue {
                 existing.run_id
             )));
         }
+        let run_id = spawn.run_id.clone();
+        let started_at = spawn
+            .started_at
+            .parse::<u64>()
+            .unwrap_or_else(|_| now_unix());
         entry.spawn_record = Some(spawn);
         entry.updated_at = now_iso();
+        // The attempt starts here: record it in the cohort
+        // projection (#745) before anything else can observe the
+        // spawn, so a crash before collect still leaves a started
+        // attempt, never a vanished one.
+        self.record_run_started(instance, &run_id, package, started_at, dry_run)?;
         Ok(())
     }
 
@@ -7048,7 +7194,7 @@ impl Queue {
                             eprintln!("reclaim: {escalate_reason}; escalating for triage");
                             self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
                             if let Some(path) =
-                                self.clear_spawn_for(&package, &instance, dry_run)?
+                                self.clear_spawn_cancelled(&package, &instance, dry_run)?
                             {
                                 report.cleared_handover_paths.push((path, escalate_reason));
                             }
@@ -7072,7 +7218,7 @@ impl Queue {
                     // stale lock is gone, so a lingering spawn
                     // record would refuse the next spawn when the
                     // entry is re-queued.
-                    if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
+                    if let Some(path) = self.clear_spawn_cancelled(&package, &instance, dry_run)? {
                         report.cleared_handover_paths.push((path, reason));
                     }
                     if dry_run.live() {
@@ -7083,7 +7229,7 @@ impl Queue {
                     self.set_status_for(&package, &instance, "pending", dry_run)?;
                     // The requeued entry keeps no live spawn, for
                     // the same reason as the escalated arm above.
-                    if let Some(path) = self.clear_spawn_for(&package, &instance, dry_run)? {
+                    if let Some(path) = self.clear_spawn_cancelled(&package, &instance, dry_run)? {
                         report.cleared_handover_paths.push((path, reason));
                     }
                     if dry_run.live() {
@@ -7401,6 +7547,225 @@ impl Queue {
     /// The decision ledger, oldest first.
     pub fn decisions(&self) -> &[DecisionRecord] {
         &self.decisions
+    }
+
+    /// The cohort outcome projection (#745): updater run attempts
+    /// and outgoing devel filings.
+    pub fn cohort_outcomes(&self) -> &CohortOutcomes {
+        &self.cohort_outcomes
+    }
+
+    /// Record a run attempt's start (#745): insert the (instance,
+    /// run_id) record if absent — a re-record of the same spawn
+    /// (crash replay) is a no-op — and prune records past
+    /// retention. In dry-run, logs the would-do and changes
+    /// nothing, like every other queue mutator.
+    pub fn record_run_started(
+        &mut self,
+        instance: &str,
+        run_id: &str,
+        package: &str,
+        started_at: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("record run start {run_id} for {package}")) {
+            return Ok(());
+        }
+        if !self
+            .cohort_outcomes
+            .runs
+            .iter()
+            .any(|r| r.instance == instance && r.run_id == run_id)
+        {
+            self.cohort_outcomes.runs.push(RunAttemptRecord {
+                instance: instance.to_string(),
+                run_id: run_id.to_string(),
+                package: package.to_string(),
+                started_at,
+                outcome: None,
+                outcome_at: None,
+            });
+        }
+        self.cohort_outcomes.prune(now_unix());
+        Ok(())
+    }
+
+    /// Record a run attempt's terminal outcome (#745): first
+    /// terminal wins — a later read of the same outcome (re-poll)
+    /// changes nothing, and a different terminal after one
+    /// recorded never overwrites it. A record for an attempt with
+    /// no start (a legacy run, or a synchronous worker run with no
+    /// spawn) is created with the passed start time. In dry-run,
+    /// changes nothing.
+    pub fn record_run_outcome(
+        &mut self,
+        instance: &str,
+        run_id: &str,
+        package: &str,
+        started_at: u64,
+        outcome: RunOutcome,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("record run outcome {outcome:?} for {package}")) {
+            return Ok(());
+        }
+        let now = now_unix();
+        match self
+            .cohort_outcomes
+            .runs
+            .iter_mut()
+            .find(|r| r.instance == instance && r.run_id == run_id)
+        {
+            Some(record) => {
+                if record.outcome.is_none() {
+                    record.outcome = Some(outcome);
+                    record.outcome_at = Some(now);
+                }
+            }
+            None => {
+                self.cohort_outcomes.runs.push(RunAttemptRecord {
+                    instance: instance.to_string(),
+                    run_id: run_id.to_string(),
+                    package: package.to_string(),
+                    started_at,
+                    outcome: Some(outcome),
+                    outcome_at: Some(now),
+                });
+            }
+        }
+        self.cohort_outcomes.prune(now);
+        Ok(())
+    }
+
+    /// The filing time of the entry that filed `sr_id` for
+    /// `instance`, or None when no entry carries it (#745): the
+    /// delta watch uses it to cohort a late outcome to the
+    /// filing's creation day.
+    pub fn filed_at_for(&self, instance: &str, sr_id: &str) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|e| e.instance == instance && e.sr_id.as_deref() == Some(sr_id))
+            .and_then(|e| e.filed_at.as_deref())
+            .and_then(|at| at.parse::<u64>().ok())
+    }
+
+    /// Record an outgoing devel filing's creation (#745): insert
+    /// the (instance, forge, submission_id) record if absent — a
+    /// re-record of the same filing (crash replay) is a no-op —
+    /// and prune records past retention. In dry-run, changes
+    /// nothing.
+    pub fn record_filing_created(
+        &mut self,
+        instance: &str,
+        forge: &str,
+        submission_id: &str,
+        package: &str,
+        created_at: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("record filing {submission_id} for {package}")) {
+            return Ok(());
+        }
+        if !self
+            .cohort_outcomes
+            .filings
+            .iter()
+            .any(|f| f.instance == instance && f.forge == forge && f.submission_id == submission_id)
+        {
+            self.cohort_outcomes.filings.push(OutgoingFilingRecord {
+                instance: instance.to_string(),
+                forge: forge.to_string(),
+                submission_id: submission_id.to_string(),
+                package: package.to_string(),
+                created_at,
+                outcome: None,
+                outcome_at: None,
+            });
+        }
+        self.cohort_outcomes.prune(now_unix());
+        Ok(())
+    }
+
+    /// Record an outgoing devel filing's terminal outcome (#745):
+    /// first terminal wins; the record keeps its original
+    /// creation cohort — the outcome updates the counts for the
+    /// creation day, never re-dates the filing. A record for a
+    /// filing with no creation (a legacy filing whose final state
+    /// arrives now) is created with the passed creation time, or
+    /// the outcome time when none is known. In dry-run, changes
+    /// nothing.
+    pub fn record_filing_outcome(
+        &mut self,
+        instance: &str,
+        forge: &str,
+        submission_id: &str,
+        outcome: FilingOutcome,
+        created_at: Option<u64>,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!(
+            "record filing outcome {outcome:?} for {submission_id}"
+        )) {
+            return Ok(());
+        }
+        let now = now_unix();
+        match self.cohort_outcomes.filings.iter_mut().find(|f| {
+            f.instance == instance && f.forge == forge && f.submission_id == submission_id
+        }) {
+            Some(record) => {
+                if record.outcome.is_none() {
+                    record.outcome = Some(outcome);
+                    record.outcome_at = Some(now);
+                }
+            }
+            None => {
+                self.cohort_outcomes.filings.push(OutgoingFilingRecord {
+                    instance: instance.to_string(),
+                    forge: forge.to_string(),
+                    submission_id: submission_id.to_string(),
+                    package: String::new(),
+                    created_at: created_at.unwrap_or(now),
+                    outcome: Some(outcome),
+                    outcome_at: Some(now),
+                });
+            }
+        }
+        self.cohort_outcomes.prune(now);
+        Ok(())
+    }
+
+    /// Clear a reclaimed spawn and record its run cancelled
+    /// (#745): reclaim revoked the run, so its terminal state is
+    /// cancelled. Returns the cleared spawn's handover path, like
+    /// `clear_spawn_for`. In dry-run, changes nothing and returns
+    /// None.
+    fn clear_spawn_cancelled(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<Option<String>, QueueError> {
+        let spawn = self
+            .find_for(package, instance)
+            .and_then(|entry| entry.spawn_record.clone());
+        let path = self.clear_spawn_for(package, instance, dry_run)?;
+        if let Some(spawn) = spawn {
+            if path.is_some() {
+                let started_at = spawn
+                    .started_at
+                    .parse::<u64>()
+                    .unwrap_or_else(|_| now_unix());
+                self.record_run_outcome(
+                    instance,
+                    &spawn.run_id,
+                    package,
+                    started_at,
+                    RunOutcome::Cancelled,
+                    dry_run,
+                )?;
+            }
+        }
+        Ok(path)
     }
 
     /// The last state `source` reported for `package`, or None when
@@ -15643,6 +16008,216 @@ mod tests {
                 &live(),
             )
             .is_err());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cohort_run_started_dedups_by_instance_and_run_id() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let now = now_unix();
+        queue
+            .record_run_started("default", "run-1", "foo", now - 60, &live())
+            .unwrap();
+        queue
+            .record_run_started("default", "run-1", "foo", now - 60, &live())
+            .unwrap();
+        queue
+            .record_run_started("default", "run-2", "foo", now - 60, &live())
+            .unwrap();
+        queue
+            .record_run_started("other", "run-1", "foo", now - 60, &live())
+            .unwrap();
+        assert_eq!(queue.cohort_outcomes().runs.len(), 3);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cohort_run_outcome_first_terminal_wins() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let now = now_unix();
+        queue
+            .record_run_started("default", "run-1", "foo", now - 3600, &live())
+            .unwrap();
+        queue
+            .record_run_outcome(
+                "default",
+                "run-1",
+                "foo",
+                now - 3600,
+                RunOutcome::Ready,
+                &live(),
+            )
+            .unwrap();
+        queue
+            .record_run_outcome(
+                "default",
+                "run-1",
+                "foo",
+                now - 3600,
+                RunOutcome::Failed,
+                &live(),
+            )
+            .unwrap();
+        let runs = queue.cohort_outcomes().runs.clone();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].outcome, Some(RunOutcome::Ready));
+        assert!(runs[0].outcome_at.is_some());
+        // An outcome with no prior start still records — the
+        // projection never depends on the entry still existing.
+        queue
+            .record_run_outcome(
+                "default",
+                "run-2",
+                "bar",
+                now - 60,
+                RunOutcome::Failed,
+                &live(),
+            )
+            .unwrap();
+        assert_eq!(queue.cohort_outcomes().runs.len(), 2);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cohort_filing_created_dedups_and_outcome_first_terminal_wins() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let now = now_unix();
+        queue
+            .record_filing_created("default", "obs", "123", "foo", now - 3600, &live())
+            .unwrap();
+        queue
+            .record_filing_created("default", "obs", "123", "foo", now - 3600, &live())
+            .unwrap();
+        queue
+            .record_filing_outcome(
+                "default",
+                "obs",
+                "123",
+                FilingOutcome::Accepted,
+                Some(now - 3600),
+                &live(),
+            )
+            .unwrap();
+        queue
+            .record_filing_outcome(
+                "default",
+                "obs",
+                "123",
+                FilingOutcome::Declined,
+                Some(now - 3600),
+                &live(),
+            )
+            .unwrap();
+        let filings = queue.cohort_outcomes().filings.clone();
+        assert_eq!(filings.len(), 1);
+        assert_eq!(filings[0].outcome, Some(FilingOutcome::Accepted));
+        assert!(filings[0].outcome_at.is_some());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cohort_filing_outcome_without_a_start_uses_given_created_at() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let now = now_unix();
+        queue
+            .record_filing_outcome(
+                "default",
+                "obs",
+                "123",
+                FilingOutcome::Accepted,
+                Some(now - 3600),
+                &live(),
+            )
+            .unwrap();
+        let filings = queue.cohort_outcomes().filings.clone();
+        assert_eq!(filings.len(), 1);
+        assert_eq!(filings[0].created_at, now - 3600);
+        assert_eq!(filings[0].outcome, Some(FilingOutcome::Accepted));
+        // No entry knowledge on the late path: the cohort is the
+        // creation day, the package stays unknown.
+        assert!(filings[0].package.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cohort_records_are_dry_run_gated() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let now = now_unix();
+        queue
+            .record_run_started("default", "run-1", "foo", now - 60, &dry())
+            .unwrap();
+        queue
+            .record_run_outcome(
+                "default",
+                "run-1",
+                "foo",
+                now - 60,
+                RunOutcome::Ready,
+                &dry(),
+            )
+            .unwrap();
+        queue
+            .record_filing_created("default", "obs", "123", "foo", now - 60, &dry())
+            .unwrap();
+        queue
+            .record_filing_outcome(
+                "default",
+                "obs",
+                "123",
+                FilingOutcome::Accepted,
+                Some(now - 60),
+                &dry(),
+            )
+            .unwrap();
+        assert!(queue.cohort_outcomes().runs.is_empty());
+        assert!(queue.cohort_outcomes().filings.is_empty());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cohort_records_prune_past_retention_on_record() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let now = now_unix();
+        queue.cohort_outcomes.runs.push(RunAttemptRecord {
+            instance: "default".to_string(),
+            run_id: "run-old".to_string(),
+            package: "foo".to_string(),
+            started_at: now - 91 * DAY_SECS,
+            outcome: Some(RunOutcome::Ready),
+            outcome_at: Some(now - 91 * DAY_SECS),
+        });
+        queue
+            .record_run_started("default", "run-new", "foo", now - 60, &live())
+            .unwrap();
+        assert_eq!(queue.cohort_outcomes().runs.len(), 1);
+        assert_eq!(queue.cohort_outcomes().runs[0].run_id, "run-new");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cohort_records_survive_save_and_reopen() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let now = now_unix();
+        queue
+            .record_run_started("default", "run-1", "foo", now - 60, &live())
+            .unwrap();
+        queue
+            .record_filing_created("default", "obs", "123", "foo", now - 60, &live())
+            .unwrap();
+        queue.save(&live()).unwrap();
+        drop(queue);
+        let reopened = Queue::open(&path).unwrap();
+        assert_eq!(reopened.cohort_outcomes().runs.len(), 1);
+        assert_eq!(reopened.cohort_outcomes().filings.len(), 1);
+        assert_eq!(reopened.cohort_outcomes().runs[0].run_id, "run-1");
+        assert_eq!(reopened.cohort_outcomes().filings[0].submission_id, "123");
         let _ = fs::remove_file(&path);
     }
 

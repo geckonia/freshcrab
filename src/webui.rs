@@ -105,8 +105,8 @@ use crate::notify::submission_url;
 use crate::observer::{civil_from_days, BudgetSnapshot, Observer};
 use crate::queue::{
     day_key, day_of_epoch, day_start, now_unix, parse_day, sr_filed_in_range,
-    testing_graduation_fingerprint_for, ts_in_range, HandoffDecision, LastCycleDispatch, Queue,
-    QueueEntry, UpdateKind, DAY_SECS,
+    testing_graduation_fingerprint_for, ts_in_range, CohortOutcomes, FilingOutcome,
+    HandoffDecision, LastCycleDispatch, Queue, QueueEntry, RunOutcome, UpdateKind, DAY_SECS,
 };
 use crate::review_queue::{
     action_cap_rows, cap_reached, enumerate_instances, format_cap, format_cap_with,
@@ -193,6 +193,16 @@ pub(crate) struct QueueSnapshot {
     /// on reservations.
     pub(crate) reserved_sr_slots: usize,
     pub(crate) hygiene_watched: HashSet<String>,
+    /// The cohort outcome projection (#745): updater run attempts
+    /// and outgoing devel filings, copied from the queue.
+    pub(crate) cohorts: CohortOutcomes,
+    /// Open outgoing filings at snapshot time, as (instance,
+    /// sr_id) pairs parsed from the delta-watch baseline's
+    /// outgoing keys: a filing with no recorded outcome reads
+    /// open while it is here, unknown once it is not. Bare
+    /// legacy `obs:<id>` keys carry no instance and are skipped:
+    /// their filings read unknown, never guessed open.
+    pub(crate) baseline_open_filings: HashSet<(String, String)>,
     pub(crate) snapshot_at: u64,
 }
 
@@ -213,6 +223,20 @@ impl QueueSnapshot {
     }
 
     fn for_budget(queue: &Queue, now: u64, budget_at: u64) -> Self {
+        // Open outgoing filings at snapshot time (#745): a filing
+        // with no recorded outcome reads open while it is here,
+        // unknown once it is not. Bare legacy `obs:<id>` keys
+        // carry no instance and are skipped.
+        let mut baseline_open_filings: HashSet<(String, String)> = HashSet::new();
+        if let Some(baseline) = queue.submission_baseline() {
+            for key in baseline.outgoing.keys() {
+                if let Some((instance, rest)) = key.split_once("::") {
+                    if let Some(id) = rest.strip_prefix("obs:") {
+                        baseline_open_filings.insert((instance.to_string(), id.to_string()));
+                    }
+                }
+            }
+        }
         Self {
             entries: queue.entries().to_vec(),
             reviews: queue.reviews().to_vec(),
@@ -220,6 +244,8 @@ impl QueueSnapshot {
             srs_filed_today: queue.srs_filed_on_day(day_of_epoch(budget_at)),
             reserved_sr_slots: queue.reserved_sr_slots(),
             hygiene_watched: queue.hygiene_watched_packages(),
+            cohorts: queue.cohort_outcomes().clone(),
+            baseline_open_filings,
             snapshot_at: now,
         }
     }
@@ -2295,6 +2321,21 @@ const ACTIVITY_VALUES: &[&str] = &[
     "human",
     "forwards",
     "declined-to-us",
+    // Cohort legs (#745): updater run attempts and outgoing
+    // devel filings by outcome. They match updater entries,
+    // never review records — see `entry_has_cohort_activity`.
+    "updater-ready",
+    "updater-failed",
+    "updater-cancelled",
+    "updater-skipped",
+    "updater-pending",
+    "updater-unknown",
+    "devel-accepted",
+    "devel-declined",
+    "devel-open",
+    "devel-superseded",
+    "devel-revoked",
+    "devel-unknown",
 ];
 
 /// The dashboard list filters (§2.3), parsed from the query
@@ -2314,10 +2355,12 @@ struct ListQuery {
     /// that UTC day. Parsed once, as the day-start epoch.
     day: Option<u64>,
     /// The activity filter (`activity=reviewed|req-changes|human|
-    /// forwards|declined-to-us`): only review records
-    /// carrying that activity (on `day` when one is set, any day
-    /// otherwise). An updater entry carries no review activity,
-    /// so an activity filter excludes entries.
+    /// forwards|declined-to-us` plus the cohort legs
+    /// `updater-*` and `devel-*`): only rows carrying that
+    /// activity (on `day` when one is set, any day otherwise).
+    /// A reviewer leg matches review records only; a cohort leg
+    /// matches updater entries carrying that run or filing
+    /// outcome.
     activity: Option<String>,
 }
 
@@ -2535,9 +2578,120 @@ fn updated_day(updated_at: &str) -> Option<u64> {
 /// filters: an entry carries no review activity, so an
 /// activity filter excludes it; a day filter keeps it only when
 /// its last update falls on that UTC day.
-fn list_day_matches_entry(entry: &QueueEntry, query: &ListQuery) -> bool {
-    if query.activity.is_some() {
-        return false;
+/// The cohort activity values: the per-day table's updater and
+/// outgoing-devel columns, and the list `activity` filter legs.
+const COHORT_ACTIVITY_VALUES: &[&str] = &[
+    "updater-ready",
+    "updater-failed",
+    "updater-cancelled",
+    "updater-skipped",
+    "updater-pending",
+    "updater-unknown",
+    "devel-accepted",
+    "devel-declined",
+    "devel-open",
+    "devel-superseded",
+    "devel-revoked",
+    "devel-unknown",
+];
+
+fn is_cohort_activity(activity: &str) -> bool {
+    COHORT_ACTIVITY_VALUES.contains(&activity)
+}
+
+/// The drill-down leg a run attempt belongs to: its terminal
+/// outcome, or pending while a live entry still holds the spawn,
+/// unknown otherwise. `pending` is decided by the caller from
+/// the entry under test — a run whose spawn lives on another
+/// entry is not this entry's pending run.
+fn run_activity_bucket(outcome: Option<RunOutcome>, pending: bool) -> &'static str {
+    match outcome {
+        Some(RunOutcome::Ready) => "updater-ready",
+        Some(RunOutcome::Failed) => "updater-failed",
+        Some(RunOutcome::Cancelled) => "updater-cancelled",
+        Some(RunOutcome::Skipped) => "updater-skipped",
+        None => {
+            if pending {
+                "updater-pending"
+            } else {
+                "updater-unknown"
+            }
+        }
+    }
+}
+
+/// The drill-down leg an outgoing filing belongs to: its
+/// terminal outcome, or open while the delta-watch baseline
+/// still lists it, unknown otherwise.
+fn filing_activity_bucket(outcome: Option<FilingOutcome>, open: bool) -> &'static str {
+    match outcome {
+        Some(FilingOutcome::Accepted) => "devel-accepted",
+        Some(FilingOutcome::Declined) => "devel-declined",
+        Some(FilingOutcome::Superseded) => "devel-superseded",
+        Some(FilingOutcome::Revoked) => "devel-revoked",
+        None => {
+            if open {
+                "devel-open"
+            } else {
+                "devel-unknown"
+            }
+        }
+    }
+}
+
+/// Whether an updater entry carries the named cohort activity
+/// in [from, to): a run attempt or outgoing filing keyed by this
+/// entry's (instance, package) whose bucket is the named leg.
+/// A run with no outcome is pending only when this entry still
+/// holds its spawn — a refreshed entry that lost the spawn reads
+/// unknown. A filing with no outcome is open only while the
+/// delta-watch baseline still lists it. The same bucket rules
+/// `activity_stats` folds, so the list and the stats agree.
+fn entry_has_cohort_activity(
+    entry: &QueueEntry,
+    snapshot: &QueueSnapshot,
+    activity: &str,
+    from: u64,
+    to: u64,
+) -> bool {
+    let in_range = |ts: u64| ts_in_range(ts, from, to);
+    snapshot.cohorts.runs.iter().any(|run| {
+        run.instance == entry.instance
+            && run.package == entry.package
+            && in_range(run.started_at)
+            && run_activity_bucket(
+                run.outcome,
+                entry
+                    .spawn_record
+                    .as_ref()
+                    .is_some_and(|spawn| spawn.run_id == run.run_id),
+            ) == activity
+    }) || snapshot.cohorts.filings.iter().any(|filing| {
+        filing.instance == entry.instance
+            && filing.package == entry.package
+            && in_range(filing.created_at)
+            && filing_activity_bucket(
+                filing.outcome,
+                snapshot
+                    .baseline_open_filings
+                    .contains(&(filing.instance.clone(), filing.submission_id.clone())),
+            ) == activity
+    })
+}
+
+fn list_day_matches_entry(snapshot: &QueueSnapshot, entry: &QueueEntry, query: &ListQuery) -> bool {
+    if let Some(activity) = &query.activity {
+        // A cohort leg matches updater entries carrying that
+        // activity (on `day` when one is set, any day
+        // otherwise); a reviewer leg never matches an entry.
+        if !is_cohort_activity(activity) {
+            return false;
+        }
+        let (from, to) = match query.day {
+            Some(day) => (day, day + DAY_SECS),
+            None => (u64::MIN, u64::MAX),
+        };
+        return entry_has_cohort_activity(entry, snapshot, activity, from, to);
     }
     match query.day {
         Some(day) => updated_day(&entry.updated_at) == Some(day),
@@ -2685,7 +2839,7 @@ fn filtered_sorted_rows_at(
     let mut rows: Vec<QueueRow> = snapshot
         .entries
         .iter()
-        .filter(|entry| list_day_matches_entry(entry, query))
+        .filter(|entry| list_day_matches_entry(snapshot, entry, query))
         .map(|entry| entry_row(entry, snapshot, config, now))
         .chain(
             snapshot
@@ -3977,6 +4131,8 @@ fn record_has_activity_on_day(record: &ReviewRecord, activity: &str, day: u64) -
 /// a bare timestamp with no decision is not one, like the
 /// stats); `forwards` a decided forward on a self-filed record;
 /// `declined-to-us` a declined forward on a self-filed record.
+/// A cohort leg (`updater-*`, `devel-*`) never matches a record:
+/// runs and filings belong to updater entries.
 /// It reads the shared `record_activity_events` source, like
 /// `activity_stats`, so a leg's definition changes once.
 fn record_has_activity_in(record: &ReviewRecord, activity: &str, from: u64, to: u64) -> bool {
@@ -4025,6 +4181,32 @@ struct DayActivity {
     rejected_by_us_pct: Option<f64>,
     /// % rejected to us that day, or null when no forward was decided.
     rejected_to_us_pct: Option<f64>,
+    /// Updater runs started that day, by terminal outcome: ready,
+    /// failed, cancelled, skipped; pending while a live entry
+    /// still holds the spawn; unknown with no outcome and no live
+    /// spawn. The ready % is ready / (ready + failed), null with
+    /// no denominator — pending, cancelled, skipped and unknown
+    /// sit outside it, and the per-day % is never averaged.
+    updater_ready: u64,
+    updater_failed: u64,
+    updater_cancelled: u64,
+    updater_skipped: u64,
+    updater_pending: u64,
+    updater_unknown: u64,
+    updater_ready_pct: Option<f64>,
+    /// Outgoing devel filings created that day, by terminal
+    /// outcome: accepted, declined, open (no outcome, still in
+    /// the delta-watch baseline), superseded, revoked, unknown
+    /// (no outcome, no longer in the baseline). The accepted %
+    /// is accepted / (accepted + declined), null with no
+    /// denominator.
+    devel_accepted: u64,
+    devel_declined: u64,
+    devel_open: u64,
+    devel_superseded: u64,
+    devel_revoked: u64,
+    devel_unknown: u64,
+    devel_accepted_pct: Option<f64>,
 }
 
 /// The activity stats for one range: the two headline
@@ -4068,6 +4250,31 @@ struct ActivityStats {
     rejected_by_us_by_reason: BTreeMap<String, u64>,
     /// Self-filed forwards decided in range, by verdict.
     forward_verdicts: BTreeMap<String, u64>,
+    /// Updater runs started in range, by terminal outcome (the
+    /// same buckets as the per-day table, summed — never averaged).
+    updater_ready: u64,
+    updater_failed: u64,
+    updater_cancelled: u64,
+    updater_skipped: u64,
+    updater_pending: u64,
+    updater_unknown: u64,
+    /// % ready of updater runs started in range, or null when
+    /// nothing was ready or failed (no denominator).
+    updater_ready_pct: Option<f64>,
+    /// Outgoing devel filings created in range, by terminal outcome.
+    devel_accepted: u64,
+    devel_declined: u64,
+    devel_open: u64,
+    devel_superseded: u64,
+    devel_revoked: u64,
+    devel_unknown: u64,
+    /// % accepted of decided outgoing devel filings in range, or
+    /// null when nothing was accepted or declined.
+    devel_accepted_pct: Option<f64>,
+    /// The first day the cohorts cover: the range start clamped
+    /// to the 90-day retention, so a reader knows how far back
+    /// the cohort counts reach.
+    coverage_start: String,
     per_day: Vec<DayActivity>,
 }
 
@@ -4088,6 +4295,15 @@ fn pct_or_none(part: u64, whole: u64) -> Option<f64> {
         None
     } else {
         Some(pct(part, whole))
+    }
+}
+
+/// A cohort percentage as text, or "n/a" with no denominator —
+/// the cohort %s are null then, never 0.
+fn pct_or_na(pct: Option<f64>) -> String {
+    match pct {
+        Some(p) => format!("{p:.1}%"),
+        None => "n/a".to_string(),
     }
 }
 
@@ -4127,6 +4343,20 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
             accepted_pct: None,
             rejected_by_us_pct: None,
             rejected_to_us_pct: None,
+            updater_ready: 0,
+            updater_failed: 0,
+            updater_cancelled: 0,
+            updater_skipped: 0,
+            updater_pending: 0,
+            updater_unknown: 0,
+            updater_ready_pct: None,
+            devel_accepted: 0,
+            devel_declined: 0,
+            devel_open: 0,
+            devel_superseded: 0,
+            devel_revoked: 0,
+            devel_unknown: 0,
+            devel_accepted_pct: None,
         })
         .collect();
     let mut reviewed = 0u64;
@@ -4286,11 +4516,100 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
         }
     }
     let srs_filed: u64 = filed_ids.len() as u64;
+    // Cohort fold (#745): updater runs started in range and
+    // outgoing devel filings created in range, from the durable
+    // projection — the same reducer feeds the per-day table, the
+    // totals below and the drill-down legs, so they can never
+    // disagree. `bump_day` drops out-of-range timestamps, so no
+    // separate range check is needed here. A run with no outcome
+    // reads pending while a live entry still holds its spawn,
+    // unknown otherwise — never success. A filing with no outcome
+    // reads open while the delta-watch baseline still lists it,
+    // unknown once it does not — never accepted by disappearance.
+    let live_spawns: HashSet<(String, String)> = snapshot
+        .entries
+        .iter()
+        .filter_map(|entry| {
+            entry
+                .spawn_record
+                .as_ref()
+                .map(|spawn| (entry.instance.clone(), spawn.run_id.clone()))
+        })
+        .collect();
+    for run in &snapshot.cohorts.runs {
+        match run.outcome {
+            Some(RunOutcome::Ready) => bump_day(&mut per_day, from, run.started_at, |day| {
+                day.updater_ready += 1
+            }),
+            Some(RunOutcome::Failed) => bump_day(&mut per_day, from, run.started_at, |day| {
+                day.updater_failed += 1
+            }),
+            Some(RunOutcome::Cancelled) => bump_day(&mut per_day, from, run.started_at, |day| {
+                day.updater_cancelled += 1
+            }),
+            Some(RunOutcome::Skipped) => bump_day(&mut per_day, from, run.started_at, |day| {
+                day.updater_skipped += 1
+            }),
+            None => {
+                if live_spawns.contains(&(run.instance.clone(), run.run_id.clone())) {
+                    bump_day(&mut per_day, from, run.started_at, |day| {
+                        day.updater_pending += 1
+                    })
+                } else {
+                    bump_day(&mut per_day, from, run.started_at, |day| {
+                        day.updater_unknown += 1
+                    })
+                }
+            }
+        }
+    }
+    for filing in &snapshot.cohorts.filings {
+        match filing.outcome {
+            Some(FilingOutcome::Accepted) => {
+                bump_day(&mut per_day, from, filing.created_at, |day| {
+                    day.devel_accepted += 1
+                })
+            }
+            Some(FilingOutcome::Declined) => {
+                bump_day(&mut per_day, from, filing.created_at, |day| {
+                    day.devel_declined += 1
+                })
+            }
+            Some(FilingOutcome::Superseded) => {
+                bump_day(&mut per_day, from, filing.created_at, |day| {
+                    day.devel_superseded += 1
+                })
+            }
+            Some(FilingOutcome::Revoked) => {
+                bump_day(&mut per_day, from, filing.created_at, |day| {
+                    day.devel_revoked += 1
+                })
+            }
+            None => {
+                if snapshot
+                    .baseline_open_filings
+                    .contains(&(filing.instance.clone(), filing.submission_id.clone()))
+                {
+                    bump_day(&mut per_day, from, filing.created_at, |day| {
+                        day.devel_open += 1
+                    })
+                } else {
+                    bump_day(&mut per_day, from, filing.created_at, |day| {
+                        day.devel_unknown += 1
+                    })
+                }
+            }
+        }
+    }
     for day in &mut per_day {
         let rejected = day.req_changes + day.human_declined;
         day.accepted_pct = pct_or_none(day.reviewed - rejected, day.reviewed);
         day.rejected_by_us_pct = pct_or_none(rejected, day.reviewed);
         day.rejected_to_us_pct = pct_or_none(day.declined_to_us, day.forwards);
+        day.updater_ready_pct =
+            pct_or_none(day.updater_ready, day.updater_ready + day.updater_failed);
+        day.devel_accepted_pct =
+            pct_or_none(day.devel_accepted, day.devel_accepted + day.devel_declined);
     }
     ActivityStats {
         from: day_key(from),
@@ -4320,6 +4639,42 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
         cooldowns_expired,
         rejected_by_us_by_reason,
         forward_verdicts,
+        // Totals sum the per-day buckets — the same reducer as
+        // the table, so totals and per-day can never disagree,
+        // and the %s are computed from the summed counts, never
+        // averaged across days.
+        updater_ready: per_day.iter().map(|day| day.updater_ready).sum(),
+        updater_failed: per_day.iter().map(|day| day.updater_failed).sum(),
+        updater_cancelled: per_day.iter().map(|day| day.updater_cancelled).sum(),
+        updater_skipped: per_day.iter().map(|day| day.updater_skipped).sum(),
+        updater_pending: per_day.iter().map(|day| day.updater_pending).sum(),
+        updater_unknown: per_day.iter().map(|day| day.updater_unknown).sum(),
+        updater_ready_pct: pct_or_none(
+            per_day.iter().map(|day| day.updater_ready).sum(),
+            per_day
+                .iter()
+                .map(|day| day.updater_ready + day.updater_failed)
+                .sum(),
+        ),
+        devel_accepted: per_day.iter().map(|day| day.devel_accepted).sum(),
+        devel_declined: per_day.iter().map(|day| day.devel_declined).sum(),
+        devel_open: per_day.iter().map(|day| day.devel_open).sum(),
+        devel_superseded: per_day.iter().map(|day| day.devel_superseded).sum(),
+        devel_revoked: per_day.iter().map(|day| day.devel_revoked).sum(),
+        devel_unknown: per_day.iter().map(|day| day.devel_unknown).sum(),
+        devel_accepted_pct: pct_or_none(
+            per_day.iter().map(|day| day.devel_accepted).sum(),
+            per_day
+                .iter()
+                .map(|day| day.devel_accepted + day.devel_declined)
+                .sum(),
+        ),
+        // The first day the cohorts cover: the range start
+        // clamped to the 90-day retention — older records are
+        // pruned, so the counts reach no further back.
+        coverage_start: day_key(
+            from.max(now.saturating_sub(crate::review_queue::TERMINAL_RETENTION_DAYS * DAY_SECS)),
+        ),
         per_day,
     }
 }
@@ -4412,10 +4767,12 @@ fn render_activity_graph(per_day: &[DayActivity]) -> String {
             gy + 3.0
         ));
     }
-    let series: [(ActivitySeries, &str); 3] = [
+    let series: [(ActivitySeries, &str); 5] = [
         (|d: &DayActivity| d.accepted_pct, "#2a7"),
         (|d: &DayActivity| d.rejected_by_us_pct, "#c00"),
         (|d: &DayActivity| d.rejected_to_us_pct, "#e80"),
+        (|d: &DayActivity| d.updater_ready_pct, "#06c"),
+        (|d: &DayActivity| d.devel_accepted_pct, "#909"),
     ];
     for (get, color) in series {
         let mut run: Vec<(f64, f64)> = Vec::new();
@@ -4530,6 +4887,30 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
         "<p>Reviewed records: {} distinct; {} of the decided events on self-filed records.</p>\n",
         stats.reviewed_records, stats.reviewed_self_filed
     ));
+    // Cohort headlines (#745), labelled separately from the
+    // reviewer metrics above: updater runs started in range and
+    // outgoing devel filings created in range, by terminal
+    // outcome. The %s are over decided runs/filings only.
+    out.push_str(&format!(
+        "<p>Updater runs started in range: {} ready, {} failed, {} cancelled, {} skipped, {} pending, {} unknown &mdash; ready {}.</p>\n",
+        stats.updater_ready,
+        stats.updater_failed,
+        stats.updater_cancelled,
+        stats.updater_skipped,
+        stats.updater_pending,
+        stats.updater_unknown,
+        pct_or_na(stats.updater_ready_pct)
+    ));
+    out.push_str(&format!(
+        "<p>Outgoing devel filings created in range: {} accepted, {} declined, {} open, {} superseded, {} revoked, {} unknown &mdash; accepted {}.</p>\n",
+        stats.devel_accepted,
+        stats.devel_declined,
+        stats.devel_open,
+        stats.devel_superseded,
+        stats.devel_revoked,
+        stats.devel_unknown,
+        pct_or_na(stats.devel_accepted_pct)
+    ));
     out.push_str(&breakdown_table(
         "Rejected by us — by reason",
         &stats.rejected_by_us_by_reason,
@@ -4563,24 +4944,55 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
         "Escalations by reason",
         &stats.escalations_by_reason,
     ));
+    // Cohort sections (#745): every bucket, zeros included, so
+    // the denominator is explicit and missing evidence reads as
+    // its own bucket instead of vanishing.
+    out.push_str(&breakdown_table(
+        "Updater runs by outcome",
+        &BTreeMap::from([
+            ("ready".to_string(), stats.updater_ready),
+            ("failed".to_string(), stats.updater_failed),
+            ("cancelled".to_string(), stats.updater_cancelled),
+            ("skipped".to_string(), stats.updater_skipped),
+            ("pending".to_string(), stats.updater_pending),
+            ("unknown".to_string(), stats.updater_unknown),
+        ]),
+    ));
+    out.push_str(&breakdown_table(
+        "Outgoing devel filings by outcome",
+        &BTreeMap::from([
+            ("accepted".to_string(), stats.devel_accepted),
+            ("declined".to_string(), stats.devel_declined),
+            ("open".to_string(), stats.devel_open),
+            ("superseded".to_string(), stats.devel_superseded),
+            ("revoked".to_string(), stats.devel_revoked),
+            ("unknown".to_string(), stats.devel_unknown),
+        ]),
+    ));
+    out.push_str(&format!(
+        "<p>Cohort coverage from {}: updater runs and outgoing devel filings before then are pruned, so the counts reach no further back.</p>\n",
+        escape_html(&stats.coverage_start)
+    ));
     out.push_str("<h2>Per day</h2>\n");
-    out.push_str("<table><thead><tr><th>Date</th><th>Reviewed</th><th>Req-changes</th><th>Human</th><th>Forwards</th><th>Declined to us</th></tr></thead>\n<tbody>\n");
+    out.push_str("<table><thead><tr><th>Date</th><th>Reviewed</th><th>Req-changes</th><th>Human</th><th>Forwards</th><th>Declined to us</th><th>Updater ready</th><th>Devel accepted</th></tr></thead>\n<tbody>\n");
     for day in &stats.per_day {
         out.push_str(&format!(
-            "<tr><td>{}</td><td><a href=\"/?day={}&activity=reviewed\">{}</a></td><td><a href=\"/?day={}&activity=req-changes\">{}</a></td><td><a href=\"/?day={}&activity=human\">{}</a></td><td><a href=\"/?day={}&activity=forwards\">{}</a></td><td><a href=\"/?day={}&activity=declined-to-us\">{}</a></td></tr>\n",
+            "<tr><td>{}</td><td><a href=\"/?day={}&activity=reviewed\">{}</a></td><td><a href=\"/?day={}&activity=req-changes\">{}</a></td><td><a href=\"/?day={}&activity=human\">{}</a></td><td><a href=\"/?day={}&activity=forwards\">{}</a></td><td><a href=\"/?day={}&activity=declined-to-us\">{}</a></td><td><a href=\"/?day={}&activity=updater-ready\">{}</a></td><td><a href=\"/?day={}&activity=devel-accepted\">{}</a></td></tr>\n",
             escape_html(&day.date),
             day.date, day.reviewed,
             day.date, day.req_changes,
             day.date, day.human,
             day.date, day.forwards,
-            day.date, day.declined_to_us
+            day.date, day.declined_to_us,
+            day.date, day.updater_ready,
+            day.date, day.devel_accepted
         ));
     }
     out.push_str("</tbody></table>\n");
     out.push_str("<h2>Per-day %</h2>\n");
     out.push_str(&render_activity_graph(&stats.per_day));
-    out.push_str("<p><span style=\"display:inline-block;width:12px;height:3px;background:#2a7\"></span> % accepted &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#c00\"></span> % rejected by us &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#e80\"></span> % rejected to us</p>\n");
-    out.push_str("<p class=\"store-read\">Terminal reviews older than 90 days are pruned; counts cover recorded forward declines only.</p>\n");
+    out.push_str("<p><span style=\"display:inline-block;width:12px;height:3px;background:#2a7\"></span> % accepted &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#c00\"></span> % rejected by us &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#e80\"></span> % rejected to us &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#06c\"></span> % updater ready &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#909\"></span> % devel accepted</p>\n");
+    out.push_str("<p class=\"store-read\">Terminal reviews older than 90 days are pruned; counts cover recorded forward declines only. Cohort counts are recorded run and filing outcomes only &mdash; missing evidence reads unknown, never success.</p>\n");
     let json_query = match (&link_from, &link_to) {
         (Some(from), Some(to)) => format!("from={from}&to={to}"),
         (Some(from), None) => format!("from={from}"),
@@ -4602,7 +5014,8 @@ mod tests {
     use crate::dispatcher::ForgeDispatchCounts;
     use crate::observer::TokenAttribution;
     use crate::queue::{
-        DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock, PendingFiling,
+        DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock, OutgoingFilingRecord,
+        PendingFiling, RunAttemptRecord, SpawnRecord,
     };
     use crate::review_queue::ReviewAction;
     use crate::target::Target;
@@ -4709,6 +5122,8 @@ mod tests {
             hygiene_watched: HashSet::from(["zeta".to_string()]),
             srs_filed_today: 0,
             reserved_sr_slots: 0,
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
             snapshot_at: 1_700_000_000,
         }
     }
@@ -5473,6 +5888,8 @@ mod tests {
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
             snapshot_at: 1_700_000_000,
         };
         let config = canned_config();
@@ -5520,6 +5937,8 @@ mod tests {
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
             snapshot_at: 1_700_000_000,
         };
         let config = canned_config();
@@ -9212,6 +9631,8 @@ mod tests {
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
             snapshot_at: now,
         }
     }
@@ -9223,12 +9644,23 @@ mod tests {
         entry.updated_at = "not-a-time".to_string();
         let mut record = test_record("obs:101", "default");
         record.updated_at = "not-a-time".to_string();
+        let snapshot = QueueSnapshot {
+            entries: vec![],
+            reviews: vec![],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            reserved_sr_slots: 0,
+            hygiene_watched: HashSet::new(),
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
+            snapshot_at: now,
+        };
         for day in [day_start(now), day_start(now) - DAY_SECS, 0] {
             let query = ListQuery {
                 day: Some(day),
                 ..Default::default()
             };
-            assert!(!list_day_matches_entry(&entry, &query));
+            assert!(!list_day_matches_entry(&snapshot, &entry, &query));
             assert!(!list_day_matches_record(&record, &query));
         }
     }
@@ -9252,6 +9684,8 @@ mod tests {
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
             snapshot_at: now,
         };
         let stats = activity_stats(&snapshot, 0, now + DAY_SECS, now);
@@ -9466,6 +9900,8 @@ mod tests {
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
             snapshot_at: now,
         };
         let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
@@ -9511,6 +9947,8 @@ mod tests {
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
             snapshot_at: now,
         };
         let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
@@ -9605,6 +10043,8 @@ mod tests {
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
             snapshot_at: now,
         };
         let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
@@ -9629,6 +10069,8 @@ mod tests {
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
             snapshot_at: now,
         };
         let stats = activity_stats(&snapshot, day0, day0 + DAY_SECS, now);
@@ -9734,6 +10176,20 @@ mod tests {
             accepted_pct: None,
             rejected_by_us_pct: None,
             rejected_to_us_pct: None,
+            updater_ready: 0,
+            updater_failed: 0,
+            updater_cancelled: 0,
+            updater_skipped: 0,
+            updater_pending: 0,
+            updater_unknown: 0,
+            updater_ready_pct: None,
+            devel_accepted: 0,
+            devel_declined: 0,
+            devel_open: 0,
+            devel_superseded: 0,
+            devel_revoked: 0,
+            devel_unknown: 0,
+            devel_accepted_pct: None,
         }];
         // Before the range: no longer folded onto day 0.
         bump_day(&mut per_day, from, from - 1, |day| day.reviewed += 1);
@@ -9774,6 +10230,8 @@ mod tests {
             srs_filed_today: 0,
             reserved_sr_slots: 0,
             hygiene_watched: HashSet::new(),
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
             snapshot_at: 0,
         };
         let stats = activity_stats(&snapshot, 0, 7 * DAY_SECS, 0);
@@ -9783,6 +10241,357 @@ mod tests {
         assert_eq!(stats.per_day.len(), 7);
         assert!(stats.per_day.iter().all(|d| d.accepted_pct.is_none()));
         assert!(stats.per_day.iter().all(|d| d.reviewed == 0));
+    }
+
+    fn cohort_run(
+        run_id: &str,
+        package: &str,
+        started_at: u64,
+        outcome: Option<RunOutcome>,
+    ) -> RunAttemptRecord {
+        RunAttemptRecord {
+            instance: "default".to_string(),
+            run_id: run_id.to_string(),
+            package: package.to_string(),
+            started_at,
+            outcome,
+            outcome_at: outcome.map(|_| started_at + 60),
+        }
+    }
+
+    fn cohort_filing(
+        submission_id: &str,
+        package: &str,
+        created_at: u64,
+        outcome: Option<FilingOutcome>,
+    ) -> OutgoingFilingRecord {
+        OutgoingFilingRecord {
+            instance: "default".to_string(),
+            forge: "obs".to_string(),
+            submission_id: submission_id.to_string(),
+            package: package.to_string(),
+            created_at,
+            outcome,
+            outcome_at: outcome.map(|_| created_at + 60),
+        }
+    }
+
+    fn cohort_entry(package: &str, spawn: Option<SpawnRecord>) -> QueueEntry {
+        let mut entry = test_entry(package, UpdateKind::Routine);
+        entry.instance = "default".to_string();
+        entry.spawn_record = spawn;
+        entry
+    }
+
+    #[test]
+    fn activity_stats_cohorts_one_accepted_one_declined_one_open_is_fifty_percent() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        let mut snapshot = canned_activity_snapshot(now);
+        snapshot.cohorts = CohortOutcomes {
+            runs: vec![],
+            filings: vec![
+                cohort_filing("111", "acc-pkg", day0 + 3600, Some(FilingOutcome::Accepted)),
+                cohort_filing("222", "dec-pkg", day0 + 7200, Some(FilingOutcome::Declined)),
+                cohort_filing("999", "open-pkg", day0 + 10_800, None),
+            ],
+        };
+        snapshot.baseline_open_filings =
+            HashSet::from([("default".to_string(), "999".to_string())]);
+        let stats = activity_stats(&snapshot, day0 - 2 * DAY_SECS, day0 + DAY_SECS, now);
+        assert_eq!(stats.devel_accepted, 1);
+        assert_eq!(stats.devel_declined, 1);
+        assert_eq!(stats.devel_open, 1);
+        assert_eq!(stats.devel_superseded, 0);
+        assert_eq!(stats.devel_revoked, 0);
+        assert_eq!(stats.devel_unknown, 0);
+        assert_eq!(stats.devel_accepted_pct, Some(50.0));
+        // Totals sum the per-day buckets.
+        assert_eq!(
+            stats.devel_accepted,
+            stats.per_day.iter().map(|d| d.devel_accepted).sum::<u64>()
+        );
+        assert_eq!(stats.per_day[2].devel_accepted, 1);
+        assert_eq!(stats.per_day[2].devel_declined, 1);
+        assert_eq!(stats.per_day[2].devel_open, 1);
+        assert_eq!(stats.per_day[2].devel_accepted_pct, Some(50.0));
+        // Reviewer statistics are identical with cohorts present.
+        assert_eq!(stats.reviewed, 4);
+        assert_eq!(stats.reviewed_records, 3);
+        // The JSON API carries the cohort fields.
+        let json = serde_json::to_value(&stats).unwrap();
+        assert_eq!(json["devel_accepted_pct"], 50.0);
+        assert_eq!(json["devel_open"], 1);
+    }
+
+    #[test]
+    fn activity_stats_cohorts_no_decisions_is_unavailable() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        let mut snapshot = canned_activity_snapshot(now);
+        snapshot.cohorts = CohortOutcomes {
+            runs: vec![cohort_run("run-1", "foo", day0 + 3600, None)],
+            filings: vec![cohort_filing("999", "open-pkg", day0 + 3600, None)],
+        };
+        snapshot.baseline_open_filings =
+            HashSet::from([("default".to_string(), "999".to_string())]);
+        let stats = activity_stats(&snapshot, day0 - 2 * DAY_SECS, day0 + DAY_SECS, now);
+        assert_eq!(stats.updater_unknown, 1);
+        assert_eq!(stats.updater_ready_pct, None);
+        assert_eq!(stats.devel_open, 1);
+        assert_eq!(stats.devel_accepted_pct, None);
+    }
+
+    #[test]
+    fn activity_stats_cohorts_runs_cover_every_bucket() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        let day1 = day0 - DAY_SECS;
+        let mut alpha = cohort_entry(
+            "alpha",
+            Some(SpawnRecord::new_muse(
+                "run-pending",
+                "/srv/handover/run-pending.json",
+                "/srv/work/run-pending",
+            )),
+        );
+        alpha.updated_at = (day0 + 3600).to_string();
+        let mut beta = cohort_entry("beta", None);
+        beta.updated_at = (day0 + 3600).to_string();
+        let snapshot = QueueSnapshot {
+            entries: vec![alpha, beta],
+            reviews: vec![],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            reserved_sr_slots: 0,
+            hygiene_watched: HashSet::new(),
+            cohorts: CohortOutcomes {
+                runs: vec![
+                    cohort_run("run-ready", "alpha", day0 + 3600, Some(RunOutcome::Ready)),
+                    cohort_run("run-failed", "alpha", day0 + 7200, Some(RunOutcome::Failed)),
+                    cohort_run(
+                        "run-cancelled",
+                        "beta",
+                        day1 + 3600,
+                        Some(RunOutcome::Cancelled),
+                    ),
+                    cohort_run(
+                        "run-skipped",
+                        "beta",
+                        day1 + 7200,
+                        Some(RunOutcome::Skipped),
+                    ),
+                    cohort_run("run-pending", "alpha", day0 + 10_800, None),
+                    cohort_run("run-unknown", "beta", day0 + 14_400, None),
+                ],
+                filings: vec![],
+            },
+            baseline_open_filings: HashSet::new(),
+            snapshot_at: now,
+        };
+        let stats = activity_stats(&snapshot, day0 - 2 * DAY_SECS, day0 + DAY_SECS, now);
+        assert_eq!(stats.updater_ready, 1);
+        assert_eq!(stats.updater_failed, 1);
+        assert_eq!(stats.updater_cancelled, 1);
+        assert_eq!(stats.updater_skipped, 1);
+        assert_eq!(stats.updater_pending, 1);
+        assert_eq!(stats.updater_unknown, 1);
+        assert_eq!(stats.updater_ready_pct, Some(50.0));
+        assert_eq!(stats.per_day[2].updater_ready, 1);
+        assert_eq!(stats.per_day[2].updater_failed, 1);
+        assert_eq!(stats.per_day[2].updater_pending, 1);
+        assert_eq!(stats.per_day[2].updater_unknown, 1);
+        assert_eq!(stats.per_day[1].updater_cancelled, 1);
+        assert_eq!(stats.per_day[1].updater_skipped, 1);
+        assert_eq!(stats.per_day[2].updater_ready_pct, Some(50.0));
+        assert_eq!(
+            stats.updater_ready,
+            stats.per_day.iter().map(|d| d.updater_ready).sum::<u64>()
+        );
+    }
+
+    #[test]
+    fn activity_stats_cohorts_late_acceptance_counts_on_creation_day() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        let day1 = day0 - DAY_SECS;
+        // Created 23:00 on day1, accepted 01:00 on day0: the
+        // acceptance cohorts to the creation day, across midnight.
+        let mut snapshot = canned_activity_snapshot(now);
+        snapshot.cohorts = CohortOutcomes {
+            runs: vec![],
+            filings: vec![OutgoingFilingRecord {
+                instance: "default".to_string(),
+                forge: "obs".to_string(),
+                submission_id: "123".to_string(),
+                package: "late-pkg".to_string(),
+                created_at: day1 + 23 * 3600,
+                outcome: Some(FilingOutcome::Accepted),
+                outcome_at: Some(day0 + 3600),
+            }],
+        };
+        let stats = activity_stats(&snapshot, day0 - 2 * DAY_SECS, day0 + DAY_SECS, now);
+        assert_eq!(stats.devel_accepted, 1);
+        assert_eq!(stats.per_day[1].devel_accepted, 1);
+        assert_eq!(stats.per_day[2].devel_accepted, 0);
+    }
+
+    #[test]
+    fn activity_stats_cohorts_empty_range_is_zero_and_unavailable() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        let mut snapshot = canned_activity_snapshot(now);
+        snapshot.cohorts = CohortOutcomes {
+            runs: vec![cohort_run(
+                "run-1",
+                "foo",
+                day0 + 3600,
+                Some(RunOutcome::Ready),
+            )],
+            filings: vec![cohort_filing(
+                "111",
+                "acc-pkg",
+                day0 + 3600,
+                Some(FilingOutcome::Accepted),
+            )],
+        };
+        let stats = activity_stats(&snapshot, day0, day0, now);
+        assert_eq!(stats.days, 0);
+        assert!(stats.per_day.is_empty());
+        assert_eq!(stats.updater_ready, 0);
+        assert_eq!(stats.updater_ready_pct, None);
+        assert_eq!(stats.devel_accepted, 0);
+        assert_eq!(stats.devel_accepted_pct, None);
+        assert_eq!(stats.coverage_start, day_key(day0));
+    }
+
+    #[test]
+    fn activity_stats_cohorts_coverage_start_clamps_to_retention() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        let snapshot = canned_activity_snapshot(now);
+        let stats = activity_stats(&snapshot, day0 - 100 * DAY_SECS, day0 + DAY_SECS, now);
+        assert_eq!(
+            stats.coverage_start,
+            day_key(now - crate::review_queue::TERMINAL_RETENTION_DAYS * DAY_SECS)
+        );
+    }
+
+    #[test]
+    fn cohort_drill_down_matches_entries_not_records() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        let mut alpha = cohort_entry(
+            "alpha",
+            Some(SpawnRecord::new_muse(
+                "run-pending",
+                "/srv/handover/run-pending.json",
+                "/srv/work/run-pending",
+            )),
+        );
+        alpha.updated_at = (day0 + 3600).to_string();
+        let mut beta = cohort_entry("beta", None);
+        beta.updated_at = (day0 + 3600).to_string();
+        let mut record = test_record("obs:101", "default");
+        record.action_history = vec![activity_action("comment", day0 + 3600)];
+        record.updated_at = (day0 + 3600).to_string();
+        let snapshot = QueueSnapshot {
+            entries: vec![alpha, beta],
+            reviews: vec![record],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            reserved_sr_slots: 0,
+            hygiene_watched: HashSet::new(),
+            cohorts: CohortOutcomes {
+                runs: vec![
+                    cohort_run("run-ready", "alpha", day0 + 3600, Some(RunOutcome::Ready)),
+                    cohort_run("run-pending", "alpha", day0 + 7200, None),
+                    cohort_run("run-unknown", "beta", day0 + 3600, None),
+                ],
+                filings: vec![cohort_filing("777", "alpha", day0 + 3600, None)],
+            },
+            baseline_open_filings: HashSet::from([("default".to_string(), "777".to_string())]),
+            snapshot_at: now,
+        };
+        let config = canned_config();
+        let rows_for = |activity: &str| -> Vec<String> {
+            let query = ListQuery {
+                day: Some(day0),
+                activity: Some(activity.to_string()),
+                ..Default::default()
+            };
+            handles(&filtered_sorted_rows(&snapshot, &config, &query))
+                .into_iter()
+                .map(|h| h.to_string())
+                .collect()
+        };
+        // The filter parses the new legs.
+        assert_eq!(
+            ListQuery::from_query(&parse_query("activity=updater-ready"))
+                .activity
+                .as_deref(),
+            Some("updater-ready")
+        );
+        assert_eq!(
+            ListQuery::from_query(&parse_query("activity=devel-open"))
+                .activity
+                .as_deref(),
+            Some("devel-open")
+        );
+        assert_eq!(rows_for("updater-ready"), vec!["alpha".to_string()]);
+        assert_eq!(rows_for("updater-pending"), vec!["alpha".to_string()]);
+        assert_eq!(rows_for("updater-unknown"), vec!["beta".to_string()]);
+        assert_eq!(rows_for("devel-open"), vec!["alpha".to_string()]);
+        // A reviewer leg matches the record only — never entries.
+        assert_eq!(rows_for("reviewed"), vec!["obs:101".to_string()]);
+        // A cohort leg never matches a record, with or without a day.
+        let query = ListQuery {
+            day: None,
+            activity: Some("updater-ready".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            handles(&filtered_sorted_rows(&snapshot, &config, &query)),
+            vec!["alpha"]
+        );
+    }
+
+    #[test]
+    fn render_activity_shows_cohort_sections() {
+        let now = 1_800_000_000;
+        let day0 = day_start(now);
+        let mut snapshot = canned_activity_snapshot(now);
+        snapshot.cohorts = CohortOutcomes {
+            runs: vec![cohort_run(
+                "run-1",
+                "foo",
+                day0 + 3600,
+                Some(RunOutcome::Ready),
+            )],
+            filings: vec![cohort_filing(
+                "111",
+                "acc-pkg",
+                day0 + 3600,
+                Some(FilingOutcome::Accepted),
+            )],
+        };
+        let html = render_activity(&snapshot, &ActivityQuery::default(), now);
+        assert!(html.contains("Updater runs by outcome"), "got: {html}");
+        assert!(
+            html.contains("Outgoing devel filings by outcome"),
+            "got: {html}"
+        );
+        assert!(html.contains("Cohort coverage from"), "got: {html}");
+        assert!(html.contains("Updater ready"), "got: {html}");
+        assert!(html.contains("Devel accepted"), "got: {html}");
+        assert!(html.contains("% updater ready"), "got: {html}");
+        assert!(html.contains("% devel accepted"), "got: {html}");
+        assert!(html.contains("#06c"), "got: {html}");
+        assert!(html.contains("#909"), "got: {html}");
+        assert!(
+            html.contains("missing evidence reads unknown"),
+            "got: {html}"
+        );
     }
 
     #[test]
@@ -9903,11 +10712,22 @@ mod tests {
         record.updated_at = "hand-written".to_string();
         let mut entry = test_entry("bad-pkg", UpdateKind::Routine);
         entry.updated_at = "hand-written".to_string();
+        let snapshot = QueueSnapshot {
+            entries: vec![],
+            reviews: vec![],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            reserved_sr_slots: 0,
+            hygiene_watched: HashSet::new(),
+            cohorts: Default::default(),
+            baseline_open_filings: Default::default(),
+            snapshot_at: 0,
+        };
         let query = ListQuery {
             day: parse_day("1970-01-01"),
             ..Default::default()
         };
         assert!(!list_day_matches_record(&record, &query));
-        assert!(!list_day_matches_entry(&entry, &query));
+        assert!(!list_day_matches_entry(&snapshot, &entry, &query));
     }
 }
