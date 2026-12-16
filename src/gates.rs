@@ -554,8 +554,9 @@ fn snapshot_pairs(snapshot: &PackageSnapshot) -> Vec<(String, String)> {
 /// merge carries over only the findings for the rules it cannot
 /// judge with those options (entry-author-matches-submitter,
 /// upstream-releases, files-referenced-in-spec). `entries` other
-/// than 1 asks the format and sequence checks to judge more than
-/// the one entry the scoped run sees, and `downgrade_allowed` /
+/// than 1 asks the format check to judge more than the one entry
+/// it sees — the sequence check already iterates all entries
+/// regardless of `entries` — and `downgrade_allowed` /
 /// `downgrade_deferred` ask the upstream-releases rule to excuse
 /// a downgrade the scoped run refuses — neither is carried over.
 /// `releases` and `expected_author` are representable through the
@@ -598,15 +599,16 @@ fn scoped_validator_represents(options: &ValidateOptions<'_>) -> bool {
 ///
 /// Options the scoped validator cannot represent keep the
 /// original unscoped validation instead of the scoped merge:
-/// entries other than 1 (the scoped run checks one entry, so
-/// a format defect past the first entry would be dropped, and
+/// entries other than 1 (the format check judges only the
+/// first entry, so a format defect past it would be dropped;
 /// with a target a clean two-entry submission would be refused
-/// on the entry count instead), and a downgrade the caller
-/// allows or defers (the scoped run refuses it with default
-/// options). `releases` and `expected_author` stay
-/// representable through the carry-over above, and
-/// `news_section` only changes a message, never whether a
-/// rule fires — those keep the scoped merge.
+/// on the entry count instead, while without one the
+/// entry-count rule skips and the run Note-reads), and a
+/// downgrade the caller allows or defers (the scoped run
+/// refuses it with default options). `releases` and
+/// `expected_author` stay representable through the carry-over
+/// above, and `news_section` only changes a message, never
+/// whether a rule fires — those keep the scoped merge.
 ///
 /// The skipped rules come from the
 /// unscoped report: the scoped run would wrongly show
