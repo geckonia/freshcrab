@@ -250,9 +250,28 @@ fn read_guarded_bytes(
 /// carries no size cap either — a cap the load does not enforce would
 /// refuse a file the caller itself wrote.
 /// How long a guarded writer waits for the compare-and-replace lock:
-/// the queue lock's own retry policy (50 attempts, 10 ms apart).
+/// the queue lock's own retry policy (50 attempts, 10 ms apart),
+/// retried across further windows (see
+/// `GUARD_TIMEOUT_RETRY_ATTEMPTS`): a scheduling delay under load
+/// can hold the lock for a whole window, and that delay is not a
+/// failure — only a lock held for the whole budget errors.
 const GUARD_LOCK_RETRY_ATTEMPTS: usize = 50;
 const GUARD_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Further guard-lock windows retried after the first times out:
+/// six windows in total, about three seconds. Each window is a
+/// fresh run at the same lock, so a holder delayed past one window
+/// by scheduling or a slow fsync does not fail the write — the
+/// next window acquires once it releases. A lock held for the
+/// whole budget is a genuinely wedged holder, and only then does
+/// the acquisition error.
+const GUARD_TIMEOUT_RETRY_ATTEMPTS: usize = 5;
+
+/// Total guard-lock attempts across the whole retry budget: six
+/// windows of fifty, the number the timeout error reports and the
+/// budget test counts.
+const GUARD_LOCK_TOTAL_ATTEMPTS: usize =
+    (GUARD_TIMEOUT_RETRY_ATTEMPTS + 1) * GUARD_LOCK_RETRY_ATTEMPTS;
 
 /// The sidecar lock serializing compare-and-replace across writers of
 /// `path`: `{path}.guard.lock`. Built as a `PathBuf`, never through
@@ -273,9 +292,13 @@ fn guard_lock_path(path: &Path) -> PathBuf {
 }
 
 /// Take the exclusive compare-and-replace lock for `path`, holding it
-/// until the returned `File` is dropped. A lock that cannot be taken
-/// within the retry window is a real error, not a change: the caller
-/// must not treat it as "the file changed" and retry silently.
+/// until the returned `File` is dropped. A lock held past one retry
+/// window is retried, not an error: a scheduling delay under load
+/// can hold it for the whole 50 x 10 ms window, and that delay is
+/// transient — the write it guards has not failed. Only a lock held
+/// for the whole retry budget (`GUARD_TIMEOUT_RETRY_ATTEMPTS`
+/// further windows) errors, and the caller must not treat that as
+/// "the file changed" and retry silently.
 pub(crate) fn guard_lock(path: &Path) -> Result<std::fs::File, String> {
     guard_lock_with_retry_hook(path, &mut || {})
 }
@@ -301,23 +324,29 @@ fn guard_lock_with_retry_hook(
                 path.display()
             )
         })?;
-    for _ in 0..GUARD_LOCK_RETRY_ATTEMPTS {
-        match file.try_lock_exclusive() {
-            Ok(()) => return Ok(file),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                on_would_block();
-                std::thread::sleep(GUARD_LOCK_RETRY_DELAY);
-            }
-            Err(e) => {
-                return Err(format!(
-                    "cannot write {}: cannot lock guard lock {lock_path:?}: {e}",
-                    path.display()
-                ));
+    // A timeout is transient, not a failure: a scheduling delay
+    // under load can hold the lock for a whole window, so the
+    // acquisition retries across further windows on the same lock
+    // file. Only a lock held for the whole budget errors.
+    for _ in 0..=GUARD_TIMEOUT_RETRY_ATTEMPTS {
+        for _ in 0..GUARD_LOCK_RETRY_ATTEMPTS {
+            match file.try_lock_exclusive() {
+                Ok(()) => return Ok(file),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    on_would_block();
+                    std::thread::sleep(GUARD_LOCK_RETRY_DELAY);
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "cannot write {}: cannot lock guard lock {lock_path:?}: {e}",
+                        path.display()
+                    ));
+                }
             }
         }
     }
     Err(format!(
-        "cannot write {}: guard lock {lock_path:?} still held after {GUARD_LOCK_RETRY_ATTEMPTS} attempts",
+        "cannot write {}: guard lock {lock_path:?} still held after {GUARD_LOCK_TOTAL_ATTEMPTS} attempts",
         path.display()
     ))
 }
@@ -428,76 +457,15 @@ mod tests {
     }
 
     /// Whether a guarded-write error is the guard-lock retry budget
-    /// running out: the lock was held for the whole 50 x 10 ms
-    /// window. A scheduling delay can hold it that long under load,
-    /// so a caller that asserts on the write outcome retries on
-    /// exactly this error instead of treating it as a failure.
+    /// running out: the lock was held for the whole budget (six
+    /// 50 x 10 ms windows, 300 attempts). A scheduling delay can hold
+    /// it that long under load, so the benchmark treats a timeout as
+    /// diagnostic, never asserted: a timed-out write is dropped,
+    /// never half landed, and the no-lost-spend assertions still hold.
     fn is_guard_lock_timeout(error: &str) -> bool {
         error.ends_with(&format!(
-            "still held after {GUARD_LOCK_RETRY_ATTEMPTS} attempts"
+            "still held after {GUARD_LOCK_TOTAL_ATTEMPTS} attempts"
         ))
-    }
-
-    /// Retries after the first guarded write when it times out on
-    /// the guard lock: six guarded writes in total. Each failed
-    /// attempt already burned the full 50 x 10 ms window, so a
-    /// further attempt only runs when the lock was genuinely held
-    /// that long.
-    const GUARD_TIMEOUT_RETRY_ATTEMPTS: usize = 5;
-
-    /// One guarded write for the overlapping-writer test, retrying
-    /// only a guard-lock timeout with the same expected version:
-    /// the timeout means the lock never cleared inside the retry
-    /// window, not that the file changed, so a retry re-runs the
-    /// same check-plus-rename. A loser still observes the change
-    /// and returns false, so exactly one writer still wins; any
-    /// other error returns at once.
-    fn write_if_unchanged_retrying_guard_timeout(
-        path: &Path,
-        text: &str,
-        expected_mtime: Option<std::time::SystemTime>,
-        expected_hash: Option<u64>,
-        max_bytes: Option<u64>,
-    ) -> Result<bool, String> {
-        write_if_unchanged_retrying_guard_timeout_with_hook(
-            path,
-            text,
-            expected_mtime,
-            expected_hash,
-            max_bytes,
-            &mut || {},
-        )
-    }
-
-    /// The retry helper with a hook into the guard-lock acquisition:
-    /// `on_would_block` runs on every `WouldBlock` the guarded write
-    /// observes, so a test can release the holder once the helper
-    /// has observed a full timeout window and assert a retry
-    /// actually occurred, instead of depending on a sleep to order
-    /// the release.
-    fn write_if_unchanged_retrying_guard_timeout_with_hook(
-        path: &Path,
-        text: &str,
-        expected_mtime: Option<std::time::SystemTime>,
-        expected_hash: Option<u64>,
-        max_bytes: Option<u64>,
-        on_would_block: &mut dyn FnMut(),
-    ) -> Result<bool, String> {
-        let mut last_timeout = String::new();
-        for _ in 0..=GUARD_TIMEOUT_RETRY_ATTEMPTS {
-            match atomic_write_if_unchanged_with_retry_hook(
-                path,
-                text,
-                expected_mtime,
-                expected_hash,
-                max_bytes,
-                &mut *on_would_block,
-            ) {
-                Err(e) if is_guard_lock_timeout(&e) => last_timeout = e,
-                other => return other,
-            }
-        }
-        Err(last_timeout)
     }
 
     #[test]
@@ -572,13 +540,13 @@ mod tests {
             );
             // Contention timeouts stay diagnostic at every worker
             // count, reported in the line above and never asserted:
-            // the 50 x 10 ms retry window offers no fairness or
-            // filesystem-latency guarantee, so a timeout can land on
-            // a correct run at any concurrency. What the benchmark
-            // asserts is persistence of acknowledged writes: every
-            // write that returned success landed, and no failed
-            // write did. The zero-timeout expectation lives in
-            // `guard_lock_waiter_acquires_when_holder_releases_inside_window`,
+            // the retry budget (six 50 x 10 ms windows) offers no
+            // fairness or filesystem-latency guarantee, so a timeout
+            // can land on a correct run at any concurrency. What the
+            // benchmark asserts is persistence of acknowledged
+            // writes: every write that returned success landed, and
+            // no failed write did. The zero-timeout expectation lives
+            // in `guard_lock_waiter_acquires_when_holder_releases_inside_window`,
             // under controlled lock scheduling.
             assert!(errors.is_empty(), "{errors:?}");
             assert!(committed > 0);
@@ -653,11 +621,12 @@ mod tests {
         // starting version, both return Written, and lose one
         // write. The guard lock serializes check-plus-rename, so
         // exactly one writer wins each round and the loser sees
-        // the change. The write retries only a guard-lock timeout:
-        // under load a scheduling delay can hold the lock for the
-        // whole 50 x 10 ms window, and that delay is not a lost
-        // write — retrying with the same expected version isolates
-        // it from the one-winner assertion without weakening it.
+        // the change. The guarded write itself retries a guard-lock
+        // timeout across further windows: under load a scheduling
+        // delay can hold the lock for a whole 50 x 10 ms window,
+        // and that delay is not a lost write — retrying with the
+        // same expected version isolates it from the one-winner
+        // assertion without weakening it.
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("ledger.json");
         std::fs::write(&path, "v0").unwrap();
@@ -673,13 +642,7 @@ mod tests {
                 let path = path.clone();
                 handles.push(std::thread::spawn(move || {
                     barrier.wait();
-                    write_if_unchanged_retrying_guard_timeout(
-                        &path,
-                        &text,
-                        Some(mtime),
-                        Some(hash),
-                        None,
-                    )
+                    atomic_write_if_unchanged(&path, &text, Some(mtime), Some(hash), None)
                 }));
             }
             let mut written = 0;
@@ -697,40 +660,26 @@ mod tests {
 
     #[test]
     fn guard_timeout_retry_recovers_after_holder_releases() {
-        // Pins the retry in `write_if_unchanged_retrying_guard_timeout`:
-        // a plain guarded write errors with a guard timeout while the
-        // guard is held, while the retrying write waits the holder out
-        // and lands. No sleep as the mechanism: the holder releases
-        // only when the retry hook observes the first `WouldBlock`
-        // after one full 50 x 10 ms window, so the release is
-        // synchronized with the helper observing a timeout — the
-        // helper's first attempt must time out and its second must
-        // land. The holder cannot release before the direct write
-        // returns its timeout, so no scheduling delay can let that
-        // write succeed and trip the `unwrap_err`. Asserting the hook
-        // ran past one full window proves the helper actually retried
-        // instead of succeeding on its first attempt.
+        // Pins the retry in the production guarded write: a holder
+        // that keeps the guard past one full 50 x 10 ms window must
+        // not fail the write — the acquisition retries across
+        // further windows and lands once the holder releases. No
+        // sleep as the mechanism: the holder releases only when the
+        // retry hook observes the first `WouldBlock` after one full
+        // window, so the release is synchronized with the write
+        // having burned a whole window. Asserting the hook ran past
+        // one full window proves the write actually retried instead
+        // of succeeding on its first window.
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("ledger.json");
         std::fs::write(&path, "v0").unwrap();
         let (current_bytes, mtime) = read_guarded_bytes(&path, None).unwrap().unwrap();
         let hash = hash_bytes(&current_bytes);
-        // The holder is local: the direct and retrying writes are
-        // independent opens of the same guard lock, so they contend
-        // with the held guard in this thread, with no holder thread
-        // or channel needed to order the hold.
+        // The holder is local: the write is an independent open of
+        // the same guard lock, so it contends with the held guard
+        // in this thread, with no holder thread or channel needed
+        // to order the hold.
         let mut holder = Some(guard_lock(&path).unwrap());
-        // The direct write burns its whole window against the held
-        // guard and errors: the fixture really does block.
-        let err =
-            atomic_write_if_unchanged(&path, "v1", Some(mtime), Some(hash), None).unwrap_err();
-        assert!(
-            is_guard_lock_timeout(&err),
-            "expected a guard timeout while the lock is held, got: {err}"
-        );
-        // The retrying write: the hook releases the holder on the
-        // first `WouldBlock` after one full window, so the helper's
-        // first attempt times out and its second lands.
         let mut would_blocks = 0usize;
         let mut release_on_second_window = || {
             would_blocks += 1;
@@ -739,7 +688,7 @@ mod tests {
             }
         };
         assert!(
-            write_if_unchanged_retrying_guard_timeout_with_hook(
+            atomic_write_if_unchanged_with_retry_hook(
                 &path,
                 "v1",
                 Some(mtime),
@@ -748,13 +697,50 @@ mod tests {
                 &mut release_on_second_window,
             )
             .unwrap(),
-            "retrying write must win once the holder releases"
+            "guarded write must win once the holder releases"
         );
         assert!(
             would_blocks > GUARD_LOCK_RETRY_ATTEMPTS,
-            "retry hook must have run past one full window: the helper never observed a timeout, so the test proved nothing about retries"
+            "retry hook must have run past one full window: the write never observed a timeout, so the test proved nothing about retries"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1");
+    }
+
+    #[test]
+    fn guard_timeout_errors_only_after_the_retry_budget() {
+        // The other side of the retry: a holder that never releases
+        // still errors, but only after the whole budget is burned —
+        // a single window's delay is transient, a lock held for the
+        // budget is a wedged holder. The hook counts every
+        // `WouldBlock`, so the count pins the budget: the error must
+        // arrive after exactly the budgeted attempts, however long
+        // the sleeps overshoot under load. On single-window code
+        // this fails — the error arrives after 50 attempts, not 300.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("ledger.json");
+        std::fs::write(&path, "v0").unwrap();
+        let (current_bytes, mtime) = read_guarded_bytes(&path, None).unwrap().unwrap();
+        let hash = hash_bytes(&current_bytes);
+        let _holder = guard_lock(&path).unwrap();
+        let mut would_blocks = 0usize;
+        let mut count_would_block = || would_blocks += 1;
+        let err = atomic_write_if_unchanged_with_retry_hook(
+            &path,
+            "v1",
+            Some(mtime),
+            Some(hash),
+            None,
+            &mut count_would_block,
+        )
+        .unwrap_err();
+        assert!(
+            is_guard_lock_timeout(&err),
+            "expected a guard timeout after the retry budget, got: {err}"
+        );
+        assert_eq!(
+            would_blocks, GUARD_LOCK_TOTAL_ATTEMPTS,
+            "the error must arrive after the whole retry budget, not one window"
+        );
     }
 
     // Non-UTF8 filenames cannot exist on macOS: APFS rejects
