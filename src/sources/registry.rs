@@ -559,6 +559,16 @@ impl<'a> SourceRegistry<'a> {
                     instance: description.instance,
                     outcome: PollOutcome::AuthRejected { reason },
                 }),
+                // A forbidden that escapes the poll is loud too:
+                // the token may not do this at all, which is a
+                // configuration problem like a rejected token, not
+                // a skip. (Inside the poll the GitHub enrichment
+                // loop already scoped 403s per repository.)
+                Err(SourceError::Forbidden(reason)) => outcomes.push(ForgePoll {
+                    forge: description.kind,
+                    instance: description.instance,
+                    outcome: PollOutcome::AuthRejected { reason },
+                }),
             }
         }
         PollReport { items, outcomes }

@@ -181,6 +181,7 @@ impl<'a> GitLabSource<'a> {
                     error,
                     "gitlab rate limit reached",
                     "gitlab token rejected",
+                    "gitlab request forbidden",
                     "gitlab request failed",
                 ),
             })?;
@@ -219,6 +220,7 @@ impl<'a> GitLabSource<'a> {
                 error,
                 "gitlab rate limit reached",
                 "gitlab token rejected",
+                "gitlab request forbidden",
                 "gitlab request failed",
             )
         })?;
@@ -555,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    fn auth_rejection_with_fixed_string() {
+    fn auth_rejection_and_forbidden_with_fixed_string() {
         // A rejected token fails the poll with a fixed string: the
         // error carries neither the token nor the request URL. The
         // rejection surfaces at the list fetch: the identity read
@@ -570,15 +572,19 @@ mod tests {
         assert_eq!(text, "source auth rejected: gitlab token rejected");
         assert!(!text.contains(TOKEN));
         assert!(!text.contains("gitlab.example.com"));
-        // The same rejection on the list reads the same way.
+        // A 403 on the list is a forbidden, not a rejection:
+        // the credentials are fine, the project is not accessible.
+        // The fixed string still carries neither the token nor
+        // the request URL.
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
             .with_status(&mrs_url(GITLAB_MAX_PER_PAGE), 403, "forbidden");
         let source = new_source(&http);
         let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::Forbidden(_)));
         assert_eq!(
             err.to_string(),
-            "source auth rejected: gitlab token rejected"
+            "source forbidden: gitlab request forbidden"
         );
         assert!(!err.to_string().contains(TOKEN));
     }
