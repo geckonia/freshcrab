@@ -34,6 +34,8 @@ use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
+
 use crate::cleanup::{
     execute_cleanup, obsolete_notify_reason, obsolete_repository_key, partition_qualified,
     plan_cleanup, run_sweeps, should_run, stale_package_key, stale_reason, CleanupState,
@@ -55,7 +57,9 @@ use crate::sources::registry::{build_registry, DownSet, ForgePoll, PollOutcome};
 use crate::sources::{env_token, tokens_for_hosts, ForgeKind, HostTokens, PollScope, SourceItem};
 use crate::testing::Testing;
 use crate::watcher::Watcher;
-use crate::webui::{lock_observer, lock_queue, spawn_ui_server, UiState};
+use crate::webui::{
+    lock_observer, lock_queue, spawn_ui_server, CycleStatus, PublishedState, UiState,
+};
 use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
 use geectl::obs::ObsClient;
@@ -1684,7 +1688,7 @@ fn cycle(
     dry_run: &DryRun,
     testing: &Testing,
     queue_clean: bool,
-) -> (CycleOutcome, bool) {
+) -> (CycleOutcome, bool, Option<PollSummary>) {
     // The observer caps reload every cycle: a tightened cap
     // applies from this cycle's budget gate, not from the next
     // restart. The ledger, reservations, and carried remainders
@@ -1693,7 +1697,7 @@ fn cycle(
     let now = now_unix();
     if config.kill_switch {
         eprintln!("kill switch is on: daemon paused, nothing polled or filed this cycle");
-        return (CycleOutcome::Paused, queue_clean);
+        return (CycleOutcome::Paused, queue_clean, None);
     }
     // The budget gate runs every cycle, not just at startup: a
     // config reload that flips `report_only` off must not go live
@@ -1712,21 +1716,23 @@ fn cycle(
         return (
             CycleOutcome::StopFailed(format!("budget gate failed: {e}")),
             queue_clean,
+            None,
         );
     }
     match budget_headroom(observer) {
         Ok(BudgetDecision::Proceed(_)) => {}
         Ok(BudgetDecision::Throttled { reason }) => {
             eprintln!("budget throttled: {reason}; skipping this cycle");
-            return (CycleOutcome::Continue, queue_clean);
+            return (CycleOutcome::Continue, queue_clean, None);
         }
         Ok(BudgetDecision::BudgetExhausted { reason }) => {
-            return (CycleOutcome::Stop(reason), queue_clean);
+            return (CycleOutcome::Stop(reason), queue_clean, None);
         }
         Err(e) => {
             return (
                 CycleOutcome::StopFailed(format!("budget check failed: {e}")),
                 queue_clean,
+                None,
             );
         }
     }
@@ -1737,25 +1743,31 @@ fn cycle(
     // inline and report their failure on the pipeline report),
     // so the failure is carried to the cycle-end save: the flush
     // shortcut below is only safe when nothing failed.
-    let (poll_failed, down_set) = match poll_and_ingest(geectl_http, http, config, queue, dry_run) {
+    let (poll_failed, down_set, poll_summary) = match poll_and_ingest(
+        geectl_http,
+        http,
+        config,
+        queue,
+        dry_run,
+    ) {
         Ok(summary) => {
             eprintln!(
-                "poll: {} items from {} forges ({} down, {} unconfigured, {} truncated); ingest: {} new, {} updated, {} skipped, {} out of scope",
-                summary.items,
-                summary.polled_forges,
-                summary.skipped_down,
-                summary.skipped_not_configured,
-                summary.truncated_forges,
-                summary.upserted,
-                summary.updated,
-                summary.skipped_unknown,
-                summary.skipped_out_of_scope
-            );
-            (false, summary.down)
+                    "poll: {} items from {} forges ({} down, {} unconfigured, {} truncated); ingest: {} new, {} updated, {} skipped, {} out of scope",
+                    summary.items,
+                    summary.polled_forges,
+                    summary.skipped_down,
+                    summary.skipped_not_configured,
+                    summary.truncated_forges,
+                    summary.upserted,
+                    summary.updated,
+                    summary.skipped_unknown,
+                    summary.skipped_out_of_scope
+                );
+            (false, summary.down.clone(), Some(summary))
         }
         Err(e) => {
             eprintln!("forge poll failed ({e}): continuing with the queue as-is");
-            (true, DownSet::default())
+            (true, DownSet::default(), None)
         }
     };
     let mut last_cycle_changed = false;
@@ -1816,7 +1828,7 @@ fn cycle(
         poll_failed || pipeline_failed || pipeline_save_failed,
         last_cycle_changed,
     );
-    (CycleOutcome::Continue, queue_clean)
+    (CycleOutcome::Continue, queue_clean, poll_summary)
 }
 
 /// Run the daemon: reclaim stale locks, check the budget is
@@ -1919,13 +1931,25 @@ pub fn run_daemon(
     // shows live reservations. The daemon loop locks
     // it per cycle, like the queue.
     let shared_observer = Arc::new(Mutex::new(observer));
+    let ui_state = Arc::new(UiState {
+        queue: Arc::clone(&shared_queue),
+        observer: Arc::clone(&shared_observer),
+        published: ArcSwap::from_pointee(PublishedState::default()),
+        config_path: config_path.to_string(),
+        dry_run_override,
+    });
+    // Seed the published dashboard state from the freshly loaded
+    // queue and observer, so the first request already renders the
+    // daemon's state as-is instead of 503ing until a request
+    // lands between cycles.
+    ui_state.publish(
+        &lock_queue(&shared_queue),
+        &lock_observer(&shared_observer),
+        None,
+        CycleStatus::default(),
+    );
     let _ui_server = match spawn_ui_server(
-        Arc::new(UiState {
-            queue: Arc::clone(&shared_queue),
-            observer: Arc::clone(&shared_observer),
-            config_path: config_path.to_string(),
-            dry_run_override,
-        }),
+        Arc::clone(&ui_state),
         &current.ui_bind,
         current.ui_port,
         current.clone(),
@@ -1980,6 +2004,8 @@ pub fn run_daemon(
             // warn, like at startup.
             testing.warn_if_dry_run(dry_run);
         }
+        let cycle_started = now_unix();
+        ui_state.mark_cycle_started(cycle_started);
         let (outcome, clean) = {
             let mut queue = lock_queue(&shared_queue);
             let mut observer = lock_observer(&shared_observer);
@@ -1989,7 +2015,7 @@ pub fn run_daemon(
             queue
                 .notifier()
                 .set_ui_base_url(current.ui_base_url.clone());
-            cycle(
+            let (outcome, clean, poll) = cycle(
                 geectl_http,
                 http,
                 obs,
@@ -2003,7 +2029,22 @@ pub fn run_daemon(
                 dry_run,
                 testing,
                 queue_clean,
-            )
+            );
+            // Publish the cycle-end state before releasing the
+            // locks, so the dashboard always has a snapshot to
+            // serve — even when no request ever lands between
+            // cycles.
+            ui_state.publish(
+                &queue,
+                &observer,
+                poll,
+                CycleStatus {
+                    in_progress: false,
+                    started_at: Some(cycle_started),
+                    finished_at: Some(now_unix()),
+                },
+            );
+            (outcome, clean)
         };
         queue_clean = clean;
         match outcome {
@@ -2433,7 +2474,7 @@ mod tests {
         let dry_run = live();
         let watcher = Watcher::new(&fake, factory, None, &dry_run);
         let testing = Testing::new(false);
-        let (outcome, clean) = cycle(
+        let (outcome, clean, _) = cycle(
             &geectl_http,
             &http,
             &obs,
@@ -2479,7 +2520,7 @@ mod tests {
         let dry_run = live();
         let watcher = Watcher::new(&fake, factory, None, &dry_run);
         let testing = Testing::new(false);
-        let (outcome, clean) = cycle(
+        let (outcome, clean, _) = cycle(
             &geectl_http,
             &http,
             &obs,

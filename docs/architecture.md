@@ -1035,10 +1035,14 @@ every value is labelled store-read.
 - Hosting: inside the daemon binary, same container. The daemon
   spawns one server thread at startup on `ui_bind:ui_port`
   (defaults `127.0.0.1:8080`); a thread that fails to bind is fatal
-  to the daemon. Each request takes a fresh snapshot under a
-  `try_lock`, falling back to the last snapshot taken while the
-  daemon holds the lock, with the snapshot time shown on the page;
-  a request before any snapshot exists gets 503. A handler panic
+  to the daemon. The daemon seeds a snapshot at startup and
+  re-publishes one at the end of every cycle (snapshot + budget
+  take + cycle status + poll summary), so every request renders
+  the daemon's state as-is — an empty queue is a state to display,
+  not a 503 — with the snapshot time shown on the page; a request
+  before any snapshot was ever published still gets 503. Reads
+  load the latest publication lock-free, so a seeded dashboard
+  never 503s mid-publish — not even the first GET. A handler panic
   drops that connection; a server-thread panic ends the dashboard,
   not the daemon. One request per connection, no keep-alive. The
   Dockerfile exposes no port, and the image alone chooses no
@@ -1078,7 +1082,10 @@ every value is labelled store-read.
   spent vs daily allowances, live reservations, the review-action
   caps with cap-reached marking, the daily SR cap, the last-cycle
   dispatch line, and the pacing line (the allowance math, so the
-  operator sees why today's allowance is what it is). A missing or
+  operator sees why today's allowance is what it is). The
+  review-action caps and the daily SR count share the snapshot's
+  day as the one budget date, so the panel never mixes two days
+  across midnight. A missing or
   unreadable ledger warns, never a silent zero.
 - The activity view: an aggregation over the snapshot's review
   records and updater entries — % rejected by us, % rejected to
@@ -1101,7 +1108,11 @@ every value is labelled store-read.
   record a human decision through the exact CLI sequence — the
   same queue recorders `freshcrab decide` and `--review-decide`
   use, the same save afterwards — no new decision kinds, no
-  second path. The response names the outcome (`unparked`,
+  second path. After a successful save the handler refreshes
+  the published queue snapshot — an RCU swap that always lands —
+  so the next GET reads the decision back instead of the
+  pre-decision publication.
+  The response names the outcome (`unparked`,
   `testing-review-approved`, `forward-approved`, `recorded`,
   `graduated`, `graduation-recorded`, or the `would-` forms in
   dry-run) plus whether it was recorded and the next-cycle bound.

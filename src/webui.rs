@@ -50,18 +50,33 @@
 //! mutation; the item page shows the recorded decision
 //! afterwards.
 //!
-//! The server thread serves from the daemon's in-memory queue:
-//! each request takes a fresh snapshot under a `try_lock` (the
-//! daemon holds the lock for the whole of a cycle, which runs for
-//! minutes — a request must never block on it), falling back to
-//! the last snapshot taken while the daemon holds the lock, with
-//! the snapshot time shown on the page. A request that arrives
-//! before any snapshot exists gets 503. The decide mutations
-//! follow the same rule in the other direction: they take the
-//! lock under a `try_lock` and answer 503, retry after the cycle,
-//! when the daemon holds it — a mutation must never block on a
-//! cycle either. The thread never takes the daemon down with it:
-//! a handler panic drops that
+//! The server thread serves the last snapshot the daemon
+//! published: the daemon seeds one at startup from the freshly
+//! loaded queue and observer, and re-publishes at the end of
+//! every cycle (snapshot + budget take + cycle status + poll
+//! summary), so a read always renders the daemon's state as-is —
+//! an empty queue is a state to display, not a 503 — with the
+//! snapshot time shown on the page. The daemon holds the queue
+//! lock for the whole of a cycle, which runs for minutes, so a
+//! request must never block on it: the published slot is an
+//! `ArcSwap`, and a read loads the latest publication lock-free
+//! — no lock to contend on, so even the first GET during a
+//! publish serves the seeded state instead of 503ing. Writes
+//! are RCU read-modify-write updates on the same slot, so a
+//! decision refresh can neither be silently skipped by a
+//! contended lock nor clobber a concurrent publish's halves.
+//! Only a request that arrives before any snapshot was ever
+//! published (the daemon never seeded — a startup bug, not a
+//! state) falls back to the per-request take, and 503s when
+//! that yields nothing either.
+//! The decide mutations follow the same rule in the other
+//! direction: they take the lock under a `try_lock` and answer
+//! 503, retry after the cycle, when the daemon holds it — a
+//! mutation must never block on a cycle either. After a
+//! successful save a decision refreshes the published snapshot,
+//! so the next GET reads it back instead of the pre-decision
+//! publication. The thread never
+//! takes the daemon down with it: a handler panic drops that
 //! connection, and a server-thread panic ends the dashboard, not
 //! the daemon.
 //!
@@ -77,23 +92,25 @@ use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
+use arc_swap::ArcSwap;
 use geectl::config as geectl_config;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Serialize;
 
 use crate::config::{load_config, set_priority_override, valid_override_handle, Config, Priority};
-use crate::daemon::effective_dry_run;
+use crate::daemon::{effective_dry_run, PollSummary};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
 use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{
-    day_key, day_start, now_unix, parse_day, sr_filed_in_range, testing_graduation_fingerprint_for,
-    ts_in_range, HandoffDecision, LastCycleDispatch, Queue, QueueEntry, UpdateKind, DAY_SECS,
+    day_key, day_of_epoch, day_start, now_unix, parse_day, sr_filed_in_range,
+    testing_graduation_fingerprint_for, ts_in_range, HandoffDecision, LastCycleDispatch, Queue,
+    QueueEntry, UpdateKind, DAY_SECS,
 };
 use crate::review_queue::{
     action_cap_rows, cap_reached, enumerate_instances, format_cap, format_cap_with,
-    today_action_usage, ActionCapRow, InstanceScan, ReviewQueue, ReviewRecord, HUMAN_DECISIONS,
+    today_action_usage_at, ActionCapRow, InstanceScan, ReviewQueue, ReviewRecord, HUMAN_DECISIONS,
     TERMINAL_RETENTION_DAYS,
 };
 use crate::status::{
@@ -168,10 +185,11 @@ pub(crate) struct QueueSnapshot {
     pub(crate) entries: Vec<QueueEntry>,
     pub(crate) reviews: Vec<ReviewRecord>,
     pub(crate) last_cycle_dispatch: Option<LastCycleDispatch>,
-    /// SRs filed today, counted by the same rule the daily SR
-    /// cap enforces (`Queue::srs_filed_today`): the snapshot
-    /// carries the count so the budget panel reads it without
-    /// re-deriving it from the entries.
+    /// SRs filed on the snapshot's day, counted by the same
+    /// rule the daily SR cap enforces (`Queue::srs_filed_on_day`
+    /// on the snapshot's stamp): the snapshot carries the count
+    /// so the budget panel reads it without re-deriving it from
+    /// the entries.
     pub(crate) srs_filed_today: usize,
     /// Daily-SR-cap slots reserved at snapshot time: the display
     /// reads the same exhausted rule as the gates, so the panel
@@ -194,18 +212,60 @@ impl QueueSnapshot {
         )
     }
 
-    /// Copy the live queue into a snapshot, stamped with now.
+    /// Copy the live queue into a snapshot, stamped with one
+    /// timestamp: the filed-SR count and the stamp derive from
+    /// the same `now`, so the snapshot's day and its count can
+    /// never straddle midnight — the review-action usage reads
+    /// its day off `snapshot_at` (see `BudgetPanel`), and the
+    /// two halves of the budget panel share that one day.
     pub(crate) fn from_queue(queue: &Queue) -> Self {
+        let now = now_unix();
         Self {
             entries: queue.entries().to_vec(),
             reviews: queue.reviews().to_vec(),
             last_cycle_dispatch: queue.last_cycle_dispatch().cloned(),
-            srs_filed_today: queue.srs_filed_today(),
+            srs_filed_today: queue.srs_filed_on_day(day_of_epoch(now)),
             reserved_sr_slots: queue.reserved_sr_slots(),
             hygiene_watched: queue.hygiene_watched_packages(),
-            snapshot_at: now_unix(),
+            snapshot_at: now,
         }
     }
+}
+
+/// Whether a cycle is running right now, and when the current or
+/// last one started and finished: the daemon status the dashboard
+/// renders as-is. `finished_at` is the last cycle that completed;
+/// a cycle that was skipped (kill switch, throttled budget) still
+/// counts as finished — it ran and did nothing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct CycleStatus {
+    pub(crate) in_progress: bool,
+    pub(crate) started_at: Option<u64>,
+    pub(crate) finished_at: Option<u64>,
+}
+
+/// The dashboard state the daemon publishes: the last snapshot
+/// and budget take, the cycle status, and the last cycle's poll
+/// summary. The daemon seeds it at startup and re-publishes at
+/// the end of every cycle; the server thread reads it under a
+/// `try_lock` and never blocks on a cycle for it.
+#[derive(Clone, Default)]
+pub(crate) struct PublishedState {
+    pub(crate) snapshot: Option<Arc<QueueSnapshot>>,
+    pub(crate) budget: Option<Arc<BudgetTake>>,
+    pub(crate) cycle: CycleStatus,
+    pub(crate) poll: Option<PollSummary>,
+}
+
+/// The read half of a published state: the snapshot and budget
+/// take unwrapped, so a handler never has to guess whether a
+/// published state is complete.
+#[derive(Clone)]
+pub(crate) struct PublishedRead {
+    pub(crate) snapshot: Arc<QueueSnapshot>,
+    pub(crate) budget: Arc<BudgetTake>,
+    pub(crate) cycle: CycleStatus,
+    pub(crate) poll: Option<PollSummary>,
 }
 
 /// The state the server thread shares with the daemon: the
@@ -214,6 +274,15 @@ impl QueueSnapshot {
 /// on a bad reload).
 pub(crate) struct UiState {
     pub(crate) queue: Arc<Mutex<Queue>>,
+    /// The last state the daemon published (seeded at startup,
+    /// re-published at each cycle end): the server thread loads
+    /// this instead of taking the queue lock per request, so a
+    /// read serves the daemon's state as-is even while a cycle
+    /// holds the lock. An `ArcSwap`, not a mutex: a read loads
+    /// the latest publication lock-free, and a write swaps it
+    /// in with an RCU update — neither can be defeated by a
+    /// live lock held elsewhere.
+    pub(crate) published: ArcSwap<PublishedState>,
     /// The daemon's observer: the budget snapshot is taken from
     /// here per request, never from the ledger file, so the panel
     /// shows live reservations.
@@ -225,6 +294,105 @@ pub(crate) struct UiState {
     /// daemon loop's formula), so a decide in dry-run validates
     /// and reports would-do like the CLI instead of writing.
     pub(crate) dry_run_override: Option<bool>,
+}
+
+impl UiState {
+    /// Publish the dashboard state at the end of a cycle (or the
+    /// startup seed): a fresh snapshot and budget take from the
+    /// queue and observer the daemon holds, plus the cycle's poll
+    /// summary and status. The takes are built before the swap,
+    /// and the swap is an RCU update on the current publication:
+    /// a read loads the latest publication lock-free and never
+    /// blocks on a cycle, and a concurrent decision refresh is
+    /// preserved, not clobbered. A cycle that recorded no poll
+    /// leaves the last poll in place.
+    pub(crate) fn publish(
+        &self,
+        queue: &Queue,
+        observer: &Observer,
+        poll: Option<PollSummary>,
+        cycle: CycleStatus,
+    ) {
+        // Build the takes before the swap: the clones run while
+        // the daemon holds the queue and observer locks, and a
+        // read racing a publish loads the previous publication,
+        // never a half-swapped one. The swap is an RCU update
+        // on the current publication, so a decision refresh that
+        // lands between the load and the swap is retried onto
+        // the newer value instead of being clobbered.
+        let snapshot = Arc::new(QueueSnapshot::from_queue(queue));
+        let budget = Arc::new(take_budget(observer));
+        self.published.rcu(|current| {
+            let mut next = (**current).clone();
+            next.snapshot = Some(Arc::clone(&snapshot));
+            next.budget = Some(Arc::clone(&budget));
+            // A cycle that recorded no poll (skipped, throttled,
+            // failed) keeps the last cycle's poll: the dashboard shows
+            // the last poll that ran, not a blank for a cycle that did
+            // not poll.
+            if let Some(poll) = &poll {
+                next.poll = Some(poll.clone());
+            }
+            next.cycle = cycle.clone();
+            Arc::new(next)
+        });
+    }
+
+    /// Mark a cycle started: the dashboard shows the cycle in
+    /// progress until the cycle-end publish clears it. The
+    /// finished stamp is kept, so the page still says when the
+    /// last cycle completed. The update touches the cycle half
+    /// only, and takes no lock — marking a cycle started can
+    /// never hold a decision refresh (or a read) off, and the
+    /// snapshot, budget and poll halves survive it untouched.
+    pub(crate) fn mark_cycle_started(&self, at: u64) {
+        self.published.rcu(|current| {
+            let mut next = (**current).clone();
+            next.cycle = CycleStatus {
+                in_progress: true,
+                started_at: Some(at),
+                finished_at: current.cycle.finished_at,
+            };
+            Arc::new(next)
+        });
+    }
+
+    /// Read the last published dashboard state, if any: a
+    /// lock-free load of the latest publication, so a read never
+    /// blocks on a publish — or 503s because one is in flight.
+    /// `None` only when nothing was ever published: the caller
+    /// falls back to the per-request take, and only then to 503.
+    pub(crate) fn read_published(&self) -> Option<PublishedRead> {
+        let published = self.published.load_full();
+        let snapshot = published.snapshot.clone()?;
+        let budget = published.budget.clone()?;
+        Some(PublishedRead {
+            snapshot,
+            budget,
+            cycle: published.cycle.clone(),
+            poll: published.poll.clone(),
+        })
+    }
+}
+
+/// Refresh the published queue snapshot after a live decision
+/// lands: re-take the snapshot from the queue the caller holds
+/// and swap only that half into the slot, leaving the budget
+/// take, cycle status and poll summary in place — a decision
+/// changes the queue only. The swap is an RCU update on the
+/// current publication: it always lands — a concurrent publish
+/// retries it onto the newer value instead of the refresh being
+/// silently skipped — and the publish's halves survive it. The
+/// caller holds the queue lock across the take and the swap,
+/// like the cycle-end publish, so the stored snapshot is never
+/// older than the decision it carries.
+fn refresh_published_snapshot(published: &ArcSwap<PublishedState>, queue: &Queue) {
+    let snapshot = Arc::new(QueueSnapshot::from_queue(queue));
+    published.rcu(|current| {
+        let mut next = (**current).clone();
+        next.snapshot = Some(Arc::clone(&snapshot));
+        Arc::new(next)
+    });
 }
 
 /// The shared reload discipline for the per-request caches: the
@@ -573,38 +741,63 @@ fn handle_connection(
         deadline,
     ) {
         Ok(request) => {
-            let Some(snapshot) = snapshot_for(&state.queue, cached) else {
-                respond(
-                    stream,
-                    &Response::service_unavailable(
-                        is_api_target(Some(&request.path)),
-                        "no queue snapshot yet, try again after the first cycle",
-                    ),
-                );
-                return;
+            // The published state first: the daemon seeds it at
+            // startup and re-publishes at each cycle end, so a
+            // read renders the daemon's state as-is even while a
+            // cycle holds the queue lock. The load is lock-free,
+            // so a read racing a publish serves the latest
+            // complete publication — never a 503 for contention,
+            // not even the first GET. Only a UiState that was
+            // never seeded falls back to the per-request take —
+            // and 503s when that yields nothing either.
+            let dashboard = match state.read_published() {
+                Some(published) => DashboardSnapshot {
+                    snapshot: published.snapshot,
+                    budget: published.budget,
+                    cycle: published.cycle,
+                    poll: published.poll,
+                },
+                None => {
+                    let Some(snapshot) = snapshot_for(&state.queue, cached) else {
+                        respond(
+                            stream,
+                            &Response::service_unavailable(
+                                is_api_target(Some(&request.path)),
+                                "no queue snapshot yet, try again after the first cycle",
+                            ),
+                        );
+                        return;
+                    };
+                    let Some(budget) = budget_take_for(&state.observer, budget_cached) else {
+                        respond(
+                            stream,
+                            &Response::service_unavailable(
+                                is_api_target(Some(&request.path)),
+                                "no budget snapshot yet, try again after the first cycle",
+                            ),
+                        );
+                        return;
+                    };
+                    DashboardSnapshot {
+                        snapshot,
+                        budget,
+                        cycle: CycleStatus::default(),
+                        poll: None,
+                    }
+                }
             };
-            let Some(budget) = budget_take_for(&state.observer, budget_cached) else {
-                respond(
-                    stream,
-                    &Response::service_unavailable(
-                        is_api_target(Some(&request.path)),
-                        "no budget snapshot yet, try again after the first cycle",
-                    ),
-                );
-                return;
-            };
-            let dashboard = DashboardSnapshot { snapshot, budget };
             config_cache.reload_if_stale(&state.config_path, config);
             let panel =
                 BudgetPanel::from_snapshots(&dashboard, config, config_cache.config_error());
             route(
                 &request,
-                &dashboard.snapshot,
+                &dashboard,
                 &panel,
                 config,
                 &mut *scan_cache,
                 &state.config_path,
                 &state.queue,
+                &state.published,
                 state.dry_run_override,
                 stream.peer_addr().ok(),
             )
@@ -664,7 +857,7 @@ fn snapshot_for(
 /// the lock, and nothing when no take exists yet (the daemon has
 /// not finished its first cycle — 503, not a stale page).
 #[derive(Debug, Clone)]
-struct BudgetTake {
+pub(crate) struct BudgetTake {
     snapshot: BudgetSnapshot,
     degraded: Option<String>,
     at: u64,
@@ -692,15 +885,18 @@ fn budget_take_for(
 }
 
 /// The dashboard request's one take: the queue snapshot and the
-/// budget take acquired together for this request. The two halves
-/// come from different mutexes, so each keeps its own stamp —
-/// the queue snapshot's `snapshot_at` and the budget take's `at`
-/// — and the panel records both, so a pair straddling two cycle
-/// generations is labelled as what it is, never presented as one
-/// instant.
+/// budget take acquired together for this request, plus the cycle
+/// status and the last cycle's poll summary from the same
+/// published state. The snapshot and budget halves come from
+/// different mutexes, so each keeps its own stamp — the queue
+/// snapshot's `snapshot_at` and the budget take's `at` — and the
+/// panel records both, so a pair straddling two cycle generations
+/// is labelled as what it is, never presented as one instant.
 struct DashboardSnapshot {
     snapshot: Arc<QueueSnapshot>,
     budget: Arc<BudgetTake>,
+    cycle: CycleStatus,
+    poll: Option<PollSummary>,
 }
 
 /// One parsed HTTP request: the method, the path, the query
@@ -1420,7 +1616,10 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
 /// (`record_graduation_decision`) and handoff branch
 /// (`record_handoff_decision`) on the daemon's live queue, the
 /// same save after a successful act — no new decision kinds, no
-/// second path. Auth (§2.7) runs before the body is parsed:
+/// second path. A successful save refreshes the published
+/// snapshot, so the next GET reads the decision back instead of
+/// the pre-decision publication. Auth (§2.7) runs before the
+/// body is parsed:
 /// loopback only, else 403 + log. After auth, a POST
 /// whose `Content-Type` is not `application/json` is refused
 /// with 415, before the body is parsed. The response names the
@@ -1443,6 +1642,7 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
 fn handle_decide(
     request: &HttpRequest,
     queue: &Mutex<Queue>,
+    published: &ArcSwap<PublishedState>,
     config: &Config,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
@@ -1583,6 +1783,13 @@ fn handle_decide(
         );
         return Response::internal_error(true);
     }
+    // The save landed: refresh the published snapshot so the
+    // next GET reads the decision back instead of the
+    // pre-decision publication. In dry-run nothing was recorded
+    // (the save is a no-op), so the publication already matches.
+    if !dry_run.enabled() {
+        refresh_published_snapshot(published, &locked);
+    }
     let recorded = !dry_run.enabled();
     eprintln!(
         "freshcrab-ui: decide {}: {} ({outcome}) from {remote_str}{}",
@@ -1624,8 +1831,10 @@ fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String)> {
 /// /api/review-decide {instance, reference, decision}` records
 /// a human decision through the exact `--review-decide`
 /// sequence — the same `ReviewQueue::record_human_decision` the
-/// CLI uses, the same save after a successful record. The
-/// decision must be one of `approved` / `declined` /
+/// CLI uses, the same save after a successful record, and the
+/// published snapshot refreshed after the save, so the next GET
+/// reads the decision back. The decision must be one of
+/// `approved` / `declined` /
 /// `dismissed` (the recorder's vocabulary); anything else is a
 /// 400, and a record that does not exist is a 404, like the
 /// CLI's "no review record" exit. When the daemon holds the
@@ -1640,6 +1849,7 @@ fn parse_review_decide_body(body: &[u8]) -> Option<(String, String, String)> {
 fn handle_review_decide(
     request: &HttpRequest,
     queue: &Mutex<Queue>,
+    published: &ArcSwap<PublishedState>,
     config: &Config,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
@@ -1714,7 +1924,13 @@ fn handle_review_decide(
     let mut records = ReviewQueue::new(&mut locked);
     match records.record_human_decision(&instance, &reference, &decision) {
         Ok(true) => {
-            if let Err(e) = records.save(&dry_run) {
+            // The save landed (this arm is live-only: dry-run
+            // returns earlier): refresh the published snapshot
+            // so the next GET reads the decision back instead of
+            // the pre-decision publication.
+            let saved = records.save(&dry_run);
+            drop(records);
+            if let Err(e) = saved {
                 eprintln!(
                     "freshcrab-ui: review-decide save failed for {} on {}: {}",
                     sanitize_for_log(&reference),
@@ -1723,6 +1939,7 @@ fn handle_review_decide(
                 );
                 return Response::internal_error(true);
             }
+            refresh_published_snapshot(published, &locked);
             eprintln!(
                 "freshcrab-ui: review-decide {} on {}: {} (recorded) from {remote_str}",
                 sanitize_for_log(&reference),
@@ -1776,16 +1993,18 @@ fn handle_review_decide(
 #[allow(clippy::too_many_arguments)]
 fn route(
     request: &HttpRequest,
-    snapshot: &QueueSnapshot,
+    dashboard: &DashboardSnapshot,
     panel: &BudgetPanel,
     config: &Config,
     scan_cache: &mut ScanCache,
     config_path: &str,
     queue: &Mutex<Queue>,
+    published: &ArcSwap<PublishedState>,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
 ) -> Response {
     let json = is_api_target(Some(&request.path));
+    let snapshot = &dashboard.snapshot;
     // The path is matched before the method: POST to an unknown
     // path is a 404 (there is no such route), not a 405.
     if !matches!(
@@ -1812,13 +2031,27 @@ fn route(
         if request.method != "POST" {
             return Response::method_not_allowed_post(json);
         }
-        return handle_decide(request, queue, config, dry_run_override, remote);
+        return handle_decide(
+            request,
+            queue,
+            published,
+            config,
+            dry_run_override,
+            remote,
+        );
     }
     if request.path == "/api/review-decide" {
         if request.method != "POST" {
             return Response::method_not_allowed_post(json);
         }
-        return handle_review_decide(request, queue, config, dry_run_override, remote);
+        return handle_review_decide(
+            request,
+            queue,
+            published,
+            config,
+            dry_run_override,
+            remote,
+        );
     }
     if request.method != "GET" {
         return Response::method_not_allowed(json);
@@ -1843,6 +2076,8 @@ fn route(
                     config,
                     &ListQuery::from_query(&request.query),
                     present.as_ref(),
+                    &dashboard.cycle,
+                    dashboard.poll.as_ref(),
                 ),
             )
         }
@@ -1857,6 +2092,24 @@ fn route(
                 "shown": page_rows.len(),
                 "page": page,
                 "rows": page_rows,
+                "cycle": {
+                    "in_progress": dashboard.cycle.in_progress,
+                    "started_at": dashboard.cycle.started_at,
+                    "finished_at": dashboard.cycle.finished_at,
+                },
+                "poll": dashboard.poll.as_ref().map(|poll| serde_json::json!({
+                    "items": poll.items,
+                    "polled_forges": poll.polled_forges,
+                    "skipped_down": poll.skipped_down,
+                    "skipped_not_configured": poll.skipped_not_configured,
+                    "truncated_forges": poll.truncated_forges,
+                    "skipped_wrong_response": poll.skipped_wrong_response,
+                    "upserted": poll.upserted,
+                    "updated": poll.updated,
+                    "skipped_unknown": poll.skipped_unknown,
+                    "skipped_out_of_scope": poll.skipped_out_of_scope,
+                    "marked_terminal": poll.marked_terminal,
+                })),
             });
             Response::json(&body)
         }
@@ -2513,6 +2766,8 @@ fn render_dashboard(
     config: &Config,
     query: &ListQuery,
     present: Option<&HashSet<String>>,
+    cycle: &CycleStatus,
+    poll: Option<&PollSummary>,
 ) -> String {
     let rows = filtered_sorted_rows(snapshot, config, query);
     let total = rows.len();
@@ -2530,6 +2785,55 @@ fn render_dashboard(
         escape_html(&format_cycle_time(&panel.snapshot_at.to_string())),
         STORE_READ_NOTE
     ));
+    // The daemon status, as-is: whether a cycle is running, when
+    // the last one finished, and what its poll produced — an
+    // empty queue is a state to display, not an error.
+    match (cycle.in_progress, cycle.started_at, cycle.finished_at) {
+        (true, Some(started), _) => {
+            out.push_str(&format!(
+                "<p class=\"store-read\">Cycle in progress since {}.</p>\n",
+                escape_html(&format_cycle_time(&started.to_string()))
+            ));
+        }
+        (true, None, _) => {
+            out.push_str("<p class=\"store-read\">Cycle in progress.</p>\n");
+        }
+        (false, _, Some(finished)) => {
+            out.push_str(&format!(
+                "<p class=\"store-read\">Last cycle finished at {}.</p>\n",
+                escape_html(&format_cycle_time(&finished.to_string()))
+            ));
+        }
+        (false, _, None) => {
+            out.push_str("<p class=\"store-read\">No cycle completed yet.</p>\n");
+        }
+    }
+    match poll {
+        Some(poll) => {
+            let forges = if poll.polled_forges == 1 {
+                "1 forge".to_string()
+            } else {
+                format!("{} forges", poll.polled_forges)
+            };
+            out.push_str(&format!(
+                "<p class=\"store-read\">Last poll: {} items from {} ({} down, {} unconfigured, {} truncated, {} malformed); ingest: {} new, {} updated, {} skipped, {} out of scope, {} marked terminal.</p>\n",
+                poll.items,
+                forges,
+                poll.skipped_down,
+                poll.skipped_not_configured,
+                poll.truncated_forges,
+                poll.skipped_wrong_response,
+                poll.upserted,
+                poll.updated,
+                poll.skipped_unknown,
+                poll.skipped_out_of_scope,
+                poll.marked_terminal
+            ));
+        }
+        None => {
+            out.push_str("<p class=\"store-read\">No poll recorded for the last cycle.</p>\n");
+        }
+    }
     if config.kill_switch {
         out.push_str("<p class=\"banner\">Kill switch is ON &mdash; the daemon is paused (kill_switch in config.yaml).</p>\n");
     } else if panel.config_warning.is_some() {
@@ -2955,13 +3259,23 @@ impl BudgetPanel {
     /// dispatch from the snapshot, and the shared config-fallback
     /// warning when the config did not load. Both stamps are kept:
     /// `snapshot_at` is the budget take's stamp,
-    /// `queue_snapshot_at` the queue snapshot's.
+    /// `queue_snapshot_at` the queue snapshot's. The review-action
+    /// caps are counted on the queue snapshot's day — the
+    /// snapshot's `srs_filed_today` and the caps share that one
+    /// budget date, never the request time.
     fn from_snapshots(
         dashboard: &DashboardSnapshot,
         config: &Config,
         config_error: Option<&str>,
     ) -> Self {
-        let summary = action_cap_rows(&today_action_usage(&dashboard.snapshot.reviews), config);
+        // The action usage is counted on the snapshot's day, not
+        // the request's: the snapshot's frozen SR count and this
+        // usage share one budget date, so the panel can never mix
+        // two days across midnight.
+        let summary = action_cap_rows(
+            &today_action_usage_at(&dashboard.snapshot.reviews, dashboard.snapshot.snapshot_at),
+            config,
+        );
         Self {
             snapshot: dashboard.budget.snapshot.clone(),
             caps: summary.rows,
@@ -4376,19 +4690,21 @@ mod tests {
         config_path: &str,
         remote: Option<SocketAddr>,
     ) -> Response {
-        let panel =
-            BudgetPanel::from_snapshots(&dashboard_for(snapshot, &canned_budget()), config, None);
+        let dashboard = dashboard_for(snapshot, &canned_budget());
+        let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
+        let published = ArcSwap::from_pointee(PublishedState::default());
         let response = route(
             request,
-            snapshot,
+            &dashboard,
             &panel,
             config,
             &mut ScanCache::default(),
             config_path,
             &queue,
+            &published,
             None,
             remote,
         );
@@ -4438,18 +4754,21 @@ mod tests {
         budget: &BudgetTake,
         config: &Config,
     ) -> Response {
-        let panel = BudgetPanel::from_snapshots(&dashboard_for(snapshot, budget), config, None);
+        let dashboard = dashboard_for(snapshot, budget);
+        let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
+        let published = ArcSwap::from_pointee(PublishedState::default());
         let response = route(
             request,
-            snapshot,
+            &dashboard,
             &panel,
             config,
             &mut ScanCache::default(),
             "config.yaml",
             &queue,
+            &published,
             None,
             None,
         );
@@ -4486,11 +4805,44 @@ mod tests {
         DashboardSnapshot {
             snapshot: Arc::new(snapshot.clone()),
             budget: Arc::new(budget.clone()),
+            cycle: CycleStatus::default(),
+            poll: None,
         }
     }
 
     fn canned_panel(snapshot: &QueueSnapshot, config: &Config) -> BudgetPanel {
         BudgetPanel::from_snapshots(&dashboard_for(snapshot, &canned_budget()), config, None)
+    }
+
+    #[test]
+    fn budget_panel_counts_action_usage_on_the_snapshot_day() {
+        // One budget date: the action usage is counted on the
+        // queue snapshot's day, not the request's — an action
+        // landed late on the snapshot's day counts even when the
+        // request lands the next day, and an action from the day
+        // before the snapshot does not.
+        let _clock = crate::observer::PinnedToday::pin_at((2026, 12, 16));
+        let now = now_unix();
+        let mut record = test_record("obs:9", "default");
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "c0".to_string(),
+            at: (now - 13 * 3600).to_string(),
+            fingerprint: "fp-c0".to_string(),
+        });
+        let mut snapshot = canned_snapshot();
+        snapshot.reviews = vec![record];
+        // The snapshot was taken the same night as the action.
+        snapshot.snapshot_at = now - 12 * 3600 - 1800;
+        let panel = canned_panel(&snapshot, &canned_config());
+        assert_eq!(panel.caps[0].used, 1);
+        assert_eq!(panel.total_used, 1);
+        // The same action against a snapshot taken the next
+        // morning is yesterday's action.
+        snapshot.snapshot_at = now;
+        let panel = canned_panel(&snapshot, &canned_config());
+        assert_eq!(panel.caps[0].used, 0);
+        assert_eq!(panel.total_used, 0);
     }
 
     #[test]
@@ -4836,6 +5188,8 @@ mod tests {
             &config,
             &ListQuery::from_query(&parse_query("page=99")),
             Some(&HashSet::new()),
+            &CycleStatus::default(),
+            None,
         );
         assert!(
             html.contains("Page 99 is past the end of the list"),
@@ -4873,6 +5227,8 @@ mod tests {
             &config,
             &ListQuery::default(),
             None,
+            &CycleStatus::default(),
+            None,
         );
         assert!(html.contains("<td>expired</td>"), "got: {html}");
     }
@@ -4888,6 +5244,8 @@ mod tests {
             &config,
             &ListQuery::default(),
             Some(&present),
+            &CycleStatus::default(),
+            None,
         );
         assert!(html.contains("Store-read snapshot as of"), "got: {html}");
         assert!(html.contains("values reflect the last poll"), "got: {html}");
@@ -5271,6 +5629,8 @@ mod tests {
             &config,
             &ListQuery::default(),
             Some(&present),
+            &CycleStatus::default(),
+            None,
         );
         assert!(
             html.contains("instance scan unavailable, orphaned state unknown"),
@@ -5286,6 +5646,8 @@ mod tests {
             &config,
             &ListQuery::default(),
             Some(&present),
+            &CycleStatus::default(),
+            None,
         );
         assert!(
             html.contains("orphaned instance gone: 2 record(s)"),
@@ -5303,11 +5665,27 @@ mod tests {
             &config,
             Some("config unreadable: no such file"),
         );
-        let html = render_dashboard(&snapshot, &panel, &config, &ListQuery::default(), None);
+        let html = render_dashboard(
+            &snapshot,
+            &panel,
+            &config,
+            &ListQuery::default(),
+            None,
+            &CycleStatus::default(),
+            None,
+        );
         assert!(html.contains("Kill switch state unknown"), "got: {html}");
         // Config fine and switch off: no note at all.
         let panel = canned_panel(&snapshot, &config);
-        let html = render_dashboard(&snapshot, &panel, &config, &ListQuery::default(), None);
+        let html = render_dashboard(
+            &snapshot,
+            &panel,
+            &config,
+            &ListQuery::default(),
+            None,
+            &CycleStatus::default(),
+            None,
+        );
         assert!(!html.contains("Kill switch"), "got: {html}");
     }
 
@@ -5321,6 +5699,8 @@ mod tests {
             &canned_panel(&snapshot, &config),
             &config,
             &ListQuery::default(),
+            None,
+            &CycleStatus::default(),
             None,
         );
         assert!(html.contains("Kill switch is ON"), "got: {html}");
@@ -5342,6 +5722,8 @@ mod tests {
             &canned_config(),
             &ListQuery::default(),
             Some(&HashSet::new()),
+            &CycleStatus::default(),
+            None,
         );
         assert!(html.contains("&lt;b&gt;evil&lt;/b&gt;"), "got: {html}");
         assert!(!html.contains("<b>evil</b>"), "got: {html}");
@@ -5483,16 +5865,18 @@ mod tests {
         remote: Option<SocketAddr>,
     ) -> Response {
         let snapshot = canned_snapshot();
-        let panel =
-            BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &canned_budget()), config, None);
+        let dashboard = dashboard_for(&snapshot, &canned_budget());
+        let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
+        let published = ArcSwap::from_pointee(PublishedState::default());
         route(
             request,
-            &snapshot,
+            &dashboard,
             &panel,
             config,
             &mut ScanCache::default(),
             "config.yaml",
             queue,
+            &published,
             dry_run_override,
             remote,
         )
@@ -5964,6 +6348,506 @@ mod tests {
         let record = reread.find_review("default", "obs:9").unwrap();
         assert_eq!(record.status, "terminal");
         assert_eq!(record.human_decision.as_deref(), Some("approved"));
+    }
+
+    /// Route a decide mutation against a seeded UiState: the
+    /// production route over the state's live queue and published
+    /// slot, with the dashboard read back from the publication
+    /// like `handle_connection` reads it — so the test proves
+    /// what a GET after the POST would serve.
+    fn route_decide_published_test(
+        request: &HttpRequest,
+        state: &UiState,
+        config: &Config,
+        dry_run_override: Option<bool>,
+        remote: Option<SocketAddr>,
+    ) -> Response {
+        let dashboard = state
+            .read_published()
+            .map(|published| DashboardSnapshot {
+                snapshot: published.snapshot,
+                budget: published.budget,
+                cycle: published.cycle,
+                poll: published.poll,
+            })
+            .unwrap_or_else(|| dashboard_for(&canned_snapshot(), &canned_budget()));
+        let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
+        route(
+            request,
+            &dashboard,
+            &panel,
+            config,
+            &mut ScanCache::default(),
+            "config.yaml",
+            &state.queue,
+            &state.published,
+            dry_run_override,
+            remote,
+        )
+    }
+
+    /// A UiState around the decide-test queue, seeded from the
+    /// live queue and observer like the daemon seeds at startup:
+    /// the publication the decide-refresh tests read back.
+    fn decide_test_state() -> (Arc<UiState>, tempfile::TempDir, std::path::PathBuf) {
+        let (queue, dir, path) = decide_test_queue();
+        let observer = test_observer(path.to_str().unwrap());
+        let state = Arc::new(UiState {
+            queue: Arc::new(queue),
+            observer,
+            published: ArcSwap::from_pointee(PublishedState::default()),
+            config_path: "config.yaml".to_string(),
+            dry_run_override: None,
+        });
+        {
+            let queue_guard = state.queue.lock().unwrap();
+            let observer_guard = state.observer.lock().unwrap();
+            state.publish(&queue_guard, &observer_guard, None, CycleStatus::default());
+        }
+        (state, dir, path)
+    }
+
+    /// The row for one handle in a `GET /api/queue` body: the
+    /// readback assertion reads the decided state off the
+    /// served rows, not the live queue.
+    fn queue_row_for<'a>(body: &'a serde_json::Value, handle: &str) -> &'a serde_json::Value {
+        body["rows"]
+            .as_array()
+            .expect("rows array")
+            .iter()
+            .find(|row| row["handle"] == handle)
+            .unwrap_or_else(|| panic!("no row for {handle}"))
+    }
+
+    #[test]
+    fn decide_refreshes_the_published_queue() {
+        // A live decision refreshes the publication: the next
+        // GET reads the decision back from the published snapshot,
+        // not the pre-decision one the daemon published at the
+        // last cycle end.
+        let (state, _dir, _path) = decide_test_state();
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+            ),
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let published = state.read_published().expect("published state");
+        let entry = published
+            .snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.package == "esc-pkg")
+            .expect("esc-pkg in the published snapshot");
+        assert_eq!(entry.status, "pending");
+        assert!(entry.handoff_decision.is_some());
+        // And a GET over the refreshed publication serves it.
+        let get = route_decide_published_test(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/api/queue".to_string(),
+                query: Vec::new(),
+                body: Vec::new(),
+                content_type: None,
+            },
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(get.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&get.body).unwrap();
+        assert_eq!(queue_row_for(&body, "esc-pkg")["state"], "pending");
+    }
+
+    #[test]
+    fn review_decide_refreshes_the_published_queue() {
+        // The same refresh on the review-decide endpoint: the
+        // recorded decision is in the publication the next GET
+        // serves, not only in the live queue.
+        let (state, _dir, _path) = decide_test_state();
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+            ),
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let published = state.read_published().expect("published state");
+        let record = published
+            .snapshot
+            .reviews
+            .iter()
+            .find(|record| record.instance == "default" && record.reference == "obs:9")
+            .expect("obs:9 in the published snapshot");
+        assert_eq!(record.status, "terminal");
+        assert_eq!(record.human_decision.as_deref(), Some("approved"));
+        // And a GET over the refreshed publication serves it.
+        let get = route_decide_published_test(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/api/queue".to_string(),
+                query: Vec::new(),
+                body: Vec::new(),
+                content_type: None,
+            },
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(get.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&get.body).unwrap();
+        assert_eq!(queue_row_for(&body, "obs:9")["state"], "terminal");
+    }
+
+    /// A cycle publisher coordinated by handshake: it marks the
+    /// cycle started, waits for the test's decision to land, then
+    /// publishes once at cycle end. The publisher holds no lock
+    /// while the test decides — the decision's save acquires the
+    /// queue — and the publish is ordered strictly after the
+    /// refresh, so the readback proves the cycle-end publish did
+    /// not regress the refreshed snapshot. Every ordering is a
+    /// channel send/receive, never a sleep or a retry: the cycle
+    /// starts before the decision, and the publish lands after
+    /// it, by construction.
+    struct CoordinatedCycle {
+        started: std::sync::mpsc::Receiver<()>,
+        recorded: std::sync::mpsc::Sender<()>,
+        published: std::sync::mpsc::Receiver<()>,
+        handle: std::thread::JoinHandle<()>,
+    }
+
+    impl CoordinatedCycle {
+        fn start(state: &Arc<UiState>) -> Self {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (recorded_tx, recorded_rx) = std::sync::mpsc::channel();
+            let (published_tx, published_rx) = std::sync::mpsc::channel();
+            let state = Arc::clone(state);
+            let handle = std::thread::spawn(move || {
+                state.mark_cycle_started(1_700_000_000);
+                started_tx
+                    .send(())
+                    .expect("test waits for the cycle to start");
+                recorded_rx.recv().expect("test records its decision");
+                let queue = lock_queue(&state.queue);
+                let observer = lock_observer(&state.observer);
+                state.publish(
+                    &queue,
+                    &observer,
+                    Some(PollSummary::default()),
+                    CycleStatus {
+                        in_progress: false,
+                        started_at: Some(1_700_000_000),
+                        finished_at: Some(1_700_000_001),
+                    },
+                );
+                published_tx
+                    .send(())
+                    .expect("test waits for the cycle-end publish");
+            });
+            CoordinatedCycle {
+                started: started_rx,
+                recorded: recorded_tx,
+                published: published_rx,
+                handle,
+            }
+        }
+
+        /// Block until the publisher marked the cycle started:
+        /// from here the decision runs while a cycle is in
+        /// progress — the contention is established, not raced.
+        fn wait_started(&self) {
+            self.started
+                .recv()
+                .expect("publisher marked the cycle started");
+        }
+
+        /// Tell the publisher the decision landed: it publishes
+        /// once at cycle end.
+        fn decision_recorded(&self) {
+            self.recorded
+                .send(())
+                .expect("publisher waits for the decision");
+        }
+
+        /// Block until the cycle-end publish landed, then join
+        /// the publisher thread: a publisher panic fails the
+        /// test here, never a silent pass.
+        fn wait_published(self) {
+            self.published
+                .recv()
+                .expect("publisher published at cycle end");
+            self.handle.join().expect("publisher thread");
+        }
+    }
+
+    #[test]
+    fn first_get_serves_seeded_state_under_publication_contention() {
+        // The first GET during a publication serves the seeded
+        // state, not a 503: the read loads the latest publication
+        // lock-free, so a publish in flight cannot make it miss.
+        // The contention is established by holding the live locks
+        // — the queue and observer locks the daemon holds for the
+        // whole of a cycle — across the GET, not by racing a
+        // publisher thread: no storm can start late (no overlap)
+        // or hold the locks through every attempt. (Before the
+        // fix, the try_lock miss fell through to the per-request
+        // take, which the cycle's queue lock also refused — 503
+        // on the very first request.)
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        let (state, _dir, _path) = decide_test_state();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut server_stream = listener.accept().unwrap().0;
+        client
+            .write_all(b"GET /api/queue HTTP/1.1\r\n\r\n")
+            .unwrap();
+        // Both live locks held across the GET, like a cycle in
+        // flight: the GET is handled only after the locks are
+        // held, so the 200 proves the seeded publication serves
+        // under contention.
+        let _queue_held = state.queue.lock().unwrap();
+        let _observer_held = state.observer.lock().unwrap();
+        let mut cached = None;
+        let mut budget_cached = None;
+        let mut config = live_config();
+        handle_connection(
+            &mut server_stream,
+            &state,
+            &mut cached,
+            &mut budget_cached,
+            &mut config,
+            &mut ConfigCache::default(),
+            &mut ScanCache::default(),
+        );
+        drop(server_stream);
+        drop(_queue_held);
+        drop(_observer_held);
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 200"),
+            "response was: {response}"
+        );
+        assert!(response.contains("esc-pkg"), "response was: {response}");
+    }
+
+    #[test]
+    fn decide_readback_survives_publication_contention() {
+        // A live decision read back under publication contention:
+        // the cycle-state update and the decision refresh are
+        // coordinated by handshake — the cycle starts, the
+        // decision lands while it is in progress (its save
+        // acquires the queue, which the publisher does not hold),
+        // then the cycle-end publish lands — and the readback
+        // after each step carries the decision. The decide runs
+        // exactly once: no retry lottery, and no later publish
+        // regresses the snapshot to the pre-decision one.
+        let (state, _dir, _path) = decide_test_state();
+        let cycle = CoordinatedCycle::start(&state);
+        cycle.wait_started();
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+            ),
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        // The refresh landed while the cycle was in progress: the
+        // publication carries the decision, and still shows the
+        // cycle started — the update really preceded the decide.
+        let published = state.read_published().expect("published state");
+        assert!(published.cycle.in_progress);
+        assert_eq!(published.cycle.started_at, Some(1_700_000_000));
+        let entry = published
+            .snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.package == "esc-pkg")
+            .expect("esc-pkg in the published snapshot");
+        assert_eq!(entry.status, "pending");
+        assert!(entry.handoff_decision.is_some());
+        cycle.decision_recorded();
+        cycle.wait_published();
+        // And the cycle-end publish did not regress it: the
+        // publication still carries the decision, now with the
+        // cycle finished.
+        let published = state.read_published().expect("published state");
+        assert!(!published.cycle.in_progress);
+        assert_eq!(published.cycle.finished_at, Some(1_700_000_001));
+        let entry = published
+            .snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.package == "esc-pkg")
+            .expect("esc-pkg in the published snapshot");
+        assert_eq!(entry.status, "pending");
+        assert!(entry.handoff_decision.is_some());
+        let get = route_decide_published_test(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/api/queue".to_string(),
+                query: Vec::new(),
+                body: Vec::new(),
+                content_type: None,
+            },
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(get.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&get.body).unwrap();
+        assert_eq!(queue_row_for(&body, "esc-pkg")["state"], "pending");
+    }
+
+    #[test]
+    fn review_decide_readback_survives_publication_contention() {
+        // The same readback on the review-decide endpoint: the
+        // recorded decision is in every publication the cycle
+        // serves, not only in the live queue — the cycle-state
+        // update, the refresh and the cycle-end publish in the
+        // same handshake order as the decide endpoint above.
+        let (state, _dir, _path) = decide_test_state();
+        let cycle = CoordinatedCycle::start(&state);
+        cycle.wait_started();
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+            ),
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        // The refresh landed while the cycle was in progress.
+        let published = state.read_published().expect("published state");
+        assert!(published.cycle.in_progress);
+        assert_eq!(published.cycle.started_at, Some(1_700_000_000));
+        let record = published
+            .snapshot
+            .reviews
+            .iter()
+            .find(|record| record.instance == "default" && record.reference == "obs:9")
+            .expect("obs:9 in the published snapshot");
+        assert_eq!(record.status, "terminal");
+        assert_eq!(record.human_decision.as_deref(), Some("approved"));
+        cycle.decision_recorded();
+        cycle.wait_published();
+        // And the cycle-end publish did not regress it.
+        let published = state.read_published().expect("published state");
+        assert!(!published.cycle.in_progress);
+        assert_eq!(published.cycle.finished_at, Some(1_700_000_001));
+        let record = published
+            .snapshot
+            .reviews
+            .iter()
+            .find(|record| record.instance == "default" && record.reference == "obs:9")
+            .expect("obs:9 in the published snapshot");
+        assert_eq!(record.status, "terminal");
+        assert_eq!(record.human_decision.as_deref(), Some("approved"));
+        let get = route_decide_published_test(
+            &HttpRequest {
+                method: "GET".to_string(),
+                path: "/api/queue".to_string(),
+                query: Vec::new(),
+                body: Vec::new(),
+                content_type: None,
+            },
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(get.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&get.body).unwrap();
+        assert_eq!(queue_row_for(&body, "obs:9")["state"], "terminal");
+    }
+
+    #[test]
+    fn snapshot_stamp_and_filed_sr_day_come_from_one_instant() {
+        // The snapshot's filed-SR count and its stamp derive
+        // from one captured timestamp: with the clock pinned to
+        // noon, a filing made at that instant counts for the
+        // snapshot's day, and the stamp falls on the same day.
+        // The midnight straddle — the clock advancing between
+        // two reads inside from_queue — is closed by
+        // construction (one `now` binding); this pins the
+        // boundary consistency it guarantees, so the budget
+        // panel's two day-derivations (the SR count and the
+        // review-action usage off snapshot_at) can never
+        // disagree.
+        let _clock = crate::observer::PinnedToday::pin_at((2026, 12, 16));
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue
+            .add(
+                test_entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &DryRun::new(false),
+            )
+            .unwrap();
+        queue
+            .mark_filed("foo", "1400001", &DryRun::new(false))
+            .unwrap();
+        let snapshot = QueueSnapshot::from_queue(&queue);
+        assert_eq!(snapshot.srs_filed_today, 1);
+        assert_eq!(
+            day_of_epoch(snapshot.snapshot_at),
+            day_of_epoch(crate::observer::pinned_now().expect("clock pinned"))
+        );
+    }
+
+    #[test]
+    fn decide_dry_run_does_not_refresh_the_published_queue() {
+        // A dry-run decision records nothing, so the publication
+        // must keep the pre-decision state: the refresh runs only
+        // after a live save.
+        let (state, _dir, _path) = decide_test_state();
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+            ),
+            &state,
+            &live_config(),
+            Some(true),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["outcome"], "would-record");
+        let published = state.read_published().expect("published state");
+        let entry = published
+            .snapshot
+            .entries
+            .iter()
+            .find(|entry| entry.package == "esc-pkg")
+            .expect("esc-pkg in the published snapshot");
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.handoff_decision.is_none());
     }
 
     #[test]
@@ -6660,6 +7544,344 @@ mod tests {
         assert_eq!(response.body, "request too large\n");
     }
 
+    /// The published state round-trips: publish seeds a snapshot
+    /// and budget take, marks the cycle finished with the poll
+    /// summary, and a later `mark_cycle_started` flips it to in
+    /// progress while keeping the finished stamp.
+    #[test]
+    fn published_state_round_trips() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let observer = test_observer(path.to_str().unwrap());
+        let state = UiState {
+            queue: Arc::new(Mutex::new(queue)),
+            observer: Arc::clone(&observer),
+            published: ArcSwap::from_pointee(PublishedState::default()),
+            config_path: "config.yaml".to_string(),
+            dry_run_override: None,
+        };
+        assert!(state.read_published().is_none());
+        let poll = PollSummary {
+            items: 7,
+            polled_forges: 1,
+            skipped_out_of_scope: 7,
+            ..Default::default()
+        };
+        {
+            let queue_guard = state.queue.lock().unwrap();
+            let observer_guard = observer.lock().unwrap();
+            state.publish(
+                &queue_guard,
+                &observer_guard,
+                Some(poll),
+                CycleStatus {
+                    in_progress: false,
+                    started_at: Some(1_700_000_000),
+                    finished_at: Some(1_700_000_300),
+                },
+            );
+        }
+        let published = state.read_published().expect("published state");
+        assert!(!published.cycle.in_progress);
+        assert_eq!(published.cycle.started_at, Some(1_700_000_000));
+        assert_eq!(published.cycle.finished_at, Some(1_700_000_300));
+        assert_eq!(published.poll.as_ref().unwrap().items, 7);
+        assert_eq!(published.poll.as_ref().unwrap().skipped_out_of_scope, 7);
+        state.mark_cycle_started(1_700_000_600);
+        let published = state.read_published().expect("published state");
+        assert!(published.cycle.in_progress);
+        assert_eq!(published.cycle.started_at, Some(1_700_000_600));
+        assert_eq!(published.cycle.finished_at, Some(1_700_000_300));
+        // A cycle that recorded no poll keeps the last one.
+        state.publish(
+            &state.queue.lock().unwrap(),
+            &observer.lock().unwrap(),
+            None,
+            CycleStatus {
+                in_progress: false,
+                started_at: Some(1_700_000_900),
+                finished_at: Some(1_700_001_200),
+            },
+        );
+        let published = state.read_published().expect("published state");
+        assert_eq!(published.poll.as_ref().unwrap().items, 7);
+        assert_eq!(published.cycle.finished_at, Some(1_700_001_200));
+    }
+
+    /// One HTTP GET over a fresh connection, read to close: the
+    /// socket tests' request/response round-trip, shared by the
+    /// tests that need two reads in a row.
+    fn http_get(port: u16, target: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(format!("GET {target} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    }
+
+    #[test]
+    fn server_serves_the_seeded_state_while_publishing() {
+        // The publish race, pinned: the read loads the latest
+        // publication lock-free, so a GET that lands while a
+        // publish swaps the slot in — queue and observer locks
+        // both held, like a cycle in flight — still serves the
+        // seeded dashboard instead of 503ing. There is no slot
+        // lock to hold and no kept publication to seed first:
+        // even the first GET under contention serves the seeded
+        // state, and the per-request fallback (which the held
+        // locks refuse) is never reached.
+        let path = crate::test_support::test_tmp_root().join(format!(
+            "freshcrab-webui-publish-race-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        queue
+            .add(
+                test_entry("seed-pkg", UpdateKind::Routine),
+                DedupChecks::none(),
+                &crate::dry_run::DryRun::new(false),
+            )
+            .unwrap();
+        let state = Arc::new(UiState {
+            queue: Arc::new(Mutex::new(queue)),
+            observer: test_observer(path.to_str().unwrap()),
+            config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            dry_run_override: None,
+            published: ArcSwap::from_pointee(PublishedState::default()),
+        });
+        {
+            let queue_guard = state.queue.lock().unwrap();
+            let observer_guard = state.observer.lock().unwrap();
+            state.publish(&queue_guard, &observer_guard, None, CycleStatus::default());
+        }
+        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
+        // Both GETs land with the cycle's locks held: the first
+        // proves the first GET serves the seeded state under
+        // contention, the second that a later GET does too.
+        let _queue_held = state.queue.lock().unwrap();
+        let _observer_held = state.observer.lock().unwrap();
+        let first = http_get(port, "/");
+        assert!(
+            first.starts_with("HTTP/1.1 200 OK\r\n"),
+            "got: {}",
+            sanitize_for_log(&first)
+        );
+        assert!(
+            first.contains("seed-pkg"),
+            "got: {}",
+            sanitize_for_log(&first)
+        );
+        let second = http_get(port, "/");
+        assert!(
+            second.starts_with("HTTP/1.1 200 OK\r\n"),
+            "got: {}",
+            sanitize_for_log(&second)
+        );
+        assert!(
+            second.contains("seed-pkg"),
+            "got: {}",
+            sanitize_for_log(&second)
+        );
+        drop(_queue_held);
+        drop(_observer_held);
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+    }
+
+    /// The dashboard renders the daemon status as-is: a cycle in
+    /// progress with its poll line, and the no-cycle-yet state
+    /// when nothing ran.
+    #[test]
+    fn dashboard_shows_cycle_and_poll_status() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let poll = PollSummary {
+            items: 7,
+            polled_forges: 1,
+            skipped_wrong_response: 1,
+            skipped_out_of_scope: 7,
+            ..Default::default()
+        };
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            None,
+            &CycleStatus {
+                in_progress: true,
+                started_at: Some(1_700_000_000),
+                finished_at: Some(1_700_000_300),
+            },
+            Some(&poll),
+        );
+        assert!(html.contains("Cycle in progress since"), "got: {html}");
+        assert!(
+            html.contains("Last poll: 7 items from 1 forge"),
+            "got: {html}"
+        );
+        assert!(html.contains("1 malformed"), "got: {html}");
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            None,
+            &CycleStatus::default(),
+            None,
+        );
+        assert!(html.contains("No cycle completed yet."), "got: {html}");
+        assert!(
+            html.contains("No poll recorded for the last cycle."),
+            "got: {html}"
+        );
+    }
+
+    /// The regression test for the empty dashboard: a seeded
+    /// published state serves 200 with the daemon state as-is
+    /// even while a cycle holds the queue lock — no request ever
+    /// needs to land between cycles.
+    #[test]
+    fn server_serves_published_snapshot_while_queue_locked() {
+        let path = crate::test_support::test_tmp_root().join(format!(
+            "freshcrab-webui-published-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+        let queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let observer = test_observer(path.to_str().unwrap());
+        let state = Arc::new(UiState {
+            queue: Arc::new(Mutex::new(queue)),
+            observer: Arc::clone(&observer),
+            published: ArcSwap::from_pointee(PublishedState::default()),
+            config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            dry_run_override: None,
+        });
+        {
+            let queue_guard = state.queue.lock().unwrap();
+            let observer_guard = observer.lock().unwrap();
+            state.publish(
+                &queue_guard,
+                &observer_guard,
+                Some(PollSummary {
+                    items: 7,
+                    polled_forges: 1,
+                    skipped_wrong_response: 1,
+                    skipped_out_of_scope: 7,
+                    ..Default::default()
+                }),
+                CycleStatus {
+                    in_progress: true,
+                    started_at: Some(1_700_000_000),
+                    finished_at: None,
+                },
+            );
+        }
+        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
+        let http_get = |raw: &str| -> String {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(raw.as_bytes()).unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).unwrap();
+            response
+        };
+        // Hold the queue lock for the whole request, like a cycle
+        // does: the published state must serve anyway.
+        let _held = state.queue.lock().unwrap();
+        let response = http_get("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            response.starts_with("HTTP/1.1 200 OK\r\n"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
+        assert!(
+            response.contains("freshcrab queue"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
+        assert!(
+            response.contains("Cycle in progress since"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
+        assert!(
+            response.contains("Last poll: 7 items from 1 forge"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
+        assert!(
+            response.contains("No items match these filters"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
+        let api = http_get("GET /api/queue HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert!(
+            api.starts_with("HTTP/1.1 200 OK\r\n"),
+            "got: {}",
+            sanitize_for_log(&api)
+        );
+        let body = api.split("\r\n\r\n").nth(1).expect("api body");
+        let json: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["cycle"]["in_progress"], true);
+        assert_eq!(json["poll"]["items"], 7);
+        assert_eq!(json["poll"]["skipped_wrong_response"], 1);
+        assert_eq!(json["poll"]["skipped_out_of_scope"], 7);
+    }
+
+    /// The defensive path stays: a UiState that was never seeded
+    /// still 503s when a cycle holds the queue lock.
+    #[test]
+    fn server_still_503s_when_nothing_published_and_queue_locked() {
+        let path = crate::test_support::test_tmp_root().join(format!(
+            "freshcrab-webui-nopublish-{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(format!("{}.lock", path.display()));
+        let queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let state = Arc::new(UiState {
+            queue: Arc::new(Mutex::new(queue)),
+            observer: test_observer(path.to_str().unwrap()),
+            published: ArcSwap::from_pointee(PublishedState::default()),
+            config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
+            dry_run_override: None,
+        });
+        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
+        let _held = state.queue.lock().unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(
+            response.starts_with("HTTP/1.1 503 Service Unavailable\r\n"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
+        assert!(
+            response.contains("no queue snapshot yet"),
+            "got: {}",
+            sanitize_for_log(&response)
+        );
+    }
+
     #[test]
     fn dashboard_pagination_hrefs_escape_ampersands() {
         let snapshot = canned_snapshot();
@@ -7048,6 +8270,7 @@ mod tests {
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            published: ArcSwap::from_pointee(PublishedState::default()),
         });
         let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
         let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
@@ -7102,6 +8325,7 @@ mod tests {
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            published: ArcSwap::from_pointee(PublishedState::default()),
         });
         let port = {
             let listener = TcpListener::bind("0.0.0.0:0").unwrap();
@@ -7157,6 +8381,7 @@ mod tests {
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            published: ArcSwap::from_pointee(PublishedState::default()),
         });
         let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "::1");
         let mut stream = TcpStream::connect((std::net::Ipv6Addr::LOCALHOST, port)).unwrap();
@@ -7199,6 +8424,7 @@ mod tests {
             observer: test_observer(path.to_str().unwrap()),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
+            published: ArcSwap::from_pointee(PublishedState::default()),
         });
         let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
         let request = |raw: &[u8]| -> String {
