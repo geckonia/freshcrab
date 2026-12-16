@@ -194,14 +194,14 @@ pub trait ObsGateway {
     /// then has no login to prove, never another instance's.
     fn acting_login(&self) -> Option<String>;
     /// The host of the Gitea instance this view reads
-    /// maintainership through: the host of its Gitea client's
-    /// base URL, with its explicit port when one is present,
+    /// maintainership through: the endpoint of its Gitea
+    /// client's base URL -- scheme, host and effective port --
     /// or None when the view carries no Gitea client.
-    /// A caller holding a scmsync URL compares its host against
-    /// this before reusing the view's maintainership — a URL on
-    /// another host must not read (or 404 into an abstain on)
-    /// this instance's file for that repo.
-    fn gitea_host(&self) -> Option<String>;
+    /// A caller holding a scmsync URL compares its endpoint
+    /// against this before reusing the view's maintainership
+    /// -- a URL on another endpoint must not read (or 404 into
+    /// an abstain on) this instance's file for that repo.
+    fn gitea_endpoint(&self) -> Option<String>;
     /// The packages a branch subproject holds, for the
     /// per-submission subproject collision check
     /// (`Worker::resolve_branch_project`): `None` when the project
@@ -635,39 +635,118 @@ pub(crate) fn is_missing_gitea_arm(err: &GeectlError) -> bool {
 }
 
 /// The endpoint of a scmsync URL, if it names one: the
-/// authority of a `scheme://` URL (minus any `user@`, keeping
-/// an explicit `:port` -- two instances on one host with
-/// different ports are different endpoints, and must never
-/// share maintainership), or the `user@host:` / `host:` prefix
-/// of a scp-like URL. None for a bare path, which names no
-/// host. A bracketed IPv6 host is kept whole: the colons inside
-/// `[2001:db8::1]` are address data, never a port separator,
-/// so two addresses in one prefix never collapse to the same
-/// host.
-pub fn scmsync_host(url: &str) -> Option<&str> {
-    if let Some((_, rest)) = url.split_once("://") {
+/// scheme, host and effective port of a `scheme://` URL
+/// (`https://forge` and `https://forge:443` are the same
+/// endpoint; `http://forge:80` is a different one -- the
+/// scheme is part of the identity, per geectl's same_api_url),
+/// or the bare host of a scp-like URL, which names no scheme
+/// and no port. Two instances on one host with different
+/// ports are different endpoints and must never share
+/// maintainership; a default port spelled out names the same
+/// endpoint as the bare host (`:443` for https, `:80` for
+/// http) -- the effective port is what compares. None for a
+/// bare path, which names no host. A bracketed IPv6 host is
+/// kept whole: the colons inside `[2001:db8::1]` are address
+/// data, never a port separator, so two addresses in one
+/// prefix never collapse to the same host. Scheme and host
+/// are lowercased: DNS hosts are case-insensitive, so the
+/// identity compares with plain equality. An scp-like URL
+/// carries no scheme, so its endpoint is the bare host: it
+/// matches no `scheme://` endpoint, and a scmsync URL in
+/// that form reports partial coverage instead of reading
+/// through an endpoint it cannot prove is the same service.
+pub fn scmsync_endpoint(url: &str) -> Option<String> {
+    if let Some((scheme, rest)) = url.split_once("://") {
         let authority = rest.split(['/', '#', '?']).next().unwrap_or("");
-        let host = authority.rsplit('@').next().unwrap_or(authority);
-        return if host.is_empty() { None } else { Some(host) };
+        let hostport = authority.rsplit('@').next().unwrap_or(authority);
+        let (host, port) = split_host_port(hostport);
+        if host.is_empty() {
+            return None;
+        }
+        // The effective port is what compares: a default port
+        // spelled out names the same endpoint as the bare host.
+        // The rule mirrors geectl's same_api_url -- its
+        // split_api_url and effective_port are not exported,
+        // so only the default-port rule lives here, not the
+        // parsing.
+        let scheme = scheme.to_ascii_lowercase();
+        let port = port
+            .filter(|port| !port.is_empty())
+            .or(match scheme.as_str() {
+                "https" => Some("443"),
+                "http" => Some("80"),
+                _ => None,
+            });
+        return Some(match port {
+            Some(port) => format!("{scheme}://{}:{port}", host.to_ascii_lowercase()),
+            None => format!("{scheme}://{}", host.to_ascii_lowercase()),
+        });
     }
     if let Some((prefix, _)) = scp_split(url) {
         if prefix.contains('@') || prefix.contains('.') {
             let hostport = prefix.rsplit('@').next().unwrap_or(prefix);
             let host = host_without_port(hostport);
-            return if host.is_empty() { None } else { Some(host) };
+            return if host.is_empty() {
+                None
+            } else {
+                Some(host.to_ascii_lowercase())
+            };
         }
     }
     None
+}
+
+/// The host and explicit port of a `[user@]host[:port]`
+/// authority: a bracketed IPv6 host runs to its closing
+/// bracket, so the colons inside `[2001:db8::1]` are address
+/// data, never a port separator. A bracket that never closes
+/// is malformed: the whole string is kept as the host with no
+/// port, so it can never compare equal to a well-formed host.
+/// Garbage after the closing bracket is malformed the same
+/// way: `https://[::1]garbage/...` is not the `https://[::1]`
+/// endpoint, so it is kept whole instead of being read as it.
+fn split_host_port(hostport: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = hostport.strip_prefix('[') {
+        return match rest.find(']') {
+            Some(close) => {
+                let after = &hostport[close + 2..];
+                if after.is_empty() || after.starts_with(':') {
+                    let host = &hostport[..close + 2];
+                    (host, after.strip_prefix(':'))
+                } else {
+                    // Garbage after the closing bracket is
+                    // malformed: the whole authority is kept as
+                    // the host with no port, so it can never
+                    // compare equal to a well-formed host.
+                    (hostport, None)
+                }
+            }
+            None => (hostport, None),
+        };
+    }
+    match hostport.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (hostport, None),
+    }
 }
 
 /// The host of a `[user@]host[:port]` authority without its
 /// port: a bracketed IPv6 host runs to its closing bracket. A
 /// bracket that never closes is malformed: the whole string is
 /// kept, so it can never compare equal to a well-formed host.
+/// Garbage after the closing bracket is malformed the same way:
+/// in scp form the separator colon was already cut, so anything
+/// after the bracket is garbage, not a port.
 fn host_without_port(hostport: &str) -> &str {
     if let Some(rest) = hostport.strip_prefix('[') {
         return match rest.find(']') {
-            Some(close) => &hostport[..close + 2],
+            Some(close) => {
+                if hostport[close + 2..].is_empty() {
+                    &hostport[..close + 2]
+                } else {
+                    hostport
+                }
+            }
             None => hostport,
         };
     }
@@ -952,9 +1031,9 @@ impl ObsGateway for GeectlObsGateway<'_> {
             _ => None,
         }
     }
-    fn gitea_host(&self) -> Option<String> {
+    fn gitea_endpoint(&self) -> Option<String> {
         self.gitea
-            .and_then(|gitea| scmsync_host(gitea.base_url()).map(str::to_string))
+            .and_then(|gitea| scmsync_endpoint(gitea.base_url()))
     }
     fn branch_subproject_packages(
         &self,
@@ -1422,28 +1501,58 @@ mod tests {
     /// segment: `[2001:db8::1]` and `[2001:db8::2]` are different
     /// endpoints, and the port after the bracket is part of the endpoint.
     #[test]
-    fn scmsync_host_keeps_bracketed_ipv6_whole() {
+    fn scmsync_endpoint_keeps_bracketed_ipv6_whole() {
         assert_eq!(
-            scmsync_host("https://[2001:db8::1]:8443/owner/repo"),
-            Some("[2001:db8::1]:8443")
+            scmsync_endpoint("https://[2001:db8::1]:8443/owner/repo"),
+            Some("https://[2001:db8::1]:8443".to_string())
         );
         assert_eq!(
-            scmsync_host("https://user:pass@[2001:db8::1]/owner/repo"),
-            Some("[2001:db8::1]")
+            scmsync_endpoint("https://user:pass@[2001:db8::1]/owner/repo"),
+            Some("https://[2001:db8::1]:443".to_string())
         );
         assert_eq!(
-            scmsync_host("git@[2001:db8::1]:owner/repo"),
-            Some("[2001:db8::1]")
+            scmsync_endpoint("git@[2001:db8::1]:owner/repo"),
+            Some("[2001:db8::1]".to_string())
         );
         assert_ne!(
-            scmsync_host("https://[2001:db8::1]/owner/repo"),
-            scmsync_host("https://[2001:db8::2]/owner/repo")
+            scmsync_endpoint("https://[2001:db8::1]/owner/repo"),
+            scmsync_endpoint("https://[2001:db8::2]/owner/repo")
         );
         // A plain host with a port keeps the port: the endpoint
         // is the identity, and two ports on one host differ.
         assert_eq!(
-            scmsync_host("https://src.opensuse.org:8443/owner/repo"),
-            Some("src.opensuse.org:8443")
+            scmsync_endpoint("https://src.opensuse.org:8443/owner/repo"),
+            Some("https://src.opensuse.org:8443".to_string())
+        );
+    }
+
+    /// Garbage after a closing bracket is malformed, not the
+    /// bare bracketed host: `https://[::1]garbage/...` is a
+    /// different endpoint from `https://[::1]/...`, in both the
+    /// `://` form and the scp-like form -- and the malformed
+    /// endpoint still names an endpoint, so the endpoint check
+    /// rejects it instead of reading through it as a bare path.
+    #[test]
+    fn scmsync_endpoint_rejects_garbage_after_closing_bracket() {
+        assert_eq!(
+            scmsync_endpoint("https://[::1]garbage/team/pkg"),
+            Some("https://[::1]garbage:443".to_string())
+        );
+        assert_ne!(
+            scmsync_endpoint("https://[::1]garbage/team/pkg"),
+            scmsync_endpoint("https://[::1]/team/pkg")
+        );
+        assert_ne!(
+            scmsync_endpoint("https://[::1]garbage:8443/team/pkg"),
+            scmsync_endpoint("https://[::1]:8443/team/pkg")
+        );
+        assert_eq!(
+            scmsync_endpoint("git@[::1]garbage:owner/repo"),
+            Some("[::1]garbage".to_string())
+        );
+        assert_ne!(
+            scmsync_endpoint("git@[::1]garbage:owner/repo"),
+            scmsync_endpoint("git@[::1]:owner/repo")
         );
     }
 
@@ -1451,19 +1560,67 @@ mod tests {
     /// on one host with different ports are different endpoints,
     /// and the same host without a port is the same endpoint.
     #[test]
-    fn scmsync_host_keeps_explicit_ports_distinct() {
+    fn scmsync_endpoint_keeps_explicit_ports_distinct() {
         assert_eq!(
-            scmsync_host("https://host.example:8443/owner/repo"),
-            Some("host.example:8443")
+            scmsync_endpoint("https://host.example:8443/owner/repo"),
+            Some("https://host.example:8443".to_string())
         );
         assert_ne!(
-            scmsync_host("https://host.example:8443/owner/repo"),
-            scmsync_host("https://host.example:9443/owner/repo")
+            scmsync_endpoint("https://host.example:8443/owner/repo"),
+            scmsync_endpoint("https://host.example:9443/owner/repo")
         );
         assert_eq!(
-            scmsync_host("https://host.example/owner/repo"),
-            scmsync_host("https://host.example/owner/other")
+            scmsync_endpoint("https://host.example/owner/repo"),
+            scmsync_endpoint("https://host.example/owner/other")
         );
+    }
+
+    /// A default port spelled out names the same endpoint as
+    /// the bare host: the effective port is what compares, per
+    /// geectl's same_api_url -- https :443 and http :80 are
+    /// the scheme defaults, any other explicit port stays
+    /// distinct. The scheme itself is part of the identity:
+    /// http on :80 and https on :443 are different services on
+    /// one host, never the same endpoint.
+    #[test]
+    fn scmsync_endpoint_default_port_spelling_is_the_same_endpoint() {
+        assert_eq!(
+            scmsync_endpoint("https://host.example:443/owner/repo"),
+            scmsync_endpoint("https://host.example/owner/repo")
+        );
+        assert_eq!(
+            scmsync_endpoint("http://host.example:80/owner/repo"),
+            scmsync_endpoint("http://host.example/owner/repo")
+        );
+        assert_eq!(
+            scmsync_endpoint("https://[2001:db8::1]:443/owner/repo"),
+            scmsync_endpoint("https://[2001:db8::1]/owner/repo")
+        );
+        assert_ne!(
+            scmsync_endpoint("https://host.example:8443/owner/repo"),
+            scmsync_endpoint("https://host.example/owner/repo")
+        );
+        assert_ne!(
+            scmsync_endpoint("http://host.example:443/owner/repo"),
+            scmsync_endpoint("http://host.example/owner/repo")
+        );
+        assert_ne!(
+            scmsync_endpoint("http://host.example/owner/repo"),
+            scmsync_endpoint("https://host.example/owner/repo")
+        );
+        assert_ne!(
+            scmsync_endpoint("http://host.example:80/owner/repo"),
+            scmsync_endpoint("https://host.example:443/owner/repo")
+        );
+        // Scheme and host fold case: the identity is
+        // lowercased, so a mixed-case spelling still matches.
+        assert_eq!(
+            scmsync_endpoint("HTTPS://HOST.EXAMPLE/owner/repo"),
+            scmsync_endpoint("https://host.example/owner/repo")
+        );
+        // A bare path names no host and no endpoint.
+        assert_eq!(scmsync_endpoint("owner/repo"), None);
+        assert_eq!(scmsync_endpoint(""), None);
     }
     use super::*;
     use crate::http::FakeHttpClient;
