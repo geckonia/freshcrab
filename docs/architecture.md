@@ -657,8 +657,11 @@ processes or machines.
    the collectors in priority order, confirms the candidate version,
    compares it against the Factory version with proper RPM version
    comparison, and emits a queue entry when the upstream version is
-   newer. Report-only by default: it queues and reports, and files
-   nothing.
+   newer. Per-package overrides (`package_overrides:`) narrow what
+   counts as a candidate for a package — a skipped package never
+   yields an entry, a pinned candidate notes instead of queueing —
+   and the notes ride the report-only feed. Report-only by default:
+   it queues and reports, and files nothing.
 2. **Queue** (`src/queue.rs`). The one queue store holds one entry
    per package behind, with a status (pending / in_progress / done /
    blocked / escalated). Before an entry is added, the deduplication
@@ -1129,7 +1132,7 @@ every value is labelled store-read.
 ## Layout
 
 ```
-config.yaml            broad defaults; exclusions; concurrency; SR cap; kill switch; planner schedule; observer budgets
+config.yaml            broad defaults; exclusions; package overrides; concurrency; SR cap; kill switch; planner schedule; observer budgets
 Dockerfile             multi-stage: build the static binary, then a minimal
                        image with the binary + distro worker tools
 .github/workflows/

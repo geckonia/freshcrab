@@ -41,6 +41,24 @@ fn targets_parse_and_gate() {
 }
 
 #[test]
+fn package_overrides_parse_and_reject() {
+    let cfg = load_config_text(
+        "package_overrides:\n  foo:\n    pin: 1.9\n  bar:\n    skip: deliberately pinned\n",
+    )
+    .unwrap();
+    assert_eq!(cfg.package_overrides.len(), 2);
+    assert_eq!(
+        cfg.package_override("foo").unwrap().pin.as_deref(),
+        Some("1.9")
+    );
+    assert_eq!(
+        cfg.package_override("bar").unwrap().skip.as_deref(),
+        Some("deliberately pinned")
+    );
+    assert!(load_config_text("package_overrides:\n  foo:\n    bogus: 1\n").is_err());
+}
+
+#[test]
 fn dry_run_flag_parses() {
     let cfg = load_config_text("dry_run: false\n").unwrap();
     assert!(!cfg.dry_run);
