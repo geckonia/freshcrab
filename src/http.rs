@@ -316,6 +316,10 @@ pub struct PypiCacheStats {
     /// validator no longer validates, so the body is replaced).
     /// HTTP error statuses never count here: ureq surfaces 4xx/5xx
     /// as `Err(StatusCode)` and `get_pypi` returns them as errors.
+    /// The count lands once the replacement body has been read — a
+    /// 200 whose body never arrives counts nothing — but it does not
+    /// wait for admission: a conditional 200 counts even with
+    /// `no-store`, where the body is served but never stored.
     pub stale: u64,
     /// Unconditional retries issued after the conditional leg did
     /// not reuse the cache: a 412, a redirect, or a 304 whose
@@ -375,6 +379,10 @@ impl UreqClient {
                 .map_err(map_ureq_error)
         };
         let cached = self.pypi.lock().unwrap().remove(url);
+        // A conditional 2xx replaces the cached body, but only once
+        // that body has been read — counting at the match arm below
+        // would also count a 200 whose body never arrives.
+        let mut stale_pending = false;
         let mut response = if let Some(entry) = cached {
             // ureq forwards custom headers across redirects. Restart bare instead.
             match request()
@@ -394,7 +402,7 @@ impl UreqClient {
                     return Ok(body);
                 }
                 Ok(r) if !r.status().is_redirection() => {
-                    self.stats.lock().unwrap().stale += 1;
+                    stale_pending = true;
                     r
                 }
                 Ok(_) | Err(ureq::Error::StatusCode(412)) => {
@@ -414,6 +422,9 @@ impl UreqClient {
             .body_mut()
             .read_to_string()
             .map_err(|e| HttpError::Other(e.to_string()))?;
+        if stale_pending {
+            self.stats.lock().unwrap().stale += 1;
+        }
         if response.status() == 200
             && body.len() <= 128 * 1024
             && response.get_redirect_history().is_none_or(|h| h.len() == 1)
@@ -1569,6 +1580,69 @@ mod tests {
                 assert_eq!(stats.stale, 0);
                 assert_eq!(stats.retries, 0);
                 assert_eq!(client.pypi.lock().unwrap().len(), 0);
+            },
+        );
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].contains("if-none-match: \"a\""));
+    }
+
+    #[test]
+    fn conditional_200_with_no_store_is_stale() {
+        // #713: a conditional 200 counts as `stale` once its body
+        // has been read — even with `Cache-Control: no-store`, where
+        // the body is served but never admitted, so the next call
+        // misses again instead of revalidating. The positive count
+        // sits alongside the HTTP-error zero case: a 404 on the same
+        // leg counts nothing, a conditional 200 counts one.
+        let requests = scripted_gets(
+            &[
+                "200 OK\r\nETag: \"a\"\r\n\r\none",
+                "200 OK\r\nETag: \"b\"\r\nCache-Control: no-store\r\n\r\ntwo",
+                "200 OK\r\nETag: \"c\"\r\n\r\nthree",
+            ],
+            |client, url| {
+                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                assert_eq!(client.get_pypi(url).unwrap(), "two");
+                let stats = client.pypi_cache_stats();
+                assert_eq!(stats.requests, 2);
+                assert_eq!(stats.hits, 0);
+                assert_eq!(stats.stale, 1);
+                assert_eq!(stats.retries, 0);
+                // The no-store body was never admitted: the next call
+                // fetches unconditionally instead of revalidating.
+                assert_eq!(client.pypi.lock().unwrap().len(), 0);
+                assert_eq!(client.get_pypi(url).unwrap(), "three");
+                let stats = client.pypi_cache_stats();
+                assert_eq!(stats.requests, 3);
+                assert_eq!(stats.misses, 2);
+                assert_eq!(stats.stale, 1);
+            },
+        );
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1].contains("if-none-match: \"a\""));
+        assert!(!requests[2].contains("if-"));
+    }
+
+    #[test]
+    fn truncated_conditional_200_body_is_not_stale() {
+        // #713: a conditional 200 whose body never arrives counts
+        // nothing — the increment moved past the body read, so a
+        // truncated body (fewer bytes than `Content-Length`, then
+        // close) leaves `stale` at zero instead of counting a
+        // replacement that never happened.
+        let requests = scripted_gets(
+            &[
+                "200 OK\r\nETag: \"a\"\r\n\r\none",
+                "200 OK\r\nETag: \"b\"\r\nContent-Length: 100\r\n\r\nshort",
+            ],
+            |client, url| {
+                assert_eq!(client.get_pypi(url).unwrap(), "one");
+                assert!(client.get_pypi(url).is_err());
+                let stats = client.pypi_cache_stats();
+                assert_eq!(stats.requests, 2);
+                assert_eq!(stats.hits, 0);
+                assert_eq!(stats.stale, 0);
+                assert_eq!(stats.retries, 0);
             },
         );
         assert_eq!(requests.len(), 2);
