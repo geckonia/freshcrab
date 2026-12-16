@@ -520,9 +520,8 @@ flowchart TD
   per-consumer.
 - Fail-closed throughout: a failed signal read is never read as
   green; a malformed forge response bails out with a wrong-response
-  error carrying the trace; a missing credential fails the dedup
-  check and the package is skipped, never queued on an unchecked
-  dedup.
+  error carrying the trace; a missing credential fails the OBS client
+  construction, so the run exits before any package is queued on an unchecked dedup.
 - Discovery never reports "nothing pending" from a partial read: a
   failed forge leg reads UNKNOWN, a lost updater source degrades to
   the remaining sources with a WARNING and a coverage verdict, and a
@@ -995,14 +994,18 @@ GitHub and GitLab tokens are injected via environment variables
 (GitHub Actions secrets in CI, podman secrets in the container). Every run,
 report-only included, needs OBS credentials: since geectl 0.4.0 no anonymous
 OBS client is built, so the Factory and devel-project reads are authenticated
-reads. The open-submit-request dedup check uses the OBS search
-API, which has no public equivalent — without credentials it fails and
-the package is skipped (fail-closed) instead of being queued on an
-unchecked dedup. The credentials are read from the `GEECTL_OBS_USERNAME` /
-`GEECTL_OBS_PASSWORD` environment variables (or `GEECTL_OBS_APIKEY[_FILE]`);
-the search uses them (HTTP Basic auth) when present, and filing a submit
-request requires them (the OBS API accepts HTTP Basic auth). Geectl never
-reads an oscrc file. The GitHub and
+reads. The credentials for the default instance resolve through geectl's
+per-URL resolver over the config file's `[instances]` table and the
+environment — the alias variables and the `_FILE` variants work the same
+for the watcher, the pipeline, and the review queue, and an API key
+(`GEECTL_OBS_APIKEY[_FILE]`) authenticates with a Bearer <redacted> while a
+username/password pair uses HTTP Basic auth. Without any credentials the
+OBS client cannot be constructed at all, so the run fails at startup
+before any package is processed — there is no per-package anonymous
+dedup search, and no package is queued on an unchecked dedup. The
+open-submit-request dedup check uses the OBS search API, which has no
+public equivalent, and filing a submit request requires credentials too.
+Geectl never reads an oscrc file. The GitHub and
 GitLab tokens come from `GITHUB_TOKEN` and `GITLAB_TOKEN` for the
 default host, and `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` per
 host; empty or unset reads that host unconfigured, and the tokens are never stored
