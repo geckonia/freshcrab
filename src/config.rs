@@ -1922,6 +1922,12 @@ pub fn upsert_priority_override(text: &str, handle: &str, priority: Priority) ->
 /// handle rule is the shared one (see `valid_override_handle`); the
 /// write is refused when the result would not validate or would not
 /// read back at the stored priority. Returns the stored priority.
+/// How many times a priority write re-reads and retries when a
+/// concurrent writer lands between the revision read and the guard
+/// acquisition. The window is one guard acquisition, so contention
+/// is rare; past this the caller retries the whole call.
+const GUARDED_EDIT_RETRIES: usize = 3;
+
 pub fn set_priority_override(
     path: &std::path::Path,
     handle: &str,
@@ -1932,19 +1938,477 @@ pub fn set_priority_override(
             "invalid handle {handle:?}: must be non-empty with no whitespace"
         )));
     }
+    // The write is guarded, like the scope apply below: the upsert
+    // is computed from the text read inside the guard lock, so a
+    // concurrent scope or priority write cannot be lost. A stale
+    // revision re-reads and retries; a missing file still refuses
+    // exactly as before.
+    for _ in 0..GUARDED_EDIT_RETRIES {
+        let Some(revision) = config_revision(path)? else {
+            return Err(ConfigError(format!(
+                "cannot read config file {path:?}: no such file"
+            )));
+        };
+        let expected = (
+            Some(revision.as_system_time()),
+            Some(revision.content_hash),
+        );
+        match crate::atomic::guarded_edit(path, Some(expected), None, |text| {
+            let updated = upsert_priority_override(text, handle, priority);
+            let config = load_config_text(&updated).map_err(|e| {
+                format!("prioritize would leave the config invalid: {e}")
+            })?;
+            if config.priority_override(handle) != Some(priority) {
+                return Err(format!(
+                    "prioritize would leave {handle} at another priority: refusing to write"
+                ));
+            }
+            Ok(updated)
+        })
+        .map_err(|e| ConfigError(e))?
+        {
+            crate::atomic::GuardedEdit::Applied => return Ok(priority),
+            crate::atomic::GuardedEdit::Stale => continue,
+        }
+    }
+    Err(ConfigError(format!(
+        "cannot store priority override for {handle:?}: the config changed under the write, retry"
+    )))
+}
+
+/// A config file revision: the mtime and content hash of one load,
+/// for the optimistic-concurrency guard. The fingerprint is opaque
+/// and process-scoped (the hash is the guarded-write hash): a
+/// daemon restart invalidates outstanding previews, which then
+/// fail closed with a stale revision instead of writing over
+/// content the preview never saw.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfigRevision {
+    pub mtime_secs: u64,
+    pub mtime_nanos: u32,
+    pub content_hash: u64,
+}
+
+impl ConfigRevision {
+    fn from_parts(mtime: std::time::SystemTime, hash: u64) -> Self {
+        let duration = mtime
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self {
+            mtime_secs: duration.as_secs(),
+            mtime_nanos: duration.subsec_nanos(),
+            content_hash: hash,
+        }
+    }
+
+    fn as_system_time(&self) -> std::time::SystemTime {
+        std::time::UNIX_EPOCH
+            + std::time::Duration::new(self.mtime_secs, self.mtime_nanos)
+    }
+
+    /// The revision as one fingerprint string for logs and the API.
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "{}.{:09}.{:016x}",
+            self.mtime_secs, self.mtime_nanos, self.content_hash
+        )
+    }
+}
+
+/// Read the revision of the config file at `path`: `None` when the
+/// file is missing, an error when it cannot be read.
+pub fn config_revision(
+    path: &std::path::Path,
+) -> Result<Option<ConfigRevision>, ConfigError> {
+    let Some((bytes, mtime)) =
+        crate::atomic::read_guarded_version(path, None).map_err(ConfigError)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ConfigRevision::from_parts(
+        mtime,
+        crate::atomic::hash_bytes(&bytes),
+    )))
+}
+
+/// The updater scope mode: which package set the daemon watches.
+/// `Explicit` names packages; `MaintainedOnly` (an empty list with
+/// `watch_all_packages` off) watches only the packages the acting
+/// user maintains; `WatchAll` (an empty list with it on) watches
+/// all of Factory except the exclusions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeMode {
+    Explicit,
+    MaintainedOnly,
+    WatchAll,
+}
+
+impl ScopeMode {
+    pub fn of(config: &Config) -> Self {
+        if !config.packages.is_empty() {
+            Self::Explicit
+        } else if config.watch_all_packages {
+            Self::WatchAll
+        } else {
+            Self::MaintainedOnly
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Explicit => "explicit",
+            Self::MaintainedOnly => "maintained-only",
+            Self::WatchAll => "watch-all",
+        }
+    }
+}
+
+/// One scope edit: typed additions and removals for the `packages:`
+/// and `exclusions:` lists, plus an optional new value for
+/// `watch_all_packages`. A removal names a package even when it is
+/// not listed (a no-op); an addition that is already listed is a
+/// no-op too. The preview reports exactly what changes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ScopeEdit {
+    pub add_packages: Vec<String>,
+    pub remove_packages: Vec<String>,
+    pub add_exclusions: Vec<String>,
+    pub remove_exclusions: Vec<String>,
+    pub watch_all_packages: Option<bool>,
+}
+
+/// The result of previewing a scope edit against the config text
+/// the caller read: the proposed scope, the exact changes, whether
+/// the proposal broadens the scope (and so needs explicit
+/// confirmation at apply time), and the token the apply must
+/// present — the hash of the proposed config text, so an apply
+/// binds to exactly this preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopePreview {
+    pub revision: ConfigRevision,
+    pub current_mode: ScopeMode,
+    pub proposed_mode: ScopeMode,
+    pub proposed_packages: Vec<String>,
+    pub proposed_exclusions: Vec<String>,
+    pub proposed_watch_all: bool,
+    pub added_packages: Vec<String>,
+    pub removed_packages: Vec<String>,
+    pub added_exclusions: Vec<String>,
+    pub removed_exclusions: Vec<String>,
+    pub watch_all_changed: bool,
+    pub expands_scope: bool,
+    pub preview_token: String,
+    pub proposed_text: String,
+}
+
+/// The value of one `- item` line in a top-level list block:
+/// the comment stripped, the marker removed, the scalar unquoted.
+/// A line that is not an item (a comment-only or blank line)
+/// names nothing.
+fn list_item_value(line: &str) -> Option<String> {
+    let trimmed = strip_comment(line).trim_start();
+    let item = trimmed.strip_prefix("- ")?.trim();
+    if item.is_empty() {
+        return None;
+    }
+    Some(unquote(item).to_string())
+}
+
+/// Replace the items of the top-level list `key` (`packages:`,
+/// `exclusions:`) with `items`, preserving the header line
+/// (including any trailing comment), comment-only lines in the
+/// block, and the lines — comments included — of surviving items;
+/// removed items are dropped and new items appended at the end of
+/// the block. An empty `items` keeps a bare header when one exists
+/// and adds nothing when the key is absent.
+pub fn upsert_scope_list(text: &str, key: &str, items: &[String]) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let header = lines.iter().position(|l| {
+        !l.starts_with(' ')
+            && !l.starts_with('\t')
+            && match strip_comment(l).split_once(':') {
+                Some((k, rest)) => k.trim() == key && rest.trim().is_empty(),
+                None => false,
+            }
+    });
+    let Some(header) = header else {
+        if items.is_empty() {
+            return text.to_string();
+        }
+        if !lines.is_empty() {
+            lines.push(String::new());
+        }
+        lines.push(format!("{key}:"));
+        for item in items {
+            lines.push(format!("  - {item}"));
+        }
+        return join_config_lines(&lines);
+    };
+    // The block runs from the header to the next top-level key or
+    // the end of the file — the same rule as the priority upsert.
+    let mut end = lines.len();
+    for (i, line) in lines.iter().enumerate().skip(header + 1) {
+        let stripped = strip_comment(line);
+        let trimmed = stripped.trim_start();
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        if !indented && !trimmed.is_empty() && !trimmed.starts_with("- ") {
+            end = i;
+            break;
+        }
+    }
+    let mut kept: Vec<String> = Vec::new();
+    let mut surviving: Vec<String> = Vec::new();
+    for line in &lines[header + 1..end] {
+        match list_item_value(line) {
+            Some(value) if items.iter().any(|item| item == &value) => {
+                kept.push(line.clone());
+                surviving.push(value);
+            }
+            Some(_) => {}
+            None => kept.push(line.clone()),
+        }
+    }
+    let mut out: Vec<String> = lines[..=header].to_vec();
+    out.append(&mut kept);
+    for item in items {
+        if !surviving.iter().any(|value| value == item) {
+            out.push(format!("  - {item}"));
+        }
+    }
+    out.extend_from_slice(&lines[end..]);
+    join_config_lines(&out)
+}
+
+/// Replace the value of the top-level scalar `key`
+/// (`watch_all_packages: true`), preserving indentation and any
+/// trailing comment; append `key: value` when the key is absent.
+fn upsert_scope_scalar(text: &str, key: &str, value: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    for line in lines.iter_mut() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        let Some((k, _)) = strip_comment(line).split_once(':') else {
+            continue;
+        };
+        if k.trim() != key {
+            continue;
+        }
+        let colon = line.find(':').unwrap_or_default();
+        let stripped_len = strip_comment(line).len();
+        let comment = line[stripped_len..].to_string();
+        *line = format!("{} {value}{comment}", &line[..=colon]);
+        return join_config_lines(&lines);
+    }
+    if !lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines.push(format!("{key}: {value}"));
+    join_config_lines(&lines)
+}
+
+/// Preview a scope edit against config `text` at `revision`: the
+/// proposed lists and mode, the exact changes, and whether the
+/// proposal broadens the scope. Broadening is a mode change to
+/// `watch-all` from anything else, or from an explicit list to
+/// maintained-only (an unbounded set instead of a named one);
+/// adding named packages is bounded and explicit, so it never
+/// counts. The proposal is validated exactly like a load, and
+/// must read back at the proposed values — a line edit the loader
+/// disagrees with refuses here, before anything is written.
+pub fn scope_preview(
+    text: &str,
+    revision: ConfigRevision,
+    edit: &ScopeEdit,
+) -> Result<ScopePreview, ConfigError> {
+    let current = load_config_text(text)?;
+    for name in edit
+        .add_packages
+        .iter()
+        .chain(&edit.remove_packages)
+        .chain(&edit.add_exclusions)
+        .chain(&edit.remove_exclusions)
+    {
+        if !valid_package_entry(name) {
+            return Err(ConfigError(format!(
+                "invalid package entry {name:?}: expected a valid OBS package name or a qualified repository (project/package, or a nested path)"
+            )));
+        }
+    }
+    let mut proposed_packages: Vec<String> = current
+        .packages
+        .iter()
+        .filter(|p| !edit.remove_packages.iter().any(|r| r == *p))
+        .cloned()
+        .collect();
+    for item in &edit.add_packages {
+        if !proposed_packages.iter().any(|p| p == item) {
+            proposed_packages.push(item.clone());
+        }
+    }
+    let mut proposed_exclusions: Vec<String> = current
+        .exclusions
+        .iter()
+        .filter(|e| !edit.remove_exclusions.iter().any(|r| r == *e))
+        .cloned()
+        .collect();
+    for item in &edit.add_exclusions {
+        if !proposed_exclusions.iter().any(|e| e == item) {
+            proposed_exclusions.push(item.clone());
+        }
+    }
+    let proposed_watch_all = edit
+        .watch_all_packages
+        .unwrap_or(current.watch_all_packages);
+    let mut proposed_text = upsert_scope_list(text, "packages", &proposed_packages);
+    proposed_text = upsert_scope_list(&proposed_text, "exclusions", &proposed_exclusions);
+    if edit.watch_all_packages.is_some() {
+        proposed_text = upsert_scope_scalar(
+            &proposed_text,
+            "watch_all_packages",
+            if proposed_watch_all { "true" } else { "false" },
+        );
+    }
+    let proposed = load_config_text(&proposed_text).map_err(|e| {
+        ConfigError(format!("scope edit would leave the config invalid: {e}"))
+    })?;
+    if proposed.packages != proposed_packages
+        || proposed.exclusions != proposed_exclusions
+        || proposed.watch_all_packages != proposed_watch_all
+    {
+        return Err(ConfigError(
+            "scope edit would not read back at the proposed scope: refusing to write"
+                .to_string(),
+        ));
+    }
+    let current_mode = ScopeMode::of(&current);
+    let proposed_mode = ScopeMode::of(&proposed);
+    let added_packages: Vec<String> = proposed_packages
+        .iter()
+        .filter(|p| !current.packages.iter().any(|c| c == *p))
+        .cloned()
+        .collect();
+    let removed_packages: Vec<String> = current
+        .packages
+        .iter()
+        .filter(|p| !proposed_packages.iter().any(|c| c == *p))
+        .cloned()
+        .collect();
+    let added_exclusions: Vec<String> = proposed_exclusions
+        .iter()
+        .filter(|e| !current.exclusions.iter().any(|c| c == *e))
+        .cloned()
+        .collect();
+    let removed_exclusions: Vec<String> = current
+        .exclusions
+        .iter()
+        .filter(|e| !proposed_exclusions.iter().any(|c| c == *e))
+        .cloned()
+        .collect();
+    let expands_scope = (current_mode != ScopeMode::WatchAll
+        && proposed_mode == ScopeMode::WatchAll)
+        || (current_mode == ScopeMode::Explicit
+            && proposed_mode == ScopeMode::MaintainedOnly);
+    Ok(ScopePreview {
+        revision,
+        current_mode,
+        proposed_mode,
+        proposed_packages,
+        proposed_exclusions,
+        proposed_watch_all,
+        added_packages,
+        removed_packages,
+        added_exclusions,
+        removed_exclusions,
+        watch_all_changed: proposed_watch_all != current.watch_all_packages,
+        expands_scope,
+        preview_token: format!(
+            "{:016x}",
+            crate::atomic::hash_bytes(proposed_text.as_bytes())
+        ),
+        proposed_text,
+    })
+}
+
+/// What an applied scope edit stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScopeApplied {
+    pub revision: ConfigRevision,
+    pub packages: Vec<String>,
+    pub exclusions: Vec<String>,
+    pub watch_all_packages: bool,
+    pub mode: ScopeMode,
+}
+
+/// Whether a scope apply landed or the config changed under the
+/// caller: `Stale` means re-preview against the new revision —
+/// the file is untouched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScopeApplyOutcome {
+    Applied(ScopeApplied),
+    Stale,
+}
+
+/// Apply a previewed scope edit: the edit is recomputed from the
+/// text read inside the guard lock, and the write lands only when
+/// that text still matches `expected` and hashes to `token` — the
+/// preview the client confirmed. A concurrent priority or scope
+/// write between the preview and the apply reports `Stale` and
+/// writes nothing; an edit the guarded text disagrees with (a
+/// token mismatch, an invalid result) is an error, never a write.
+/// After the write the file is read back and the stored scope
+/// must equal the proposed one.
+pub fn apply_scope_edit(
+    path: &std::path::Path,
+    expected: &ConfigRevision,
+    token: &str,
+    edit: &ScopeEdit,
+) -> Result<ScopeApplyOutcome, ConfigError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| ConfigError(format!("cannot read config file {path:?}: {e}")))?;
-    let updated = upsert_priority_override(&text, handle, priority);
-    let config = load_config_text(&updated)
-        .map_err(|e| ConfigError(format!("prioritize would leave the config invalid: {e}")))?;
-    if config.priority_override(handle) != Some(priority) {
-        return Err(ConfigError(format!(
-            "prioritize would leave {handle} at another priority: refusing to write"
-        )));
+    let preview = scope_preview(&text, *expected, edit)?;
+    let expected_pair = (
+        Some(expected.as_system_time()),
+        Some(expected.content_hash),
+    );
+    let outcome = crate::atomic::guarded_edit(path, Some(expected_pair), None, |text| {
+        let guarded = scope_preview(text, *expected, edit)
+            .map_err(|e| e.to_string())?;
+        if guarded.preview_token != token {
+            return Err(
+                "preview token does not match the current config: re-preview before applying"
+                    .to_string(),
+            );
+        }
+        Ok(guarded.proposed_text)
+    })
+    .map_err(ConfigError)?;
+    match outcome {
+        crate::atomic::GuardedEdit::Stale => Ok(ScopeApplyOutcome::Stale),
+        crate::atomic::GuardedEdit::Applied => {
+            let config = load_config(path.to_str().unwrap())?;
+            if config.packages != preview.proposed_packages
+                || config.exclusions != preview.proposed_exclusions
+                || config.watch_all_packages != preview.proposed_watch_all
+            {
+                return Err(ConfigError(
+                    "scope edit did not read back at the proposed scope: refusing to confirm"
+                        .to_string(),
+                ));
+            }
+            let revision = config_revision(path)?.ok_or_else(|| {
+                ConfigError(format!("cannot read config file {path:?} after apply"))
+            })?;
+            let mode = ScopeMode::of(&config);
+            Ok(ScopeApplyOutcome::Applied(ScopeApplied {
+                revision,
+                packages: config.packages,
+                exclusions: config.exclusions,
+                watch_all_packages: config.watch_all_packages,
+                mode,
+            }))
+        }
     }
-    crate::atomic::atomic_write(path, &updated)
-        .map_err(|e| ConfigError(format!("cannot write config file {path:?}: {e}")))?;
-    Ok(priority)
 }
 
 /// Join config lines back into file text. The output always
@@ -4744,6 +5208,291 @@ mod tests {
         let path = dir.path().join("missing.yaml");
         assert!(set_priority_override(&path, "vim", Priority::Security).is_err());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn upsert_scope_list_text() {
+        // No list yet: the block is appended at the end of the file.
+        let out = upsert_scope_list("", "packages", &["curl".to_string()]);
+        assert_eq!(out, "packages:\n  - curl\n");
+        assert!(load_config_text(&out).is_ok());
+        // An absent key with no items adds nothing.
+        assert_eq!(upsert_scope_list("concurrency: 3\n", "packages", &[]), "concurrency: 3\n");
+        // A surviving item keeps its line — trailing comment included
+        // — a removed item is dropped, and additions append.
+        let out = upsert_scope_list(
+            "packages:\n  - curl # keep me\n  - git\nconcurrency: 3\n",
+            "packages",
+            &["curl".to_string(), "vim".to_string()],
+        );
+        assert_eq!(
+            out,
+            "packages:\n  - curl # keep me\n  - vim\nconcurrency: 3\n"
+        );
+        assert!(load_config_text(&out).is_ok());
+        // Emptying the list keeps a bare header; the next key is untouched.
+        let out = upsert_scope_list(
+            "packages:\n  - curl\nconcurrency: 3\n",
+            "packages",
+            &[],
+        );
+        assert_eq!(out, "packages:\nconcurrency: 3\n");
+        assert!(load_config_text(&out).is_ok());
+        // A comment-only line inside the block survives the replacement.
+        let out = upsert_scope_list(
+            "packages:\n  # reviewed weekly\n  - curl\n",
+            "packages",
+            &["git".to_string()],
+        );
+        assert_eq!(out, "packages:\n  # reviewed weekly\n  - git\n");
+        assert!(load_config_text(&out).is_ok());
+    }
+
+    #[test]
+    fn scope_preview_modes_and_expansion() {
+        let revision = ConfigRevision { mtime_secs: 1, mtime_nanos: 0, content_hash: 2 };
+        // Explicit to watch-all broadens: the list is emptied and the
+        // broad default switched on. (A non-empty list stays explicit
+        // even with watch-all on — the flag only matters for an empty
+        // list, as the pipeline resolves it.)
+        let preview = scope_preview(
+            "packages:\n  - curl\n",
+            revision,
+            &ScopeEdit {
+                remove_packages: vec!["curl".to_string()],
+                watch_all_packages: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(preview.current_mode, ScopeMode::Explicit);
+        assert_eq!(preview.proposed_mode, ScopeMode::WatchAll);
+        assert!(preview.expands_scope);
+        assert!(preview.watch_all_changed);
+        // Explicit to maintained-only broadens too (an unbounded set
+        // instead of a named one).
+        let preview = scope_preview(
+            "packages:\n  - curl\n",
+            revision,
+            &ScopeEdit { remove_packages: vec!["curl".to_string()], ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(preview.proposed_mode, ScopeMode::MaintainedOnly);
+        assert!(preview.expands_scope);
+        // Maintained-only to explicit narrows; adding a named package
+        // never counts as broadening.
+        let preview = scope_preview(
+            "",
+            revision,
+            &ScopeEdit { add_packages: vec!["curl".to_string()], ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(preview.current_mode, ScopeMode::MaintainedOnly);
+        assert_eq!(preview.proposed_mode, ScopeMode::Explicit);
+        assert!(!preview.expands_scope);
+        // Watch-all to explicit narrows.
+        let preview = scope_preview(
+            "watch_all_packages: true\n",
+            revision,
+            &ScopeEdit { add_packages: vec!["curl".to_string()], ..Default::default() },
+        )
+        .unwrap();
+        assert_eq!(preview.current_mode, ScopeMode::WatchAll);
+        assert_eq!(preview.proposed_mode, ScopeMode::Explicit);
+        assert!(!preview.expands_scope);
+    }
+
+    #[test]
+    fn scope_preview_last_package_removed() {
+        let revision = ConfigRevision { mtime_secs: 1, mtime_nanos: 0, content_hash: 2 };
+        let preview = scope_preview(
+            "packages:\n  - curl\n",
+            revision,
+            &ScopeEdit { remove_packages: vec!["curl".to_string()], ..Default::default() },
+        )
+        .unwrap();
+        assert!(preview.proposed_packages.is_empty());
+        assert_eq!(preview.removed_packages, vec!["curl".to_string()]);
+        assert_eq!(preview.proposed_mode, ScopeMode::MaintainedOnly);
+        assert!(load_config_text(&preview.proposed_text).is_ok());
+    }
+
+    #[test]
+    fn scope_preview_rejects_invalid_names() {
+        let revision = ConfigRevision { mtime_secs: 1, mtime_nanos: 0, content_hash: 2 };
+        let err = scope_preview(
+            "",
+            revision,
+            &ScopeEdit { add_packages: vec!["foo bar".to_string()], ..Default::default() },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("foo bar"), "got: {err}");
+    }
+
+    fn scope_revision_of(path: &std::path::Path) -> ConfigRevision {
+        config_revision(path).unwrap().unwrap()
+    }
+
+    #[test]
+    fn apply_scope_edit_lands_and_reads_back() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(
+            &path,
+            "# operator notes\nconcurrency: 3\npackages:\n  - curl\n",
+        )
+        .unwrap();
+        let revision = scope_revision_of(&path);
+        let edit = ScopeEdit {
+            add_packages: vec!["vim".to_string()],
+            add_exclusions: vec!["git".to_string()],
+            ..Default::default()
+        };
+        let text = std::fs::read_to_string(&path).unwrap();
+        let preview = scope_preview(&text, revision, &edit).unwrap();
+        let outcome = apply_scope_edit(&path, &revision, &preview.preview_token, &edit).unwrap();
+        let ScopeApplyOutcome::Applied(applied) = outcome else {
+            panic!("expected Applied, got {outcome:?}");
+        };
+        assert_eq!(applied.packages, vec!["curl".to_string(), "vim".to_string()]);
+        assert_eq!(applied.exclusions, vec!["git".to_string()]);
+        assert_eq!(applied.mode, ScopeMode::Explicit);
+        // Comments, unrelated keys and the original order survive.
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.starts_with("# operator notes\nconcurrency: 3\n"), "got: {after}");
+        assert!(after.contains("  - curl\n  - vim\n"), "got: {after}");
+        assert_ne!(applied.revision, revision);
+    }
+
+    #[test]
+    fn apply_scope_edit_reports_stale_after_external_edit() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "packages:\n  - curl\n").unwrap();
+        let revision = scope_revision_of(&path);
+        let edit = ScopeEdit {
+            add_packages: vec!["vim".to_string()],
+            ..Default::default()
+        };
+        let text = std::fs::read_to_string(&path).unwrap();
+        let preview = scope_preview(&text, revision, &edit).unwrap();
+        // An external writer lands between the preview and the apply.
+        std::fs::write(&path, "packages:\n  - curl\n  - git\n").unwrap();
+        let outcome = apply_scope_edit(&path, &revision, &preview.preview_token, &edit).unwrap();
+        assert_eq!(outcome, ScopeApplyOutcome::Stale);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - curl\n  - git\n"
+        );
+    }
+
+    #[test]
+    fn apply_scope_edit_rejects_a_wrong_token() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "packages:\n  - curl\n").unwrap();
+        let revision = scope_revision_of(&path);
+        let edit = ScopeEdit {
+            add_packages: vec!["vim".to_string()],
+            ..Default::default()
+        };
+        let err = apply_scope_edit(&path, &revision, "deadbeef", &edit).unwrap_err();
+        assert!(err.to_string().contains("preview token"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - curl\n"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn apply_scope_edit_preserves_the_file_on_a_readonly_parent() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "packages:\n  - curl\n").unwrap();
+        let revision = scope_revision_of(&path);
+        let edit = ScopeEdit {
+            add_packages: vec!["vim".to_string()],
+            ..Default::default()
+        };
+        let text = std::fs::read_to_string(&path).unwrap();
+        let preview = scope_preview(&text, revision, &edit).unwrap();
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = apply_scope_edit(&path, &revision, &preview.preview_token, &edit);
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(result.is_err(), "got: {result:?}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - curl\n"
+        );
+    }
+
+    #[test]
+    fn priority_write_and_scope_apply_do_not_lose_each_other() {
+        // The acceptance case: a priority write racing a scope apply
+        // must land both changes — the guard serializes them, and
+        // the loser retries from a fresh read instead of overwriting.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "packages:\n  - curl\n").unwrap();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let scope_path = path.clone();
+        let scope_barrier = barrier.clone();
+        let scope = std::thread::spawn(move || {
+            for round in 0..10u32 {
+                scope_barrier.wait();
+                let revision = scope_revision_of(&scope_path);
+                let edit = ScopeEdit {
+                    add_packages: vec![format!("pkg{round}")],
+                    ..Default::default()
+                };
+                let text = std::fs::read_to_string(&scope_path).unwrap();
+                let preview = scope_preview(&text, revision, &edit).unwrap();
+                match apply_scope_edit(&scope_path, &revision, &preview.preview_token, &edit)
+                    .unwrap()
+                {
+                    ScopeApplyOutcome::Applied(_) => {}
+                    // A racing priority write landed first: re-preview
+                    // against the new revision and retry once.
+                    ScopeApplyOutcome::Stale => {
+                        let revision = scope_revision_of(&scope_path);
+                        let text = std::fs::read_to_string(&scope_path).unwrap();
+                        let preview = scope_preview(&text, revision, &edit).unwrap();
+                        assert!(
+                            matches!(
+                                apply_scope_edit(
+                                    &scope_path,
+                                    &revision,
+                                    &preview.preview_token,
+                                    &edit
+                                )
+                                .unwrap(),
+                                ScopeApplyOutcome::Applied(_)
+                            ),
+                            "scope apply retry must land"
+                        );
+                    }
+                }
+                scope_barrier.wait();
+            }
+        });
+        for _ in 0..10u32 {
+            barrier.wait();
+            set_priority_override(&path, "vim", Priority::Security).unwrap();
+            barrier.wait();
+        }
+        scope.join().unwrap();
+        let config = load_config(path.to_str().unwrap()).unwrap();
+        assert_eq!(config.priority_override("vim"), Some(Priority::Security));
+        for round in 0..10u32 {
+            assert!(
+                config.packages.contains(&format!("pkg{round}")),
+                "missing pkg{round} in {:?}",
+                config.packages
+            );
+        }
+        assert!(config.packages.contains(&"curl".to_string()));
     }
 
     #[test]

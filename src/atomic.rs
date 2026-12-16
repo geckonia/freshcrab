@@ -339,6 +339,80 @@ pub(crate) fn atomic_write_if_unchanged(
     )
 }
 
+/// Whether a guarded edit landed or the target changed under the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GuardedEdit {
+    /// The edit's text was written over the target.
+    Applied,
+    /// The target changed since the caller loaded it: nothing was
+    /// written, so the caller reloads and retries (or reports the
+    /// conflict, for a client-held revision).
+    Stale,
+}
+
+/// Read the target the way the guarded write reads it (one open,
+/// O_NOFOLLOW, fstat-validated, bounded), returning the bytes and
+/// the mtime from the same descriptor — or `None` when the target
+/// is missing. Any other failure is a real error, not a change.
+/// This is the read half of a guarded edit: the caller mints a
+/// revision from it and hands the same version back to
+/// `guarded_edit`, so the check compares exactly what this read saw.
+pub(crate) fn read_guarded_version(
+    path: &Path,
+    max_bytes: Option<u64>,
+) -> Result<Option<(Vec<u8>, std::time::SystemTime)>, String> {
+    read_guarded_bytes(path, max_bytes)
+}
+
+/// Apply `edit` to the target's current text and write the result
+/// over the target — but only when the target is unchanged since
+/// the caller loaded it. The read, the edit, and the rename all
+/// run while the compare-and-replace guard lock is held, so no
+/// second writer can land between the read and the rename: a
+/// concurrent save either runs entirely before the guard read (and
+/// is caught by the mtime/hash comparison) or entirely after the
+/// rename (and the next guard read sees it).
+///
+/// `expected` is the version the caller loaded: `Some((mtime,
+/// hash))` requires the guarded read to match it exactly, else
+/// `Stale` with nothing written; `None` applies the edit to
+/// whatever the guarded read sees (for a writer with no
+/// client-held revision, such as the CLI, which re-reads on
+/// `Stale`). A target missing at guard time counts as changed
+/// when `expected` is `Some` (the file existed at load and is gone
+/// now); with `expected` `None` the edit runs against the empty
+/// text and the write creates the file. An edit failure writes
+/// nothing and returns the error. The tmp file is removed on every
+/// error path.
+pub(crate) fn guarded_edit(
+    path: &Path,
+    expected: Option<(Option<std::time::SystemTime>, Option<u64>)>,
+    max_bytes: Option<u64>,
+    edit: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<GuardedEdit, String> {
+    let _guard = guard_lock(path)?;
+    let (current_bytes, current_mtime) = match read_guarded_bytes(path, max_bytes) {
+        Ok(Some((bytes, mtime))) => (Some(bytes), Some(mtime)),
+        Ok(None) => (None, None),
+        Err(e) => return Err(e),
+    };
+    if let Some((expected_mtime, expected_hash)) = expected {
+        let current_hash = current_bytes.as_ref().map(|b| hash_bytes(b));
+        if current_mtime != expected_mtime || current_hash != expected_hash {
+            return Ok(GuardedEdit::Stale);
+        }
+    }
+    let current_text = match &current_bytes {
+        Some(bytes) => std::str::from_utf8(bytes)
+            .map_err(|e| format!("cannot edit file {path:?}: not valid UTF-8: {e}"))?,
+        None => "",
+    };
+    let updated = edit(current_text)?;
+    let tmp = write_tmp_file(path, &updated)?;
+    rename_tmp_file(&tmp, path)?;
+    Ok(GuardedEdit::Applied)
+}
+
 /// The guarded compare-and-replace, calling `on_would_block` on
 /// every `WouldBlock` while taking the guard lock. Production
 /// callers pass a no-op through `atomic_write_if_unchanged`;
@@ -644,6 +718,97 @@ mod tests {
         );
         // No orphan tmp files left behind.
         assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn guarded_edit_applies_to_the_guarded_read() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "packages:\n  - foo\n").unwrap();
+        let outcome = guarded_edit(&path, None, None, |text| {
+            Ok(format!("{text}exclusions:\n  - bar\n"))
+        })
+        .unwrap();
+        assert_eq!(outcome, GuardedEdit::Applied);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - foo\nexclusions:\n  - bar\n"
+        );
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn guarded_edit_reports_stale_and_writes_nothing() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "packages:\n  - foo\n").unwrap();
+        let (bytes, mtime) = read_guarded_version(&path, None).unwrap().unwrap();
+        let hash = hash_bytes(&bytes);
+        // An external writer lands between the version read and the edit.
+        std::fs::write(&path, "packages:\n  - foo\n  - bar\n").unwrap();
+        let outcome = guarded_edit(
+            &path,
+            Some((Some(mtime), Some(hash))),
+            None,
+            |text| Ok(format!("{text}exclusions:\n  - baz\n")),
+        )
+        .unwrap();
+        assert_eq!(outcome, GuardedEdit::Stale);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - foo\n  - bar\n"
+        );
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn guarded_edit_treats_a_deleted_target_as_stale() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "packages:\n  - foo\n").unwrap();
+        let (bytes, mtime) = read_guarded_version(&path, None).unwrap().unwrap();
+        let hash = hash_bytes(&bytes);
+        std::fs::remove_file(&path).unwrap();
+        let outcome = guarded_edit(
+            &path,
+            Some((Some(mtime), Some(hash))),
+            None,
+            |text| Ok(format!("{text}exclusions:\n  - baz\n")),
+        )
+        .unwrap();
+        assert_eq!(outcome, GuardedEdit::Stale);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn guarded_edit_writes_nothing_when_the_edit_fails() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "packages:\n  - foo\n").unwrap();
+        let err = guarded_edit(&path, None, None, |_| Err("invalid edit".to_string()))
+            .unwrap_err();
+        assert!(err.contains("invalid edit"), "got: {err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - foo\n"
+        );
+        assert!(tmp_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn guarded_edit_creates_a_missing_target_without_a_revision() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let outcome = guarded_edit(&path, None, None, |text| {
+            assert!(text.is_empty());
+            Ok("packages:\n  - foo\n".to_string())
+        })
+        .unwrap();
+        assert_eq!(outcome, GuardedEdit::Applied);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - foo\n"
+        );
     }
 
     #[test]
