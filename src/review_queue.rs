@@ -8378,31 +8378,47 @@ pub fn read_signals(
     }
 }
 
-/// The review-state signal from a read pull request. A review that
-/// requests changes dominates: one `changes_requested` is the state
-/// even beside approvals. An outstanding ask dominates an approval
-/// too: an old approval does not answer a new ask. Note the state
-/// is NOT head-aware: no commit is carried on a review,
-/// and both Gitea approvals and OBS reviews persist across pushes,
-/// so an approval recorded on an old head still reads `approved`
-/// at the new head. `head_commit` records the head the reviews
-/// were read at for future use, but nothing re-checks it here.
-/// A reviews fetch that fails fails the `show` read, so a pull
-/// request in hand always carries its reviews;
-/// the unknown-on-unreadable case lives at the call site, never
-/// here.
-fn review_state(pr: &PullRequest) -> ReviewSignal {
-    let reviews: Vec<ReviewEntry> = pr
-        .reviews
+/// The review entries for a read pull request: one per review,
+/// carrying the reviewer, state, timestamp, event id, and the
+/// reviewed revision where the forge pins it — the OBS submit
+/// action's pinned source revision; `None` on a floating OBS
+/// request and on Gitea, where the review head commit is not
+/// surfaced (`ReviewOpinion` carries no commit field).
+fn review_entries(pr: &PullRequest) -> Vec<ReviewEntry> {
+    // The revision every verdict on this request was given
+    // against, when the forge pins it: the OBS submit action's
+    // pinned source revision. A Gitea review is recorded against
+    // a head commit geectl does not surface, and a floating OBS
+    // request pins none — both carry no known revision.
+    let reviewed_commit: Option<String> = match pr.reference {
+        PullRequestRef::Obs(_) => pr.source.commit.clone(),
+        PullRequestRef::Gitea { .. } => None,
+    };
+    pr.reviews
         .iter()
         .map(|r| ReviewEntry {
             reviewer: r.reviewer.clone(),
             state: r.state.as_str().to_string(),
             when: r.when.clone(),
             event_id: r.event_id,
-            commit_id: None,
+            commit_id: reviewed_commit.clone(),
         })
-        .collect();
+        .collect()
+}
+
+/// The review-state signal from a read pull request, without a
+/// head check: a review that requests changes dominates, an
+/// outstanding ask dominates an approval, else an approval is
+/// the state. The action paths read this one, not the
+/// head-aware signal below: they bind staleness themselves —
+/// the timestamp grace for the follow-up write, `review_is_ours`
+/// for the adopt — so a head check here would only block a
+/// decision they already bind. A reviews fetch that fails fails
+/// the `show` read, so a pull request in hand always carries its
+/// reviews; the unknown-on-unreadable case lives at the call
+/// site, never here.
+fn review_state_raw(pr: &PullRequest) -> ReviewSignal {
+    let reviews = review_entries(pr);
     let state = if reviews
         .iter()
         .any(|r| r.state == OpinionState::ChangesRequested.as_str())
@@ -8418,6 +8434,65 @@ fn review_state(pr: &PullRequest) -> ReviewSignal {
         .any(|r| r.state == OpinionState::Approved.as_str())
     {
         "approved"
+    } else {
+        "none"
+    };
+    ReviewSignal {
+        state: state.to_string(),
+        reviews,
+        head_commit: pr.source.commit.clone(),
+        reason: None,
+    }
+}
+
+/// The review-state signal from a read pull request, head-aware:
+/// only a verdict for the current head counts. A review that
+/// requests changes dominates: one `changes_requested` is the state
+/// even beside approvals. An outstanding ask dominates an approval
+/// too: an old approval does not answer a new ask. The reviewed
+/// revision is the one the verdict was given against, and it is
+/// known only where the forge pins it — on OBS, the submit action
+/// pins the source revision (`pr.source.commit`), so a review of
+/// a pinned request is a review of that revision; on a request
+/// whose action pins no revision the source floats, and on Gitea
+/// the review is recorded against a head commit geectl does not
+/// surface, so no verdict can be tied to the current head. A
+/// verdict that cannot be tied to the head reads `stale`, never
+/// `approved`: the entries stay visible, with the pinned revision
+/// as `commit_id` where one is known, and the state only says it
+/// is not this head's. This is the classification signal (read
+/// through `read_signals`); the action paths read
+/// `review_state_raw` instead, and bind staleness themselves.
+fn review_state(pr: &PullRequest) -> ReviewSignal {
+    let reviews = review_entries(pr);
+    // A verdict counts only when its revision is known: on a
+    // pinned OBS request every verdict is on the pinned revision,
+    // so every verdict is current; anywhere else no verdict is
+    // provably current.
+    let current = reviews.iter().any(|r| r.commit_id.is_some());
+    let state = if current
+        && reviews
+            .iter()
+            .any(|r| r.state == OpinionState::ChangesRequested.as_str())
+    {
+        "changes_requested"
+    } else if reviews
+        .iter()
+        .any(|r| r.state == OpinionState::Asked.as_str())
+    {
+        "asked_pending"
+    } else if current
+        && reviews
+            .iter()
+            .any(|r| r.state == OpinionState::Approved.as_str())
+    {
+        "approved"
+    } else if !reviews.is_empty() {
+        // Verdicts exist, but none for this head: the approval
+        // (or other verdict) belongs to no known revision. It stays
+        // visible in the entries, with its reviewed revision — the
+        // state only says it is not this head's.
+        "stale"
     } else {
         "none"
     };
@@ -14813,7 +14888,17 @@ pub fn request_changes_on(
             PullRequestBackend::Obs => stored_binding.source_commit.as_deref(),
             PullRequestBackend::Gitea => fresh.source.commit.as_deref(),
         };
-        let fresh_review = review_state(&fresh);
+        // The raw state, not the head-aware signal: whether a
+        // changes-requested review is on the server at all is
+        // what decides the skip, and the adopt below matches on
+        // (reviewer, state, body, head) through `review_is_ours`,
+        // whose head check is vacuous by construction — on Gitea
+        // the expected head IS the fresh head, on OBS the
+        // binding-equality check above already implies it —
+        // because no commit is carried on a review. The head-aware
+        // signal would read `stale` on a floating OBS request and
+        // skip the adopt, posting a duplicate review.
+        let fresh_review = review_state_raw(&fresh);
         if fresh_review.state == "changes_requested" {
             // Already requested on the server. Adopt it when it
             // is ours — the acting identity, with this body —
@@ -14821,14 +14906,8 @@ pub fn request_changes_on(
             // between the post and the save) is recovered
             // instead of re-requested. Anyone else's
             // changes-requested review is just skipped, never
-            // adopted. The head check below is vacuous by
-            // construction — on Gitea the expected head IS the
-            // fresh head, on OBS the binding-equality check
-            // above already implies it — because no commit is carried
-            // on a review: adoption matches on (reviewer,
-            // state, body, head) through `review_is_ours`, and
-            // the durable id records the head the review was
-            // read at.
+            // adopted. The durable id records the head the review
+            // was read at.
             let adopted = match &acting {
                 Some(login) => {
                     let reviewer = asked_reviewer_for(backend, login);
@@ -16398,7 +16477,13 @@ pub fn follow_up_trivial_on(
             continue;
         };
         let asked = asked_reviewer_for(backend, acting_login);
-        let fresh_review = review_state(&fresh);
+        // The raw state, not the head-aware signal: the gate below
+        // binds staleness through the approval timestamp (the grace
+        // seed), which is the only binding an unrevisioned review
+        // carries — a head check here would read `stale` on Gitea
+        // and floating OBS requests and the write could never be
+        // authorized there.
+        let fresh_review = review_state_raw(&fresh);
         // The gate binds on a timestamp, so several approvals need
         // a fresh one to win: a stale first approval must not shadow
         // a fresh later one from another reviewer, or the record
@@ -16590,7 +16675,9 @@ pub fn follow_up_trivial_on(
                         return LockFlow::Next;
                     }
                 };
-                let fresh_review_again = review_state(&fresh_again);
+                // The raw state, as on the first read: the timestamp
+                // grace binds staleness, not the head check.
+                let fresh_review_again = review_state_raw(&fresh_again);
                 let approver_again = if fresh_review_again.state == "approved" {
                     select_approval_for_write(&fresh_review_again, &asked, grace_seed, now, false)
                 } else {
@@ -16608,7 +16695,7 @@ pub fn follow_up_trivial_on(
                 // first read's: the evidence records the head and approver
                 // the write actually relied on.
                 let approver = approver_again;
-                let fresh_review = review_state(&fresh_again);
+                let fresh_review = review_state_raw(&fresh_again);
                 // The deterministic checks run before the intent is
                 // persisted: a record that would fail them must escalate
                 // without leaving an intent for the next run to reconcile.
@@ -26650,6 +26737,74 @@ mod tests {
         // An opinion without an event id keeps None.
         let pr = obs_pr_with_reviews(vec![review_opinion("bob", OpinionState::Approved)]);
         assert_eq!(review_state(&pr).reviews[0].event_id, None);
+    }
+
+    #[test]
+    fn review_state_obs_pinned_approval_carries_the_pinned_revision() {
+        // The submit action pins the source revision, so a review
+        // of a pinned request is a review of that revision: the
+        // approval counts, and the entry carries the pinned
+        // revision as the head the verdict was submitted against.
+        let pr = obs_pr_with_reviews(vec![review_opinion("alice", OpinionState::Approved)]);
+        let signal = review_state(&pr);
+        assert_eq!(signal.state, "approved");
+        assert_eq!(signal.reviews[0].commit_id.as_deref(), Some("srcmd5"));
+        assert_eq!(signal.head_commit.as_deref(), Some("srcmd5"));
+    }
+
+    #[test]
+    fn review_state_obs_floating_approval_is_stale() {
+        // The action pins no revision, so the source floats: an
+        // approval cannot be tied to any head, and reads `stale`
+        // instead of `approved`. The entry stays visible, with no
+        // reviewed revision.
+        let mut pr = obs_pr_with_reviews(vec![review_opinion("alice", OpinionState::Approved)]);
+        pr.source.commit = None;
+        let signal = review_state(&pr);
+        assert_eq!(signal.state, "stale");
+        assert_eq!(signal.reviews[0].commit_id, None);
+        assert_eq!(signal.head_commit, None);
+    }
+
+    #[test]
+    fn review_state_obs_floating_changes_requested_is_stale() {
+        // A rejection on a floating request is not provably for
+        // the current head either: it reads `stale`, not
+        // `changes_requested` — and the record still cannot
+        // proceed, because it is not `approved`.
+        let mut pr = obs_pr_with_reviews(vec![review_opinion(
+            "alice",
+            OpinionState::ChangesRequested,
+        )]);
+        pr.source.commit = None;
+        assert_eq!(review_state(&pr).state, "stale");
+    }
+
+    #[test]
+    fn review_state_gitea_approval_is_stale() {
+        // A Gitea review is recorded against a head commit geectl
+        // does not surface (`ReviewOpinion` carries no commit
+        // field), so no verdict can be tied to the current head —
+        // even though the PR head SHA is known, it is the current
+        // head, not the reviewed one. The approval reads `stale`
+        // until geectl carries the review commit.
+        let mut pr = fake_pr(
+            PullRequestRef::Gitea {
+                owner: "openSUSE".to_string(),
+                repo: "foo".to_string(),
+                number: 1,
+            },
+            PullRequestStatus::Open,
+            "openSUSE/foo",
+            None,
+        );
+        pr.reviews = vec![review_opinion("alice", OpinionState::Approved)];
+        let signal = review_state(&pr);
+        assert_eq!(signal.state, "stale");
+        assert_eq!(signal.reviews[0].commit_id, None);
+        // The head is known (the PR head SHA) — only the reviewed
+        // revision is not.
+        assert_eq!(signal.head_commit.as_deref(), Some("srcmd5"));
     }
 
     #[test]
