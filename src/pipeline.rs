@@ -38,7 +38,7 @@ use crate::factory::FactoryClient;
 use crate::factory::FACTORY_PROJECT;
 use crate::forward::ForwardVerdict;
 use crate::handover::{
-    mark_handover_collected, HandoverExecutor, HandoverFile, HandoverReadError,
+    handover_data_dir, mark_handover_collected, HandoverExecutor, HandoverFile, HandoverReadError,
     MarkCollectedOutcome, HANDOVER_STATE_COLLECTED, HANDOVER_STATE_COMPLETED,
     HANDOVER_STATE_FAILED, HANDOVER_STATE_REQUESTED, HANDOVER_STATE_REVOKED,
 };
@@ -2143,27 +2143,6 @@ fn handover_grader_names_run(grader: &str, run_id: &str) -> bool {
         Some((identity, run)) => !identity.is_empty() && run == run_id,
         None => false,
     }
-}
-
-/// Resolve the queue data dir for a handover dispatch: a
-/// `current_dir()` failure refuses the dispatch instead of the
-/// daemon unwinding out of it (see `Queue::data_dir`). The
-/// dir is resolved to absolute once, here: a relative queue
-/// path with a directory component (`data/queue.json`) would
-/// otherwise hand the executor a relative parent, and the
-/// workdir, completion, verdict and log paths derived from it
-/// — plus the brief rendered from it — would resolve against
-/// the watcher's working directory instead of the daemon's.
-fn handover_data_dir(queue: &Queue) -> Result<std::path::PathBuf, String> {
-    let dir = queue
-        .data_dir()
-        .map_err(|e| format!("cannot resolve queue data dir for handover dispatch: {e}"))?;
-    if dir.is_absolute() {
-        return Ok(dir);
-    }
-    std::env::current_dir()
-        .map(|cwd| cwd.join(dir))
-        .map_err(|e| format!("cannot resolve absolute queue data dir for handover dispatch: {e}"))
 }
 
 /// The executor the dispatcher drives: the `agent:` section's
@@ -15975,6 +15954,73 @@ mod tests {
     }
 
     #[test]
+    fn collect_muse_clears_run_worktree_target() {
+        // A collected Muse run's worktree build cache goes with
+        // the spawn: the run id is never reused, so the worktree
+        // is dead — but the sources stay for forensics, so only
+        // `target/` is removed. Only the deletion itself is
+        // Unix-gated — without a confined walk the cleanup skips
+        // and the target stays, so the spawn-cleared and
+        // sources-kept pins run on every platform.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-collect-clears-target", "completed", true);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let worktree = crate::handover::muse_worktree_path(&dir, "run-1");
+        std::fs::create_dir_all(worktree.join("target").join("debug")).unwrap();
+        std::fs::write(
+            worktree.join("target").join("debug").join("foo"),
+            "build artifact",
+        )
+        .unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(worktree.join("src").join("lib.rs"), "").unwrap();
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.stuck, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        #[cfg(unix)]
+        assert!(
+            !worktree.join("target").exists(),
+            "collect must remove the run worktree target dir"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            worktree.join("target").exists(),
+            "collect skips the run worktree target without a confined walk"
+        );
+        assert!(
+            worktree.join("Cargo.toml").exists(),
+            "collect must keep the run worktree sources"
+        );
+        assert!(worktree.join("src").join("lib.rs").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_muse_dry_run_keeps_run_worktree_target() {
+        // A dry-run collect routes nothing for real, so the
+        // worktree build cache stays: the cleanup is a live
+        // write, like the collect mark.
+        let (dir, mut queue, dry, workdir, completion, verdict) =
+            muse_valid_setup("muse-collect-keeps-target-dry", "completed", true);
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let worktree = crate::handover::muse_worktree_path(&dir, "run-1");
+        std::fs::create_dir_all(worktree.join("target")).unwrap();
+        dry.set_enabled(true);
+        let _report = muse_collect(&mut queue, &dry, &mut None);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        assert!(
+            worktree.join("target").exists(),
+            "a dry-run collect must keep the run worktree target dir"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn collect_muse_dry_run_collect_leaves_handover_unmarked() {
         // A dry-run collect routes nothing for real, so the
         // handover file keeps its pre-collect state: the mark
@@ -17169,6 +17215,168 @@ mod tests {
         assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
         assert_eq!(revoked.state, "revoked");
         assert!(!handover_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_keeps_claimed_newly_revoked_run_worktree_target() {
+        // The lifecycle race (plusky CR4): a stale takeover or
+        // reclaim publishes `revoked` and clears the spawn in the
+        // same cycle — but the file state proves only that the
+        // daemon wrote the revoke, not that the watcher observed
+        // it or the worker stopped. A claimed, newly revoked run
+        // keeps its build cache: the spawn clears so the entry
+        // re-queues, but the `target/` deletion defers until the
+        // watcher reports the terminal stop. The keep pin runs on
+        // every platform (on non-Unix the cleanup skips outright);
+        // the pending-list pin proves the deferral itself.
+        let (dir, mut queue, dry, handover_path) =
+            muse_spawn_setup("reclaim-muse-revoked-keeps-target", 1000);
+        let claimed = dir.join("handover").join("run-1.claimed.json");
+        std::fs::rename(&handover_path, &claimed).unwrap();
+        let worktree = crate::handover::muse_worktree_path(&dir, "run-1");
+        std::fs::create_dir_all(worktree.join("target").join("debug")).unwrap();
+        std::fs::write(
+            worktree.join("target").join("debug").join("foo"),
+            "build artifact",
+        )
+        .unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.spawn_record.is_none());
+        let revoked = read_muse_handover(&claimed);
+        assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
+        assert_eq!(revoked.state, "revoked");
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "a claimed, newly revoked run keeps its build cache until the watcher stops it"
+        );
+        assert_eq!(queue.pending_target_cleanups().len(), 1);
+        assert_eq!(queue.pending_target_cleanups()[0].run_id, "run-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_sweeps_deferred_target_cleanup_after_watcher_failed() {
+        // The deferred half of the lifecycle fix: once the watcher
+        // observes the revoke, stops the worker and reports the
+        // terminal stop (`failed`), the next reclaim cycle deletes
+        // the deferred build cache — the stop acknowledgement the
+        // first cycle could not wait for. Only the deletion
+        // itself is Unix-gated — without a confined walk the
+        // cleanup skips and the target stays, so the requeue,
+        // parked and pending-list pins run on every platform.
+        let (dir, mut queue, dry, handover_path) =
+            muse_spawn_setup("reclaim-muse-sweep-deferred-target", 1000);
+        let claimed = dir.join("handover").join("run-1.claimed.json");
+        std::fs::rename(&handover_path, &claimed).unwrap();
+        let worktree = crate::handover::muse_worktree_path(&dir, "run-1");
+        std::fs::create_dir_all(worktree.join("target").join("debug")).unwrap();
+        std::fs::write(
+            worktree.join("target").join("debug").join("foo"),
+            "build artifact",
+        )
+        .unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "the newly revoked run keeps its build cache"
+        );
+        assert_eq!(queue.pending_target_cleanups().len(), 1);
+        // The watcher stops the worker and reports the terminal
+        // stop: the claimed file reads `failed`.
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&claimed).unwrap()).unwrap();
+        value["state"] = serde_json::Value::String("failed".to_string());
+        std::fs::write(&claimed, serde_json::to_string(&value).unwrap()).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(summary.queue_parked, 0);
+        #[cfg(unix)]
+        assert!(
+            !worktree.join("target").exists(),
+            "the watcher-confirmed stop releases the deferred build cache"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            worktree.join("target").exists(),
+            "the sweep drops the deferred entry without a confined walk"
+        );
+        assert!(queue.pending_target_cleanups().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_spawn_for_keeps_target_for_a_requested_run() {
+        // The funnel's terminality guard, direct: a run whose
+        // handover still reads `requested` has not finished and
+        // its worker may still be building — the spawn clears
+        // but the cache stays, deferred to the reclaim sweep.
+        let (dir, mut queue, dry, _handover_path) =
+            muse_spawn_setup("clear-spawn-keeps-requested-target", 1000);
+        let worktree = crate::handover::muse_worktree_path(&dir, "run-1");
+        std::fs::create_dir_all(worktree.join("target").join("debug")).unwrap();
+        std::fs::write(
+            worktree.join("target").join("debug").join("foo"),
+            "build artifact",
+        )
+        .unwrap();
+        let cleared = queue.clear_spawn_for("foo", "", &dry).unwrap();
+        assert!(cleared.is_some());
+        assert!(queue.find("foo").unwrap().spawn_record.is_none());
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "clearing a requested run keeps its build cache"
+        );
+        assert_eq!(queue.pending_target_cleanups().len(), 1);
+        assert_eq!(
+            queue.pending_target_cleanups()[0].handover_path,
+            dir.join("handover").join("run-1.json").to_str().unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clear_spawn_for_removes_target_for_a_failed_run() {
+        // The funnel's terminality guard, direct: a run the
+        // watcher already terminal-stopped (`failed`) has no live
+        // build left to race, so the cache goes with the spawn
+        // and nothing defers. Only the deletion itself is
+        // Unix-gated — without a confined walk the cleanup skips
+        // and the target stays, so the spawn-cleared and
+        // no-deferral pins run on every platform.
+        let (dir, mut queue, dry, handover_path) =
+            muse_spawn_setup("clear-spawn-removes-failed-target", 1000);
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&handover_path).unwrap()).unwrap();
+        value["state"] = serde_json::Value::String("failed".to_string());
+        std::fs::write(&handover_path, serde_json::to_string(&value).unwrap()).unwrap();
+        let worktree = crate::handover::muse_worktree_path(&dir, "run-1");
+        std::fs::create_dir_all(worktree.join("target").join("debug")).unwrap();
+        std::fs::write(
+            worktree.join("target").join("debug").join("foo"),
+            "build artifact",
+        )
+        .unwrap();
+        let cleared = queue.clear_spawn_for("foo", "", &dry).unwrap();
+        assert!(cleared.is_some());
+        assert!(queue.find("foo").unwrap().spawn_record.is_none());
+        #[cfg(unix)]
+        assert!(
+            !worktree.join("target").exists(),
+            "clearing a watcher-stopped run removes its build cache"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            worktree.join("target").exists(),
+            "clearing a watcher-stopped run skips the target without a confined walk"
+        );
+        assert!(queue.pending_target_cleanups().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

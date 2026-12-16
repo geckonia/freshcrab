@@ -2222,6 +2222,15 @@ impl<'a> Dispatcher<'a> {
                             // is already gone, any other failure is
                             // logged and the original error still
                             // propagates.
+                            // Stop the worker before clearing the
+                            // spawn: the clear drops the run
+                            // worktree's build cache for a
+                            // confirmed-terminal run, and the stop
+                            // must land first so the cache is never
+                            // deleted under a live worker — the
+                            // funnel's terminality guard is the
+                            // backstop, this order is the belt.
+                            self.worker.stop_spawn(&spawn);
                             if let Err(clear_err) =
                                 queue.clear_spawn_for(&entry.package, &entry.instance, self.dry_run)
                             {
@@ -2230,7 +2239,6 @@ impl<'a> Dispatcher<'a> {
                                     entry.package
                                 );
                             }
-                            self.worker.stop_spawn(&spawn);
                             if let Some(path) = &spawn.handover_path {
                                 remove_orphan_handover_file(
                                     path,
