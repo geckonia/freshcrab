@@ -31,7 +31,7 @@ podman run --rm \
   -v "$PWD/config.yaml:/app/config.yaml:ro,z" \
   -v "$PWD/review_ruleset.json:/app/review_ruleset.json:ro,z" \
   -v "$PWD/state:/app/state:z" \
-  -p 127.0.0.1:8080:8080 \
+  --network host \
   ghcr.io/geckonia/freshcrab:v0.1.3 \
   --live --testing --config /app/config.yaml --queue /app/state/queue.json daemon
 ```
@@ -45,7 +45,10 @@ them without it. The review ruleset ships in the repo but not in the
 image, so mount it too — without it review-queue classification
 fails (the cycle still runs, but nothing classifies). `--live` turns live
 mode on and `--testing` holds every filing for human review, so the
-run does the real work and files nothing. A live run needs a finite
+run does the real work and files nothing. `--network host` shares the
+host's loopback with the container, which is what makes the
+loopback-bound dashboard reachable (see the web UI below). A live
+run needs a finite
 observer budget (`token_cap` and/or `money_cap_micros` in the
 `observer:` section of the config) or the daemon refuses to start;
 see Run the daemon. The full credential set is in Credentials below
@@ -64,11 +67,16 @@ podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab
 ```
 
 The daemon also serves its web UI dashboard on loopback
-(`http://127.0.0.1:8080` by default). Map the port to reach it
-from the host:
+(`http://127.0.0.1:8080` by default). The dashboard binds the
+container's loopback, so a published port cannot reach it: the
+forward lands on the container's own address, where nothing
+listens. Run the container on the host network instead, and the
+dashboard is at `http://127.0.0.1:8080` on the host, host-local
+only. The host's port 8080 must be free: a bind failure is fatal
+to the daemon.
 
 ```sh
-podman run --rm -p 127.0.0.1:8080:8080 -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab
+podman run --rm --network host -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab
 ```
 
 The dashboard is a read-first view of the queue

@@ -66,6 +66,10 @@ systemctl --user enable --now freshcrab.service
 systemctl --user enable --now freshcrab-update.timer
 ```
 
+The dashboard is at `http://127.0.0.1:8080` on the host: the unit
+runs on the host network, which is what makes the loopback-bound
+dashboard reachable.
+
 The timer is enabled deliberately: unlike the skill's timer, which
 exists but is not enabled by install ("enable it after one watched
 run"), the daemon is meant to run unattended, so the nightly

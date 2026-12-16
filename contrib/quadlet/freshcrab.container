@@ -31,6 +31,10 @@ ReadOnly=true
 DropCapability=all
 NoNewPrivileges=true
 Pull=never
+# Host networking: the dashboard binds the container's loopback, so
+# only the host network makes it reachable from the host — a published
+# port cannot reach a loopback-bound server.
+Network=host
 # Forge credentials for the deterministic executor only, as
 # environment of the daemon process: the OBS login freshcrab reads
 # (GEECTL_OBS_USERNAME / GEECTL_OBS_PASSWORD), the Gitea token geectl reads

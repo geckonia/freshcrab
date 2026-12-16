@@ -388,8 +388,9 @@ pub const DEFAULT_MAX_ACCEPT_ACTIONS_PER_DAY: u32 = 60;
 pub const DEFAULT_REVIEW_CANARY_SIZE: u32 = 3;
 
 /// The web UI bind address and port: the
-/// dashboard listens on loopback by default; the lab maps the port
-/// at the podman level. One home for the numbers: the
+/// dashboard listens on loopback by default; the container runs
+/// on the host network, so the host's loopback reaches it. One
+/// home for the numbers: the
 /// `Config::default` values and the `require_int` absent-key
 /// defaults below both read these.
 pub const DEFAULT_UI_BIND: &str = "127.0.0.1";
@@ -619,7 +620,8 @@ pub struct Config {
     pub priority_overrides: Vec<PriorityOverride>,
     /// The web UI bind address: the dashboard
     /// listens on this address. Default `127.0.0.1` (loopback); the
-    /// lab maps the port at the podman level. Read at startup —
+    /// container runs on the host network, so the host's loopback
+    /// reaches it. Read at startup —
     /// changing it needs a restart, since the listener is bound
     /// once. An IP literal only: a hostname is a config error.
     /// Startup requires the port: if the address cannot be bound,
