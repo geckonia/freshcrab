@@ -2399,9 +2399,12 @@ impl ListQuery {
 /// One row of the dashboard list (§2.3): an updater entry or a
 /// review record, normalized to the same columns. The same struct
 /// feeds the HTML table and the `/api/queue` JSON, so the two
-/// views cannot disagree. The rendered age is the exception: it
-/// is computed from the row builders' one `now` and skipped from
-/// the JSON — an age is a render-time derivation, not store data.
+/// views cannot disagree. The age is not a field: it is a
+/// render-time derivation, formatted by the HTML loop from
+/// `updated_at` and the render's one captured `now`, only for
+/// the visible rows — the builders never allocate it, so a
+/// filtered-out row costs no age string and the JSON (which
+/// carries `updated_at`) never sees one.
 #[derive(Debug, Clone, Serialize)]
 struct QueueRow {
     /// The handle: a package name for an updater entry, a review
@@ -2446,13 +2449,6 @@ struct QueueRow {
     priority_overridden: bool,
     /// The last-update epoch seconds, as stored.
     updated_at: String,
-    /// The rendered age ("59s ago"): computed by the row
-    /// builders from their one `now`, so the render loop reads
-    /// no clock and a row's age can never straddle a minute
-    /// boundary mid-page. Skipped from the `/api/queue` JSON:
-    /// the age is a render-time derivation, not store data.
-    #[serde(skip)]
-    age: String,
     /// True when the record's cooldown expired (the operator must
     /// act); false for entries, which carry no cooldown.
     cooldown_expired: bool,
@@ -2596,7 +2592,6 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config, now:
         priority,
         priority_overridden: overridden,
         updated_at: entry.updated_at.clone(),
-        age: age_text(&entry.updated_at, now),
         cooldown_expired: false,
         lock_holder: entry.lock.as_ref().map(|lock| lock.locked_by.clone()),
         lock_step: entry.lock.as_ref().and_then(|lock| lock.step.clone()),
@@ -2637,7 +2632,6 @@ fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
         priority,
         priority_overridden: overridden,
         updated_at: record.updated_at.clone(),
-        age: age_text(&record.updated_at, now),
         cooldown_expired: record.cooldown_expired(now),
         lock_holder: record.lock.as_ref().map(|lock| lock.locked_by.clone()),
         lock_step: record.lock.as_ref().and_then(|lock| lock.step.clone()),
@@ -2673,9 +2667,10 @@ fn filtered_sorted_rows(
 }
 
 /// The filtered, sorted rows for one captured `now`: the row
-/// builders and the caller share the one instant, so the ages a
-/// render shows and the cooldown/grace the rows carry can never
-/// straddle a minute boundary mid-page (see `render_dashboard`).
+/// builders and the caller share the one instant, so the
+/// cooldown/grace the rows carry — and the ages the render loop
+/// formats from that same `now` — can never straddle a minute
+/// boundary mid-page (see `render_dashboard`).
 fn filtered_sorted_rows_at(
     snapshot: &QueueSnapshot,
     config: &Config,
@@ -2837,11 +2832,12 @@ fn render_dashboard(
     cycle: &CycleStatus,
     poll: Option<&PollSummary>,
 ) -> String {
-    // One instant for the whole render: the rows carry their ages
-    // from the `now` the row builders ran on, and the loop prints
-    // the stored age — it reads no clock, so two rows with the
-    // same updated_at can never render different ages across a
-    // minute boundary mid-page.
+    // One instant for the whole render: the row builders run on
+    // this `now`, and the loop formats each visible row's age
+    // from it — it reads no clock, so two rows with the same
+    // updated_at can never render different ages across a minute
+    // boundary mid-page, and rows the filters or the page cut
+    // drop never cost an age string.
     let now = now_unix();
     let rows = filtered_sorted_rows_at(snapshot, config, query, now);
     let total = rows.len();
@@ -2979,7 +2975,7 @@ fn render_dashboard(
             escape_html(row.priority.as_str()),
             if row.priority_overridden { " (override)" } else { "" },
             escape_html(&format_cycle_time(&row.updated_at)),
-            escape_html(&row.age),
+            escape_html(&age_text(&row.updated_at, now)),
             escape_html(&lock_text(row)),
             escape_html(&cooldown_text(row)),
             escape_html(&remaining_text(row.grace_remaining_secs)),
@@ -5448,11 +5444,11 @@ mod tests {
 
     #[test]
     fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
-        // The rows carry their ages from the row builders' one
-        // `now`, and the render loop prints the stored age — it
-        // reads no clock, so two rows with the same updated_at
-        // can never render different ages across a minute
-        // boundary mid-page. The epoch tick arms the pinned
+        // The render loop formats each visible row's age from
+        // the one `now` the render captured — it reads no
+        // clock, so two rows with the same updated_at can never
+        // render different ages across a minute boundary
+        // mid-page. The epoch tick arms the pinned
         // clock to advance 2s on every `now_unix()` read, so a
         // render loop that re-read the clock per row would see
         // 61s and 63s ("1m ago") instead of the captured 59s:
@@ -5505,12 +5501,13 @@ mod tests {
 
     #[test]
     fn row_ages_come_from_the_passed_now() {
-        // The row builders derive the age from the `now` they
-        // are passed, never from a fresh clock read: the same
-        // rows built a minute-boundary apart render "59s ago"
-        // then "1m ago". This is the discriminating test for the
-        // one-now render — the dashboard test above pins the
-        // rendered outcome, this one pins the seam.
+        // The render loop formats each visible row's age from
+        // the one `now` the render captured, never from a fresh
+        // clock read: the same rows rendered a minute-boundary
+        // apart show "59s ago" then "1m ago". This is the
+        // discriminating test for the one-now render — the
+        // dashboard test above pins the rendered outcome, this
+        // one pins the seam.
         let mut entry = test_entry("one", UpdateKind::Routine);
         entry.updated_at = "1000".to_string();
         let snapshot = QueueSnapshot {
@@ -5523,13 +5520,173 @@ mod tests {
             snapshot_at: 1_700_000_000,
         };
         let config = canned_config();
-        let query = ListQuery::default();
-        let rows = filtered_sorted_rows_at(&snapshot, &config, &query, 1059);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].age, "59s ago");
-        let rows = filtered_sorted_rows_at(&snapshot, &config, &query, 1061);
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].age, "1m ago");
+        let present = HashSet::from(["default".to_string()]);
+        let age_of = |html: &str| -> String {
+            let row = html
+                .split("<tr>")
+                .find(|row| row.contains(">one</a>"))
+                .unwrap_or_else(|| panic!("no row for one"));
+            row.split(" ago)")
+                .next()
+                .and_then(|before| before.rsplit('(').next())
+                .map(|duration| format!("{duration} ago"))
+                .unwrap_or_else(|| panic!("no age in row for one"))
+        };
+        let render_at = |instant: u64| -> String {
+            let _clock = crate::observer::PinnedToday::pin_at_instant(instant);
+            let panel = canned_panel(&snapshot, &config);
+            render_dashboard(
+                &snapshot,
+                &panel,
+                &config,
+                &ListQuery::default(),
+                Some(&present),
+                &CycleStatus::default(),
+                None,
+            )
+        };
+        assert_eq!(age_of(&render_at(1059)), "59s ago");
+        assert_eq!(age_of(&render_at(1061)), "1m ago");
+    }
+
+    #[test]
+    fn selective_filter_on_a_large_fixture_keeps_html_ages_and_json_fields() {
+        // #762: ages are formatted only for the visible rows,
+        // after filtering and pagination — a selective filter
+        // over a large fixture renders the same ages the eager
+        // builders used to, and the JSON carries the same fields
+        // (no age anywhere). 250 filler entries plus the two
+        // the text filter keeps: the page shows two rows, the
+        // JSON the same two, with identical ages and fields.
+        let now = 1_700_000_000u64;
+        let _clock = crate::observer::PinnedToday::pin_at_instant(now);
+        let mut entries = Vec::new();
+        for i in 0..250u64 {
+            let mut entry = test_entry(&format!("pkg-{i:03}"), UpdateKind::Routine);
+            entry.updated_at = (now - 60 - i).to_string();
+            entries.push(entry);
+        }
+        let mut needle_one = test_entry("needle-alpha", UpdateKind::Routine);
+        needle_one.updated_at = (now - 59).to_string();
+        let mut needle_two = test_entry("needle-beta", UpdateKind::Security);
+        needle_two.updated_at = (now - 3600).to_string();
+        entries.push(needle_one);
+        entries.push(needle_two);
+        let snapshot = QueueSnapshot {
+            entries,
+            reviews: vec![],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            reserved_sr_slots: 0,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: now,
+        };
+        let config = canned_config();
+        let present = HashSet::from(["default".to_string()]);
+        let panel = canned_panel(&snapshot, &config);
+        let query = ListQuery {
+            text: Some("needle".to_string()),
+            ..ListQuery::default()
+        };
+        let html = render_dashboard(
+            &snapshot,
+            &panel,
+            &config,
+            &query,
+            Some(&present),
+            &CycleStatus::default(),
+            None,
+        );
+        assert!(html.contains("2 of 2 shown"), "got: {html}");
+        // The visible rows, in order, out of the list table.
+        let tbody = html
+            .split("<tbody>")
+            .nth(1)
+            .and_then(|body| body.split("</tbody>").next())
+            .expect("list tbody");
+        let table_rows: Vec<&str> = tbody.split("<tr>").skip(1).collect();
+        assert_eq!(table_rows.len(), 2);
+        let age_of = |row: &str| -> String {
+            row.split(" ago)")
+                .next()
+                .and_then(|before| before.rsplit('(').next())
+                .map(|duration| format!("{duration} ago"))
+                .expect("age in row")
+        };
+        fn handle_of(row: &str) -> &str {
+            let end = row.find("</a>").expect("handle in row");
+            row[..end].rsplit('>').next().expect("handle in row")
+        }
+        // Each visible row's HTML age is the age at the one
+        // captured `now` — the same value the eager builders
+        // used to allocate for every row.
+        for row in &table_rows {
+            let expected = match handle_of(row) {
+                "needle-alpha" => age_text(&(now - 59).to_string(), now),
+                "needle-beta" => age_text(&(now - 3600).to_string(), now),
+                other => panic!("unexpected row {other}"),
+            };
+            assert_eq!(age_of(row), expected);
+        }
+        // The same query through the JSON pipeline: the same
+        // two rows, in the same order, with the same fields —
+        // and no age in any of them.
+        let rows = filtered_sorted_rows_at(&snapshot, &config, &query, now);
+        let (page_rows, _) = paginate(rows, query.page);
+        let json = serde_json::to_value(&page_rows).expect("rows serialize");
+        let json_rows = json.as_array().expect("rows array");
+        assert_eq!(json_rows.len(), 2);
+        let json_handles: Vec<&str> = json_rows
+            .iter()
+            .map(|row| row["handle"].as_str().expect("handle string"))
+            .collect();
+        let html_handles: Vec<&str> = table_rows.iter().map(|row| handle_of(row)).collect();
+        assert_eq!(json_handles, html_handles);
+        for row in json_rows {
+            assert!(row.get("age").is_none(), "no age in JSON row: {row}");
+            assert_eq!(
+                row["updated_at"].as_str(),
+                Some(match row["handle"].as_str() {
+                    Some("needle-alpha") => "1699999941",
+                    Some("needle-beta") => "1699996400",
+                    _ => panic!("unexpected handle"),
+                })
+            );
+        }
+        // The field set is the pre-change one (the age was
+        // skipped from the JSON, so dropping the field changes
+        // nothing the JSON shows).
+        let mut keys: Vec<&str> = json_rows[0]
+            .as_object()
+            .expect("row object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "ask",
+                "author",
+                "cooldown_expired",
+                "cooldown_remaining_secs",
+                "grace_remaining_secs",
+                "handle",
+                "instance",
+                "is_record",
+                "kind",
+                "lock_holder",
+                "lock_step",
+                "phase",
+                "priority",
+                "priority_overridden",
+                "queue",
+                "stale",
+                "state",
+                "title",
+                "updated_at",
+            ]
+        );
     }
 
     #[test]
