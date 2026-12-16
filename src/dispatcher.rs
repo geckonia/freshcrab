@@ -627,6 +627,27 @@ fn route_ready_to_file(
             ocr_verdict.tree(),
             filing.tree
         );
+        // The verdict grades another tree than the filing: it
+        // cannot file, but it must not vanish with the escalation
+        // either — retain its permitted summary, keyed to its
+        // original tree. The reason is a fixed phrase: the trees
+        // are worker-controlled and must never land in the stored
+        // summary. A retention failure is logged, never fatal:
+        // the escalation is the operative outcome.
+        if let Err(e) = queue.record_ocr_summary(
+            &entry.package,
+            &entry.instance,
+            crate::worker::OcrSummary::from_verdict(
+                &ocr_verdict,
+                "OCR verdict tree does not match filing tree".to_string(),
+            ),
+            dry_run,
+        ) {
+            eprintln!(
+                "route_ready_to_file: {}: cannot retain discarded OCR summary: {e}",
+                entry.package
+            );
+        }
         queue.escalate_for(&entry.package, &entry.instance, &reason, dry_run)?;
         report.escalated += 1;
         report.outcomes.push(DispatchEntryOutcome {
@@ -8865,6 +8886,19 @@ mod tests {
         assert_eq!(found.status, "escalated");
         assert!(found.pending_filing.is_none());
         assert!(found.ocr_verdict.is_none());
+        // The mismatched verdict does not vanish with the
+        // escalation: its permitted summary is retained, keyed to
+        // the tree it judged.
+        let summary = found
+            .ocr_summary
+            .as_ref()
+            .expect("mismatched verdict summary retained");
+        assert_eq!(summary.tree(), "other");
+        assert_eq!(summary.kind(), OcrVerdictKind::Go);
+        assert_eq!(
+            summary.reason(),
+            "OCR verdict tree does not match filing tree"
+        );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

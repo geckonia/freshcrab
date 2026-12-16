@@ -2497,6 +2497,7 @@ mod tests {
             graduation_decision: None,
             gate_stamp: None,
             ocr_verdict: None,
+            ocr_summary: None,
             pending_filing: None,
             testing: false,
             testing_graduation_streak: 0,

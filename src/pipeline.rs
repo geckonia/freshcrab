@@ -1000,6 +1000,50 @@ pub(crate) fn collect_finished_runs(
 /// finished. The handover stays `revoked` — no collect mark: the
 /// mark only moves `completed` files, and the revoked file is the
 /// watcher's to archive.
+/// Retain the summary of a verdict sidecar a crash path would
+/// otherwise discard: the spawn is cleared with the workdir, so
+/// without the summary the verdict vanishes entirely. Only the
+/// permitted summary is kept, keyed to its original tree. The
+/// reason names the crash's stable class (see
+/// `stable_crash_unknown`): the raw reason embeds run ids and
+/// paths, and the verdict's grader and tree are
+/// worker-controlled, so none of them ever land in the stored
+/// summary. A missing sidecar retains nothing; a malformed one
+/// is logged and retains nothing either. The crash itself is the
+/// operative outcome, so a retention failure is logged, never
+/// fatal.
+fn retain_sidecar_summary(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    workdir: &std::path::Path,
+    crash_reason: &str,
+    dry_run: &DryRun,
+) {
+    let reason = format!("{}; verdict discarded", stable_crash_unknown(crash_reason));
+    match crate::worker::read_verdict_sidecar(workdir) {
+        Ok(Some(verdict)) => {
+            if let Err(e) = queue.record_ocr_summary(
+                &entry.package,
+                &entry.instance,
+                crate::worker::OcrSummary::from_verdict(&verdict, reason),
+                dry_run,
+            ) {
+                eprintln!(
+                    "collect: {}: cannot retain discarded OCR summary: {e}",
+                    entry.package
+                );
+            }
+        }
+        Ok(None) => {}
+        Err(e) => {
+            eprintln!(
+                "collect: {}: verdict sidecar unreadable, retaining no OCR summary: {e}",
+                entry.package
+            );
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn escalate_revoked_finished_run(
     queue: &mut Queue,
@@ -1017,6 +1061,8 @@ fn escalate_revoked_finished_run(
     let completion = match MuseCompletion::read_from_opt(workdir) {
         Ok(completion) => completion,
         Err(e) => {
+            let reason = format!("completion file unreadable: {e}");
+            retain_sidecar_summary(queue, entry, workdir, &reason, dry_run);
             route_crash_handoff(
                 queue,
                 router,
@@ -1024,7 +1070,7 @@ fn escalate_revoked_finished_run(
                 report,
                 entry,
                 &spawn.workdir,
-                &format!("completion file unreadable: {e}"),
+                &reason,
                 dry_run,
             )?;
             return Ok(true);
@@ -1042,6 +1088,8 @@ fn escalate_revoked_finished_run(
         return Ok(false);
     };
     if let Err(e) = validate_collected_handover_completion(&completion, spawn, entry) {
+        let reason = format!("completion file invalid: {e}");
+        retain_sidecar_summary(queue, entry, workdir, &reason, dry_run);
         route_crash_handoff(
             queue,
             router,
@@ -1049,7 +1097,7 @@ fn escalate_revoked_finished_run(
             report,
             entry,
             &spawn.workdir,
-            &format!("completion file invalid: {e}"),
+            &reason,
             dry_run,
         )?;
         return Ok(true);
@@ -1057,6 +1105,21 @@ fn escalate_revoked_finished_run(
     eprintln!(
         "collect: {}: handover revoked but the run finished; the watcher never attested the pair, so the verdict cannot be filed — escalating for triage",
         entry.package
+    );
+    // The verdict sidecar is untrusted here — the watcher never
+    // attested the pair — so the verdict cannot be filed. Retain
+    // only its permitted summary, keyed to its original tree,
+    // before the spawn is cleared: without it the verdict
+    // vanishes with the workdir. A missing sidecar retains
+    // nothing; a malformed one is logged and retains nothing
+    // either — the escalation already says the verdict is
+    // missing or unproven.
+    retain_sidecar_summary(
+        queue,
+        entry,
+        workdir,
+        "handover revoked but the run finished; the watcher never attested the pair, so the verdict cannot be filed",
+        dry_run,
     );
     // No handoff record: a handoff would route the entry to the
     // stuck fix loop and re-run a finished run. The reason names
@@ -1195,6 +1258,14 @@ fn collect_handover_entry(
             return Ok(false);
         }
         Err(HandoverReadError::Other(e)) => {
+            let reason = format!("handover file unreadable: {e}");
+            retain_sidecar_summary(
+                queue,
+                entry,
+                std::path::Path::new(&spawn.workdir),
+                &reason,
+                dry_run,
+            );
             route_crash_handoff(
                 queue,
                 router,
@@ -1202,7 +1273,7 @@ fn collect_handover_entry(
                 report,
                 entry,
                 &spawn.workdir,
-                &format!("handover file unreadable: {e}"),
+                &reason,
                 dry_run,
             )?;
             return Ok(true);
@@ -1214,6 +1285,17 @@ fn collect_handover_entry(
     // it. Log both ids and crash with the stable unknown, so
     // the per-fingerprint respawn cap can trip.
     if handover.run_id != spawn.run_id {
+        let reason = format!(
+            "handover run id mismatch: handover names {} but the spawn is {}",
+            handover.run_id, spawn.run_id
+        );
+        retain_sidecar_summary(
+            queue,
+            entry,
+            std::path::Path::new(&spawn.workdir),
+            &reason,
+            dry_run,
+        );
         route_crash_handoff(
             queue,
             router,
@@ -1221,10 +1303,7 @@ fn collect_handover_entry(
             report,
             entry,
             &spawn.workdir,
-            &format!(
-                "handover run id mismatch: handover names {} but the spawn is {}",
-                handover.run_id, spawn.run_id
-            ),
+            &reason,
             dry_run,
         )?;
         return Ok(true);
@@ -1232,6 +1311,13 @@ fn collect_handover_entry(
     // A failed handover is the watcher's terminal stop without a
     // completion file: the crash path, per the design.
     if handover.state == HANDOVER_STATE_FAILED {
+        retain_sidecar_summary(
+            queue,
+            entry,
+            std::path::Path::new(&spawn.workdir),
+            "handover state is failed: the watcher reported a terminal stop without a completion file",
+            dry_run,
+        );
         route_crash_handoff(
             queue,
             router,
@@ -1298,6 +1384,17 @@ fn collect_handover_entry(
                 handover = fresh
             }
             Ok(fresh) if fresh.run_id != spawn.run_id => {
+                let reason = format!(
+                    "handover run id mismatch: handover names {} but the spawn is {}",
+                    fresh.run_id, spawn.run_id
+                );
+                retain_sidecar_summary(
+                    queue,
+                    entry,
+                    std::path::Path::new(&spawn.workdir),
+                    &reason,
+                    dry_run,
+                );
                 route_crash_handoff(
                     queue,
                     router,
@@ -1305,15 +1402,19 @@ fn collect_handover_entry(
                     report,
                     entry,
                     &spawn.workdir,
-                    &format!(
-                        "handover run id mismatch: handover names {} but the spawn is {}",
-                        fresh.run_id, spawn.run_id
-                    ),
+                    &reason,
                     dry_run,
                 )?;
                 return Ok(true);
             }
             Ok(fresh) if fresh.state == HANDOVER_STATE_FAILED => {
+                retain_sidecar_summary(
+                    queue,
+                    entry,
+                    std::path::Path::new(&spawn.workdir),
+                    "handover state is failed: the watcher reported a terminal stop without a completion file",
+                    dry_run,
+                );
                 route_crash_handoff(
                     queue,
                     router,
@@ -1327,6 +1428,14 @@ fn collect_handover_entry(
                 return Ok(true);
             }
             Err(HandoverReadError::Other(e)) => {
+                let reason = format!("handover file unreadable: {e}");
+                retain_sidecar_summary(
+                    queue,
+                    entry,
+                    std::path::Path::new(&spawn.workdir),
+                    &reason,
+                    dry_run,
+                );
                 route_crash_handoff(
                     queue,
                     router,
@@ -1334,7 +1443,7 @@ fn collect_handover_entry(
                     report,
                     entry,
                     &spawn.workdir,
-                    &format!("handover file unreadable: {e}"),
+                    &reason,
                     dry_run,
                 )?;
                 return Ok(true);
@@ -1356,6 +1465,8 @@ fn collect_handover_entry(
     let completion = match MuseCompletion::read_from_opt(workdir) {
         Ok(completion) => completion,
         Err(e) => {
+            let reason = format!("completion file unreadable: {e}");
+            retain_sidecar_summary(queue, entry, workdir, &reason, dry_run);
             route_crash_handoff(
                 queue,
                 router,
@@ -1363,7 +1474,7 @@ fn collect_handover_entry(
                 report,
                 entry,
                 &spawn.workdir,
-                &format!("completion file unreadable: {e}"),
+                &reason,
                 dry_run,
             )?;
             return Ok(true);
@@ -1375,6 +1486,13 @@ fn collect_handover_entry(
         // instead of parking a run the watcher already attested
         // as finished.
         if handover.state == HANDOVER_STATE_COMPLETED {
+            retain_sidecar_summary(
+                queue,
+                entry,
+                workdir,
+                "handover state is completed but the completion file is missing",
+                dry_run,
+            );
             route_crash_handoff(
                 queue,
                 router,
@@ -1428,6 +1546,8 @@ fn collect_handover_entry(
     // that died without attesting takes the crash path, like the
     // opencode invalid completion.
     if let Err(e) = validate_collected_handover_completion(&completion, spawn, entry) {
+        let reason = format!("completion file invalid: {e}");
+        retain_sidecar_summary(queue, entry, workdir, &reason, dry_run);
         route_crash_handoff(
             queue,
             router,
@@ -1435,7 +1555,7 @@ fn collect_handover_entry(
             report,
             entry,
             &spawn.workdir,
-            &format!("completion file invalid: {e}"),
+            &reason,
             dry_run,
         )?;
         return Ok(true);
@@ -1560,7 +1680,30 @@ fn collect_handover_entry(
             // reason is logged: the handoff keeps only the
             // stable class, so a worker-controlled grader or
             // tree in the reason cannot mint a fresh fingerprint
-            // per cycle and defeat the respawn cap.
+            // per cycle and defeat the respawn cap. The sidecar
+            // verdict itself is discarded here, like the
+            // opencode collect arms and the revoked run: retain
+            // only its permitted summary, keyed to its original
+            // tree, before escalating. The summary reason is
+            // the stable class, so worker-controlled grader or
+            // tree values never land in the stored summary.
+            if let Some(verdict) = sidecar.as_ref() {
+                let summary_reason = format!(
+                    "merge escalated: {}",
+                    stable_merge_escalation_reason(&reason)
+                );
+                if let Err(e) = queue.record_ocr_summary(
+                    &entry.package,
+                    &entry.instance,
+                    crate::worker::OcrSummary::from_verdict(verdict, summary_reason),
+                    dry_run,
+                ) {
+                    eprintln!(
+                        "collect: {}: cannot retain discarded OCR summary: {e}; escalating anyway",
+                        entry.package
+                    );
+                }
+            }
             eprintln!("collect: {}: merge escalated: {reason}", entry.package);
             (
                 worker.escalate(
@@ -15322,6 +15465,19 @@ mod tests {
             "unexpected unknown: {}",
             handoff.unknown
         );
+        // The crash cleared the spawn, but the sidecar verdict's
+        // permitted summary is retained, keyed to its tree.
+        let summary = stored
+            .ocr_summary
+            .as_ref()
+            .expect("invalid-completion crash retains the sidecar summary");
+        assert_eq!(summary.tree(), verdict.tree());
+        assert_eq!(summary.kind(), verdict.kind());
+        assert!(
+            summary.reason().contains("completion file invalid"),
+            "{}",
+            summary.reason()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15455,6 +15611,27 @@ mod tests {
             handoff.unknown,
             "verdict grader is not the OCR delegate for this run"
         );
+        // The merge dropped the sidecar verdict, but its
+        // permitted summary is retained, keyed to its original
+        // tree — the operator still sees the verdict existed.
+        // The reason is the stable class, so the forged grader
+        // never lands in the stored summary.
+        let summary = stored
+            .ocr_summary
+            .as_ref()
+            .expect("discarded verdict summary retained");
+        assert_eq!(summary.tree(), completion.gate_stamp_tree);
+        assert_eq!(summary.kind(), verdict.kind());
+        assert!(
+            summary.reason().contains("merge escalated"),
+            "{}",
+            summary.reason()
+        );
+        assert!(
+            !summary.reason().contains("other-run"),
+            "{}",
+            summary.reason()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15529,8 +15706,11 @@ mod tests {
 
     #[test]
     fn collect_muse_failed_handover_crashes() {
-        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+        let (dir, mut queue, dry, workdir, _completion, verdict) =
             muse_valid_setup("muse-failed", "failed", false);
+        // The delegate graded before the watcher stopped the run:
+        // the sidecar verdict's summary survives the crash.
+        write_muse_verdict(&workdir, &verdict);
         let report = muse_collect(&mut queue, &dry, &mut None);
         assert_eq!(report.stuck, 1);
         let stored = queue.find("foo").unwrap();
@@ -15540,6 +15720,17 @@ mod tests {
             handoff.unknown.contains("handover state is failed"),
             "unexpected unknown: {}",
             handoff.unknown
+        );
+        let summary = stored
+            .ocr_summary
+            .as_ref()
+            .expect("failed-handover crash retains the sidecar summary");
+        assert_eq!(summary.tree(), verdict.tree());
+        assert_eq!(summary.kind(), verdict.kind());
+        assert!(
+            summary.reason().contains("handover state is failed"),
+            "{}",
+            summary.reason()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -15591,6 +15782,20 @@ mod tests {
         // verdict was never trusted.
         let handover = read_muse_handover(&dir.join("handover").join("run-1.json"));
         assert_eq!(handover.state, "revoked");
+        // The discarded verdict's permitted summary is retained
+        // anyway, keyed to its original tree: the verdict was
+        // never trusted, but the operator still sees it existed.
+        let summary = stored
+            .ocr_summary
+            .as_ref()
+            .expect("discarded verdict summary retained");
+        assert_eq!(summary.tree(), verdict.tree());
+        assert_eq!(summary.kind(), verdict.kind());
+        assert!(
+            summary.reason().contains("watcher never attested"),
+            "{}",
+            summary.reason()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15610,6 +15815,8 @@ mod tests {
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "escalated");
         assert!(stored.spawn_record.is_none());
+        // No sidecar, nothing to retain.
+        assert!(stored.ocr_summary.is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15647,8 +15854,11 @@ mod tests {
         // The watcher attested the pair complete but the
         // completion file is gone: fail closed on the crash path
         // instead of parking a run already attested as finished.
-        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+        let (dir, mut queue, dry, workdir, _completion, verdict) =
             muse_valid_setup("muse-missing-completion", "completed", false);
+        // The delegate graded before the completion vanished: the
+        // sidecar verdict's summary survives the crash.
+        write_muse_verdict(&workdir, &verdict);
         let report = muse_collect(&mut queue, &dry, &mut None);
         assert_eq!(report.stuck, 1);
         let stored = queue.find("foo").unwrap();
@@ -15657,6 +15867,17 @@ mod tests {
         assert_eq!(
             handoff.unknown,
             "handover state is completed but the completion file is missing"
+        );
+        let summary = stored
+            .ocr_summary
+            .as_ref()
+            .expect("missing-completion crash retains the sidecar summary");
+        assert_eq!(summary.tree(), verdict.tree());
+        assert_eq!(summary.kind(), verdict.kind());
+        assert!(
+            summary.reason().contains("completion file is missing"),
+            "{}",
+            summary.reason()
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -106,7 +106,7 @@ use crate::observer::{civil_from_days, BudgetSnapshot, Observer};
 use crate::queue::{
     day_key, day_of_epoch, day_start, now_unix, parse_day, sr_filed_in_range,
     testing_graduation_fingerprint_for, ts_in_range, HandoffDecision, LastCycleDispatch, Queue,
-    QueueEntry, UpdateKind, DAY_SECS,
+    QueueEntry, UpdateKind, VerdictProof, DAY_SECS,
 };
 use crate::review_queue::{
     action_cap_rows, cap_reached, enumerate_instances, format_cap, format_cap_with,
@@ -118,6 +118,7 @@ use crate::status::{
     held_filings, in_progress_entries, in_progress_records, orphaned_records, parked_records,
     present_instance_names, StatusData,
 };
+use crate::worker::{OcrGrade, OcrVerdictKind};
 
 /// The largest request the parser accepts (headers + body): 64 KiB.
 /// A dashboard request is a short GET line; anything larger is a
@@ -173,6 +174,34 @@ fn sanitize_for_log(value: &str) -> String {
         }
     }
     out
+}
+
+/// Strip Cf bidi/format characters for display: they cannot start
+/// a new log line (so `sanitize_for_log` passes them through), but
+/// on the item page they can visually reorder a rendered line —
+/// display order is load-bearing on a review surface. Applied to
+/// verdict-derived display strings only, never to log lines.
+fn strip_bidi(value: &str) -> String {
+    value
+        .chars()
+        .filter(|ch| {
+            !matches!(
+                ch,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{FEFF}'
+            )
+        })
+        .collect()
+}
+
+/// Bound a verdict-derived string for display: capped and
+/// control-free like `sanitize_for_log`, with bidi/format
+/// characters stripped (see `strip_bidi`), so a crafted verdict
+/// cannot flood the page or reorder a rendered line.
+fn bound_display(value: &str) -> String {
+    strip_bidi(&sanitize_for_log(value))
 }
 
 /// An immutable copy of the queue store at one instant, taken by
@@ -2072,6 +2101,7 @@ fn route(
             | "/api/budget"
             | "/item"
             | "/api/item"
+            | "/api/item/ocr"
             | "/activity"
             | "/api/activity"
             | "/api/priority"
@@ -2184,12 +2214,21 @@ fn route(
         "/api/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(Item::Updater(entry))) => Response::json(&serde_json::json!({
                 "kind": "updater",
-                "item": entry,
+                "item": ocr_display_entry(entry),
             })),
             Ok(Some(Item::Reviewer(record))) => Response::json(&serde_json::json!({
                 "kind": "review",
                 "item": record,
             })),
+            Ok(None) => Response::not_found(true),
+            Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(true),
+            Err(ItemLookupError::BadRequest) => Response::bad_request(true),
+        },
+        "/api/item/ocr" => match item_from_query(snapshot, &request.query) {
+            Ok(Some(Item::Updater(entry))) => Response::json(&ocr_projection(entry)),
+            // A review item carries no OCR verdict: the OCR
+            // resource does not exist for it.
+            Ok(Some(Item::Reviewer(_))) => Response::not_found(true),
             Ok(None) => Response::not_found(true),
             Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(true),
             Err(ItemLookupError::BadRequest) => Response::bad_request(true),
@@ -3591,6 +3630,378 @@ fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
     })
 }
 
+/// The most findings the OCR section shows: the rest are
+/// counted, never silently dropped — the projection carries the
+/// totals, so a capped list cannot read as complete.
+const MAX_OCR_FINDINGS_SHOWN: usize = 100;
+
+/// Bound finding evidence for display: capped, control-free
+/// and bidi-free (see `bound_display`), so a crafted verdict
+/// cannot flood the page, forge a log line or reorder a rendered
+/// line. Empty after bounding reads as absent: missing evidence
+/// is unknown, never success.
+fn bound_evidence(evidence: &str) -> Option<String> {
+    let bounded = bound_display(evidence);
+    if bounded.trim().is_empty() {
+        None
+    } else {
+        Some(bounded)
+    }
+}
+
+/// The read-only OCR projection for one updater entry: what the
+/// item page and `GET /api/item/ocr` show above the raw record.
+/// Built from the stored entry alone — never from a forge, a
+/// provider, Podman or a worktree — so rendering cannot race a
+/// cycle's mutation and never changes the filing decision: the
+/// verdict leg the submitter enforces reads the same stored
+/// fields through `ocr_verdict_proof`, and this projection only
+/// restates them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OcrProjection {
+    /// The binding status: clean-go, go-with-nits, no-go,
+    /// no-verdict, wrong-tree, current, superseded, unverifiable.
+    status: String,
+    /// The recorded verdict kind: GO, NO-GO, or absent.
+    verdict: Option<String>,
+    /// The grader identity.
+    grader: Option<String>,
+    /// The model that graded, when the grader is a model.
+    model: Option<String>,
+    /// When the verdict was recorded (RFC 3339).
+    reviewed_at: Option<String>,
+    /// The tree key the verdict judged.
+    reviewed_tree: Option<String>,
+    /// Whether the recorded verdict binds the pending filing
+    /// for filing: a GO on the filing's tree. A NO-GO judged
+    /// the tree but refuses the filing, so it binds nothing
+    /// here — and a match alone is not filing authorization:
+    /// the submitter also checks the gate-stamp legs and the
+    /// live branch.
+    binds_pending_filing: bool,
+    /// The operator-facing reading of the binding status.
+    filing_note: String,
+    /// Findings grouped by file, lows before nits within a
+    /// file; capped at MAX_OCR_FINDINGS_SHOWN, the rest counted.
+    findings: Vec<OcrFindingGroup>,
+    /// Finding totals over the whole recorded verdict, capped
+    /// list or not.
+    low_count: usize,
+    nit_count: usize,
+    /// True when the findings list was capped.
+    findings_truncated: bool,
+    /// The retained summary of a verdict collection discarded,
+    /// when one exists and is not the same verdict as the current
+    /// one: a summary matching the current verdict's tree and kind
+    /// and no newer than it is hidden; a newer or different-kind
+    /// summary on the same tree still shows, as history, never as
+    /// the current verdict.
+    retained: Option<OcrRetainedSummary>,
+}
+
+/// One file's findings in the projection, lows before nits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OcrFindingGroup {
+    file: String,
+    findings: Vec<OcrFindingView>,
+}
+
+/// One finding in the projection: the source line (not a diff
+/// offset — an unmatched line has no anchor), the grade, and
+/// the bounded evidence, absent when the verdict recorded none.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OcrFindingView {
+    line: u32,
+    grade: String,
+    evidence: Option<String>,
+}
+
+/// The retained summary as the projection shows it: the
+/// permitted fields only, never findings or evidence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct OcrRetainedSummary {
+    kind: String,
+    tree: String,
+    grader: String,
+    at: String,
+    lows: u32,
+    nits: u32,
+    reason: String,
+}
+
+/// Build the OCR projection for one updater entry: the verdict
+/// and its binding, from the stored fields alone. The status
+/// names the binding distinctly — a clean GO files, a GO with
+/// nits waits, a NO-GO refuses, and no verdict, a verdict for
+/// another tree, a verdict with no stamp to check against, or
+/// a verdict for an earlier tree each read differently — and
+/// the note says what the status means for filing. The
+/// findings come only from the current verdict: a retained
+/// summary carries counts, never findings, so old findings
+/// are never attached to the next run as current.
+fn ocr_projection(entry: &QueueEntry) -> OcrProjection {
+    let verdict = entry.ocr_verdict.as_ref();
+    let (status, binds) = match entry.pending_filing.as_ref() {
+        Some(filing) => (
+            match entry.ocr_verdict_proof(filing) {
+                VerdictProof::CleanGo => "clean-go",
+                VerdictProof::GoWithNits => "go-with-nits",
+                VerdictProof::NoGo => "no-go",
+                VerdictProof::NoVerdict => "no-verdict",
+                VerdictProof::WrongTree => "wrong-tree",
+            }
+            .to_string(),
+            verdict.is_some_and(|v| v.kind() == OcrVerdictKind::Go && v.tree() == filing.tree),
+        ),
+        None => match verdict {
+            None => (
+                if entry.ocr_summary.is_some() {
+                    "superseded".to_string()
+                } else {
+                    "no-verdict".to_string()
+                },
+                false,
+            ),
+            Some(v) => (
+                match entry.gate_stamp.as_ref() {
+                    Some(stamp) if stamp.tree == v.tree() => {
+                        if v.kind() == OcrVerdictKind::NoGo {
+                            "no-go"
+                        } else {
+                            "current"
+                        }
+                    }
+                    Some(_) => "superseded",
+                    None => "unverifiable",
+                }
+                .to_string(),
+                false,
+            ),
+        },
+    };
+    let filing_note = match status.as_str() {
+        "clean-go" => "Verdict binds the pending filing's tree. A matching tree alone is not filing authorization: the submitter also checks the gate-stamp legs and the live branch.",
+        "go-with-nits" => "Verdict binds the pending filing's tree, but outstanding nits wait for the fix loop instead of filing.",
+        "no-go" => "The verdict refuses: the recorded lows block any filing on this tree.",
+        "no-verdict" => "No verdict recorded for this filing: the filing is unproved.",
+        "wrong-tree" => "The verdict judged another tree: it binds nothing here.",
+        "current" => "No pending filing: the verdict binds the stamped tree and authorizes nothing on its own.",
+        "superseded" => "The verdict judged an earlier tree: it binds nothing current.",
+        _ => "No gate stamp to check the verdict against: the verdict is unverifiable.",
+    }
+    .to_string();
+    let (low_count, nit_count) = match verdict {
+        None => (0, 0),
+        Some(v) => (
+            v.findings()
+                .iter()
+                .filter(|f| f.grade == OcrGrade::Low)
+                .count(),
+            v.findings()
+                .iter()
+                .filter(|f| f.grade == OcrGrade::Nit)
+                .count(),
+        ),
+    };
+    let total = low_count + nit_count;
+    let mut groups: Vec<OcrFindingGroup> = Vec::new();
+    if let Some(v) = verdict {
+        for finding in v.findings().iter().take(MAX_OCR_FINDINGS_SHOWN) {
+            let group = match groups.iter_mut().find(|g| g.file == finding.file) {
+                Some(group) => group,
+                None => {
+                    groups.push(OcrFindingGroup {
+                        file: bound_display(&finding.file),
+                        findings: Vec::new(),
+                    });
+                    groups.last_mut().expect("group just pushed")
+                }
+            };
+            group.findings.push(OcrFindingView {
+                line: finding.line,
+                grade: match finding.grade {
+                    OcrGrade::Low => "low".to_string(),
+                    OcrGrade::Nit => "nit".to_string(),
+                },
+                evidence: bound_evidence(&finding.evidence),
+            });
+        }
+        // Lows before nits within a file; the sort is stable,
+        // so findings keep their verdict order within a grade.
+        for group in &mut groups {
+            group.findings.sort_by_key(|f| f.grade == "nit");
+        }
+    }
+    let retained = entry
+        .ocr_summary
+        .as_ref()
+        .filter(|summary| {
+            verdict.is_none_or(|v| {
+                v.tree() != summary.tree() || v.kind() != summary.kind() || summary.at() > v.at()
+            })
+        })
+        .map(|summary| OcrRetainedSummary {
+            kind: match summary.kind() {
+                OcrVerdictKind::Go => "GO".to_string(),
+                OcrVerdictKind::NoGo => "NO-GO".to_string(),
+            },
+            tree: bound_display(summary.tree()),
+            grader: bound_display(summary.grader()),
+            at: bound_display(summary.at()),
+            lows: summary.lows(),
+            nits: summary.nits(),
+            reason: bound_display(summary.reason()),
+        });
+    OcrProjection {
+        status,
+        verdict: verdict.map(|v| match v.kind() {
+            OcrVerdictKind::Go => "GO".to_string(),
+            OcrVerdictKind::NoGo => "NO-GO".to_string(),
+        }),
+        grader: verdict.map(|v| bound_display(v.grader())),
+        model: verdict.and_then(|v| v.model().map(bound_display)),
+        reviewed_at: verdict.map(|v| bound_display(v.at())),
+        reviewed_tree: verdict.map(|v| bound_display(v.tree())),
+        binds_pending_filing: binds,
+        filing_note,
+        findings: groups,
+        low_count,
+        nit_count,
+        findings_truncated: total > MAX_OCR_FINDINGS_SHOWN,
+        retained,
+    }
+}
+
+/// The entry as the item views serialize it: the stored entry
+/// with each verdict finding's evidence bounded (see
+/// `bound_evidence`), so the raw record and `/api/item` never
+/// serialize unbounded grader text. The stored entry is
+/// unchanged — only the presentation copy bounds evidence.
+fn ocr_display_entry(entry: &QueueEntry) -> QueueEntry {
+    let mut display = entry.clone();
+    if let Some(verdict) = display.ocr_verdict.take() {
+        display.ocr_verdict =
+            Some(verdict.map_evidence(|evidence| bound_evidence(evidence).unwrap_or_default()));
+    }
+    display
+}
+
+/// The OCR findings section of the item page, rendered above
+/// the raw record: the verdict, its grader, the tree it
+/// reviewed, the binding status with its filing note, and the
+/// findings grouped by file and grade. Every value is escaped;
+/// hostile markup renders as text. A missing file or line
+/// still leaves the finding visible with its location unknown.
+/// A retained summary renders as history below the current
+/// verdict, never as the current verdict.
+fn render_ocr_section(entry: &QueueEntry) -> String {
+    let projection = ocr_projection(entry);
+    let mut out = String::new();
+    out.push_str("<h2>OCR findings</h2>\n");
+    let status_text = match projection.status.as_str() {
+        "clean-go" => "clean GO — binds the pending filing",
+        "go-with-nits" => "GO with outstanding nits — waits for the fix loop",
+        "no-go" => "NO-GO — refuses the filing",
+        "no-verdict" => "no verdict recorded",
+        "wrong-tree" => "verdict for another tree — binds nothing here",
+        "current" => "current — binds the stamped tree, no pending filing",
+        "superseded" => "superseded — judged an earlier tree",
+        _ => "unverifiable — no gate stamp to check against",
+    };
+    out.push_str("<dl>\n");
+    item_field(
+        &mut out,
+        "Verdict",
+        projection.verdict.as_deref().unwrap_or("—"),
+    );
+    item_field(&mut out, "Binding", status_text);
+    item_field(
+        &mut out,
+        "Grader",
+        projection.grader.as_deref().unwrap_or("—"),
+    );
+    if let Some(model) = &projection.model {
+        item_field(&mut out, "Model", model);
+    }
+    item_field(
+        &mut out,
+        "Reviewed tree",
+        projection.reviewed_tree.as_deref().unwrap_or("—"),
+    );
+    item_field(
+        &mut out,
+        "Reviewed at",
+        projection.reviewed_at.as_deref().unwrap_or("—"),
+    );
+    item_field(
+        &mut out,
+        "Findings",
+        &format!(
+            "{} lows, {} nits",
+            projection.low_count, projection.nit_count
+        ),
+    );
+    out.push_str("</dl>\n");
+    out.push_str(&format!(
+        "<p>{}</p>\n",
+        escape_html(&projection.filing_note)
+    ));
+    if projection.findings.is_empty() {
+        out.push_str("<p>No findings recorded.</p>\n");
+    }
+    for group in &projection.findings {
+        let file = if group.file.is_empty() {
+            "(no file)".to_string()
+        } else {
+            group.file.clone()
+        };
+        out.push_str(&format!("<h3>{}</h3>\n", escape_html(&file)));
+        out.push_str("<ul>\n");
+        for finding in &group.findings {
+            let location = if group.file.is_empty() && finding.line == 0 {
+                "unknown location".to_string()
+            } else if group.file.is_empty() {
+                format!("line {}", finding.line)
+            } else if finding.line == 0 {
+                group.file.clone()
+            } else {
+                format!("{}:{}", group.file, finding.line)
+            };
+            let evidence = finding
+                .evidence
+                .as_deref()
+                .unwrap_or("no evidence recorded");
+            out.push_str(&format!(
+                "<li>{} — {} — {}</li>\n",
+                escape_html(&location),
+                escape_html(&finding.grade),
+                escape_html(evidence)
+            ));
+        }
+        out.push_str("</ul>\n");
+    }
+    if projection.findings_truncated {
+        out.push_str(&format!(
+            "<p>Showing the first {} of {} findings.</p>\n",
+            MAX_OCR_FINDINGS_SHOWN,
+            projection.low_count + projection.nit_count
+        ));
+    }
+    if let Some(retained) = &projection.retained {
+        out.push_str(&format!(
+            "<p>Earlier discarded verdict: {} on tree {} (graded by {}, {}) — {} lows, {} nits — {}</p>\n",
+            escape_html(&retained.kind),
+            escape_html(&retained.tree),
+            escape_html(&retained.grader),
+            escape_html(&retained.at),
+            retained.lows,
+            retained.nits,
+            escape_html(&retained.reason)
+        ));
+    }
+    out
+}
+
 /// The item page (§2.4): the key fields as a readable list, the
 /// forge link, and the full record as JSON, so every field is
 /// present. Values are store-read, labelled as such.
@@ -3660,8 +4071,9 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                     escape_html(&link)
                 ));
             }
-            let json = Response::pretty_json(entry);
-            out.push_str("<h2>Full record (store-read)</h2>\n<pre>");
+            out.push_str(&render_ocr_section(entry));
+            let json = Response::pretty_json(&ocr_display_entry(entry));
+            out.push_str("<h2>Full record (store-read; finding evidence bounded)</h2>\n<pre>");
             out.push_str(&escape_html(&json));
             out.push_str("</pre>\n");
         }
@@ -3748,7 +4160,7 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                 ));
             }
             let json = Response::pretty_json(record);
-            out.push_str("<h2>Full record (store-read)</h2>\n<pre>");
+            out.push_str("<h2>Full record (store-read; finding evidence bounded)</h2>\n<pre>");
             out.push_str(&escape_html(&json));
             out.push_str("</pre>\n");
         }
@@ -4602,10 +5014,12 @@ mod tests {
     use crate::dispatcher::ForgeDispatchCounts;
     use crate::observer::TokenAttribution;
     use crate::queue::{
-        DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, ItemLock, PendingFiling,
+        DedupChecks, GateStamp, HandoffKind, HandoffProgress, HandoffRecord, ItemLock,
+        PendingFiling,
     };
     use crate::review_queue::ReviewAction;
     use crate::target::Target;
+    use crate::worker::{OcrFinding, OcrGrade, OcrVerdict};
     use std::collections::BTreeMap;
 
     fn test_entry(package: &str, kind: UpdateKind) -> QueueEntry {
@@ -6073,6 +6487,629 @@ mod tests {
         let response = route_test(&get("/item?kind=review&ref=obs:1"), &ambiguous, &config);
         assert_eq!(response.status, 400);
         assert_eq!(response.body, "ambiguous item\n");
+    }
+
+    /// An updater entry carrying a verdict, optionally stamped
+    /// and optionally filed: the OCR projection fixtures.
+    fn verdict_entry(
+        package: &str,
+        verdict: OcrVerdict,
+        stamp_tree: Option<&str>,
+        filing: bool,
+    ) -> QueueEntry {
+        let mut entry = test_entry(package, UpdateKind::Routine);
+        if let Some(tree) = stamp_tree {
+            entry.gate_stamp = Some(GateStamp {
+                tree: tree.to_string(),
+                files: BTreeMap::new(),
+                review: None,
+                build: None,
+                rpms: None,
+                recorded_at: "0".to_string(),
+            });
+        }
+        entry.ocr_verdict = Some(verdict);
+        if filing {
+            entry.pending_filing = Some(test_filing());
+        }
+        entry
+    }
+
+    fn go_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::go(
+            tree.to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .expect("grader names the OCR run")
+    }
+
+    fn item_html_for(snapshot: &QueueSnapshot, query: &str) -> String {
+        let item = item_from_query(snapshot, &parse_query(query))
+            .unwrap()
+            .expect("item found");
+        render_item(snapshot, &canned_config(), item)
+    }
+
+    #[test]
+    fn ocr_projection_clean_go() {
+        let entry = verdict_entry("theta", go_verdict("abc123"), Some("abc123"), true);
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.status, "clean-go");
+        assert!(projection.binds_pending_filing);
+        assert_eq!(projection.verdict.as_deref(), Some("GO"));
+        assert_eq!(projection.grader.as_deref(), Some("ocr-run-1"));
+        assert_eq!(projection.reviewed_tree.as_deref(), Some("abc123"));
+        assert_eq!(projection.low_count, 0);
+        assert_eq!(projection.nit_count, 0);
+        assert!(projection.findings.is_empty());
+        assert!(!projection.findings_truncated);
+        assert!(projection.retained.is_none());
+    }
+
+    #[test]
+    fn ocr_projection_go_with_nits_groups_by_file() {
+        let verdict = OcrVerdict::go_with_nits(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![
+                OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 1,
+                    evidence: "nit: wording".to_string(),
+                    grade: OcrGrade::Nit,
+                },
+                OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 2,
+                    evidence: "nit: trailing space".to_string(),
+                    grade: OcrGrade::Nit,
+                },
+            ],
+        )
+        .expect("a GO with nits only is valid");
+        let entry = verdict_entry("theta", verdict, Some("abc123"), true);
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.status, "go-with-nits");
+        assert!(projection.binds_pending_filing);
+        assert_eq!(projection.nit_count, 2);
+        assert_eq!(projection.findings.len(), 1);
+        assert_eq!(projection.findings[0].file, "foo.spec");
+        assert_eq!(projection.findings[0].findings.len(), 2);
+        assert_eq!(
+            projection.findings[0].findings[0].evidence.as_deref(),
+            Some("nit: wording")
+        );
+    }
+
+    #[test]
+    fn ocr_projection_no_go_block() {
+        let verdict = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![
+                OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 3,
+                    evidence: "the spec still says 1.9".to_string(),
+                    grade: OcrGrade::Low,
+                },
+                OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 4,
+                    evidence: "nit: wording".to_string(),
+                    grade: OcrGrade::Nit,
+                },
+            ],
+        )
+        .expect("a NO-GO with a low is valid");
+        let entry = verdict_entry("theta", verdict, Some("abc123"), true);
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.status, "no-go");
+        assert!(!projection.binds_pending_filing);
+        assert_eq!(projection.verdict.as_deref(), Some("NO-GO"));
+        assert_eq!(projection.low_count, 1);
+        assert_eq!(projection.nit_count, 1);
+        // Lows before nits within a file.
+        assert_eq!(projection.findings[0].findings[0].grade, "low");
+        assert_eq!(projection.findings[0].findings[1].grade, "nit");
+        let html = item_html_for(
+            &QueueSnapshot {
+                entries: vec![entry],
+                ..canned_snapshot()
+            },
+            "kind=updater&package=theta",
+        );
+        assert!(html.contains("NO-GO — refuses the filing"));
+        assert!(html.contains("foo.spec:3"));
+    }
+
+    #[test]
+    fn ocr_projection_no_sidecar() {
+        let entry = test_entry("theta", UpdateKind::Routine);
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.status, "no-verdict");
+        assert!(!projection.binds_pending_filing);
+        assert!(projection.verdict.is_none());
+        assert!(projection.retained.is_none());
+        let html = item_html_for(
+            &QueueSnapshot {
+                entries: vec![entry],
+                ..canned_snapshot()
+            },
+            "kind=updater&package=theta",
+        );
+        assert!(html.contains("no verdict recorded"));
+        assert!(html.contains("No findings recorded."));
+    }
+
+    #[test]
+    fn ocr_projection_replaced_tree() {
+        // The verdict judged another tree than the pending
+        // filing's: a mismatch, not a filing.
+        let mut filing = test_filing();
+        filing.tree = "def456".to_string();
+        let mut entry = verdict_entry("theta", go_verdict("abc123"), Some("abc123"), false);
+        entry.pending_filing = Some(filing);
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.status, "wrong-tree");
+        assert!(!projection.binds_pending_filing);
+        // Without a filing, a verdict for another tree than the
+        // stamp is superseded history, never current.
+        let mut entry = verdict_entry("theta", go_verdict("abc123"), Some("def456"), false);
+        entry.pending_filing = None;
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.status, "superseded");
+        assert!(!projection.binds_pending_filing);
+    }
+
+    #[test]
+    fn ocr_projection_missing_proof() {
+        // A verdict with no gate stamp to check it against is
+        // unverifiable: missing proof is unknown, never success.
+        let entry = verdict_entry("theta", go_verdict("abc123"), None, false);
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.status, "unverifiable");
+        assert!(!projection.binds_pending_filing);
+    }
+
+    #[test]
+    fn ocr_projection_multiple_findings_one_line() {
+        let verdict = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![
+                OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 3,
+                    evidence: "first low on the line".to_string(),
+                    grade: OcrGrade::Low,
+                },
+                OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 3,
+                    evidence: "second low on the same line".to_string(),
+                    grade: OcrGrade::Low,
+                },
+            ],
+        )
+        .expect("a NO-GO with lows is valid");
+        let entry = verdict_entry("theta", verdict, Some("abc123"), true);
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.findings.len(), 1);
+        assert_eq!(projection.findings[0].findings.len(), 2);
+        assert_eq!(projection.findings[0].findings[0].line, 3);
+        assert_eq!(projection.findings[0].findings[1].line, 3);
+    }
+
+    #[test]
+    fn ocr_section_escapes_hostile_markup() {
+        let verdict = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "<script>alert(1)</script>".to_string(),
+                line: 1,
+                evidence: "<img src=x onerror=alert(1)>".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .expect("a NO-GO with a low is valid");
+        let entry = verdict_entry("theta", verdict, Some("abc123"), true);
+        let html = item_html_for(
+            &QueueSnapshot {
+                entries: vec![entry],
+                ..canned_snapshot()
+            },
+            "kind=updater&package=theta",
+        );
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+        assert!(html.contains("&lt;img src=x onerror=alert(1)&gt;"));
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(!html.contains("<img src=x onerror=alert(1)>"));
+    }
+
+    #[test]
+    fn ocr_section_withheld_evidence_stays_withheld() {
+        // A finding with no evidence renders as unknown, never
+        // as success — and the JSON carries no evidence either.
+        let verdict = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 1,
+                evidence: String::new(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .expect("a NO-GO with a low is valid");
+        let entry = verdict_entry("theta", verdict, Some("abc123"), true);
+        let projection = ocr_projection(&entry);
+        assert!(projection.findings[0].findings[0].evidence.is_none());
+        let html = item_html_for(
+            &QueueSnapshot {
+                entries: vec![entry],
+                ..canned_snapshot()
+            },
+            "kind=updater&package=theta",
+        );
+        assert!(html.contains("no evidence recorded"));
+    }
+
+    #[test]
+    fn ocr_section_missing_location_still_visible() {
+        // A finding with no file and no line is still visible:
+        // its location reads unknown, the finding itself stays.
+        let verdict = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: String::new(),
+                line: 0,
+                evidence: "the claim contradicts the diff".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .expect("a NO-GO with a low is valid");
+        let entry = verdict_entry("theta", verdict, Some("abc123"), true);
+        let html = item_html_for(
+            &QueueSnapshot {
+                entries: vec![entry],
+                ..canned_snapshot()
+            },
+            "kind=updater&package=theta",
+        );
+        assert!(html.contains("unknown location"));
+        assert!(html.contains("the claim contradicts the diff"));
+    }
+
+    #[test]
+    fn ocr_retained_summary_shows_as_history() {
+        // A retained summary with no current verdict reads
+        // superseded, keyed to its own tree — never as the
+        // current verdict.
+        let mut entry = test_entry("theta", UpdateKind::Routine);
+        entry.ocr_summary = Some(crate::worker::OcrSummary::from_verdict(
+            &OcrVerdict::no_go(
+                "abc123".to_string(),
+                "ocr-run-1".to_string(),
+                None,
+                "2026-12-09T17:30:00Z".to_string(),
+                vec![OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 1,
+                    evidence: "the bump drops a patch".to_string(),
+                    grade: OcrGrade::Low,
+                }],
+            )
+            .expect("a NO-GO with a low is valid"),
+            "completion carries no pending filing".to_string(),
+        ));
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.status, "superseded");
+        let retained = projection.retained.as_ref().expect("summary shown");
+        assert_eq!(retained.kind, "NO-GO");
+        assert_eq!(retained.tree, "abc123");
+        assert_eq!(retained.lows, 1);
+        let html = item_html_for(
+            &QueueSnapshot {
+                entries: vec![entry],
+                ..canned_snapshot()
+            },
+            "kind=updater&package=theta",
+        );
+        assert!(html.contains("Earlier discarded verdict: NO-GO on tree abc123"));
+    }
+
+    #[test]
+    fn ocr_bound_evidence_strips_bidi() {
+        // Bidi overrides pass through the log sanitizer (they
+        // cannot forge a log line) but must not reach the item
+        // page, where display order is load-bearing.
+        assert_eq!(bound_evidence("a\u{202E}b"), Some("ab".to_string()));
+        assert_eq!(bound_evidence("\u{202E}"), None);
+        assert_eq!(bound_evidence("ok\u{2066}text"), Some("oktext".to_string()));
+    }
+
+    #[test]
+    fn ocr_projection_bounds_long_strings() {
+        // A hostile verdict with over-long grader, tree and file
+        // strings still serializes bounded: the projection caps
+        // every free-form string at the display bound.
+        let long = "x".repeat(600);
+        let verdict = OcrVerdict::go_with_nits(
+            long.clone(),
+            long.clone(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: long.clone(),
+                line: 1,
+                evidence: "nit: wording".to_string(),
+                grade: OcrGrade::Nit,
+            }],
+        )
+        .expect("a GO with nits only is valid");
+        let entry = verdict_entry("theta", verdict, Some("abc123"), true);
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.grader.as_deref().unwrap().chars().count(), 500);
+        assert_eq!(
+            projection.reviewed_tree.as_deref().unwrap().chars().count(),
+            500
+        );
+        assert_eq!(projection.findings[0].file.chars().count(), 500);
+    }
+
+    #[test]
+    fn ocr_projection_no_go_without_filing_reads_no_go() {
+        // No pending filing, stamp matches the verdict's tree: a
+        // NO-GO still refuses — it never reads "current" and
+        // never binds the stamped tree.
+        let verdict = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 3,
+                evidence: "the spec still says 1.9".to_string(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .expect("a NO-GO with a low is valid");
+        let entry = verdict_entry("theta", verdict, Some("abc123"), false);
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.status, "no-go");
+        assert!(!projection.binds_pending_filing);
+        assert!(projection.filing_note.contains("refuses"));
+        assert!(!projection.filing_note.contains("binds the stamped tree"));
+    }
+
+    #[test]
+    fn ocr_retained_summary_newer_different_kind_shows() {
+        // Current GO on tree abc123, retained NO-GO summary on
+        // the same tree but newer: the summary still shows as
+        // history — the hide rule keys on tree and kind and
+        // recency, not on tree alone.
+        let mut entry = verdict_entry("theta", go_verdict("abc123"), Some("abc123"), false);
+        entry.ocr_summary = Some(crate::worker::OcrSummary::from_verdict(
+            &OcrVerdict::no_go(
+                "abc123".to_string(),
+                "ocr-run-1".to_string(),
+                None,
+                "2026-12-10T17:30:00Z".to_string(),
+                vec![OcrFinding {
+                    file: "foo.spec".to_string(),
+                    line: 1,
+                    evidence: "the bump drops a patch".to_string(),
+                    grade: OcrGrade::Low,
+                }],
+            )
+            .expect("a NO-GO with a low is valid"),
+            "completion does not attest all six steps".to_string(),
+        ));
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.status, "current");
+        let retained = projection
+            .retained
+            .as_ref()
+            .expect("newer different-kind summary shown");
+        assert_eq!(retained.kind, "NO-GO");
+        assert_eq!(retained.tree, "abc123");
+    }
+
+    #[test]
+    fn ocr_retained_summary_same_kind_older_hides() {
+        // Current GO, retained GO summary on the same tree but
+        // older: the same verdict's history stays hidden.
+        let mut entry = verdict_entry("theta", go_verdict("abc123"), Some("abc123"), false);
+        entry.ocr_summary = Some(crate::worker::OcrSummary::from_verdict(
+            &OcrVerdict::go(
+                "abc123".to_string(),
+                "ocr-run-1".to_string(),
+                None,
+                "2026-12-08T17:30:00Z".to_string(),
+            )
+            .expect("grader names the OCR run"),
+            "completion does not attest all six steps".to_string(),
+        ));
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.status, "current");
+        assert!(projection.retained.is_none());
+    }
+
+    #[test]
+    fn ocr_full_record_heading_marks_bounded_evidence() {
+        let entry = verdict_entry("theta", go_verdict("abc123"), Some("abc123"), true);
+        let html = item_html_for(
+            &QueueSnapshot {
+                entries: vec![entry],
+                ..canned_snapshot()
+            },
+            "kind=updater&package=theta",
+        );
+        assert!(html.contains("Full record (store-read; finding evidence bounded)"));
+    }
+
+    #[test]
+    fn ocr_findings_capped_with_counts() {
+        // Over a hundred findings, the section shows the first
+        // hundred and counts the rest — a capped list never
+        // reads as complete.
+        let findings: Vec<OcrFinding> = (0..101)
+            .map(|line| OcrFinding {
+                file: "foo.spec".to_string(),
+                line,
+                evidence: "nit".to_string(),
+                grade: OcrGrade::Nit,
+            })
+            .collect();
+        let verdict = OcrVerdict::go_with_nits(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            findings,
+        )
+        .expect("a GO with nits only is valid");
+        let entry = verdict_entry("theta", verdict, Some("abc123"), true);
+        let projection = ocr_projection(&entry);
+        assert_eq!(projection.nit_count, 101);
+        assert!(projection.findings_truncated);
+        assert_eq!(projection.findings[0].findings.len(), 100);
+    }
+
+    #[test]
+    fn ocr_route_returns_projection() {
+        let mut snapshot = canned_snapshot();
+        let theta = snapshot
+            .entries
+            .iter_mut()
+            .find(|entry| entry.package == "theta")
+            .expect("theta in the canned snapshot");
+        theta.gate_stamp = Some(GateStamp {
+            tree: "abc123".to_string(),
+            files: BTreeMap::new(),
+            review: None,
+            build: None,
+            rpms: None,
+            recorded_at: "0".to_string(),
+        });
+        theta.ocr_verdict = Some(go_verdict("abc123"));
+        theta.pending_filing = Some(test_filing());
+        let response = route_test(
+            &get("/api/item/ocr?kind=updater&package=theta"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["status"], "clean-go");
+        assert_eq!(json["verdict"], "GO");
+        assert_eq!(json["reviewed_tree"], "abc123");
+        assert_eq!(json["binds_pending_filing"], true);
+        // A review item carries no OCR verdict: 404.
+        let response = route_test(
+            &get("/api/item/ocr?kind=review&ref=obs:1"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 404);
+        // A missing item is a 404 too.
+        let response = route_test(
+            &get("/api/item/ocr?kind=updater&package=nope"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 404);
+    }
+
+    #[test]
+    fn ocr_item_route_bounds_evidence_and_keeps_shape() {
+        // /api/item keeps its shape (kind + item) while the
+        // verdict evidence it serializes is bounded.
+        let mut snapshot = canned_snapshot();
+        let theta = snapshot
+            .entries
+            .iter_mut()
+            .find(|entry| entry.package == "theta")
+            .expect("theta in the canned snapshot");
+        let verdict = OcrVerdict::no_go(
+            "abc123".to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+            vec![OcrFinding {
+                file: "foo.spec".to_string(),
+                line: 1,
+                evidence: "x".repeat(600),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .expect("a NO-GO with a low is valid");
+        theta.ocr_verdict = Some(verdict);
+        let response = route_test(
+            &get("/api/item?kind=updater&package=theta"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["kind"], "updater");
+        assert!(json.get("item").is_some());
+        let evidence = json["item"]["ocr_verdict"]["findings"][0]["evidence"]
+            .as_str()
+            .expect("evidence serialized");
+        assert!(
+            evidence.len() <= 500,
+            "evidence bounded, got {}",
+            evidence.len()
+        );
+    }
+
+    #[test]
+    fn ocr_rendering_does_not_change_filing_decision() {
+        // Rendering is a pure read: the stored entry — verdict,
+        // proof and all — is identical before and after the
+        // HTML and JSON renders.
+        let entry = verdict_entry("theta", go_verdict("abc123"), Some("abc123"), true);
+        let snapshot = QueueSnapshot {
+            entries: vec![entry],
+            ..canned_snapshot()
+        };
+        let before = serde_json::to_value(&snapshot.entries[0]).expect("entry serializes");
+        let _ = item_html_for(&snapshot, "kind=updater&package=theta");
+        let response = route_test(
+            &get("/api/item/ocr?kind=updater&package=theta"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        let after = serde_json::to_value(&snapshot.entries[0]).expect("entry serializes");
+        assert_eq!(before, after);
+        let filing = snapshot.entries[0]
+            .pending_filing
+            .as_ref()
+            .expect("filing present");
+        assert_eq!(
+            snapshot.entries[0].ocr_verdict_proof(filing),
+            crate::queue::VerdictProof::CleanGo
+        );
     }
 
     /// Build a decide-mutation request in tests: a POST to the

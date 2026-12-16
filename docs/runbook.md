@@ -805,6 +805,48 @@ queue twice) fails fast with a lock error and exits 1 — that run is
 skipped, not partial, and nothing is lost. Just re-run it; the next
 scheduled run picks the packages up.
 
+## Read OCR findings on an update item
+
+The item page shows an "OCR findings" section above the raw record:
+the recorded verdict (GO or NO-GO), the grader, the tree that was
+reviewed, whether the verdict binds the pending filing, and the
+findings grouped by file (lows before nits), each with its source
+line and bounded evidence. The same projection is available as JSON
+without changing `/api/item`:
+
+```sh
+curl -s 'http://127.0.0.1:8080/api/item/ocr?kind=updater&package=tmux'
+```
+
+The `status` field reads the binding: `clean-go` (a GO on the
+filing's tree), `go-with-nits` (a GO with outstanding nits),
+`no-go` (the tree was judged and refused), `no-verdict` (nothing
+recorded), or `wrong-tree` (the verdict judged another tree).
+Without a pending filing the status names the verdict itself:
+`current`, `superseded`, or `unverifiable` when no proof can be
+checked — except a NO-GO on the stamped tree, which reads `no-go`:
+it refuses, it never binds. `binds_pending_filing` is true only for a GO on the
+filing's tree; `filing_note` states what the status means for
+filing.
+
+Limitations:
+
+- A matching tree alone is not filing authorization: the submitter
+  also checks the gate-stamp legs and the live branch.
+- Findings come only from the current verdict. A retained summary
+  of a verdict collection discarded is history only — counts,
+  never findings — so old findings are never attached to the next
+  run as current.
+- Withheld evidence stays withheld: a finding with no evidence is
+  unknown, never success. A missing file or line still leaves the
+  finding visible.
+- The findings list is capped; `low_count` / `nit_count` are the
+  totals and `findings_truncated` says whether the list was cut.
+- A finding's `line` is a source line, not a diff offset; an
+  unmatched line has no anchor.
+- The section is read-only: no approval or waiver control, and
+  rendering never changes the filing decision.
+
 ## Hotfix arrivals
 
 A hotfix arrival means a review record was graded FIXABLE: an

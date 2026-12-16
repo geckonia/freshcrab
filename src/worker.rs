@@ -404,6 +404,122 @@ impl OcrVerdict {
     pub fn at(&self) -> &str {
         &self.at
     }
+
+    /// Rebuild the verdict with each finding's evidence mapped
+    /// through `f`: kind, tree, grader, model, time and grades
+    /// are unchanged, so the rebuilt verdict validates exactly
+    /// when this one does. The display path bounds evidence
+    /// through this instead of rebuilding through the validated
+    /// constructors.
+    pub fn map_evidence(&self, f: impl Fn(&str) -> String) -> Self {
+        Self {
+            verdict: self.verdict,
+            findings: self
+                .findings
+                .iter()
+                .map(|finding| OcrFinding {
+                    file: finding.file.clone(),
+                    line: finding.line,
+                    evidence: f(&finding.evidence),
+                    grade: finding.grade,
+                })
+                .collect(),
+            tree: self.tree.clone(),
+            grader: self.grader.clone(),
+            model: self.model.clone(),
+            at: self.at.clone(),
+        }
+    }
+}
+
+/// The retained summary of a verdict collection discarded: the
+/// permitted fields only — kind, reviewed tree, grader, time
+/// and finding counts — never the findings or their evidence.
+/// Collection keeps it when a blocked completion carries a
+/// verdict it cannot file (see `Worker::collect`): the spawn
+/// is cleared with the completion, so without the summary the
+/// verdict would vanish entirely. Keyed to the tree it judged,
+/// so it is never shown as the current verdict for another
+/// tree. Queue files without an `ocr_summary` field load with
+/// `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OcrSummary {
+    /// GO / NO-GO, as the verdict judged it.
+    kind: OcrVerdictKind,
+    /// The gate-stamp tree key the verdict judged.
+    tree: String,
+    /// The grader identity (OCR run id / reviewer).
+    grader: String,
+    /// Timestamp of the verdict (RFC 3339).
+    at: String,
+    /// How many lows the verdict carried.
+    lows: u32,
+    /// How many nits the verdict carried.
+    nits: u32,
+    /// Why collection discarded the result carrying the verdict.
+    reason: String,
+}
+
+impl OcrSummary {
+    /// Summarize `verdict` for retention after a discarded
+    /// collect: the counts are derived from the verdict's
+    /// findings, so a summary can never disagree with the
+    /// verdict it came from.
+    pub fn from_verdict(verdict: &OcrVerdict, reason: String) -> Self {
+        Self {
+            kind: verdict.kind(),
+            tree: verdict.tree().to_string(),
+            grader: verdict.grader().to_string(),
+            at: verdict.at().to_string(),
+            lows: verdict
+                .findings()
+                .iter()
+                .filter(|f| f.grade == OcrGrade::Low)
+                .count() as u32,
+            nits: verdict
+                .findings()
+                .iter()
+                .filter(|f| f.grade == OcrGrade::Nit)
+                .count() as u32,
+            reason,
+        }
+    }
+
+    /// The verdict kind: GO or NO-GO.
+    pub fn kind(&self) -> OcrVerdictKind {
+        self.kind
+    }
+
+    /// The gate-stamp tree key the verdict judged.
+    pub fn tree(&self) -> &str {
+        &self.tree
+    }
+
+    /// The grader identity (OCR run id / reviewer).
+    pub fn grader(&self) -> &str {
+        &self.grader
+    }
+
+    /// Timestamp of the verdict (RFC 3339).
+    pub fn at(&self) -> &str {
+        &self.at
+    }
+
+    /// How many lows the verdict carried.
+    pub fn lows(&self) -> u32 {
+        self.lows
+    }
+
+    /// How many nits the verdict carried.
+    pub fn nits(&self) -> u32 {
+        self.nits
+    }
+
+    /// Why collection discarded the result carrying the verdict.
+    pub fn reason(&self) -> &str {
+        &self.reason
+    }
 }
 
 /// The skill's review verdict kinds: the changes-review agent
@@ -1006,6 +1122,28 @@ pub fn muse_completion_proven(
     verdict_sidecar: Option<&OcrVerdict>,
 ) -> bool {
     muse_completion_proof_failure(completion, verdict_sidecar).is_none()
+}
+
+/// Retain the summary of a verdict a blocked completion
+/// discards: the completion carries a verdict collection cannot
+/// file, and the spawn is cleared with it, so the summary is
+/// the only record the verdict existed. A retention failure is
+/// logged, never fatal: the escalation is the operative
+/// outcome, and a failed summary must not abort the collect.
+fn retain_discarded_verdict(
+    queue: &mut Queue,
+    entry: &QueueEntry,
+    verdict: &OcrVerdict,
+    reason: &str,
+    dry_run: &DryRun,
+) {
+    let summary = OcrSummary::from_verdict(verdict, reason.to_string());
+    if let Err(e) = queue.record_ocr_summary(&entry.package, &entry.instance, summary, dry_run) {
+        eprintln!(
+            "collect: {}: cannot retain discarded OCR summary: {e}",
+            entry.package
+        );
+    }
 }
 
 /// The NO-GO reason: the low findings in plain text, on the
@@ -1903,6 +2041,15 @@ impl<'a> Worker<'a> {
         // Every step attested: a completion that does not attest
         // the whole run is not a finished run.
         if completion.steps != CompletedSteps::all() {
+            if let Some(verdict) = &completion.verdict {
+                retain_discarded_verdict(
+                    queue,
+                    entry,
+                    verdict,
+                    "completion does not attest all six steps",
+                    self.dry_run,
+                );
+            }
             return self.escalate(
                 entry,
                 "collect",
@@ -1914,6 +2061,15 @@ impl<'a> Worker<'a> {
         // contract: without a filing there is nothing to file,
         // without a verdict nothing graded the tree.
         if completion.pending_filing.is_none() {
+            if let Some(verdict) = &completion.verdict {
+                retain_discarded_verdict(
+                    queue,
+                    entry,
+                    verdict,
+                    "completion carries no pending filing",
+                    self.dry_run,
+                );
+            }
             return self.escalate(
                 entry,
                 "collect",
@@ -1932,10 +2088,12 @@ impl<'a> Worker<'a> {
         // The verdict must grade the completion's own tree: a GO
         // on another tree grades nothing the daemon files.
         if verdict.tree() != completion.gate_stamp_tree {
+            let reason = tree_mismatch_reason(verdict, &completion.gate_stamp_tree);
+            retain_discarded_verdict(queue, entry, verdict, &reason, self.dry_run);
             return self.escalate(
                 entry,
                 "collect",
-                tree_mismatch_reason(verdict, &completion.gate_stamp_tree),
+                reason,
                 Some(completion.branch_project.as_str()),
             );
         }
@@ -1974,6 +2132,30 @@ impl<'a> Worker<'a> {
                     completion.branch_project.as_str(),
                 )),
             };
+        }
+        // The verdict is a GO on the completion's tree: record it
+        // on the entry now, before the plan resolution and finish
+        // steps. Every failure return past this point escalates or
+        // skips with the spawn cleared, so a verdict recorded only
+        // on the filing path would vanish with the run — recording
+        // it here makes the graded tree visible on the entry
+        // whatever the run does next. A GO leaves the graduation
+        // streak alone (the bump happens on the human's approve),
+        // and the dispatcher records the same verdict again on the
+        // filing path.
+        if let Err(e) = queue.record_ocr_verdict(
+            &entry.package,
+            &entry.instance,
+            verdict.clone(),
+            verdict.tree(),
+            self.dry_run,
+        ) {
+            return self.escalate(
+                entry,
+                "collect",
+                format!("cannot record OCR verdict for {}: {e}", entry.package),
+                Some(completion.branch_project.as_str()),
+            );
         }
         if entry.target.is_leap() {
             let maint = match self.resolve_maintenance_plan(entry) {
@@ -7120,6 +7302,58 @@ mod tests {
     }
 
     #[test]
+    fn collect_plan_failure_records_ocr_verdict() {
+        // The verdict is a GO on the completion's tree, but the
+        // plan resolution fails (no devel project), so collection
+        // files nothing — the graded verdict is recorded on the
+        // entry anyway, instead of vanishing with the spawn.
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let completion = collect_completion(
+            PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:scarabeus_iv:branches:foo".to_string(),
+                source_packages: vec!["foo".to_string()],
+                target_project: "devel:languages:python".to_string(),
+                target_releaseproject: None,
+                description: "update foo".to_string(),
+                changes_entry: "- update to 2.0".to_string(),
+                cves: vec![],
+                tree: "tree-abc".to_string(),
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
+            },
+            test_verdict(),
+            "abc123".to_string(),
+            "home:scarabeus_iv:branches:foo".to_string(),
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry("foo"), DedupChecks::none(), &dry)
+            .expect("queue add");
+        assert!(matches!(
+            worker.collect(&entry("foo"), &mut queue, &completion),
+            WorkerOutcome::NoDevelProject
+        ));
+        let kept = queue
+            .find("foo")
+            .unwrap()
+            .ocr_verdict
+            .as_ref()
+            .expect("validated GO verdict recorded despite plan failure");
+        assert_eq!(kept.tree(), "abc123");
+        assert_eq!(kept.kind(), OcrVerdictKind::Go);
+    }
+
+    #[test]
     fn collect_rejects_incomplete_steps() {
         let gateway = gateway_for_foo("1.9", false);
         let dry = DryRun::new(false);
@@ -7293,6 +7527,129 @@ mod tests {
             }
             other => panic!("expected Escalated, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn collect_tree_mismatch_retains_ocr_summary() {
+        // The verdict grades another tree than the completion's
+        // gate-stamp tree, so collection discards it — but the
+        // permitted summary stays, keyed to the verdict's own
+        // tree, so the operator still sees the discarded verdict
+        // instead of nothing at all.
+        let gateway = gateway_for_foo("1.9", false);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let completion = collect_completion(
+            PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:scarabeus_iv:branches:foo".to_string(),
+                source_packages: vec!["foo".to_string()],
+                target_project: "devel:languages:python".to_string(),
+                target_releaseproject: None,
+                description: "update foo".to_string(),
+                changes_entry: "- update to 2.0".to_string(),
+                cves: vec![],
+                tree: "tree-abc".to_string(),
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
+            },
+            test_verdict(),
+            "tree-abc".to_string(),
+            "home:scarabeus_iv:branches:foo".to_string(),
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry("foo"), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.collect(&entry("foo"), &mut queue, &completion) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("verdict grades tree"),
+                    "collect must escalate when the verdict grades another tree"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        let kept = queue
+            .find("foo")
+            .unwrap()
+            .ocr_summary
+            .as_ref()
+            .expect("discarded verdict summary retained");
+        assert_eq!(kept.tree(), "abc123");
+        assert_eq!(kept.kind(), OcrVerdictKind::Go);
+        assert_eq!(kept.grader(), "ocr-run-1");
+        assert_eq!(kept.lows(), 0);
+        assert_eq!(kept.nits(), 0);
+        assert!(
+            kept.reason().contains("verdict grades tree"),
+            "{}",
+            kept.reason()
+        );
+    }
+
+    #[test]
+    fn collect_incomplete_steps_retains_ocr_summary() {
+        // An incomplete completion is discarded the same way:
+        // the verdict it carried is summarized, not lost with
+        // the spawn.
+        let gateway = gateway_for_foo("1.9", false);
+        let dry = DryRun::new(false);
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let mut completion = collect_completion(
+            PendingFiling {
+                kind: "submit".to_string(),
+                source_project: "home:scarabeus_iv:branches:foo".to_string(),
+                source_packages: vec!["foo".to_string()],
+                target_project: "devel:languages:python".to_string(),
+                target_releaseproject: None,
+                description: "update foo".to_string(),
+                changes_entry: "- update to 2.0".to_string(),
+                cves: vec![],
+                tree: "tree-abc".to_string(),
+                gitea_owner: None,
+                gitea_repo: None,
+                gitea_head: None,
+                gitea_base: None,
+                gitea_title: None,
+                retry_after: None,
+                validator_refusal_rule: None,
+                validator_refusal_count: 0,
+            },
+            test_verdict(),
+            "tree-abc".to_string(),
+            "home:scarabeus_iv:branches:foo".to_string(),
+        );
+        completion.steps.bump = false;
+        let mut queue = test_queue();
+        queue
+            .add(entry("foo"), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.collect(&entry("foo"), &mut queue, &completion) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("all six steps"),
+                    "collect must escalate on incomplete steps"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+        let kept = queue
+            .find("foo")
+            .unwrap()
+            .ocr_summary
+            .as_ref()
+            .expect("discarded verdict summary retained");
+        assert_eq!(kept.tree(), "abc123");
+        assert_eq!(kept.reason(), "completion does not attest all six steps");
     }
 
     /// A completion carrying a NO-GO verdict on tree "tree-abc"

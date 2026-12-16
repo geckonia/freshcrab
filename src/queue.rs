@@ -40,7 +40,7 @@ use crate::sources::ForgeKind;
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::{compare_evr, is_newer};
 use crate::waits::WaitState;
-use crate::worker::{OcrVerdict, OcrVerdictKind};
+use crate::worker::{OcrSummary, OcrVerdict, OcrVerdictKind};
 use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs_name::valid_obs_name;
@@ -1571,6 +1571,14 @@ pub struct QueueEntry {
     /// `ocr_verdict` field load with `None`.
     #[serde(default)]
     pub ocr_verdict: Option<OcrVerdict>,
+    /// The retained summary of a verdict collection discarded
+    /// (see `OcrSummary`): the permitted fields of a verdict
+    /// whose completion was blocked at collect, keyed to the
+    /// tree it judged. Never the current verdict — the
+    /// projection shows it only as history. Queue files without
+    /// an `ocr_summary` field load with `None`.
+    #[serde(default)]
+    pub ocr_summary: Option<OcrSummary>,
     /// The filing the worker built and handed to the submitter queue:
     /// the SR payload (or maintenance target) the
     /// submitter files, as plain data — geectl's payload types
@@ -1891,6 +1899,7 @@ impl QueueEntry {
             graduation_decision: None,
             gate_stamp: None,
             ocr_verdict: None,
+            ocr_summary: None,
             pending_filing: None,
             testing: false,
             testing_graduation_streak: 0,
@@ -5223,6 +5232,35 @@ impl Queue {
                 entry.handoff_decision = None;
             }
         }
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Retain the summary of a verdict collection discarded:
+    /// the completion carried a verdict it could not file, and
+    /// the spawn is cleared with it, so the summary is the only
+    /// record the verdict existed. The summary is keyed to the
+    /// tree it judged and never stands in for the current
+    /// verdict. Overwrites any earlier retained summary: the
+    /// latest discarded verdict is the one the operator needs.
+    /// In dry-run, logs the would-do and changes nothing, like
+    /// every other queue mutator.
+    pub fn record_ocr_summary(
+        &mut self,
+        package: &str,
+        instance: &str,
+        summary: OcrSummary,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("record OCR summary for {package}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        entry.ocr_summary = Some(summary);
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -15050,6 +15088,122 @@ mod tests {
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         entry.ocr_verdict = Some(go_verdict(&tree));
         entry
+    }
+
+    #[test]
+    fn record_ocr_summary_keeps_permitted_fields_only() {
+        // The retained summary carries the verdict's permitted
+        // fields — kind, tree, grader, time and counts — and
+        // never the findings or their evidence.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        let summary = crate::worker::OcrSummary::from_verdict(
+            &no_go_verdict(&"a".repeat(64)),
+            "completion carries no pending filing".to_string(),
+        );
+        q.record_ocr_summary("foo", "", summary, &live())
+            .expect("summary records");
+        let kept = q
+            .find("foo")
+            .unwrap()
+            .ocr_summary
+            .as_ref()
+            .expect("summary kept");
+        assert_eq!(kept.kind(), OcrVerdictKind::NoGo);
+        assert_eq!(kept.tree(), "a".repeat(64));
+        assert_eq!(kept.grader(), "ocr-run-1");
+        assert_eq!(kept.lows(), 1);
+        assert_eq!(kept.nits(), 0);
+        assert_eq!(kept.reason(), "completion carries no pending filing");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_ocr_summary_overwrites_earlier_summary() {
+        // The latest discarded verdict is the one the operator
+        // needs: an older retained summary does not linger.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        let first = crate::worker::OcrSummary::from_verdict(
+            &no_go_verdict(&"a".repeat(64)),
+            "first discard".to_string(),
+        );
+        q.record_ocr_summary("foo", "", first, &live()).unwrap();
+        let second = crate::worker::OcrSummary::from_verdict(
+            &go_verdict(&"b".repeat(64)),
+            "second discard".to_string(),
+        );
+        q.record_ocr_summary("foo", "", second, &live()).unwrap();
+        let kept = q
+            .find("foo")
+            .unwrap()
+            .ocr_summary
+            .as_ref()
+            .expect("summary kept");
+        assert_eq!(kept.kind(), OcrVerdictKind::Go);
+        assert_eq!(kept.tree(), "b".repeat(64));
+        assert_eq!(kept.reason(), "second discard");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_ocr_summary_dry_run_changes_nothing() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_pending_entry(&mut q, "foo");
+        let dry = DryRun::new(true);
+        q.record_ocr_summary(
+            "foo",
+            "",
+            crate::worker::OcrSummary::from_verdict(
+                &go_verdict(&"a".repeat(64)),
+                "discarded".to_string(),
+            ),
+            &dry,
+        )
+        .unwrap();
+        assert!(q.find("foo").unwrap().ocr_summary.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_ocr_summary_missing_entry_errors() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let err = q
+            .record_ocr_summary(
+                "nope",
+                "",
+                crate::worker::OcrSummary::from_verdict(
+                    &go_verdict(&"a".repeat(64)),
+                    "discarded".to_string(),
+                ),
+                &live(),
+            )
+            .unwrap_err();
+        assert!(err.0.contains("nope"), "{err:?}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn old_record_without_summary_loads() {
+        // Old queue files carry no ocr_summary field: they load
+        // with None, and the projection reads no-verdict, never
+        // a fabricated summary.
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let mut value = serde_json::to_value(&entry).unwrap();
+        value.as_object_mut().unwrap().remove("ocr_summary");
+        let loaded: QueueEntry = serde_json::from_value(value).unwrap();
+        assert!(loaded.ocr_summary.is_none());
     }
 
     #[test]
