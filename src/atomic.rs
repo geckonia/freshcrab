@@ -416,7 +416,7 @@ mod tests {
         assert!((1..=128).contains(&writes));
         let timeout = format!("still held after {GUARD_LOCK_RETRY_ATTEMPTS} attempts");
         for workers in [1, 4, 16, 64] {
-            let dir = tempfile::tempdir().unwrap();
+            let dir = crate::test_support::test_tempdir().unwrap();
             let path = dir.path().join("state");
             let slots = workers * writes;
             let mut expected = vec![b'1'; slots];
@@ -512,7 +512,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("state");
         let holder = Arc::new(Mutex::new(Some(guard_lock(&path).unwrap())));
         let released = Arc::new(AtomicBool::new(false));
@@ -541,7 +541,7 @@ mod tests {
 
     #[test]
     fn atomic_write_roundtrip_and_replace() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         let path = path.to_str().unwrap();
         atomic_write(std::path::Path::new(path), "kill_switch: true\n").unwrap();
@@ -566,7 +566,7 @@ mod tests {
         // write. The guard lock serializes check-plus-rename, so
         // exactly one writer wins each round and the loser sees
         // the change.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("ledger.json");
         std::fs::write(&path, "v0").unwrap();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
@@ -604,7 +604,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn atomic_write_roundtrip_with_non_utf8_path() {
         use std::os::unix::ffi::OsStrExt;
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir
             .path()
             .join(std::ffi::OsStr::from_bytes(b"config-\xff.yaml"));
@@ -624,7 +624,7 @@ mod tests {
         // failure names the path exactly (debug-escaped), never a
         // lossy replacement-character rendering of it.
         use std::os::unix::ffi::OsStrExt;
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir
             .path()
             .join("nope")
@@ -635,7 +635,7 @@ mod tests {
 
     #[test]
     fn atomic_write_failure_leaves_no_tmp() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         // The target is a directory: the rename fails, and the tmp
         // file is removed instead of orphaned.
         let subdir = dir.path().join("subdir");
@@ -647,7 +647,7 @@ mod tests {
 
     #[test]
     fn atomic_write_if_unchanged_writes_when_unchanged() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         atomic_write(&path, "one\n").unwrap();
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -661,7 +661,7 @@ mod tests {
 
     #[test]
     fn atomic_write_if_unchanged_refuses_when_changed_and_writes_nothing() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         atomic_write(&path, "one\n").unwrap();
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -686,7 +686,7 @@ mod tests {
 
     #[test]
     fn atomic_write_if_unchanged_errors_on_unreadable_target() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         atomic_write(&path, "one\n").unwrap();
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -706,7 +706,7 @@ mod tests {
 
     #[test]
     fn atomic_write_if_unchanged_writes_when_the_target_was_absent() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         assert!(atomic_write_if_unchanged(&path, "one\n", None, None, Some(1024)).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
@@ -723,7 +723,7 @@ mod tests {
         // guarded path: the outer reader refuses symlinks, and a
         // plain File::open would have read the link target
         // instead. The guard errors, and the target stands.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let target = dir.path().join("target.json");
         atomic_write(&target, "one\n").unwrap();
         let link = dir.path().join("queue.json");
@@ -744,7 +744,7 @@ mod tests {
         // pre-check never sees the file itself: the no-follow
         // open fails ELOOP, and the guard reports the same
         // non-regular refusal as the pre-check.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         std::os::unix::fs::symlink("b", dir.path().join("a")).unwrap();
         std::os::unix::fs::symlink("a", dir.path().join("b")).unwrap();
         let path = dir.path().join("a").join("queue.json");
@@ -759,7 +759,7 @@ mod tests {
         // read: the guard read refuses non-regular files before
         // opening, and opens nonblocking, so it errors instead of
         // hanging. This test would hang on the pre-fix code.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         // `mkfifo` has no safe std wrapper; the coreutils
         // binary is the way the live-executor tests make one.
@@ -779,7 +779,7 @@ mod tests {
         // grown past it errors instead of being read unbounded.
         // A plain read_to_end would hash the grown bytes and
         // return Changed instead of erroring.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         atomic_write(&path, "one\n").unwrap();
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
@@ -798,7 +798,7 @@ mod tests {
         // grown past every realistic cap still writes when it is
         // otherwise unchanged. The no-follow, nonblocking and
         // regular-file checks still apply.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         // Sixteen bytes: past the 10-byte cap the sibling test
         // refuses, so a capped guard read would error here.

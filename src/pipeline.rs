@@ -6148,7 +6148,7 @@ mod delta_watch_tests {
             .as_nanos();
         format!(
             "{}/freshcrab-test-pipeline-delta-{}-{:?}-{n}-{nanos}.json",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id(),
             std::thread::current().id()
         )
@@ -7053,7 +7053,7 @@ mod discovery_tests {
             .as_nanos();
         format!(
             "{}/freshcrab-test-pipeline-discovery-{}-{:?}-{n}-{nanos}.json",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id(),
             std::thread::current().id()
         )
@@ -9622,7 +9622,7 @@ mod gate_tests {
             .as_nanos();
         format!(
             "{}/freshcrab-test-pipeline-gate-{}-{:?}-{n}-{nanos}.json",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id(),
             std::thread::current().id()
         )
@@ -13639,7 +13639,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("freshcrab-collect-{tag}-{n}-{nanos}"));
+        let dir = crate::test_support::test_tmp_root()
+            .join(format!("freshcrab-collect-{tag}-{n}-{nanos}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     }

@@ -4449,7 +4449,7 @@ mod tests {
     ) -> Response {
         let panel =
             BudgetPanel::from_snapshots(&dashboard_for(snapshot, &canned_budget()), config, None);
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
         let response = route(
@@ -4485,7 +4485,7 @@ mod tests {
         remote: Option<SocketAddr>,
         ui_token: Option<&str>,
     ) -> (Response, String, tempfile::TempDir) {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, initial).unwrap();
         let response = route_priority_test(
@@ -4513,7 +4513,7 @@ mod tests {
         config: &Config,
     ) -> Response {
         let panel = BudgetPanel::from_snapshots(&dashboard_for(snapshot, budget), config, None);
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
         let response = route(
@@ -5587,7 +5587,7 @@ mod tests {
     /// file, so the tests can re-read it and prove the decision
     /// persisted.
     fn decide_test_queue() -> (Mutex<Queue>, tempfile::TempDir, std::path::PathBuf) {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let dry_run = DryRun::new(false);
@@ -5763,7 +5763,7 @@ mod tests {
         // forward on a review record — no queue entry for the
         // package — records on the record and reports
         // `forward-approved`.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         queue.reviews_mut().push(held_forward_record());
@@ -6452,7 +6452,7 @@ mod tests {
 
     #[test]
     fn priority_missing_config_file_is_500() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("missing.yaml");
         let response = route_priority_test(
             &post_priority(r#"{"handle":"alpha","priority":"security"}"#, None),
@@ -6482,7 +6482,7 @@ mod tests {
 
     #[test]
     fn priority_remote_client_needs_a_valid_token() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "").unwrap();
         let path_str = path.to_str().unwrap();
@@ -6534,7 +6534,7 @@ mod tests {
     fn priority_text_plain_content_type_is_415_and_stores_nothing() {
         // The CSRF case: a cross-origin text/plain POST carries a
         // well-formed JSON body, but the content type is not JSON.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "").unwrap();
         let response = route_priority_test(
@@ -6558,7 +6558,7 @@ mod tests {
 
     #[test]
     fn priority_missing_content_type_is_415() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "").unwrap();
         let response = route_priority_test(
@@ -6576,7 +6576,7 @@ mod tests {
     #[test]
     fn priority_json_content_type_with_parameters_is_accepted() {
         // Parameters (and case) do not change the media type.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "").unwrap();
         let response = route_priority_test(
@@ -7200,8 +7200,8 @@ mod tests {
 
     #[test]
     fn snapshot_for_serves_fresh_cached_or_nothing() {
-        let path =
-            std::env::temp_dir().join(format!("freshcrab-webui-test-{}.json", std::process::id()));
+        let path = crate::test_support::test_tmp_root()
+            .join(format!("freshcrab-webui-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
         let queue = Queue::open(path.to_str().unwrap()).unwrap();
@@ -7260,8 +7260,8 @@ mod tests {
         // The one test that binds a port: it pins the socket path
         // (spawn, accept, handle, respond) the port-free handler
         // tests cannot reach. Loopback only, ephemeral port.
-        let path =
-            std::env::temp_dir().join(format!("freshcrab-webui-smoke-{}.json", std::process::id()));
+        let path = crate::test_support::test_tmp_root()
+            .join(format!("freshcrab-webui-smoke-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
@@ -7319,7 +7319,7 @@ mod tests {
         // off-loopback bind logs a warning, it does not refuse
         // to listen. Reached over loopback, the dashboard answers
         // as usual.
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::test_support::test_tmp_root().join(format!(
             "freshcrab-webui-smoke-v4-{}.json",
             std::process::id()
         ));
@@ -7367,7 +7367,7 @@ mod tests {
         // The IPv6 half of the loopback smoke test: a `ui_bind`
         // of `::1` binds as "[::1]:port", never "::1:port", which
         // TcpListener::bind rejects outright.
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::test_support::test_tmp_root().join(format!(
             "freshcrab-webui-smoke-v6-{}.json",
             std::process::id()
         ));
@@ -7416,7 +7416,7 @@ mod tests {
     fn api_parse_errors_are_json_over_the_socket() {
         // End to end: a 413 for /api/* is JSON,
         // and a 400 on a malformed /api/* request is JSON too.
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::test_support::test_tmp_root().join(format!(
             "freshcrab-webui-smoke-api-err-{}.json",
             std::process::id()
         ));
@@ -7582,7 +7582,7 @@ mod tests {
 
     #[test]
     fn config_cache_reloads_only_when_the_file_changed() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         // Consecutive writes can share a filesystem timestamp.
         let write_config = |port, seconds| {

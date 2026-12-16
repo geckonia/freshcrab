@@ -3,7 +3,6 @@
 use freshcrab::dry_run::DryRun;
 use freshcrab::queue::{DedupChecks, Queue, QueueEntry, UpdateKind};
 use freshcrab::target::Target;
-use std::env;
 use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,7 +13,7 @@ fn perf_queue_status() {
     use freshcrab::status::{run_status_in_flight, run_status_json};
     use std::time::Instant;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = freshcrab::test_support::test_tempdir().unwrap();
     let path = dir.path().join("queue.json");
     let config = dir.path().join("config.yaml");
     fs::write(&config, "{}\n").unwrap();
@@ -74,7 +73,7 @@ fn tmp_path() -> String {
         .as_nanos();
     format!(
         "{}/freshcrab-test-queue-{}-{:?}-{n}-{nanos}.json",
-        env::temp_dir().display(),
+        freshcrab::test_support::test_tmp_root().display(),
         std::process::id(),
         std::thread::current().id()
     )

@@ -5964,7 +5964,7 @@ mod tests {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let path = format!(
             "{}/freshcrab-worker-test-queue-{}-{n}.json",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         Queue::open(&path).expect("test queue")
@@ -8226,7 +8226,7 @@ mod tests {
     }
 
     fn muse_test_workdir() -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_support::test_tmp_root().join(format!(
             "freshcrab-muse-m4-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()

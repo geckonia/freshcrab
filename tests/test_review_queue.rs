@@ -16,7 +16,6 @@ use geectl::pull_request::{
     PullRequestSummary, ReviewOpinion,
 };
 use std::collections::BTreeSet;
-use std::env;
 use std::fs;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +30,7 @@ fn tmp_path(suffix: &str) -> String {
         .as_nanos();
     format!(
         "{}/freshcrab-test-review-{}-{:?}-{}-{n}-{nanos}.json",
-        env::temp_dir().display(),
+        freshcrab::test_support::test_tmp_root().display(),
         std::process::id(),
         std::thread::current().id(),
         suffix

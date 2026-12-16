@@ -2043,7 +2043,7 @@ mod tests {
 
     #[test]
     fn execute_dry_run_plans_and_writes_nothing() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, spawned) = FakeSpawner::new("fake-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
@@ -2060,7 +2060,7 @@ mod tests {
 
     #[test]
     fn execute_live_without_agent_refuses() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let (spawner, spawned) = FakeSpawner::new("fake-id");
         let executor = LiveExecutor::new(None, Box::new(spawner));
         let plan = factory_plan();
@@ -2084,7 +2084,7 @@ mod tests {
             AgentBackend::External,
             AgentBackend::Auto,
         ] {
-            let dir = tempfile::TempDir::new().unwrap();
+            let dir = crate::test_support::test_tempdir().unwrap();
             let mut agent = opencode_agent(dir.path());
             agent.backend = backend;
             let (spawner, spawned) = FakeSpawner::new("fake-id");
@@ -2107,7 +2107,7 @@ mod tests {
         // Each case mutates one field of an
         // otherwise valid agent.
         for field in ["command", "model", "container_image", "workdir_root"] {
-            let dir = tempfile::TempDir::new().unwrap();
+            let dir = crate::test_support::test_tempdir().unwrap();
             let mut agent = opencode_agent(dir.path());
             match field {
                 "command" => agent.command = "   ".to_string(),
@@ -2136,7 +2136,7 @@ mod tests {
     fn execute_live_refuses_a_relative_workdir_root() {
         // A relative root becomes a named volume in the -v spec:
         // refuse before anything is written.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut agent = opencode_agent(dir.path());
         agent.workdir_root = "relative/runs".to_string();
         let (spawner, spawned) = FakeSpawner::new("fake-id");
@@ -2156,7 +2156,7 @@ mod tests {
     fn execute_live_refuses_a_workdir_root_with_a_colon() {
         // A `:` splits the -v spec: refuse before anything is
         // written.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut agent = opencode_agent(dir.path());
         agent.workdir_root = "/srv/runs:extra".to_string();
         let (spawner, spawned) = FakeSpawner::new("fake-id");
@@ -2174,7 +2174,7 @@ mod tests {
 
     #[test]
     fn execute_live_spawns_and_parks() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
@@ -2277,7 +2277,7 @@ mod tests {
         // in-container geectl resolves the same instance the
         // daemon's gateway view uses — never the literal
         // `default`.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
@@ -2313,7 +2313,7 @@ mod tests {
         // worker context carries that alias. The view's resolution
         // is stamped the way `from_instance_clients` stamps real
         // views.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
@@ -2352,7 +2352,7 @@ mod tests {
         // URLs. The pin rides `GEECTL_OBS_URL` in the spec, and
         // the context carries the same URL. A context file from
         // before the pin still parses, with an empty URL.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
@@ -2404,7 +2404,7 @@ mod tests {
         // another URL spawns with instance `default` — and the
         // spec's env passthrough carries no plain OBS variables:
         // the resolved instance is not the default instance.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
@@ -2455,7 +2455,7 @@ mod tests {
         // the agent reads — the record was parked on the entry
         // by the crash path or a Stuck stop, and the next spawn
         // delivers it instead of writing nulls.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
@@ -2503,7 +2503,7 @@ mod tests {
         // is written or any container spawned: no brief, no
         // context, no work for an entry the daemon no longer
         // believes is held.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, spawned) = FakeSpawner::new("fake-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
@@ -2527,7 +2527,7 @@ mod tests {
 
     #[test]
     fn execute_live_spawn_failure_errors() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let executor = LiveExecutor::new(Some(agent), Box::new(FailingSpawner));
         let plan = factory_plan();
@@ -2653,7 +2653,7 @@ mod tests {
 
     #[test]
     fn stop_spawn_kills_the_opencode_container() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, _spawned) = FakeSpawner::new("fake-id");
         let killed = spawner.killed();
@@ -2669,7 +2669,7 @@ mod tests {
 
     #[test]
     fn stop_spawn_is_a_noop_for_a_muse_spawn() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, _spawned) = FakeSpawner::new("fake-id");
         let killed = spawner.killed();
@@ -2797,7 +2797,7 @@ mod tests {
         // Medium 2: the completion file is agent-written, so the
         // read is bounded — a file over the cap fails instead of
         // loading.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_support::test_tmp_root().join(format!(
             "freshcrab-oversized-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2820,7 +2820,7 @@ mod tests {
         // metadata pre-check passes it — but read_to_string would
         // block forever on it. The read refuses non-regular files
         // before opening, so this must fail promptly instead.
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_support::test_tmp_root().join(format!(
             "freshcrab-fifo-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
@@ -2856,12 +2856,12 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
+        let dir = crate::test_support::test_tmp_root().join(format!(
             "freshcrab-symlink-work-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let outside = std::env::temp_dir().join(format!(
+        let outside = crate::test_support::test_tmp_root().join(format!(
             "freshcrab-symlink-outside-{}-{nanos}",
             std::process::id()
         ));
@@ -3073,7 +3073,7 @@ mod tests {
         // be attempted: the companion test runs in a child
         // process and asserts its stderr carries no
         // stop-failure line.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, killed) =
             KillFailingSpawner::new("podman kill failed (exit status: 125): no such container");
@@ -3124,7 +3124,7 @@ mod tests {
         // is surfaced, not swallowed. The visibility half runs
         // this test in a child process and asserts its stderr
         // carries the stop-failure line.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let agent = opencode_agent(dir.path());
         let (spawner, killed) =
             KillFailingSpawner::new("podman kill failed (exit status: 125): permission denied");

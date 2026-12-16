@@ -2385,7 +2385,7 @@ mod tests {
 
     #[test]
     fn budget_headroom_proceeds_and_releases() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut observer = observer_in(dir.path(), 1_000_000, 1_000_000_000);
         let decision = budget_headroom(&mut observer).unwrap();
         assert!(matches!(decision, BudgetDecision::Proceed(_)));
@@ -2395,7 +2395,7 @@ mod tests {
 
     #[test]
     fn budget_headroom_exhausted_when_month_spent() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut observer = observer_in(dir.path(), 100, 1_000_000_000);
         spend(&mut observer, 200);
         let decision = budget_headroom(&mut observer).unwrap();
@@ -2404,7 +2404,7 @@ mod tests {
 
     #[test]
     fn budget_headroom_throttled_when_day_allowance_spent() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut observer = observer_in(dir.path(), 3000, 1_000_000_000);
         // 2000 tokens today: over the daily share of a 3000-token
         // month, under the month cap — throttled, not exhausted.
@@ -2419,7 +2419,7 @@ mod tests {
         // be trusted, so the cycle stops the daemon instead of
         // skipping forever — a degraded observer would otherwise
         // spin skipped cycles with one log line each and no exit.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let queue_path = dir.path().join("queue.json");
         let queue_path = queue_path.to_str().unwrap();
         let mut queue = Queue::open(queue_path).unwrap();
@@ -2460,7 +2460,7 @@ mod tests {
         // A degraded observer — its ledger save failed, so no
         // check can be trusted — stops the daemon at the probe,
         // like exhaustion, instead of skipping the cycle forever.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let queue_path = dir.path().join("queue.json");
         let queue_path = queue_path.to_str().unwrap();
         let mut queue = Queue::open(queue_path).unwrap();
@@ -2503,7 +2503,7 @@ mod tests {
 
     #[test]
     fn ingest_upserts_submissions_and_bugs() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let mut items = vec![
@@ -2573,7 +2573,7 @@ mod tests {
 
     #[test]
     fn ingest_marks_bug_with_non_open_status_terminal() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let mut item = bug(bugzilla_handle("bugzilla.opensuse.org", 1234567));
@@ -2602,7 +2602,7 @@ mod tests {
         // A status change on re-poll updates the record's Bugzilla
         // status in place; the classification the record already
         // carries (tier, action, rule) survives the refresh.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let item = bug(bugzilla_handle("bugzilla.opensuse.org", 1234567));
@@ -2663,7 +2663,7 @@ mod tests {
         // re-poll finds it IN_PROGRESS. The decision, the
         // classification, and the terminal queue status never
         // move; only the Bugzilla status refreshes.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let item = bug(bugzilla_handle("bugzilla.opensuse.org", 1234567));
@@ -2710,7 +2710,7 @@ mod tests {
 
     #[test]
     fn ingest_preserves_binding_and_classification() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let binding = ReviewBinding {
@@ -2765,7 +2765,7 @@ mod tests {
 
     #[test]
     fn ingest_marks_merged_terminal_and_reopens() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let mut merged = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
@@ -2801,7 +2801,7 @@ mod tests {
 
     #[test]
     fn ingest_poll_items_with_vars_sets_credential_ref() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let mut github = submission(
@@ -2896,7 +2896,7 @@ mod tests {
         // that alias is literally configured in `[instances]`, so
         // geectl reads its `..._DEFAULT` variables and the
         // reference names the one that supplied the credentials.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let obs = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
@@ -2945,7 +2945,7 @@ mod tests {
         // `default` names the plain token, never the
         // `GEECTL_GITEA_TOKEN_DEFAULT` the environment happens
         // to carry.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let obs = submission(obs_handle("api.opensuse.org", 1400001), ForgeKind::Obs);
@@ -3022,7 +3022,7 @@ mod tests {
         // carry — while an item labeled with the bare alias
         // resolves first-wins to the configured host, the same
         // resolution `client_for` applies to the label.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let configured_host = submission(
@@ -3117,7 +3117,7 @@ mod tests {
         // per (forge, label), so each item resolves to the host on
         // its own forge — the same resolution `client_for` applies
         // per forge.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let obs = submission(obs_handle("default", 1400001), ForgeKind::Obs);
@@ -3190,7 +3190,7 @@ mod tests {
         // second forge's record would key on the wrong alias. The
         // ingest keys the label map per (forge, label), so each
         // item resolves to the alias on its own forge.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let obs = submission(obs_handle("forge.example.com", 1400001), ForgeKind::Obs);
@@ -3246,7 +3246,7 @@ mod tests {
         // marks it terminal: the polls list open items only, so
         // absence from a complete poll means the ref left the
         // server.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let mut github = submission(
@@ -3312,7 +3312,7 @@ mod tests {
         // No complete poll for the forge: an absent record stays
         // open. An OBS record stays open too: its arm re-checks
         // through discover(), never through this sweep.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let mut github = submission(
@@ -3385,7 +3385,7 @@ mod tests {
         // for open statuses — so the sweep is the leg that retires
         // it: a complete bugwarden poll that did not list the bug
         // marks its record terminal.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let report = ingest_poll_items(
@@ -3428,7 +3428,7 @@ mod tests {
         // `complete_polls`, so an unlisted bug stays open: the
         // sweep never runs on a poll that could not enumerate
         // identities completely.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let report = ingest_poll_items(
@@ -3470,7 +3470,7 @@ mod tests {
         // ingest-side filters: a bug the poll listed but the
         // exclusions skip still counts as delivered, so the sweep
         // leaves its record open.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let report = ingest_poll_items(
@@ -3514,7 +3514,7 @@ mod tests {
         // A project rename upserts a second record under the new
         // reference; the complete poll does not list the old one,
         // so the sweep marks it terminal.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let mut gitlab = submission(
@@ -3577,7 +3577,7 @@ mod tests {
         // The poll lists the item and ingest skips it as
         // excluded: the ref is still on the server, so the
         // complete poll must not sweep its record terminal.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let mut github = submission(
@@ -3632,7 +3632,7 @@ mod tests {
         // human-decided record, so the sweep must never mark one
         // terminal on a false absence. An ordinarily swept record
         // re-opens on re-delivery.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let complete = [(ForgeKind::GitHub, "default".to_string())];
@@ -3750,7 +3750,7 @@ mod tests {
 
     #[test]
     fn ingest_upserts_github_and_gitlab_items_by_handle() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let mut github = submission(
@@ -3820,7 +3820,7 @@ mod tests {
         // (`group/subgroup/project`) is in scope: the watch
         // predicate matches the project full path, so the item
         // upserts instead of skipping as out of scope.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let mut gitlab = submission(
@@ -3851,7 +3851,7 @@ mod tests {
 
     #[test]
     fn ingest_marks_closed_github_and_gitlab_terminal() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let mut github = submission(
@@ -4075,7 +4075,7 @@ mod tests {
 
     #[test]
     fn reclaim_at_startup_requeues_stale_locks() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let path_str = path.to_str().unwrap();
         let mut queue = Queue::open(path_str).unwrap();
@@ -4139,7 +4139,7 @@ mod tests {
         // stage — otherwise the escalation lingers in pending until
         // the next pipeline flush, and a save failure there would
         // discard a notification that already landed.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let path_str = path.to_str().unwrap();
         let mut queue = Queue::open(path_str).unwrap();
@@ -4177,7 +4177,7 @@ mod tests {
         // A lock heartbeating with frozen content escalates at
         // run start, on both stores, and the escalation persists:
         // reopen and the items are escalated, not merely requeued.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let path_str = path.to_str().unwrap();
         let mut queue = Queue::open(path_str).unwrap();
@@ -4261,7 +4261,7 @@ mod tests {
 
     #[test]
     fn ingest_skips_out_of_scope_targets() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let config = load_config_text("packages:\n  - devel:foo/foo\n").unwrap();
@@ -4309,7 +4309,7 @@ mod tests {
         // URL the item brought from its source, so the browse link
         // resolves through the record path, not just the link
         // builder.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         let mut review = ReviewQueue::new(&mut queue);
         let config = load_config_text(
@@ -4620,7 +4620,7 @@ mod tests {
         let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
         let path = format!(
             "{}/freshcrab-test-poll-bug-retire-{}.json",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         let mut queue = Queue::open(&path).unwrap();
@@ -5171,7 +5171,7 @@ mod tests {
 
     #[test]
     fn maybe_reload_queue_reloads_on_clean_live_save() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         queued_entry(&mut queue, "foo");
@@ -5185,7 +5185,7 @@ mod tests {
 
     #[test]
     fn maybe_reload_queue_skips_when_previous_save_failed() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         // No save: the entry exists only in memory.
@@ -5198,7 +5198,7 @@ mod tests {
 
     #[test]
     fn maybe_reload_queue_skips_in_dry_run() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         // In dry-run nothing was persisted, so the in-memory queue
@@ -5488,7 +5488,7 @@ mod tests {
         // notification channel configured nothing becomes due and
         // nothing is enforced — the grace period must never run
         // for an entry the maintainer was not told about.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         queue.set_notifier(Notifier::with_urls(
@@ -5513,7 +5513,7 @@ mod tests {
 
     #[test]
     fn cleanup_enabled_notifier_records_first_seen_and_notifies() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, client) = test_notifier();
@@ -5561,7 +5561,7 @@ mod tests {
 
     #[test]
     fn cleanup_clears_first_seen_for_enforced_entries() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -5620,7 +5620,7 @@ mod tests {
         // Neither the timer nor the threshold is due, so no trigger
         // fires: the run records no trigger, sweeps nothing, and
         // leaves the last-run time alone.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         queue.set_cleanup_last_run(Some(HYGIENE_NOW - 1000));
@@ -5653,7 +5653,7 @@ mod tests {
         // records the trigger that fired, sweeps nothing, and leaves
         // the last-run time alone — the caller can tell a trigger
         // fired from a run where nothing was due.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -5687,7 +5687,7 @@ mod tests {
         // even when the timer just ran and the store is under
         // threshold. The run still counts as a run: it sets the
         // last-run time, so the daemon's timer restarts from it.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         // An older last-run: the timer is not due, and the
@@ -5717,7 +5717,7 @@ mod tests {
         // empty overrides it would sweep nothing (the exclusion
         // would empty the lookup result) and report nothing
         // qualified — a live run would then enforce nowhere.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -5744,7 +5744,7 @@ mod tests {
         // The failure is on the package listing, not the project
         // meta: the lookup reads the meta too, so a 500 there
         // would fail the resolution instead of the sweep.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -5770,7 +5770,7 @@ mod tests {
         // A live manual run enforces due entries through the same
         // body as the daemon triggers: deletes and removals land,
         // first-seen records clear.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -5828,7 +5828,7 @@ mod tests {
         // run sweeps, holds both, and enforces nothing — the sweep
         // ran, so the report says ran with held 2, not an empty
         // success. The held entries keep first-seen.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -5874,7 +5874,7 @@ mod tests {
         // A dry manual run lists the due entries instead of
         // executing them: first-seen records stay, so the entries
         // are still due when live.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -5911,7 +5911,7 @@ mod tests {
 
     #[test]
     fn rollback_hygiene_first_seen_drops_only_the_given_keys() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         queue.set_hygiene_first_seen("pkg:home:alice/broken".to_string(), 1000, String::new());
         queue.set_hygiene_first_seen("pkg:home:alice/other".to_string(), 1000, String::new());
@@ -5932,7 +5932,7 @@ mod tests {
         // drop the entry's history: the old notification was
         // already delivered, and dropping it would restart the
         // grace and re-notify from scratch.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         queue.set_hygiene_first_seen(
             "pkg:home:alice/broken".to_string(),
@@ -5967,7 +5967,7 @@ mod tests {
         // Both entries are due but the enforcement fails (no
         // canned delete or meta write): the first-seen records
         // stay, so the next trigger retries them.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -6017,7 +6017,7 @@ mod tests {
     fn cleanup_dry_run_keeps_first_seen_for_due_entries() {
         // Due entries in a dry run are listed, not executed: their
         // first-seen records stay, so they are still due when live.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -6064,7 +6064,7 @@ mod tests {
         // dry cycles and then run live — a dry-to-live config flip
         // mid-run — are held, not enforced, until a live send
         // lands them in `sent`.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -6112,7 +6112,7 @@ mod tests {
         // them. (The live run is the mirror image: a note never
         // satisfies a live hold — see
         // `cleanup_dry_run_note_does_not_satisfy_live_hold`.)
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -6163,7 +6163,7 @@ mod tests {
         // was told the repo was a candidate, not the evidence that
         // actually triggers the delete. The package, whose evidence
         // did not change, is enforced while the repository holds.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -6219,7 +6219,7 @@ mod tests {
 
     #[test]
     fn save_after_cleanup_flushes_and_keeps_first_seen_on_success() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, client) = test_notifier();
@@ -6260,7 +6260,7 @@ mod tests {
         // not report clean without persisting it, or the next
         // cycle's reload drops the decision and the forward
         // refiles.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         queue.save(&live()).unwrap();
         queue.record_decision(
@@ -6288,7 +6288,7 @@ mod tests {
         // The rescue save fails too: the cycle must report dirty,
         // so the next cycle keeps the in-memory queue instead of
         // reloading from disk and dropping the mutation.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         queue.save(&live()).unwrap();
@@ -6317,7 +6317,7 @@ mod tests {
         // persist nothing and its failure path would discard the
         // submitter's notifications for filings that already
         // landed.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         queue.save(&live()).unwrap();
         queue.record_decision(
@@ -6344,7 +6344,7 @@ mod tests {
         // mutated the store: the status view reads the record
         // from the file, so a skipped save would leave it
         // reading the cycle before.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut queue = tmp_queue(dir.path());
         queue.save(&live()).unwrap();
         let changed = queue.record_last_cycle_dispatch(
@@ -6404,7 +6404,7 @@ mod tests {
     fn save_after_cleanup_rolls_back_first_seen_on_failure() {
         // Force the save to fail: the queue path becomes a
         // directory, so the atomic rename fails.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, client) = test_notifier();
@@ -6462,7 +6462,7 @@ mod tests {
         // history: the old notification was already delivered, and
         // dropping it would restart the grace and re-notify from
         // scratch.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, client) = test_notifier();
@@ -6532,7 +6532,7 @@ mod tests {
         // back: setting it only in memory after the save would be
         // reverted by the reload and the timer would fire every
         // cycle.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -6572,7 +6572,7 @@ mod tests {
         // grace period run untold. The held entries
         // keep first-seen, and their notifications are re-queued
         // for this cycle's flush.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, client) = test_notifier();
@@ -6632,7 +6632,7 @@ mod tests {
         // with its notification delivered — a visibility or
         // permission regression must never delete a live
         // repository.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();
@@ -6689,7 +6689,7 @@ mod tests {
         // delete 404s, and that is already-gone, not a failure —
         // the entry's first-seen record is cleared instead of
         // being kept for retry.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
         let (notifier, _client) = test_notifier();

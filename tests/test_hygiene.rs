@@ -1118,8 +1118,8 @@ fn kill_switch_prints_an_empty_report_before_any_obs_read() {
     // stdout. The config names no projects and the run has no
     // credentials, so any resolution or OBS read would fail
     // instead of exiting 0.
-    let path =
-        std::env::temp_dir().join(format!("freshcrab-kill-switch-{}.yaml", std::process::id()));
+    let path = freshcrab::test_support::test_tmp_root()
+        .join(format!("freshcrab-kill-switch-{}.yaml", std::process::id()));
     std::fs::write(&path, "kill_switch: true\n").unwrap();
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_freshcrab"))
         .args(["hygiene", "--config"])
@@ -1140,7 +1140,7 @@ fn top_level_config_before_hygiene_reaches_the_run() {
     // the subcommand when the subcommand has none of its own. The
     // kill-switch config proves it: the empty report appears only
     // when that config is loaded by the hygiene run.
-    let path = std::env::temp_dir().join(format!(
+    let path = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-kill-switch-top-level-{}.yaml",
         std::process::id()
     ));
@@ -1165,7 +1165,7 @@ fn subcommand_config_beats_top_level_config() {
     // on the subcommand wins over a top-level config that fails to
     // load, and the reverse fails to load. The two runs prove which
     // config the hygiene run actually read.
-    let dir = std::env::temp_dir();
+    let dir = freshcrab::test_support::test_tmp_root();
     let kill = dir.join(format!(
         "freshcrab-kill-switch-sub-{}.yaml",
         std::process::id()

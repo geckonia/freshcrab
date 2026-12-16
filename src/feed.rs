@@ -331,8 +331,8 @@ mod tests {
     }
 
     fn packages_file_fixture(name: &str, contents: &str) -> std::path::PathBuf {
-        let path =
-            std::env::temp_dir().join(format!("freshcrab-feed-test-{name}-{}", std::process::id()));
+        let path = crate::test_support::test_tmp_root()
+            .join(format!("freshcrab-feed-test-{name}-{}", std::process::id()));
         std::fs::write(&path, contents).unwrap();
         path
     }
@@ -361,7 +361,7 @@ mod tests {
 
     #[test]
     fn read_packages_file_fails_loudly_on_a_missing_file() {
-        let path = std::env::temp_dir().join(format!(
+        let path = crate::test_support::test_tmp_root().join(format!(
             "freshcrab-feed-test-missing-{}",
             std::process::id()
         ));

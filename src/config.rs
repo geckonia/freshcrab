@@ -4667,7 +4667,7 @@ mod tests {
 
     #[test]
     fn set_priority_override_stores_and_reads_back() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "").unwrap();
         let stored = set_priority_override(&path, "vim", Priority::Security).unwrap();
@@ -4683,7 +4683,7 @@ mod tests {
 
     #[test]
     fn set_priority_override_refuses_a_whitespace_handle_without_touching_the_file() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "concurrency: 3\n").unwrap();
         assert!(set_priority_override(&path, "my pkg", Priority::Security).is_err());
@@ -4692,7 +4692,7 @@ mod tests {
 
     #[test]
     fn set_priority_override_refuses_an_invalid_result_without_touching_the_file() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "priority_overrides:\n  - vim:urgent\n").unwrap();
         assert!(set_priority_override(&path, "kernel", Priority::Hotfix).is_err());
@@ -4703,7 +4703,7 @@ mod tests {
 
     #[test]
     fn set_priority_override_refuses_a_missing_file() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("missing.yaml");
         assert!(set_priority_override(&path, "vim", Priority::Security).is_err());
         assert!(!path.exists());
