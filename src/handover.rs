@@ -29,16 +29,17 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 /// The handover state the daemon writes: awaiting pickup by the
-/// watcher. The watcher writes the rest (`claimed`, `working`,
-/// `completed`, `collected`, `failed`); the daemon writes
-/// `revoked` on reclaim (Muse design §2).
+/// watcher. The watcher writes `completed` and `failed`; the
+/// daemon writes `collected` on collect and `revoked` on reclaim
+/// (Muse design §2). `claimed` is not a state: the watcher claims
+/// by renaming the file to `<run_id>.claimed.json`.
 pub const HANDOVER_STATE_REQUESTED: &str = "requested";
 
 /// The handover state the watcher writes when the completion and
 /// the verdict sidecar are both present: the run finished, so
 /// reclaim must leave it parked for collect.
 /// Collect reads it as the attestation that both files are
-/// present — a sidecar present while the run is still `working`
+/// present — a sidecar present while the run is still in progress
 /// is not trusted for filing.
 pub const HANDOVER_STATE_COMPLETED: &str = "completed";
 
