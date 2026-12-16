@@ -2122,6 +2122,17 @@ fn validate_package_overrides(
         });
     }
     for entry in &overrides {
+        // The overridden package itself must not be excluded: an
+        // excluded package never yields a candidate (watched() is
+        // false for exclusions), so the override would load fine
+        // and silently never apply — the same failure mode the
+        // lockstep-partner check below rejects.
+        if exclusions.iter().any(|e| e == &entry.package) {
+            return Err(ConfigError(format!(
+                "package_overrides {}: package is excluded and can never yield a candidate",
+                entry.package
+            )));
+        }
         // The overridden package itself must be watched when the
         // list names one: a typo'd name (say `ffmpeg4:` for
         // `ffmpeg-4:`) would otherwise load fine and silently
@@ -2129,8 +2140,8 @@ fn validate_package_overrides(
         // unprotected. Same rule as the lockstep partner below.
         if !packages.is_empty() && !packages.iter().any(|p| p == &entry.package) {
             return Err(ConfigError(format!(
-                "package_overrides {}: package {:?} is not a watched package",
-                entry.package, entry.package
+                "package_overrides {}: package is not a watched package",
+                entry.package
             )));
         }
         let Some(partner) = &entry.lockstep_with else {
@@ -2163,8 +2174,10 @@ fn validate_package_overrides(
 
 /// The `pin:` value: a version string. A bare `4.7` parses as a
 /// YAML float, not a string, so a number is accepted too and read
-/// as its spelling — a pin is a version, and quoting every `x.y`
-/// pin would be a footgun. Anything else errors.
+/// via its Display — a pin is a version, and quoting every `x.y`
+/// pin would be a footgun. The spelling is lost at parse time for
+/// trailing-zero decimals (a bare `4.70` reads as `4.7`), so quote
+/// pins like that. Anything else errors.
 fn require_pin(package: &str, value: &serde_yaml::Value) -> Result<String, ConfigError> {
     let raw = match value {
         serde_yaml::Value::String(s) => s.clone(),
@@ -5377,6 +5390,37 @@ mod tests {
         // With no watch list the load cannot know the Factory
         // list, so any valid name passes.
         assert!(load_config_text("package_overrides:\n  ffmpeg4:\n    pin: 1.0\n").is_ok());
+    }
+
+    #[test]
+    fn package_overrides_rejects_excluded_package() {
+        // An override on an excluded package would load fine and
+        // silently never apply (watched() is false for exclusions,
+        // and the pipeline filters by it before check_packages) —
+        // the same failure mode the lockstep-partner check already
+        // rejects. Symmetric with the partner check.
+        let err = load_config_text(
+            "exclusions:\n  - foo\npackage_overrides:\n  foo:\n    track:\n      registry: pypi\n",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("excluded"),
+            "error names the exclusion: {err}"
+        );
+    }
+
+    #[test]
+    fn unquoted_trailing_zero_pin_loses_spelling() {
+        // A bare `4.70` parses as a YAML float, not a string: the
+        // spelling is lost at parse time (serde_yaml keeps only
+        // the f64), so the pin reads "4.7". Quote pins like 4.70.
+        // The queue-time note names the effective pin, so the loss
+        // is visible, not silent.
+        let cfg = load_config_text("package_overrides:\n  foo:\n    pin: 4.70\n").unwrap();
+        assert_eq!(
+            cfg.package_override("foo").unwrap().pin.as_deref(),
+            Some("4.7")
+        );
     }
 
     #[test]
