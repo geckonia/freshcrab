@@ -2871,6 +2871,13 @@ pub struct ClearWaitsOutcome {
 /// scheduling instant under parallel load; the retry absorbs that
 /// transient contention, and a lock held by a live writer still
 /// errors out after the bounded wait instead of hanging.
+/// Deliberately one window, unlike the guard lock's multi-window
+/// retry in `src/atomic.rs`: the queue lock is an ownership lock a
+/// live writer holds for its whole run, so a waiter past 500 ms is
+/// waiting on a holder that will not release soon — retrying longer
+/// only delays the same error. The guard lock is held only for a
+/// short check-plus-rename, so a hold past one window there is a
+/// scheduling anomaly worth waiting out.
 const LOCK_RETRY_ATTEMPTS: u32 = 50;
 const LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
 
