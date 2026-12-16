@@ -876,7 +876,7 @@ where
 /// last snapshot taken while a cycle holds the lock, and nothing
 /// when no snapshot exists yet — via the shared `take_cached`
 /// discipline. The stamp comes from the caller's `now`, the same
-/// one-instant rule as `from_queue`, for a caller that already
+/// one-instant rule as `from_queue_at`, for a caller that already
 /// captured the instant both halves of the take share (see
 /// `handle_connection`).
 fn snapshot_for_at(
@@ -5513,8 +5513,15 @@ mod tests {
         // `now`, and the render loop prints the stored age — it
         // reads no clock, so two rows with the same updated_at
         // can never render different ages across a minute
-        // boundary mid-page. The clock is pinned, so the
-        // expected age is exact, not just equal between rows.
+        // boundary mid-page. The epoch tick arms the pinned
+        // clock to advance 2s on every `now_unix()` read, so a
+        // render loop that re-read the clock per row would see
+        // 61s and 63s ("1m ago") instead of the captured 59s:
+        // the test fails on the pre-fix loop, not just on a
+        // builder that re-reads. The tick is armed only for the
+        // render, after the snapshot is built, so no setup read
+        // moves the pin. The clock is pinned, so the expected
+        // age is exact, not just equal between rows.
         let _clock = crate::observer::PinnedToday::pin_at_instant(1_700_000_000);
         let mut one = test_entry("one", UpdateKind::Routine);
         one.updated_at = "1699999941".to_string();
@@ -5531,9 +5538,11 @@ mod tests {
         };
         let config = canned_config();
         let present = HashSet::from(["default".to_string()]);
+        let panel = canned_panel(&snapshot, &config);
+        let _tick = crate::observer::PinnedEpochTick::arm(2);
         let html = render_dashboard(
             &snapshot,
-            &canned_panel(&snapshot, &config),
+            &panel,
             &config,
             &ListQuery::default(),
             Some(&present),
@@ -7092,7 +7101,7 @@ mod tests {
         // noon, a filing made at that instant counts for the
         // snapshot's day, and the stamp falls on the same day.
         // The midnight straddle — the clock advancing between
-        // two reads inside from_queue — is closed by
+        // two reads inside from_queue_at — is closed by
         // construction (one `now` binding); this pins the
         // boundary consistency it guarantees, so the budget
         // panel's two day-derivations (the SR count and the
