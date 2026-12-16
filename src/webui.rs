@@ -2789,13 +2789,26 @@ fn render_dashboard(
     // the last one finished, and what its poll produced — an
     // empty queue is a state to display, not an error.
     match (cycle.in_progress, cycle.started_at, cycle.finished_at) {
-        (true, Some(started), _) => {
+        (true, Some(started), Some(finished)) => {
+            out.push_str(&format!(
+                "<p class=\"store-read\">Cycle in progress since {} &mdash; last cycle finished at {}.</p>\n",
+                escape_html(&format_cycle_time(&started.to_string())),
+                escape_html(&format_cycle_time(&finished.to_string()))
+            ));
+        }
+        (true, Some(started), None) => {
             out.push_str(&format!(
                 "<p class=\"store-read\">Cycle in progress since {}.</p>\n",
                 escape_html(&format_cycle_time(&started.to_string()))
             ));
         }
-        (true, None, _) => {
+        (true, None, Some(finished)) => {
+            out.push_str(&format!(
+                "<p class=\"store-read\">Cycle in progress &mdash; last cycle finished at {}.</p>\n",
+                escape_html(&format_cycle_time(&finished.to_string()))
+            ));
+        }
+        (true, None, None) => {
             out.push_str("<p class=\"store-read\">Cycle in progress.</p>\n");
         }
         (false, _, Some(finished)) => {
@@ -7725,10 +7738,44 @@ mod tests {
             Some(&poll),
         );
         assert!(html.contains("Cycle in progress since"), "got: {html}");
+        assert!(html.contains("last cycle finished at"), "got: {html}");
         assert!(
             html.contains("Last poll: 7 items from 1 forge"),
             "got: {html}"
         );
+        // Running after the first cycle, without a start stamp:
+        // the in-progress line still carries the last finish.
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            None,
+            &CycleStatus {
+                in_progress: true,
+                started_at: None,
+                finished_at: Some(1_700_000_300),
+            },
+            Some(&poll),
+        );
+        assert!(html.contains("Cycle in progress"), "got: {html}");
+        assert!(html.contains("last cycle finished at"), "got: {html}");
+        // Running with no previous cycle: no finish line at all.
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            None,
+            &CycleStatus {
+                in_progress: true,
+                started_at: Some(1_700_000_600),
+                finished_at: None,
+            },
+            Some(&poll),
+        );
+        assert!(html.contains("Cycle in progress since"), "got: {html}");
+        assert!(!html.contains("cycle finished at"), "got: {html}");
         assert!(html.contains("1 malformed"), "got: {html}");
         let html = render_dashboard(
             &snapshot,
