@@ -1220,18 +1220,25 @@ mod tests {
     }
 
     /// Bound for one scripted request head: mirrors webui's
-    /// MAX_REQUEST_BYTES — a peer sending an unbounded header must
-    /// not grow the buffer without limit.
+    /// MAX_REQUEST_BYTES. Counted on raw bytes, terminators
+    /// included, and checked before each chunk is appended, so
+    /// one long line cannot grow the buffer past it.
     const MAX_HEADER_BYTES: usize = 64 * 1024;
 
     /// Read one request's headers off an accepted socket, bounded
-    /// in total by `deadline`: the socket timeout alone bounds each
-    /// read, so a peer slow-dripping a line at a time could stretch
-    /// the read past it — every underlying read carries only the
-    /// time left until the deadline, and the head is capped at
-    /// MAX_HEADER_BYTES, so the whole header read is bounded in
-    /// time and in size. (Same shape as webui's `read_request`:
-    /// deadline check before every read, oversized-head refusal.)
+    /// in total by `deadline` and in size by MAX_HEADER_BYTES.
+    ///
+    /// Two timeouts, kept distinct: a read that sees no bytes for
+    /// ACCEPTED_SOCKET_TIMEOUT fails on socket inactivity (the
+    /// per-read timeout `DeadlineReader` sets, capped at that
+    /// bound), while a peer that keeps sending but never finishes
+    /// fails when the total `deadline` passes — the deadline bounds
+    /// the whole head, not each read. The head is capped
+    /// incrementally on raw bytes, terminators included: the cap is
+    /// checked before each chunk is appended, so one long line
+    /// cannot grow the buffer past it. (Same shape as webui's
+    /// `read_request`: deadline check before every read,
+    /// oversized-head refusal.)
     ///
     /// Accepted sockets inherit the listener's nonblocking mode on
     /// macOS, and a read timeout does not restore blocking: with
@@ -1241,30 +1248,40 @@ mod tests {
     /// every socket these servers write to has been read here
     /// first, so the bound applies before any write.
     fn read_request_headers(socket: &std::net::TcpStream, deadline: std::time::Instant) -> String {
-        use std::io::{BufRead, BufReader};
+        use std::io::Read;
         socket.set_nonblocking(false).unwrap();
         socket
             .set_write_timeout(Some(ACCEPTED_SOCKET_TIMEOUT))
             .unwrap();
-        let reader = DeadlineReader {
+        let mut reader = DeadlineReader {
             inner: socket,
             deadline,
         };
-        let mut headers = Vec::new();
-        let mut total = 0usize;
-        for line in BufReader::new(reader).lines() {
-            let line = line.unwrap();
-            if line.is_empty() {
-                break;
+        let mut head: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            let n = reader.read(&mut chunk).unwrap();
+            if n == 0 {
+                panic!("scripted request closed before sending a complete head");
             }
-            total += line.len();
             assert!(
-                total <= MAX_HEADER_BYTES,
+                head.len() + n <= MAX_HEADER_BYTES,
                 "scripted request head exceeded {MAX_HEADER_BYTES} bytes"
             );
-            headers.push(line);
-        }
-        headers.join("\n")
+            head.extend_from_slice(&chunk[..n]);
+            if let Some(end) = head
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|i| i + 4)
+            {
+                break end;
+            }
+        };
+        let text = String::from_utf8(head[..head_end].to_vec()).unwrap();
+        text.lines()
+            .take_while(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     fn scripted_gets(replies: &[&str], run: impl FnOnce(&UreqClient, &str)) -> Vec<String> {
@@ -1870,6 +1887,124 @@ mod tests {
             server.join().unwrap()
         });
         assert!(request.contains("get /pkg"));
+    }
+
+    /// Drive `read_request_headers` on a socket fed by a peer thread,
+    /// returning the reader thread's join result and the time the
+    /// read took. The reader panics (fail-loud) when the head is
+    /// oversized or the deadline passes; the test asserts on the
+    /// join, so the panic is observed, not propagated — and the
+    /// elapsed time pins which bound fired.
+    fn read_headers_from_peer(
+        deadline: std::time::Duration,
+        feed: impl FnOnce(std::net::TcpStream) + Send + 'static,
+    ) -> (std::thread::Result<String>, std::time::Duration) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let peer = std::thread::spawn(move || {
+            let stream = std::net::TcpStream::connect(addr).unwrap();
+            feed(stream);
+        });
+        let (socket, _) = listener.accept().unwrap();
+        let start = std::time::Instant::now();
+        let reader = std::thread::spawn(move || read_request_headers(&socket, start + deadline));
+        let result = reader.join();
+        let elapsed = start.elapsed();
+        let _ = peer.join();
+        (result, elapsed)
+    }
+
+    /// The panic message carried by a failed `read_headers_from_peer`
+    /// join: empty when the read succeeded (the tests below all
+    /// expect a failure, so an empty message fails the assertion).
+    fn failed_read_message(result: &std::thread::Result<String>) -> String {
+        match result {
+            Ok(_) => String::new(),
+            Err(payload) => payload
+                .downcast_ref::<String>()
+                .cloned()
+                .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+                .unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn scripted_head_cap_refuses_a_single_oversized_line() {
+        // The head cap is checked before each chunk is appended,
+        // on raw bytes: one header line past 64 KiB must fail
+        // while it is still being read, not after the whole line
+        // has been buffered — a single-line head is the case a
+        // per-line cap misses entirely.
+        let (result, _) =
+            read_headers_from_peer(std::time::Duration::from_secs(10), |mut stream| {
+                use std::io::Write;
+                let mut line = b"X-Big: ".to_vec();
+                line.extend(std::iter::repeat_n(b'a', 70 * 1024));
+                line.extend_from_slice(b"\r\n");
+                let _ = stream.write_all(&line);
+            });
+        assert!(result.is_err());
+        assert!(
+            failed_read_message(&result).contains("exceeded"),
+            "oversized head failed as: {}",
+            failed_read_message(&result)
+        );
+    }
+
+    #[test]
+    fn scripted_head_total_deadline_fires_despite_a_dripping_peer() {
+        // A peer that keeps sending — one line every 200 ms, well
+        // inside the socket inactivity timeout — must still fail:
+        // the failure is the total header deadline, not socket
+        // inactivity. The deadline is short (1 s) so the pin stays
+        // fast; the elapsed time proves the total deadline fired
+        // (around 1 s), not the 10 s inactivity bound.
+        let (result, elapsed) =
+            read_headers_from_peer(std::time::Duration::from_secs(1), |mut stream| {
+                use std::io::Write;
+                let _ = stream.write_all(b"GET /pkg HTTP/1.1\r\n");
+                for i in 0..10 {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    if stream
+                        .write_all(format!("X-Drip: {i}\r\n").as_bytes())
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        assert!(result.is_err());
+        assert!(
+            failed_read_message(&result).contains("deadline reached"),
+            "slow-drip read failed as: {}",
+            failed_read_message(&result)
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(900)
+                && elapsed < std::time::Duration::from_secs(5),
+            "slow-drip read took {elapsed:?}, expected around the 1 s deadline"
+        );
+    }
+
+    #[test]
+    fn scripted_head_silent_peer_fails_on_socket_inactivity() {
+        // The other side of the distinction: a peer that connects
+        // and sends nothing must fail on socket inactivity, not
+        // on the total deadline — the deadline here is 30 s, so a
+        // failure around 10 s can only be the per-read inactivity
+        // timeout `DeadlineReader` sets. Slow by construction
+        // (the inactivity bound is 10 s); one test carries it.
+        let (result, elapsed) =
+            read_headers_from_peer(std::time::Duration::from_secs(30), |stream| {
+                std::thread::sleep(std::time::Duration::from_secs(12));
+                drop(stream);
+            });
+        assert!(result.is_err());
+        assert!(
+            elapsed >= std::time::Duration::from_secs(9)
+                && elapsed < std::time::Duration::from_secs(20),
+            "silent read took {elapsed:?}, expected around the 10 s inactivity timeout"
+        );
     }
 
     #[test]
