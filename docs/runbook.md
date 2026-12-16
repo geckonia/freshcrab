@@ -79,10 +79,12 @@ CLI), both needing loopback or the `FRESHCRAB_UI_TOKEN` bearer
 token. In dry-run the decisions validate and report would-do
 instead of writing.
 
-The default config watches all of Factory except the exclusions, so a
-full run takes a while (one Repology/Anitya/Distrowatch query per
-package, at the collectors' rate limits). For a quick smoke test, pass
-a package list:
+The default config watches only the packages the acting user maintains
+on OBS (direct or through a group), except the exclusions. To watch all
+of Factory instead, set `watch_all_packages: true` — a full run then
+takes a while (one Repology/Anitya/Distrowatch query per package, at
+the collectors' rate limits). For a quick smoke test, pass a package
+list:
 
 ```sh
 podman run --rm -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo --packages bar
@@ -105,7 +107,8 @@ Copy `config.yaml` and edit it:
 targets:
   - factory
 
-# Watch only these packages (empty = all of Factory except exclusions).
+# Watch only these packages (empty = only the packages the acting user
+# maintains, unless watch_all_packages is true).
 packages:
   - curl
   - git

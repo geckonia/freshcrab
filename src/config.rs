@@ -56,6 +56,7 @@ impl std::error::Error for ConfigError {}
 const KNOWN_KEYS: &[&str] = &[
     "packages",
     "exclusions",
+    "watch_all_packages",
     "targets",
     "concurrency",
     "daily_sr_cap",
@@ -399,6 +400,13 @@ pub const DEFAULT_UI_PORT: u16 = 8080;
 pub struct Config {
     pub packages: Vec<String>,
     pub exclusions: Vec<String>,
+    /// Scan all of Factory when the `packages` list is empty:
+    /// `true` restores the broad default. Default `false`:
+    /// with an empty `packages` list the poll admits only the
+    /// packages the acting user maintains on OBS (direct or
+    /// through a group); see
+    /// `crate::pipeline::resolve_poll_maintained_packages`.
+    pub watch_all_packages: bool,
     /// Distributions to watch. Only Factory runs; a Leap
     /// target parses but the pipeline refuses to run it
     /// (see `docs/leap-and-cve.md` and `Target::is_implemented`).
@@ -646,6 +654,7 @@ impl Default for Config {
         Config {
             packages: Vec::new(),
             exclusions: Vec::new(),
+            watch_all_packages: false,
             targets: vec![Target::Factory],
             concurrency: 3,
             daily_sr_cap: Some(10),
@@ -1608,6 +1617,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         handoff_max_respawns: require_int(map, "handoff_max_respawns", 0, u32::MAX as i64)? as u32,
         llm_outage_packages: require_int(map, "llm_outage_packages", 1, u32::MAX as i64)? as usize,
         kill_switch: require_bool(map, "kill_switch", false)?,
+        watch_all_packages: require_bool(map, "watch_all_packages", false)?,
         report_only: require_bool(map, "report_only", true)?,
         dry_run: require_bool(map, "dry_run", true)?,
         testing: require_bool(map, "testing", false)?,
@@ -3021,6 +3031,22 @@ mod tests {
         assert_eq!(cfg.daily_sr_cap, Some(20));
         assert!(cfg.kill_switch);
         assert!(!cfg.report_only);
+        assert!(!cfg.watch_all_packages);
+    }
+
+    #[test]
+    fn watch_all_packages_defaults_off_and_parses() {
+        assert!(!load_config_text("").unwrap().watch_all_packages);
+        assert!(
+            load_config_text("watch_all_packages: true\n")
+                .unwrap()
+                .watch_all_packages
+        );
+        assert!(
+            !load_config_text("watch_all_packages: false\n")
+                .unwrap()
+                .watch_all_packages
+        );
     }
 
     #[test]
