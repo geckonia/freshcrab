@@ -46,6 +46,11 @@ jobs:
       # regression fails fast instead of after the Rust suite.
       - name: Run the token liveness probe tests
         run: bash .github/workflows/check-refresh-token-test.sh
+      # The version-bump script is shell, not Rust: its tests run
+      # here too - before the toolchain install - so a stale-check
+      # regression fails fast instead of after the Rust suite.
+      - name: Run the version-bump stale-check tests
+        run: bash scripts/bump-version-stale-check-test.sh
       # Pinned to the stable-branch HEAD so the toolchain
       # action is reproducible; update the SHA to move it. The toolchain
       # itself comes from rust-toolchain.toml (stable + rustfmt/clippy),

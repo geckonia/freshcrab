@@ -7,8 +7,10 @@
 # the [package] version in Cargo.toml, the freshcrab entry in
 # Cargo.lock, and the man pages under man/, which stamp the version in
 # their `.TH` header. A repo-wide grep for the current version confirms
-# nothing else carries it (README.md and docs/ hold no version string;
-# the check below excludes the two bumped manifests, `:!Cargo.lock`
+# nothing else carries it (README.md and docs/ hold no version string
+# except the published image tag `ghcr.io/geckonia/freshcrab:vX.Y.Z`,
+# which points at the current release and is excluded from the check
+# below; the check also excludes the two bumped manifests, `:!Cargo.lock`
 # and `:!Cargo.toml`, whose other version strings are dependency
 # versions, not this repo's), so there are no doc sentences to rewrite
 # — the script rewrites the two manifest surfaces and regenerates the
@@ -45,11 +47,17 @@ fi
 # to restore.
 subst_tmp=""
 stale_tmp=""
+docs_tmp=""
+other_tmp=""
+stale_filtered_tmp=""
 gen_tmp=""
 cleanup() {
   local rc=$?
   if [ -n "$subst_tmp" ]; then rm -f "$subst_tmp"; fi
   if [ -n "$stale_tmp" ]; then rm -f "$stale_tmp"; fi
+  if [ -n "$docs_tmp" ]; then rm -f "$docs_tmp"; fi
+  if [ -n "$other_tmp" ]; then rm -f "$other_tmp"; fi
+  if [ -n "$stale_filtered_tmp" ]; then rm -f "$stale_filtered_tmp"; fi
   if [ -n "$gen_tmp" ]; then rm -rf "$gen_tmp"; fi
   if [ "$rc" -ne 0 ]; then
     # One file at a time: a single checkout naming a surface that is
@@ -165,13 +173,77 @@ stale_rc=0
 # it (a 10.x release contains the 0.x string). The ERE requires a
 # non-digit, non-dot (or a line edge) on both sides, so a v-prefixed
 # or quoted occurrence still matches while the longer one does not.
-git grep -E -l "(^|[^0-9.])$old_re([^0-9.]|$)" -- ':!Cargo.lock' ':!Cargo.toml' >"$stale_tmp" || stale_rc=$?
+git grep -E -n "(^|[^0-9.])$old_re([^0-9.]|$)" -- ':!Cargo.lock' ':!Cargo.toml' >"$stale_tmp" || stale_rc=$?
 if [ "$stale_rc" -gt 1 ]; then
   echo "stale-version check failed (git grep exit $stale_rc)" >&2
   exit 1
 fi
 if [ -s "$stale_tmp" ]; then
-  echo "old version $old still appears in:" >&2
-  cat "$stale_tmp" >&2
-  exit 1
+  # A binary hit reports only `Binary file <path> matches`, with no
+  # line to filter: it cannot be exonerated, so it fails closed.
+  binary_rc=0
+  grep -q '^Binary file .* matches$' "$stale_tmp" || binary_rc=$?
+  if [ "$binary_rc" -gt 1 ]; then
+    echo "stale-version check failed (grep exit $binary_rc)" >&2
+    exit 1
+  fi
+  if [ "$binary_rc" -eq 0 ]; then
+    echo "old version $old still appears in a binary file:" >&2
+    grep '^Binary file .* matches$' "$stale_tmp" >&2
+    exit 1
+  fi
+  # The image-tag exception applies only to the two docs that point
+  # at the current release through its published tag (README.md and
+  # docs/runbook.md). A hit in any other file is stale with no
+  # exception: the unfiltered check stands for it, so an exact tag
+  # reference in a script still fails.
+  docs_tmp=$(mktemp)
+  other_tmp=$(mktemp)
+  docs_rc=0
+  grep -e '^README\.md:' -e '^docs/runbook\.md:' "$stale_tmp" >"$docs_tmp" || docs_rc=$?
+  if [ "$docs_rc" -gt 1 ]; then
+    echo "stale-version check failed (grep exit $docs_rc)" >&2
+    exit 1
+  fi
+  other_rc=0
+  grep -v -e '^README\.md:' -e '^docs/runbook\.md:' "$stale_tmp" >"$other_tmp" || other_rc=$?
+  if [ "$other_rc" -gt 1 ]; then
+    echo "stale-version check failed (grep exit $other_rc)" >&2
+    exit 1
+  fi
+  if [ -s "$other_tmp" ]; then
+    echo "old version $old still appears in:" >&2
+    cut -d: -f1 "$other_tmp" | uniq >&2
+    exit 1
+  fi
+  # The docs point at the current release through its published image
+  # tag (`ghcr.io/geckonia/freshcrab:v<old>` in README.md and
+  # docs/runbook.md); that tag is correct until the next release, so
+  # it is not a stale version surface. Strip only exact tag
+  # references — the registry must start at a left boundary (a
+  # character that cannot continue a hostname), so a different
+  # registry that merely ends in `ghcr.io` (`otherghcr.io/...`) is
+  # not stripped, and the version must end at the line or at a
+  # character that cannot continue a tag — and re-test the remainder
+  # of each matching line: any other occurrence of the old version on
+  # the same line is still stale. A suffixed tag (`:v<old>-rc1`,
+  # `:v<old>_extra`) is not an exact reference and still fails.
+  stale_filtered_tmp=$(mktemp)
+  sed -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$old_re\$|\\1|g" \
+      -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$old_re\\([^A-Za-z0-9_.-]\\)|\\1\\2|g" \
+      "$docs_tmp" >"$stale_filtered_tmp"
+  # The re-test grep is fail-closed like the git grep above: only
+  # exit 1 (no match) is clean; a match fails, and any other error
+  # fails loudly instead of passing as clean.
+  filtered_rc=0
+  grep -E -q "(^|[^0-9.])$old_re([^0-9.]|$)" "$stale_filtered_tmp" || filtered_rc=$?
+  if [ "$filtered_rc" -gt 1 ]; then
+    echo "stale-version check failed (grep exit $filtered_rc)" >&2
+    exit 1
+  fi
+  if [ "$filtered_rc" -eq 0 ]; then
+    echo "old version $old still appears in:" >&2
+    grep -E "(^|[^0-9.])$old_re([^0-9.]|$)" "$stale_filtered_tmp" | cut -d: -f1 | uniq >&2
+    exit 1
+  fi
 fi
