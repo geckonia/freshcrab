@@ -303,12 +303,53 @@ const EXTERNAL_TOOLS_HEADING: &str = "### Tools on PATH";
 const EXTERNAL_STEP_7_HEADING: &str = "### Step 7 (External)";
 const EXTERNAL_COMPLETION_HEADING: &str = "### Completion file (External)";
 
+/// Find a heading at the start of a line: the heading text
+/// must begin at the start of the text or right after a newline,
+/// so an inline mention (`see ## External variant below`) or a
+/// deeper heading (`### External variant ...`, whose `## ` prefix
+/// starts one character into the line) never matches. The heading
+/// is a prefix — the variant headings carry a parenthetical
+/// suffix (`## Muse variant (Muse backend only)`) — so the rest
+/// of the line is not constrained.
+fn find_heading_line(text: &str, heading: &str) -> Option<usize> {
+    let mut from = 0;
+    while from <= text.len() {
+        let pos = from + text[from..].find(heading)?;
+        if pos == 0 || text.as_bytes()[pos - 1] == b'\n' {
+            return Some(pos);
+        }
+        from = pos + heading.len();
+    }
+    None
+}
+
+/// The splice ranges resolved on the pristine brief must be
+/// disjoint: an overlapping pair means a heading matched inline
+/// or a deeper heading, and applying the splices would panic — a
+/// later splice reuses a range an earlier one already shortened
+/// — or delete the wrong text. Fail closed before mutating
+/// anything. Empty ranges never overlap.
+fn check_ranges_disjoint(ranges: &[(usize, usize)]) -> Result<(), String> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    for pair in sorted.windows(2) {
+        let (a_start, a_end) = pair[0];
+        let (b_start, b_end) = pair[1];
+        if a_start < b_end && b_start < a_end {
+            return Err(format!(
+                "brief sections overlap: {a_start}..{a_end} and {b_start}..{b_end}"
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Extract one subsection from the variant appendix: the text
 /// after `heading` up to the next `### ` heading or the end of
 /// the appendix. `None` when the heading is absent or the
 /// subsection is empty.
 fn variant_subsection<'a>(appendix: &'a str, heading: &str) -> Option<&'a str> {
-    let start = appendix.find(heading)? + heading.len();
+    let start = find_heading_line(appendix, heading)? + heading.len();
     let rest = &appendix[start..];
     let end = rest
         .find("\n### ")
@@ -337,7 +378,7 @@ fn section_end(text: &str, start: usize) -> usize {
 /// renderer's source, never content another worker sees. A brief
 /// without the appendix is returned unchanged.
 fn strip_variant_appendix(brief_md: &str, heading: &str) -> String {
-    let Some(pos) = brief_md.find(heading) else {
+    let Some(pos) = find_heading_line(brief_md, heading) else {
         return brief_md.to_string();
     };
     let end = section_end(brief_md, pos);
@@ -454,8 +495,7 @@ pub fn render_muse_brief(
     // substring, so a bare contains() would mistake the raw
     // brief for an already-rendered one.
     if !brief.contains("\n## Tools via SSH\n") {
-        let appendix_start = brief
-            .find(MUSE_VARIANT_HEADING)
+        let appendix_start = find_heading_line(&brief, MUSE_VARIANT_HEADING)
             .ok_or_else(|| "brief has no Muse variant appendix to render from".to_string())?;
         let appendix_end = section_end(&brief, appendix_start);
         let appendix = brief[appendix_start..appendix_end].to_string();
@@ -476,14 +516,12 @@ pub fn render_muse_brief(
         // shifts a range that is still to be applied.
         // Tools: replace "## Tools in the container" with the
         // variant tools, promoted to a top-level section.
-        let tools_start = brief
-            .find("## Tools in the container")
+        let tools_start = find_heading_line(&brief, "## Tools in the container")
             .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
         let tools_end = section_end(&brief, tools_start);
         // Step 7: replace from the "7. " line to the next section,
         // whatever shape step 7 has in the base brief.
-        let steps_start = brief
-            .find("## Steps (in order)")
+        let steps_start = find_heading_line(&brief, "## Steps (in order)")
             .ok_or_else(|| "brief has no Steps section".to_string())?;
         // Bound the step-7 search to the Steps section: the
         // appendix's own step 7 ("7. **Hand the filing over...")
@@ -511,8 +549,7 @@ pub fn render_muse_brief(
         // never carries the other variant's source — its range
         // is resolved here, on the pristine brief, for the same
         // reason. An absent appendix is left alone, as before.
-        let external_appendix = brief
-            .find(EXTERNAL_VARIANT_HEADING)
+        let external_appendix = find_heading_line(&brief, EXTERNAL_VARIANT_HEADING)
             .map(|start| (start, section_end(&brief, start)));
         // The worktree lives under the daemon's data dir, beside
         // the handover dir — never a hardcoded host path: the
@@ -558,6 +595,15 @@ pub fn render_muse_brief(
         if let Some((start, end)) = external_appendix {
             splices.push((start, end, String::new()));
         }
+        // The ranges were resolved on the pristine brief and
+        // must be disjoint before anything is mutated — see
+        // check_ranges_disjoint.
+        check_ranges_disjoint(
+            &splices
+                .iter()
+                .map(|(start, end, _)| (*start, *end))
+                .collect::<Vec<_>>(),
+        )?;
         splices.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
         for (start, end, replacement) in splices {
             brief.replace_range(start..end, &replacement);
@@ -617,8 +663,7 @@ pub fn render_external_brief(
 ) -> Result<String, String> {
     let mut brief = brief_md.to_string();
     if !brief.contains("\n## Tools on PATH\n") {
-        let appendix_start = brief
-            .find(EXTERNAL_VARIANT_HEADING)
+        let appendix_start = find_heading_line(&brief, EXTERNAL_VARIANT_HEADING)
             .ok_or_else(|| "brief has no External variant appendix to render from".to_string())?;
         let appendix_end = section_end(&brief, appendix_start);
         let appendix = brief[appendix_start..appendix_end].to_string();
@@ -638,15 +683,13 @@ pub fn render_external_brief(
         // tools section instead of the real section.
         // Tools: replace "## Tools in the container" with the
         // variant tools, promoted to a top-level section.
-        let tools_start = brief
-            .find("## Tools in the container")
+        let tools_start = find_heading_line(&brief, "## Tools in the container")
             .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
         let tools_end = section_end(&brief, tools_start);
         // Step 7: replace from the "7. " line to the next section,
         // whatever shape step 7 has in the base brief — bounded
         // to the Steps section, as in the Muse render.
-        let steps_start = brief
-            .find("## Steps (in order)")
+        let steps_start = find_heading_line(&brief, "## Steps (in order)")
             .ok_or_else(|| "brief has no Steps section".to_string())?;
         let steps_end = section_end(&brief, steps_start);
         let step_start = brief[steps_start..steps_end]
@@ -665,8 +708,7 @@ pub fn render_external_brief(
         // never carries the other variant's source — its range
         // is resolved here, on the pristine brief, for the same
         // reason. An absent appendix is left alone, as before.
-        let muse_appendix = brief
-            .find(MUSE_VARIANT_HEADING)
+        let muse_appendix = find_heading_line(&brief, MUSE_VARIANT_HEADING)
             .map(|start| (start, section_end(&brief, start)));
         // Single pass, one token per context, as in the Muse
         // render: the plain tokens carry the raw paths, the
@@ -702,6 +744,15 @@ pub fn render_external_brief(
         if let Some((start, end)) = muse_appendix {
             splices.push((start, end, String::new()));
         }
+        // The ranges were resolved on the pristine brief and
+        // must be disjoint before anything is mutated — see
+        // check_ranges_disjoint.
+        check_ranges_disjoint(
+            &splices
+                .iter()
+                .map(|(start, end, _)| (*start, *end))
+                .collect::<Vec<_>>(),
+        )?;
         splices.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
         for (start, end, replacement) in splices {
             brief.replace_range(start..end, &replacement);
@@ -3734,6 +3785,190 @@ mod tests {
                 !brief.contains("The daemon renders the external watcher's brief from this file")
             );
         }
+    }
+
+    #[test]
+    fn render_muse_brief_ignores_inline_external_variant_mention() {
+        // #725 (plusky CR on #725): in a Muse-only brief, an
+        // inline mention of `## External variant` in the Muse
+        // appendix must not become a second range ending at EOF.
+        // The old code deleted from the mention to EOF, then the
+        // appendix drop reused the original outer end and
+        // panicked in replace_range. The mention sits in the
+        // appendix intro prose — dropped with the appendix,
+        // never spliced — so the rendered brief must not carry it.
+        let brief = strip_external_variant_appendix(WORKER_BRIEF_MD);
+        let brief = brief.replacen(
+            "## Muse variant (Muse backend only)\n",
+            "## Muse variant (Muse backend only)\n\nSee `## External variant` for the other backend.\n",
+            1,
+        );
+        let rendered = render_muse_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(!rendered.contains("## Muse variant"));
+        assert!(!rendered.contains("## External variant"));
+        assert!(rendered.contains("## Tools via SSH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        assert!(rendered.contains("1. **Branch from the devel project.**"));
+    }
+
+    #[test]
+    fn render_external_brief_ignores_inline_muse_variant_mention() {
+        // #725, symmetric: in an External-only brief, an inline
+        // mention of `## Muse variant` in the External appendix
+        // must not become a second range ending at EOF.
+        let brief = strip_muse_variant_appendix(WORKER_BRIEF_MD);
+        let brief = brief.replacen(
+            "## External variant (external backend only)\n",
+            "## External variant (external backend only)\n\nSee `## Muse variant` for the other backend.\n",
+            1,
+        );
+        let rendered = render_external_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(!rendered.contains("## External variant"));
+        assert!(!rendered.contains("## Muse variant"));
+        assert!(rendered.contains("## Tools on PATH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        assert!(rendered.contains("1. **Branch from the devel project.**"));
+    }
+
+    #[test]
+    fn render_muse_brief_ignores_inline_steps_mention() {
+        // #725: an inline mention of the Steps heading must not
+        // be mistaken for the section — the section lookup must
+        // match a top-level heading line.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## Steps (in order)\n",
+            "See ## Steps (in order) for the order.\n\n## Steps (in order)\n",
+            1,
+        );
+        let rendered = render_muse_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        assert!(rendered.contains("1. **Branch from the devel project.**"));
+    }
+
+    #[test]
+    fn render_external_brief_ignores_inline_steps_mention() {
+        // #725, external variant: same inline Steps mention.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## Steps (in order)\n",
+            "See ## Steps (in order) for the order.\n\n## Steps (in order)\n",
+            1,
+        );
+        let rendered = render_external_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        assert!(rendered.contains("1. **Branch from the devel project.**"));
+    }
+
+    #[test]
+    fn render_muse_brief_ignores_inline_tools_mention() {
+        // #725: an inline mention of the Tools heading must not
+        // be mistaken for the section either.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## Tools in the container\n",
+            "See ## Tools in the container for the tools.\n\n## Tools in the container\n",
+            1,
+        );
+        let rendered = render_muse_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools via SSH"));
+        // The genuine Tools section body must be gone: on the
+        // old code the splice only covered up to the genuine
+        // heading, leaving the container Tools section behind.
+        // (The mention line itself is base-brief prose before
+        // the section, so it survives — only the section goes.)
+        assert!(!rendered.contains("All tools are the distro versions"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+    }
+
+    #[test]
+    fn splice_ranges_must_be_disjoint() {
+        // #725: the splice ranges resolved on the pristine brief
+        // must be disjoint — an overlap means a heading matched
+        // inline or a deeper heading, and applying the splices
+        // would panic or delete the wrong text.
+        assert!(check_ranges_disjoint(&[(0, 10), (10, 20), (30, 40)]).is_ok());
+        assert!(check_ranges_disjoint(&[(0, 10), (20, 30)]).is_ok());
+        // Empty ranges never overlap, and ranges touching at a
+        // point are disjoint.
+        assert!(check_ranges_disjoint(&[(5, 5), (5, 5)]).is_ok());
+        assert!(check_ranges_disjoint(&[(0, 10), (10, 10)]).is_ok());
+        // A partial overlap, and a range nested inside another.
+        assert!(check_ranges_disjoint(&[(0, 10), (5, 15)]).is_err());
+        assert!(check_ranges_disjoint(&[(0, 20), (5, 10)]).is_err());
+        assert!(check_ranges_disjoint(&[(10, 20), (0, 10), (15, 25)]).is_err());
+    }
+
+    #[test]
+    fn strip_variant_appendix_ignores_inline_mention() {
+        // #725: an inline mention of an appendix heading is not
+        // the appendix — the strip must leave the brief alone.
+        let brief = "## Tools in the container\n\nSee `## Muse variant` for the other backend.\n\n## Steps (in order)\n\n1. **Branch.**\n";
+        assert_eq!(strip_muse_variant_appendix(brief), brief);
+        assert_eq!(strip_external_variant_appendix(brief), brief);
+    }
+
+    #[test]
+    fn render_muse_brief_ignores_inline_step_7_mention() {
+        // #725: an inline mention of a variant subsection
+        // heading inside the appendix must not be mistaken for
+        // the subsection — the subsection lookup matches a
+        // heading line too.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "### Step 7 (Muse)\n",
+            "See ### Step 7 (Muse) below.\n\n### Step 7 (Muse)\n",
+            1,
+        );
+        let rendered = render_muse_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        assert!(rendered.contains("1. **Branch from the devel project.**"));
     }
 
     #[test]
