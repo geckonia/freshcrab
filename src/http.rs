@@ -1247,7 +1247,8 @@ mod tests {
                     if matches!(
                         e.kind(),
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                    ) && until_deadline <= ACCEPTED_SOCKET_TIMEOUT =>
+                    ) && (until_deadline <= ACCEPTED_SOCKET_TIMEOUT
+                        || std::time::Instant::now() >= self.deadline) =>
                 {
                     // The socket timeout was the time left until
                     // the deadline, not the inactivity cap, so a
@@ -1264,10 +1265,13 @@ mod tests {
                     // When the cap bounds the read instead, the
                     // raw timeout propagates: the total deadline
                     // still holds, and the caller can tell socket
-                    // inactivity from it.
+                    // inactivity from it. The post-read check
+                    // covers a cap-bounded read whose return was
+                    // delayed past the deadline by scheduler
+                    // latency.
                     Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
-                        "deadline reached",
+                        format!("deadline reached (socket read failed with {:?})", e.kind()),
                     ))
                 }
                 other => other,
