@@ -1202,10 +1202,19 @@ mod tests {
         }
     }
 
+    /// Bound for one scripted request head: mirrors webui's
+    /// MAX_REQUEST_BYTES — a peer sending an unbounded header must
+    /// not grow the buffer without limit.
+    const MAX_HEADER_BYTES: usize = 64 * 1024;
+
     /// Read one request's headers off an accepted socket, bounded
-    /// by a 10s read timeout (the same bound as the accept loops): a
-    /// client that connects but never sends a complete request must
-    /// fail the test, not hang the server thread past the join.
+    /// in total by `deadline`: the socket timeout alone bounds each
+    /// read, so a peer slow-dripping a line at a time could stretch
+    /// the read past it — every underlying read carries only the
+    /// time left until the deadline, and the head is capped at
+    /// MAX_HEADER_BYTES, so the whole header read is bounded in
+    /// time and in size. (Same shape as webui's `read_request`:
+    /// deadline check before every read, oversized-head refusal.)
     ///
     /// Accepted sockets inherit the listener's nonblocking mode on
     /// macOS, and a read timeout does not restore blocking: with
@@ -1214,21 +1223,31 @@ mod tests {
     /// reading, and bound the reply write with the same timeout —
     /// every socket these servers write to has been read here
     /// first, so the bound applies before any write.
-    fn read_request_headers(socket: &std::net::TcpStream) -> String {
+    fn read_request_headers(socket: &std::net::TcpStream, deadline: std::time::Instant) -> String {
         use std::io::{BufRead, BufReader};
         socket.set_nonblocking(false).unwrap();
         socket
-            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .set_write_timeout(Some(ACCEPTED_SOCKET_TIMEOUT))
             .unwrap();
-        socket
-            .set_write_timeout(Some(std::time::Duration::from_secs(10)))
-            .unwrap();
-        BufReader::new(socket)
-            .lines()
-            .map(Result::unwrap)
-            .take_while(|line| !line.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n")
+        let reader = DeadlineReader {
+            inner: socket,
+            deadline,
+        };
+        let mut headers = Vec::new();
+        let mut total = 0usize;
+        for line in BufReader::new(reader).lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            total += line.len();
+            assert!(
+                total <= MAX_HEADER_BYTES,
+                "scripted request head exceeded {MAX_HEADER_BYTES} bytes"
+            );
+            headers.push(line);
+        }
+        headers.join("\n")
     }
 
     fn scripted_gets(replies: &[&str], run: impl FnOnce(&UreqClient, &str)) -> Vec<String> {
@@ -1258,6 +1277,11 @@ mod tests {
             let server = scope.spawn(move || {
                 listener.set_nonblocking(true).unwrap();
                 let start = std::time::Instant::now();
+                // One deadline for the whole exchange: the accept
+                // loop advertises a 10 s bound, and the reads share
+                // it — a read starting late cannot run a full
+                // timeout past it.
+                let deadline = start + ACCEPTED_SOCKET_TIMEOUT;
                 replies
                     .iter()
                     .map(|(reply, delay)| {
@@ -1265,13 +1289,16 @@ mod tests {
                             match listener.accept() {
                                 Ok(pair) => break pair,
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                    assert!(start.elapsed().as_secs() < 10, "missing test request");
+                                    assert!(
+                                        std::time::Instant::now() < deadline,
+                                        "missing test request"
+                                    );
                                     std::thread::sleep(std::time::Duration::from_millis(1));
                                 }
                                 Err(e) => panic!("{e}"),
                             }
                         };
-                        let request = read_request_headers(&socket);
+                        let request = read_request_headers(&socket, deadline);
                         std::thread::sleep(*delay);
                         let (status, rest) = reply.split_once("\r\n").unwrap();
                         let _ = write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\n{rest}");
@@ -1309,18 +1336,21 @@ mod tests {
             let server = scope.spawn(move || {
                 listener.set_nonblocking(true).unwrap();
                 let start = std::time::Instant::now();
+                // One deadline for the whole exchange, shared by
+                // the accepts and the reads (see scripted_gets_timed).
+                let deadline = start + ACCEPTED_SOCKET_TIMEOUT;
                 let accept = || loop {
                     match listener.accept() {
                         Ok(pair) => break pair,
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(start.elapsed().as_secs() < 10, "missing test request");
+                            assert!(std::time::Instant::now() < deadline, "missing test request");
                             std::thread::sleep(std::time::Duration::from_millis(1));
                         }
                         Err(e) => panic!("{e}"),
                     }
                 };
                 let read_request = |socket: &std::net::TcpStream| {
-                    read_request_headers(socket).to_ascii_lowercase()
+                    read_request_headers(socket, deadline).to_ascii_lowercase()
                 };
                 let mut sockets = Vec::with_capacity(threads);
                 for _ in 0..threads {
@@ -1331,19 +1361,19 @@ mod tests {
                     requests.push(read_request(socket));
                 }
                 for (mut socket, _) in sockets {
-                    write!(
+                    // Best-effort: a client that timed out has
+                    // already gone away (same as scripted_gets_timed).
+                    let _ = write!(
                         socket,
                         "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"a\"\r\n\r\none"
-                    )
-                    .unwrap();
+                    );
                 }
                 let (mut socket, _) = accept();
                 requests.push(read_request(&socket));
-                write!(
+                let _ = write!(
                     socket,
                     "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"a\"\r\n\r\n"
-                )
-                .unwrap();
+                );
                 requests
             });
             let client = UreqClient {
@@ -1796,7 +1826,8 @@ mod tests {
                     .set_read_timeout(Some(ACCEPTED_SOCKET_TIMEOUT))
                     .unwrap();
                 ready_tx.send(()).unwrap();
-                let request = read_request_headers(&socket).to_ascii_lowercase();
+                let deadline = std::time::Instant::now() + ACCEPTED_SOCKET_TIMEOUT;
+                let request = read_request_headers(&socket, deadline).to_ascii_lowercase();
                 write!(
                     socket,
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
