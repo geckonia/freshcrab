@@ -4130,6 +4130,14 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         std::fs::set_permissions(&recorded, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged container (root / DAC override) can still
+        // read a 0000 file, so a successful probe skips only this
+        // permission-dependent case instead of failing the suite.
+        if crate::test_support::file_is_readable(&recorded) {
+            eprintln!("skipping: chmod 0000 did not deny reads (running as root?)");
+            std::fs::set_permissions(&recorded, std::fs::Permissions::from_mode(0o644)).unwrap();
+            return;
+        }
         let err = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap_err();
         assert!(!err.is_permanent(), "{err}");
         std::fs::set_permissions(&recorded, std::fs::Permissions::from_mode(0o644)).unwrap();

@@ -12,7 +12,7 @@ freshcrab is the automatic updater and validator for openSUSE Tumbleweed and Fac
 
 - Run the adversarial review (OCR) over the exact final diff. Fix what it finds, then one verification re-OCR, then push.
 - Full local gate on the final tree: `cargo fmt --check`, `cargo clippy --all-targets`, `cargo test --locked`. All green before pushing; CI on the pushed head is the arbiter.
-- Test artifacts live under `target/test-tmp` via `test_support::test_tmp_root()` (files) and `test_support::test_tempdir()` (self-cleaning dirs); the sanctioned exceptions are the read-only-checkout fallback and the production checkout scratch dir. The files die with the worktree instead of piling up in /tmp.
+- Test artifacts live under `target/test-tmp` (or `$CARGO_TARGET_DIR/test-tmp` when cargo builds elsewhere) via `test_support::test_tmp_root()` (files) and `test_support::test_tempdir()` (self-cleaning dirs); the root is probed writable before it is cached, and the sanctioned exceptions are the read-only-checkout fallback and the production checkout scratch dir. The files die with the worktree instead of piling up in /tmp.
 - New behaviour gets a test. geectl behaviour is tested in geectl; freshcrab tests only its own logic.
 
 ## Rules that bind this repo

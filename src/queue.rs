@@ -9912,17 +9912,23 @@ mod tests {
         // network to reach the warning sites, so run the warning
         // test above in a child process — the test binary itself —
         // and assert its stderr carries the warning. The child runs
-        // exactly one test (substring filter, unique name) with
+        // exactly one test (--exact, qualified name) with
         // output uncaptured, so the warning reaches its stderr.
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
-            .arg("record_pending_filing_preserving_unreadable_backoff_warns")
+            .arg("--exact")
+            .arg("queue::tests::record_pending_filing_preserving_unreadable_backoff_warns")
             .arg("--nocapture")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
             .unwrap();
-        assert!(out.status.success(), "warning test failed in child");
+        assert!(
+            out.status.success(),
+            "warning test failed in child\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
             stderr.contains("retry backoff unreadable for foo"),
@@ -17320,6 +17326,15 @@ mod tests {
         let handover_path = dir.path().join("run-1.json");
         std::fs::write(&handover_path, "{}").unwrap();
         std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged container (root / DAC override) can still
+        // read a 0000 file, so a successful probe skips only this
+        // permission-dependent case instead of failing the suite.
+        if crate::test_support::file_is_readable(&handover_path) {
+            eprintln!("skipping: chmod 0000 did not deny reads (running as root?)");
+            std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            return;
+        }
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_entry(&mut q, "foo", UpdateKind::Routine);
@@ -19650,6 +19665,15 @@ mod tests {
         let handover_path = dir.path().join("run-1.json");
         std::fs::write(&handover_path, "{}").unwrap();
         std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // A privileged container (root / DAC override) can still
+        // read a 0000 file, so a successful probe skips only this
+        // permission-dependent case instead of failing the suite.
+        if crate::test_support::file_is_readable(&handover_path) {
+            eprintln!("skipping: chmod 0000 did not deny reads (running as root?)");
+            std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o644))
+                .unwrap();
+            return;
+        }
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         add_entry(&mut q, "foo", UpdateKind::Routine);

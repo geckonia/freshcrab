@@ -17248,18 +17248,24 @@ mod tests {
         // in-process stderr capture in std, so run the warning test
         // above in a child process — the test binary itself — and
         // assert its stderr carries both rendered warnings. The
-        // child runs exactly one test (substring filter, unique
-        // name) with output uncaptured, so the warnings reach its
+        // child runs exactly one test (--exact, qualified name)
+        // with output uncaptured, so the warnings reach its
         // stderr.
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
-            .arg("warn_unreadable_wait_renders_both_arms")
+            .arg("--exact")
+            .arg("review_queue::tests::warn_unreadable_wait_renders_both_arms")
             .arg("--nocapture")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
             .unwrap();
-        assert!(out.status.success(), "warning test failed in child");
+        assert!(
+            out.status.success(),
+            "warning test failed in child\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
             stderr.contains(
