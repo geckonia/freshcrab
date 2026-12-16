@@ -93,29 +93,84 @@ pub(crate) fn token_map(host: &str, token: &str) -> HostTokens {
     HostTokens::from([(host.to_string(), Some(token.to_string()))])
 }
 
-/// Root dir for test artifacts: under the crate `target/` dir, so test
+/// Root dir for test artifacts: under the crate `target/` dir (or
+/// `CARGO_TARGET_DIR` when cargo builds elsewhere), so test
 /// queue/lock files live with the worktree (home, not /tmp) and die
 /// when the worktree is removed. Names are unique per call site and
 /// process: the shared path helpers embed the pid, a counter, the
 /// clock, and the thread id, and the tempdir helper gets a fresh
 /// random name from tempfile, so parallel test binaries sharing this
 /// root cannot collide. Falls back to the system temp dir when the
-/// worktree target dir cannot be created, so a read-only checkout
-/// still runs; panics when neither dir can be created.
+/// target dir cannot hold new files, so a read-only checkout still
+/// runs; panics when neither dir can hold new files.
 pub fn test_tmp_root() -> std::path::PathBuf {
     static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-tmp");
-        if std::fs::create_dir_all(&root).is_ok() {
+        let root = cargo_target_dir().join("test-tmp");
+        if dir_is_writable(&root) {
             return root;
         }
         let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
-        std::fs::create_dir_all(&fallback).expect("test temp root cannot be created");
-        fallback
+        if dir_is_writable(&fallback) {
+            return fallback;
+        }
+        panic!(
+            "test temp root cannot be created: neither {} nor {} holds new files",
+            root.display(),
+            fallback.display()
+        );
     })
     .clone()
+}
+
+/// The cargo target dir for this checkout: `CARGO_TARGET_DIR` when
+/// cargo builds elsewhere, else `target/` under the crate root.
+fn cargo_target_dir() -> std::path::PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))
+}
+
+/// Whether new files can be created under `dir`: creating the dir
+/// is not the test — `create_dir_all` succeeds for a directory
+/// that already exists even when nothing new can be created in it
+/// (a pre-existing read-only dir) — so probe with a fresh file,
+/// removed right after, before trusting the dir. Permission-dependent
+/// tests reuse this probe to tell a real denial from root ignoring the bits.
+pub(crate) fn dir_is_writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(
+        ".writability-probe-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(file) => {
+            drop(file);
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether `path` can be opened for reading: a probe, not a
+/// permission-bit read — root ignores the bits, so a chmod 0000
+/// file can still open. Permission-dependent tests reuse this
+/// probe to tell a real denial from root ignoring the bits.
+#[cfg(test)]
+pub(crate) fn file_is_readable(path: &Path) -> bool {
+    std::fs::File::open(path).is_ok()
 }
 
 /// A self-cleaning temp dir for tests, rooted at `test_tmp_root()`:
@@ -1987,16 +2042,125 @@ mod tests {
     #[test]
     fn test_tmp_root_lives_under_the_worktree_target_dir() {
         let root = super::test_tmp_root();
-        let worktree = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("test-tmp");
+        let worktree = super::cargo_target_dir().join("test-tmp");
         let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
         assert!(
             root == worktree || root == fallback,
-            "test temp root is neither the worktree target dir nor the fallback: {}",
+            "test temp root is neither the target dir nor the fallback: {}",
             root.display()
         );
         assert!(root.is_dir(), "test temp root was not created");
+    }
+
+    /// Marker the driver test below sets on the child process so
+    /// the probe asserts the fallback instead of the target root.
+    const FALLBACK_PROBE_ENV: &str = "FRESHCRAB_TEST_TMP_ROOT_FALLBACK_PROBE";
+
+    #[test]
+    fn test_tmp_root_falls_back_when_target_root_is_read_only() {
+        // Runs as a child of the driver test below, with
+        // CARGO_TARGET_DIR pointed at an external dir whose
+        // test-tmp is pre-existing and read-only; the root must
+        // be the fallback, never the read-only dir. Standalone
+        // it pins the same root the lives-under-target test pins.
+        let root = super::test_tmp_root();
+        let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
+        if std::env::var_os(FALLBACK_PROBE_ENV).is_some() {
+            assert_eq!(
+                root,
+                fallback,
+                "read-only target root was cached instead of the fallback: {}",
+                root.display()
+            );
+            return;
+        }
+        let worktree = super::cargo_target_dir().join("test-tmp");
+        assert!(
+            root == worktree || root == fallback,
+            "test temp root is neither the target dir nor the fallback: {}",
+            root.display()
+        );
+    }
+
+    /// The fallback half, pinned end to end: the worktree target
+    /// root is writable in this process, so the read-only fixture
+    /// runs in a child process (the test binary itself) with
+    /// CARGO_TARGET_DIR pointed at an external dir whose test-tmp
+    /// is pre-existing and read-only. A permission flip would not
+    /// fail the child as root (root ignores read-only bits), so
+    /// the fixture is verified read-only before the child runs:
+    /// a successful probe skips only this permission-dependent
+    /// case instead of failing the suite.
+    #[cfg(unix)]
+    #[test]
+    fn test_tmp_root_falls_back_for_read_only_target_root() {
+        use std::os::unix::fs::PermissionsExt;
+        let ext = super::test_tempdir().unwrap();
+        let target_root = ext.path().join("test-tmp");
+        std::fs::create_dir_all(&target_root).unwrap();
+        std::fs::set_permissions(&target_root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Restore write permission on every exit path so the
+        // temp dir can be removed.
+        struct Restore<'a>(&'a std::path::Path);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(&target_root);
+        // Prove the fixture is actually read-only before the
+        // child runs; a privileged container (root / DAC override)
+        // can still create files under a 0555 dir, so a successful
+        // probe skips only this case.
+        let probe = target_root.join(".fixture-probe");
+        if std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .is_ok()
+        {
+            eprintln!("skipping: chmod 0555 did not deny writes (running as root?)");
+            return;
+        }
+        run_fallback_probe_child(ext.path());
+    }
+
+    /// Deterministic fallback coverage: a regular file occupying
+    /// test-tmp fails the root the same way a read-only dir does,
+    /// on every user and platform — no permission flip involved.
+    #[test]
+    fn test_tmp_root_falls_back_when_target_root_is_a_file() {
+        let ext = super::test_tempdir().unwrap();
+        std::fs::write(ext.path().join("test-tmp"), b"not a directory").unwrap();
+        run_fallback_probe_child(ext.path());
+    }
+
+    /// Run the fallback probe test in a child process (the test
+    /// binary itself) with CARGO_TARGET_DIR pointed at `target_dir`,
+    /// asserting it passes exactly once; the child's output is
+    /// included on failure.
+    fn run_fallback_probe_child(target_dir: &std::path::Path) {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("test_support::tests::test_tmp_root_falls_back_when_target_root_is_read_only")
+            .arg("--nocapture")
+            .env("CARGO_TARGET_DIR", target_dir)
+            .env(FALLBACK_PROBE_ENV, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            out.status.success(),
+            "fallback probe failed in child\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stdout.contains("1 passed"),
+            "child ran no test\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 
     /// No test writes artifacts to the system temp dir directly: every

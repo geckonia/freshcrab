@@ -3717,17 +3717,23 @@ mod tests {
         // in-process stderr capture in std, so run the spend test
         // above in a child process — the test binary itself — and
         // assert its stderr carries the lease-expiry line. The child
-        // runs exactly one test (substring filter, unique name) with
+        // runs exactly one test (--exact, qualified name) with
         // output uncaptured, so the line reaches its stderr.
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
-            .arg("commit_records_the_spend_when_the_reservation_expired")
+            .arg("--exact")
+            .arg("observer::tests::commit_records_the_spend_when_the_reservation_expired")
             .arg("--nocapture")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
             .unwrap();
-        assert!(out.status.success(), "expiry test failed in child");
+        assert!(
+            out.status.success(),
+            "expiry test failed in child\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
             stderr.contains("budget reservation 1 expired"),
@@ -3803,13 +3809,19 @@ mod tests {
         // assert its stderr carries the overshoot line.
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
-            .arg("commit_records_actual_spend_above_the_estimate")
+            .arg("--exact")
+            .arg("observer::tests::commit_records_actual_spend_above_the_estimate")
             .arg("--nocapture")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
             .unwrap();
-        assert!(out.status.success(), "spend test failed in child");
+        assert!(
+            out.status.success(),
+            "spend test failed in child\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
             stderr.contains("budget overshoot on commit for reservation 1:"),
@@ -3870,13 +3882,19 @@ mod tests {
     fn commit_overshoot_line_names_the_month_token_overrun() {
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
-            .arg("commit_records_spend_past_the_month_token_cap")
+            .arg("--exact")
+            .arg("observer::tests::commit_records_spend_past_the_month_token_cap")
             .arg("--nocapture")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
             .unwrap();
-        assert!(out.status.success(), "spend test failed in child");
+        assert!(
+            out.status.success(),
+            "spend test failed in child\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
             stderr.contains("budget overshoot on commit for reservation 1:"),
@@ -3945,13 +3963,19 @@ mod tests {
         // assert its stderr carries the month-overshoot line.
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
-            .arg("commit_logs_month_overshoot_across_a_month_boundary")
+            .arg("--exact")
+            .arg("observer::tests::commit_logs_month_overshoot_across_a_month_boundary")
             .arg("--nocapture")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
             .unwrap();
-        assert!(out.status.success(), "spend test failed in child");
+        assert!(
+            out.status.success(),
+            "spend test failed in child\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
             stderr.contains("budget overshoot on commit for reservation 1:"),
@@ -4002,13 +4026,19 @@ mod tests {
     fn commit_overshoot_line_names_the_month_money_overrun() {
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
-            .arg("commit_records_spend_past_the_month_money_cap")
+            .arg("--exact")
+            .arg("observer::tests::commit_records_spend_past_the_month_money_cap")
             .arg("--nocapture")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
             .unwrap();
-        assert!(out.status.success(), "spend test failed in child");
+        assert!(
+            out.status.success(),
+            "spend test failed in child\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
             stderr.contains("budget overshoot on commit for reservation 1:"),
@@ -4056,13 +4086,19 @@ mod tests {
     fn commit_within_estimate_and_cap_logs_no_overshoot() {
         let exe = std::env::current_exe().unwrap();
         let out = std::process::Command::new(exe)
-            .arg("commit_within_estimate_and_cap_logs_nothing")
+            .arg("--exact")
+            .arg("observer::tests::commit_within_estimate_and_cap_logs_nothing")
             .arg("--nocapture")
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .output()
             .unwrap();
-        assert!(out.status.success(), "spend test failed in child");
+        assert!(
+            out.status.success(),
+            "spend test failed in child\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(!stderr.contains("budget overshoot"), "stderr was: {stderr}");
     }

@@ -16200,6 +16200,17 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
+        // A privileged container (root / DAC override) can still
+        // write under a 0555 dir, so a successful probe skips only
+        // this permission-dependent case instead of failing the suite.
+        if crate::test_support::dir_is_writable(&dir) {
+            eprintln!("skipping: chmod 0555 did not deny writes (running as root?)");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            return;
+        }
         let err = collect_finished_runs(
             &mut queue,
             &mut None,
@@ -17518,6 +17529,17 @@ mod tests {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
         }
+        // A privileged container (root / DAC override) can still
+        // write under a 0555 dir, so a successful probe skips only
+        // this permission-dependent case instead of failing the suite.
+        if crate::test_support::dir_is_writable(&dir) {
+            eprintln!("skipping: chmod 0555 did not deny writes (running as root?)");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            return;
+        }
         let report = collect_finished_runs(
             &mut queue,
             &mut None,
@@ -17578,6 +17600,17 @@ mod tests {
         {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        // A privileged container (root / DAC override) can still
+        // write under a 0555 dir, so a successful probe skips only
+        // this permission-dependent case instead of failing the suite.
+        if crate::test_support::dir_is_writable(&dir) {
+            eprintln!("skipping: chmod 0555 did not deny writes (running as root?)");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            return;
         }
         let report = collect_finished_runs(
             &mut queue,
