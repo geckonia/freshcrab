@@ -351,14 +351,15 @@ fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // The marker already exists: only a regular file proves
             // ownership — a symlink at the name must not be trusted.
-            let meta = std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_MARKER))?;
-            if meta.is_file() {
-                Ok(())
-            } else {
-                Err(std::io::Error::new(
+            // The metadata error stays inside `outcome` (no `?`) so
+            // the held lock is released below on every failure path.
+            match std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_MARKER)) {
+                Ok(meta) if meta.is_file() => Ok(()),
+                Ok(_) => Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "test temp ownership marker is not a regular file",
-                ))
+                )),
+                Err(e) => Err(e),
             }
         }
         Err(e) => Err(e),
@@ -388,14 +389,42 @@ fn hold_test_tmp_lock(dir: &Path, file: std::fs::File) -> std::io::Result<()> {
         Ok(mut held) => {
             // Prune locks for dirs that are gone: the dir was
             // removed on drop, so nothing can reap it and the
-            // descriptor is dead weight.
-            held.retain(|(path, _)| path.exists());
+            // descriptor is dead weight. Also drop any entry for
+            // this dir: a recreated directory must not leave a stale
+            // lock beside the live one, or the fast path could pick
+            // the stale identity first.
+            held.retain(|(path, _)| path.exists() && path != dir);
             held.push((dir.to_path_buf(), file));
             Ok(())
         }
         Err(_) => Err(std::io::Error::other(
             "test temp ownership lock registry is poisoned",
         )),
+    }
+}
+
+/// Whether the lock file at `dir` is the one this process already
+/// holds: the retained file descriptor and the path must name the
+/// same inode, so a directory removed and recreated at the same path
+/// — with a fresh marker and lock another creator made — is not
+/// trusted on the strength of two regular filenames alone.
+/// Non-Unix: no identity to compare, so the filename check stands.
+fn retained_lock_is_current(dir: &Path, held: &std::fs::File) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(fd_meta) = held.metadata() else {
+            return false;
+        };
+        let Ok(path_meta) = std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_LOCK)) else {
+            return false;
+        };
+        fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (dir, held);
+        true
     }
 }
 
@@ -408,26 +437,30 @@ fn hold_test_tmp_lock(dir: &Path, file: std::fs::File) -> std::io::Result<()> {
 /// whose lock is held by a live process fails closed, so a caller
 /// never reuses a live directory.
 pub fn test_tmp_mark_owned(dir: &Path) -> std::io::Result<()> {
-    let already_held = match HELD_TEST_TMP_LOCKS.lock() {
-        Ok(held) => held.iter().any(|(path, _)| path == dir),
+    // The registry says this process holds the lock, but the
+    // directory may have been removed and recreated since: only
+    // trust the fast path when the marker and the lock file are
+    // actually there and the lock file is the one this process
+    // holds, and fall through to the marking below otherwise.
+    let held_file = match HELD_TEST_TMP_LOCKS.lock() {
+        Ok(held) => held
+            .iter()
+            .find(|(path, _)| path == dir)
+            .and_then(|(_, file)| file.try_clone().ok()),
         Err(_) => {
             return Err(std::io::Error::other(
                 "test temp ownership lock registry is poisoned",
             ));
         }
     };
-    if already_held {
-        // The registry says this process holds the lock, but the
-        // directory may have been removed and recreated since: only
-        // trust the fast path when the marker and the lock file are
-        // actually there, and fall through to the marking below
-        // otherwise.
+    if let Some(held_file) = held_file {
         let marker_ok = std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_MARKER))
             .map(|m| m.is_file())
             .unwrap_or(false);
         let lock_ok = std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_LOCK))
             .map(|m| m.is_file())
-            .unwrap_or(false);
+            .unwrap_or(false)
+            && retained_lock_is_current(dir, &held_file);
         if marker_ok && lock_ok {
             return Ok(());
         }
@@ -1375,11 +1408,26 @@ pub(crate) fn file_is_readable(path: &Path) -> bool {
 /// test.
 #[cfg(test)]
 pub(crate) fn run_child_test(test: &str) -> std::process::Output {
+    run_child_test_with_env(test, &[])
+}
+
+/// Run one test in a child process (the test binary itself) with the
+/// given environment variables set in the child, and return its
+/// output: same run-count guard as `run_child_test`. A child that
+/// needs its own working directory sets it itself — the parent's
+/// working directory is never changed.
+#[cfg(test)]
+pub(crate) fn run_child_test_with_env(
+    test: &str,
+    envs: &[(&str, &std::path::Path)],
+) -> std::process::Output {
     let exe = std::env::current_exe().expect("test binary path");
-    let out = std::process::Command::new(exe)
-        .arg("--exact")
-        .arg(test)
-        .arg("--nocapture")
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--exact").arg(test).arg("--nocapture");
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    let out = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
@@ -4512,6 +4560,54 @@ mod tests {
         );
     }
 
+    /// Child-process half of `sweep_reaps_a_stale_dir_containing_a_socket`:
+    /// binds a Unix socket by relative name from inside the directory
+    /// named by `FRESHCRAB_TEST_BIND_SOCKET_DIR`. A no-op when the
+    /// suite runs it without the variable set. The `set_current_dir`
+    /// here is confined to this child process — it dies with it.
+    #[test]
+    #[cfg(unix)]
+    fn bind_socket_by_relative_name() {
+        let Some(dir) = std::env::var_os("FRESHCRAB_TEST_BIND_SOCKET_DIR") else {
+            return;
+        };
+        std::env::set_current_dir(&dir).unwrap();
+        let socket = std::os::unix::net::UnixListener::bind("sock").unwrap();
+        drop(socket);
+    }
+
+    /// A socket inside a stale marked directory is unlinked: the
+    /// removal verifies by re-statting by name, never opening the
+    /// entry, so a socket does not leave the directory unreapable.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_reaps_a_stale_dir_containing_a_socket() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let dead = owned_dir_under(root, &i32::MAX.to_string());
+        // The socket path must stay under sun_path: bind by a
+        // relative name from inside the fixture dir instead of the
+        // absolute path, which exceeds the limit under a long
+        // checkout. The bind runs in a child process, so the
+        // working-directory change never touches the test runner.
+        super::run_child_test_with_env(
+            "test_support::tests::bind_socket_by_relative_name",
+            &[("FRESHCRAB_TEST_BIND_SOCKET_DIR", dead.as_path())],
+        );
+        assert!(dead.join("sock").exists(), "child did not bind the socket");
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(
+            !dead.exists(),
+            "stale dir containing a socket was not reaped"
+        );
+    }
+
     /// A file whose permissions deny opening is still unlinked: the
     /// removal verifies by re-statting by name, never opening the
     /// file, so an unreadable file does not leave the directory
@@ -4702,6 +4798,41 @@ mod tests {
             );
         }
         super::test_tmp_mark_owned(&leftover).unwrap();
+    }
+
+    /// A directory removed and recreated at the same path is not
+    /// trusted on the strength of two regular filenames: the
+    /// retained lock belongs to the removed directory, so the fast
+    /// path must not return without taking the lock for the new one.
+    #[test]
+    #[cfg(unix)]
+    fn test_tmp_mark_owned_rechecks_a_recreated_directory() {
+        let dir = super::test_tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        super::test_tmp_mark_owned(&target).unwrap();
+        // Remove the marked directory and recreate it at the same
+        // path with a fresh marker and lock another creator made.
+        std::fs::remove_dir_all(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        std::fs::File::create_new(target.join(super::TEST_TMP_OWNERSHIP_MARKER)).unwrap();
+        std::fs::File::create_new(target.join(super::TEST_TMP_OWNERSHIP_LOCK)).unwrap();
+        super::test_tmp_mark_owned(&target).unwrap();
+        // The lock is now held for the recreated directory: a second
+        // flock attempt fails. On the filename-only fast path the call
+        // returned without taking it, so the probe succeeds.
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(target.join(super::TEST_TMP_OWNERSHIP_LOCK))
+            .unwrap();
+        {
+            use fs2::FileExt;
+            assert!(
+                probe.try_lock_exclusive().is_err(),
+                "marking a recreated directory did not hold the lock"
+            );
+        }
     }
 
     /// A leftover whose lock is held by a live process fails
