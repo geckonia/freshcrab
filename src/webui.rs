@@ -185,11 +185,7 @@ pub(crate) struct QueueSnapshot {
     pub(crate) entries: Vec<QueueEntry>,
     pub(crate) reviews: Vec<ReviewRecord>,
     pub(crate) last_cycle_dispatch: Option<LastCycleDispatch>,
-    /// SRs filed on the snapshot's day, counted by the same
-    /// rule the daily SR cap enforces (`Queue::srs_filed_on_day`
-    /// on the snapshot's stamp): the snapshot carries the count
-    /// so the budget panel reads it without re-deriving it from
-    /// the entries.
+    /// SRs filed on the budget day, which may precede a decision refresh.
     pub(crate) srs_filed_today: usize,
     /// Daily-SR-cap slots reserved at snapshot time: the display
     /// reads the same exhausted rule as the gates, so the panel
@@ -212,20 +208,16 @@ impl QueueSnapshot {
         )
     }
 
-    /// Copy the live queue into a snapshot, stamped with the
-    /// caller's `now`: the filed-SR count and the stamp derive
-    /// from the passed `now`, so the snapshot's day and its count
-    /// can never straddle midnight — the review-action usage reads
-    /// its day off `snapshot_at` (see `BudgetPanel`), and the
-    /// two halves of the budget panel share that one day. Callers
-    /// that already captured the instant both halves of a
-    /// publication share pass it here (see `publish`).
     pub(crate) fn from_queue_at(queue: &Queue, now: u64) -> Self {
+        Self::for_budget(queue, now, now)
+    }
+
+    fn for_budget(queue: &Queue, now: u64, budget_at: u64) -> Self {
         Self {
             entries: queue.entries().to_vec(),
             reviews: queue.reviews().to_vec(),
             last_cycle_dispatch: queue.last_cycle_dispatch().cloned(),
-            srs_filed_today: queue.srs_filed_on_day(day_of_epoch(now)),
+            srs_filed_today: queue.srs_filed_on_day(day_of_epoch(budget_at)),
             reserved_sr_slots: queue.reserved_sr_slots(),
             hygiene_watched: queue.hygiene_watched_packages(),
             snapshot_at: now,
@@ -395,25 +387,12 @@ impl UiState {
 /// caller holds the queue lock across the take and the swap,
 /// like the cycle-end publish, so the stored snapshot always
 /// carries the decision.
-/// The stamp is the publication's instant, not always now: the
-/// budget half's `at` when the decision crossed midnight UTC
-/// since the last publish, else the captured `now` — so the
-/// refreshed queue half and the budget half stay keyed to one
-/// day, and the budget panel never mixes days until the next
-/// cycle-end publish. The stamp is read off the publication the
-/// swap updates, so a concurrent publish cannot leave the
-/// halves on different days.
+/// A decision advances queue freshness, not the budget's accounting day.
 fn refresh_published_snapshot(published: &ArcSwap<PublishedState>, queue: &Queue) {
     let now = now_unix();
     published.rcu(|current| {
-        let stamp = current.budget.as_ref().map_or(now, |budget| {
-            if day_of_epoch(budget.at) == day_of_epoch(now) {
-                now
-            } else {
-                budget.at
-            }
-        });
-        let snapshot = Arc::new(QueueSnapshot::from_queue_at(queue, stamp));
+        let budget_at = current.budget.as_ref().map_or(now, |budget| budget.at);
+        let snapshot = Arc::new(QueueSnapshot::for_budget(queue, now, budget_at));
         let mut next = (**current).clone();
         next.snapshot = Some(snapshot);
         Arc::new(next)
@@ -701,8 +680,7 @@ fn accept_log_due(last: Option<Instant>) -> bool {
 /// timeouts and a panic boundary, so a bad client or a handler
 /// panic drops that connection, never the loop.
 fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
-    let mut cached: Option<Arc<QueueSnapshot>> = None;
-    let mut budget_cached: Option<Arc<BudgetTake>> = None;
+    let mut fallback = FallbackCache::default();
     let mut config = initial;
     let mut last_accept_log: Option<Instant> = None;
     let mut config_cache = ConfigCache::default();
@@ -732,8 +710,7 @@ fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
             handle_connection(
                 &mut stream,
                 &state,
-                &mut cached,
-                &mut budget_cached,
+                &mut fallback,
                 &mut config,
                 &mut config_cache,
                 &mut scan_cache,
@@ -751,8 +728,7 @@ fn serve(listener: TcpListener, state: Arc<UiState>, initial: Config) {
 fn handle_connection(
     stream: &mut TcpStream,
     state: &UiState,
-    cached: &mut Option<Arc<QueueSnapshot>>,
-    budget_cached: &mut Option<Arc<BudgetTake>>,
+    fallback: &mut FallbackCache,
     config: &mut Config,
     config_cache: &mut ConfigCache,
     scan_cache: &mut ScanCache,
@@ -782,41 +758,19 @@ fn handle_connection(
                     cycle: published.cycle,
                     poll: published.poll,
                 },
-                None => {
-                    // One instant for both halves, as in
-                    // `publish`: the per-request takes are the
-                    // same pair, so their stamps and days share
-                    // the one `now` instead of straddling
-                    // midnight between two reads.
-                    let now = now_unix();
-                    let Some(snapshot) = snapshot_for_at(&state.queue, cached, now) else {
+                None => match fallback.take(state, now_unix()) {
+                    Ok(dashboard) => dashboard,
+                    Err(message) => {
                         respond(
                             stream,
                             &Response::service_unavailable(
                                 is_api_target(Some(&request.path)),
-                                "no queue snapshot yet, try again after the first cycle",
+                                message,
                             ),
                         );
                         return;
-                    };
-                    let Some(budget) = budget_take_for_at(&state.observer, budget_cached, now)
-                    else {
-                        respond(
-                            stream,
-                            &Response::service_unavailable(
-                                is_api_target(Some(&request.path)),
-                                "no budget snapshot yet, try again after the first cycle",
-                            ),
-                        );
-                        return;
-                    };
-                    DashboardSnapshot {
-                        snapshot,
-                        budget,
-                        cycle: CycleStatus::default(),
-                        poll: None,
                     }
-                }
+                },
             };
             config_cache.reload_if_stale(&state.config_path, config);
             let panel =
@@ -843,6 +797,36 @@ fn handle_connection(
         Err(ParseError::Incomplete) => Response::bad_request(false),
     };
     respond(stream, &response);
+}
+
+#[derive(Default)]
+struct FallbackCache {
+    queue: Option<Arc<QueueSnapshot>>,
+    budget: Option<Arc<BudgetTake>>,
+    last_pair: Option<(Arc<QueueSnapshot>, Arc<BudgetTake>)>,
+}
+
+impl FallbackCache {
+    fn take(&mut self, state: &UiState, now: u64) -> Result<DashboardSnapshot, &'static str> {
+        // Alternating lock contention can deliver the two halves on separate requests.
+        let snapshot = snapshot_for_at(&state.queue, &mut self.queue, now);
+        let budget = budget_take_for_at(&state.observer, &mut self.budget, now);
+        let snapshot = snapshot.ok_or("no queue snapshot yet, try again after the first cycle")?;
+        let budget = budget.ok_or("no budget snapshot yet, try again after the first cycle")?;
+        if day_of_epoch(snapshot.snapshot_at) == day_of_epoch(budget.at) {
+            self.last_pair = Some((snapshot, budget));
+        }
+        let (snapshot, budget) = self
+            .last_pair
+            .clone()
+            .ok_or("no matching snapshot yet, try again after the first cycle")?;
+        Ok(DashboardSnapshot {
+            snapshot,
+            budget,
+            cycle: CycleStatus::default(),
+            poll: None,
+        })
+    }
 }
 
 /// One take from a mutex-guarded value, cached for the next
@@ -938,13 +922,7 @@ fn budget_take_for_at(
 /// The dashboard request's one take: the queue snapshot and the
 /// budget take acquired together for this request, plus the cycle
 /// status and the last cycle's poll summary from the same
-/// published state. The two halves are keyed to one day —
-/// `publish` and the per-request fallback stamp them from the
-/// same `now`, and a decision refresh keeps the refreshed
-/// snapshot on the budget half's day — so a take can never mix
-/// days across midnight. Each half still keeps its own stamp —
-/// the queue snapshot's `snapshot_at` and the budget take's
-/// `at` — and the panel records both.
+/// published state. The budget stamp determines the day for both caps.
 struct DashboardSnapshot {
     snapshot: Arc<QueueSnapshot>,
     budget: Arc<BudgetTake>,
@@ -3368,21 +3346,14 @@ impl BudgetPanel {
     /// dispatch from the snapshot, and the shared config-fallback
     /// warning when the config did not load. Both stamps are kept:
     /// `snapshot_at` is the budget take's stamp,
-    /// `queue_snapshot_at` the queue snapshot's. The review-action
-    /// caps are counted on the queue snapshot's day — the
-    /// snapshot's `srs_filed_today` and the caps share that one
-    /// budget date, never the request time.
+    /// `queue_snapshot_at` the queue snapshot's.
     fn from_snapshots(
         dashboard: &DashboardSnapshot,
         config: &Config,
         config_error: Option<&str>,
     ) -> Self {
-        // The action usage is counted on the snapshot's day, not
-        // the request's: the snapshot's frozen SR count and this
-        // usage share one budget date, so the panel can never mix
-        // two days across midnight.
         let summary = action_cap_rows(
-            &today_action_usage_at(&dashboard.snapshot.reviews, dashboard.snapshot.snapshot_at),
+            &today_action_usage_at(&dashboard.snapshot.reviews, dashboard.budget.at),
             config,
         );
         Self {
@@ -5010,12 +4981,7 @@ mod tests {
     }
 
     #[test]
-    fn budget_panel_counts_action_usage_on_the_snapshot_day() {
-        // One budget date: the action usage is counted on the
-        // queue snapshot's day, not the request's — an action
-        // landed late on the snapshot's day counts even when the
-        // request lands the next day, and an action from the day
-        // before the snapshot does not.
+    fn budget_panel_counts_action_usage_on_the_budget_day() {
         let _clock = crate::observer::PinnedToday::pin_at((2026, 12, 16));
         let now = now_unix();
         let mut record = test_record("obs:9", "default");
@@ -5027,15 +4993,16 @@ mod tests {
         });
         let mut snapshot = canned_snapshot();
         snapshot.reviews = vec![record];
-        // The snapshot was taken the same night as the action.
-        snapshot.snapshot_at = now - 12 * 3600 - 1800;
-        let panel = canned_panel(&snapshot, &canned_config());
+        snapshot.snapshot_at = now;
+        let mut budget = canned_budget();
+        budget.at = now - 12 * 3600 - 1800;
+        let panel =
+            BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &canned_config(), None);
         assert_eq!(panel.caps[0].used, 1);
         assert_eq!(panel.total_used, 1);
-        // The same action against a snapshot taken the next
-        // morning is yesterday's action.
-        snapshot.snapshot_at = now;
-        let panel = canned_panel(&snapshot, &canned_config());
+        budget.at = now;
+        let panel =
+            BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &canned_config(), None);
         assert_eq!(panel.caps[0].used, 0);
         assert_eq!(panel.total_used, 0);
     }
@@ -6904,14 +6871,11 @@ mod tests {
         // under contention.
         let _queue_held = state.queue.lock().unwrap();
         let _observer_held = state.observer.lock().unwrap();
-        let mut cached = None;
-        let mut budget_cached = None;
         let mut config = live_config();
         handle_connection(
             &mut server_stream,
             &state,
-            &mut cached,
-            &mut budget_cached,
+            &mut FallbackCache::default(),
             &mut config,
             &mut ConfigCache::default(),
             &mut ScanCache::default(),
@@ -7127,46 +7091,83 @@ mod tests {
     }
 
     #[test]
-    fn refresh_published_snapshot_keeps_both_halves_on_one_day() {
-        // A decision landing across midnight UTC refreshes only
-        // the queue half: the refreshed snapshot is stamped with
-        // the budget half's instant when the days differ, so the
-        // panel's SR count and spend stay keyed to one day —
-        // stamping it with now would mix days until the next
-        // cycle-end publish. The same-day arm keeps the fresh
-        // stamp.
+    fn midnight_fallback_keeps_the_last_pair_until_both_halves_advance() {
         let (state, _dir, _path) = decide_test_state();
-        // The published budget is stamped a second before
-        // midnight; the clock is pinned just past it.
-        let budget = BudgetTake {
-            at: 1_797_465_599,
-            ..canned_budget()
-        };
-        state.published.rcu(|current| {
-            let mut next = (**current).clone();
-            next.budget = Some(Arc::new(budget.clone()));
-            Arc::new(next)
-        });
-        let _clock = crate::observer::PinnedToday::pin_at_instant(1_797_465_630);
-        {
-            let queue_guard = state.queue.lock().unwrap();
-            refresh_published_snapshot(&state.published, &queue_guard);
-        }
-        let published = state.read_published().expect("published state");
-        assert_eq!(published.snapshot.snapshot_at, 1_797_465_599);
+        let mut cache = FallbackCache::default();
+        let before = 1_797_465_599;
+        let after = before + 1;
+        cache.take(&state, before).unwrap();
+        let observer = state.observer.lock().unwrap();
+        let old = cache.take(&state, after).unwrap();
+        assert_eq!((old.snapshot.snapshot_at, old.budget.at), (before, before));
+        drop(observer);
+        let _queue = state.queue.lock().unwrap();
+        let fresh = cache.take(&state, after).unwrap();
         assert_eq!(
-            day_of_epoch(published.snapshot.snapshot_at),
-            day_of_epoch(published.budget.at)
+            (fresh.snapshot.snapshot_at, fresh.budget.at),
+            (after, after)
         );
-        // Same day as the budget half: the refresh stamps with
-        // the captured now.
-        let _clock = crate::observer::PinnedToday::pin_at_instant(1_797_422_400);
+    }
+
+    #[test]
+    fn cold_fallback_recovers_under_alternating_locks() {
+        let (state, _dir, _path) = decide_test_state();
+        let mut cache = FallbackCache::default();
+        let now = 1_797_465_600;
+        let observer = state.observer.lock().unwrap();
+        assert!(cache.take(&state, now).is_err());
+        drop(observer);
+        let _queue = state.queue.lock().unwrap();
+        let fresh = cache.take(&state, now + 1).unwrap();
+        assert_eq!(
+            (fresh.snapshot.snapshot_at, fresh.budget.at),
+            (now, now + 1)
+        );
+    }
+
+    #[test]
+    fn midnight_decision_advances_queue_time_but_keeps_budget_day() {
+        let _before = crate::observer::PinnedToday::pin_at_instant(1_797_465_599);
+        let (state, _dir, _path) = decide_test_state();
         {
-            let queue_guard = state.queue.lock().unwrap();
-            refresh_published_snapshot(&state.published, &queue_guard);
+            let mut queue = state.queue.lock().unwrap();
+            let live = DryRun::new(false);
+            queue
+                .add(
+                    test_entry("foo", UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &live,
+                )
+                .unwrap();
+            queue.mark_filed("foo", "1400001", &live).unwrap();
+            state.publish(
+                &queue,
+                &state.observer.lock().unwrap(),
+                None,
+                CycleStatus::default(),
+            );
         }
+        let _after = crate::observer::PinnedToday::pin_at_instant(1_797_465_630);
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+            ),
+            &state,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
         let published = state.read_published().expect("published state");
-        assert_eq!(published.snapshot.snapshot_at, 1_797_422_400);
+        assert!(published
+            .snapshot
+            .entries
+            .iter()
+            .any(|e| e.package == "esc-pkg" && e.handoff_decision.is_some()));
+        assert_eq!(published.budget.at, 1_797_465_599);
+        assert_eq!(published.snapshot.srs_filed_today, 1);
+        assert_eq!(published.snapshot.snapshot_at, 1_797_465_630);
     }
 
     #[test]
