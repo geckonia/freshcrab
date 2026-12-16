@@ -2613,12 +2613,13 @@ pub struct LlmBackendOutage {
     pub packages: usize,
 }
 
+// Load owned rows, but borrow them when writing the same wire format.
 #[derive(Debug, Serialize, Deserialize)]
-struct QueueStoreFile {
+struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
     #[serde(default)]
-    entries: Vec<QueueEntry>,
+    entries: Entries,
     #[serde(default)]
-    reviews: Vec<ReviewRecord>,
+    reviews: Reviews,
     /// The pool-stamp records (see `PoolStamp`): one per pool key.
     /// Queue files without a `pool_stamps` field load with none.
     #[serde(default)]
@@ -3001,7 +3002,7 @@ impl Queue {
             .try_exists()
             .map_err(|e| QueueError(format!("cannot inspect queue file {path}: {e}")))?
         {
-            queue.load_from_text(queue.read_text()?)?;
+            queue.load_from_text(&queue.read_text()?)?;
         }
         Ok(queue)
     }
@@ -3063,7 +3064,7 @@ impl Queue {
     /// Load the queue state file: the store object (`entries` plus
     /// `reviews`), or a legacy bare array of updater entries.
     pub fn load(&mut self) -> Result<(), QueueError> {
-        self.load_from_text(self.read_text()?)?;
+        self.load_from_text(&self.read_text()?)?;
         // Only a writer needs a baseline; status and the transient disk copy never save.
         self.refresh_loaded_snapshots();
         Ok(())
@@ -3081,13 +3082,13 @@ impl Queue {
     /// can then name different bytes than the pre-check approved.
     /// The stamps are recorded only once the parse succeeded, so they
     /// name the bytes just adopted.
-    fn load_from_text(&mut self, text: String) -> Result<(), QueueError> {
+    fn load_from_text(&mut self, text: &str) -> Result<(), QueueError> {
         // A legacy file is a bare array of updater entries; anything
         // else is the store object. The shape is picked from the
         // first non-space byte so a corrupt file reports the parse
         // error for the shape it actually is, never the other one's.
-        let store = if text.trim_start().starts_with('[') {
-            let entries: Vec<QueueEntry> = serde_json::from_str(&text)
+        let store: QueueStoreFile = if text.trim_start().starts_with('[') {
+            let entries: Vec<QueueEntry> = serde_json::from_str(text)
                 .map_err(|e| QueueError(format!("invalid queue file {}: {e}", self.path)))?;
             QueueStoreFile {
                 entries,
@@ -3105,7 +3106,7 @@ impl Queue {
                 last_cycle_dispatch: None,
             }
         } else {
-            serde_json::from_str(&text)
+            serde_json::from_str(text)
                 .map_err(|e| QueueError(format!("invalid queue file {}: {e}", self.path)))?
         };
         // Record the file's mtime and content hash as loaded, only
@@ -3243,12 +3244,16 @@ impl Queue {
     /// different actors (a daemon-owned status with an adopted CLI
     /// lock); the journal union preserves both actors' history.
     pub fn merge_disk_changes(&mut self) -> Result<bool, QueueError> {
+        self.merge_disk_state().map(|(merged, _)| merged)
+    }
+
+    fn merge_disk_state(&mut self) -> Result<(bool, Option<String>), QueueError> {
         // One read: this text is both the existence check and the
         // parse input, so the merge can never approve one version of
         // the file and parse another that landed in between.
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, None)),
             Err(e) => {
                 return Err(QueueError(format!(
                     "cannot read queue file {} for the disk merge: {e}",
@@ -3257,12 +3262,12 @@ impl Queue {
             }
         };
         let mut disk = Self::empty(&self.path, None);
-        if let Err(e) = disk.load_from_text(text) {
+        if let Err(e) = disk.load_from_text(&text) {
             eprintln!(
                 "cannot parse queue file {} for the disk merge ({e}): no CLI mutation is recorded in unparsable bytes, saving the in-memory queue over it",
                 self.path
             );
-            return Ok(false);
+            return Ok((false, None));
         }
         let mut merged = false;
         // One clock reading for the whole merge: staleness is
@@ -3376,7 +3381,7 @@ impl Queue {
             self.loaded_mtime = disk.loaded_mtime;
             self.loaded_hash = disk.loaded_hash;
         }
-        Ok(merged)
+        Ok((merged, Some(text)))
     }
 
     /// Merge the disk lock into the in-memory lock with the load-time
@@ -3727,17 +3732,18 @@ impl Queue {
         // disk since this store was loaded would otherwise be
         // overwritten by the blind rename below (see
         // `merge_disk_changes`).
-        self.merge_disk_changes()?;
+        let (_, disk) = self.merge_disk_state()?;
         let text = self.serialize_for_save()?;
 
-        // One atomic write (see `crate::atomic::atomic_write`): the
-        // tmp file, fsync, rename, and parent-dir fsync live there
-        // now, so the queue, budget-ledger, and config saves share
-        // the sequence instead of each spelling it.
-        crate::atomic::atomic_write(Path::new(&self.path), &text).map_err(QueueError)?;
+        // Compare the final bytes under the guard, including pruning and migrations.
+        // Replace symlinks as before: guarded writers require a regular file.
+        if disk.as_deref() != Some(text.as_str())
+            || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
+        {
+            crate::atomic::atomic_write(Path::new(&self.path), &text).map_err(QueueError)?;
+        }
 
-        // The store now matches the file just written: refresh the
-        // guarded-save stamps and the merge snapshots to it.
+        // Even an identical file may contain a CLI edit just adopted above.
         self.loaded_mtime = std::fs::metadata(&self.path)
             .and_then(|m| m.modified())
             .ok();
@@ -3759,7 +3765,7 @@ impl Queue {
     fn serialize_for_save(&self) -> Result<String, QueueError> {
         let now = now_unix();
         let cutoff = now.saturating_sub(TERMINAL_RETENTION_DAYS * 86_400);
-        let reviews: Vec<ReviewRecord> = self
+        let reviews: Vec<&ReviewRecord> = self
             .reviews
             .iter()
             .filter(|r| {
@@ -3767,10 +3773,9 @@ impl Queue {
                     || r.hold
                     || r.updated_at.parse::<u64>().map_or(true, |ts| ts > cutoff)
             })
-            .cloned()
             .collect();
         let store = QueueStoreFile {
-            entries: self.entries.clone(),
+            entries: &self.entries,
             reviews,
             pool_stamps: self.pool_stamps.clone(),
             cleanup_last_run_unix: self.cleanup_last_run_unix,
@@ -3784,9 +3789,10 @@ impl Queue {
             llm_outage_packages: self.llm_outage_packages.clone(),
             last_cycle_dispatch: self.last_cycle_dispatch.clone(),
         };
-        let text = serde_json::to_string_pretty(&store)
+        let mut text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
-        Ok(format!("{text}\n"))
+        text.push('\n');
+        Ok(text)
     }
 
     /// Write the queue state file atomically, but only when the target file is
@@ -10787,6 +10793,71 @@ mod tests {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[test]
+    fn identical_save_preserves_mtime_and_refreshes_the_merge_baseline() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut daemon = Queue::open(path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+
+        let mut cli = Queue::open_read(path).unwrap();
+        cli.set_status("foo", "blocked", &live()).unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1234);
+        fs::File::open(path).unwrap().set_modified(stamp).unwrap();
+
+        daemon.save(&live()).unwrap();
+        assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), stamp);
+        assert_eq!(daemon.loaded_mtime, Some(stamp));
+        assert_eq!(daemon.loaded_hash, cli.loaded_hash);
+        assert_eq!(daemon.find("foo").unwrap().status, "blocked");
+
+        // A second CLI edit must not look like a conflicting daemon edit.
+        let mut cli = Queue::open_read(path).unwrap();
+        cli.set_status("foo", "pending", &live()).unwrap();
+        assert_eq!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        );
+        daemon.save(&live()).unwrap();
+        assert_eq!(daemon.find("foo").unwrap().status, "pending");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn identical_save_replaces_a_symlink() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let other = dir.path().join("other.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.save(&live()).unwrap();
+        fs::rename(&path, &other).unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        q.save(&live()).unwrap();
+        assert!(path.symlink_metadata().unwrap().is_file());
+        assert_eq!(fs::read(path).unwrap(), fs::read(other).unwrap());
+    }
+
+    #[test]
+    fn save_replaces_noncanonical_bytes_and_recreates_a_missing_file() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.save(&live()).unwrap();
+        let canonical = fs::read_to_string(&path).unwrap();
+        fs::write(&path, canonical.trim_end()).unwrap();
+        q.save(&live()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), canonical);
+        fs::remove_file(&path).unwrap();
+        q.save(&live()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), canonical);
     }
 
     #[test]
