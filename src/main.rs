@@ -24,6 +24,7 @@ use freshcrab::config::load_config;
 use freshcrab::dry_run::{parse_env_bool, resolve as resolve_dry_run};
 use freshcrab::factory::FactoryClient;
 use freshcrab::http::UreqClient;
+use freshcrab::metrics::Metrics;
 use freshcrab::notify::Notifier;
 use freshcrab::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use freshcrab::observer::{Observer, TokenSplit};
@@ -1910,6 +1911,7 @@ fn main() -> ExitCode {
     // no-op and the run behaves exactly as before.
     let notifier = Notifier::from_env_with_ui_base(config.ui_base_url.clone());
     queue.set_notifier(notifier);
+    let metrics = Metrics::new();
     match freshcrab::pipeline::run_pipeline_once(
         &geectl_http,
         &http,
@@ -1924,6 +1926,7 @@ fn main() -> ExitCode {
         &testing,
         None,
         DownSet::default(),
+        &metrics,
     ) {
         Ok(report) => {
             println!("{}", report.stdout_json);

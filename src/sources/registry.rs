@@ -33,6 +33,7 @@
 use crate::config::{Config, ForgeEntry};
 use crate::error::map_search_error;
 use crate::http::HttpClient;
+use crate::metrics::Metrics;
 use crate::notify::strip_newlines;
 use crate::queue::QueueEntry;
 use crate::sources::bugwarden::BugwardenSource;
@@ -511,7 +512,7 @@ impl<'a> SourceRegistry<'a> {
     /// core must pass the scope on every cycle: the registry never
     /// polls unscoped on its own.
     pub fn poll_all(&self, scope: &PollScope) -> PollReport {
-        self.poll_all_scoped(|_| scope.clone())
+        self.poll_all_scoped(|_| scope.clone(), None)
     }
 
     /// Poll every registered source, with the scope the core
@@ -521,11 +522,21 @@ impl<'a> SourceRegistry<'a> {
     /// (Bugzilla's `product/component` against the OBS
     /// `project/package` list) polls in the broad scope instead
     /// of a scope that would drop every row.
-    pub fn poll_all_scoped(&self, scope_for: impl Fn(ForgeKind) -> PollScope) -> PollReport {
+    pub fn poll_all_scoped(
+        &self,
+        scope_for: impl Fn(ForgeKind) -> PollScope,
+        metrics: Option<&Metrics>,
+    ) -> PollReport {
         let mut items = Vec::new();
         let mut outcomes = Vec::new();
         for source in &self.sources {
             let description = source.describe();
+            let _poll_timer = metrics.map(|m| {
+                m.timer_quiet(crate::metrics::poll_stage(
+                    description.kind.as_str(),
+                    &description.instance,
+                ))
+            });
             match source.poll(&scope_for(description.kind)) {
                 Ok(page) => {
                     let count = page.items.len();
