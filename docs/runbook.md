@@ -911,31 +911,34 @@ and GitLab tokens are injected at run time:
 
 Every run, report-only included, needs OBS credentials: since geectl 0.4.0
 no anonymous OBS client is built, so the Factory and devel-project reads
-are authenticated reads. The open-submit-request dedup check uses the
-OBS search API, which has no public equivalent and returns 401 without
-credentials — without OBS credentials the check fails and the package
-is skipped (fail-closed) instead of being queued on an unchecked
-dedup. Filing a submit request needs credentials too. The credentials
-are read from the `GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD` environment
-variables (the OBS API accepts HTTP Basic auth). `GEECTL_OBS_APIKEY[_FILE]` /
-`GEECTL_OBS_PASSWORD_FILE` are also accepted on the host, but only by the
-review queue: the watcher and pipeline read only the plain username/password
-pair, so a deployment that supplies only an API key runs dedup unauthenticated
-and skips candidates fail-closed (filing then fails
-loudly). The `_FILE`
-variants are host paths and are not passed into the container. Geectl never
-reads an oscrc file, so no credential file is mounted. Pass them to the
-container with `-e`:
+are authenticated reads. The credentials for the default instance resolve
+through geectl's per-URL resolver (`EnvObsAuth::credentials_for_url`) over
+the config file's `[instances]` table and the environment, so the alias
+variables and the `_FILE` variants work the same for the watcher, the
+pipeline, and the review queue: a username/password pair authenticates
+with HTTP Basic, and an API key (`GEECTL_OBS_APIKEY[_FILE]`) authenticates
+with a Bearer <redacted> — a deployment that supplies only an API key runs dedup
+authenticated, not unauthenticated. Without any credentials the OBS client
+cannot be constructed at all (`MissingCredentials`), so the run fails at
+startup ("cannot build the OBS client") before any package is processed —
+there is no per-package anonymous dedup search, and no package is queued
+on an unchecked dedup. The open-submit-request dedup check uses the OBS
+search API, which has no public equivalent. Filing a submit request needs
+credentials too. Geectl never reads an oscrc file, so no credential file
+is mounted. Pass them to the container with `-e`:
 
 ```sh
-export GEECTL_OBS_USERNAME=<username>
-export GEECTL_OBS_PASSWORD=<password>
-podman run --rm -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD \
+export GEECTL_OBS_APIKEY=<redacted>
+podman run --rm -e GEECTL_OBS_APIKEY \
   -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab --packages foo
 ```
 
-Logging excludes the values. Without them the dedup check fails
-closed as above, and any live filing attempt fails loudly.
+A username/password pair works the same way (`GEECTL_OBS_USERNAME` /
+`GEECTL_OBS_PASSWORD`). The `_FILE` variants are host paths and are not
+passed into the container.
+
+Logging excludes the values. Without them the run fails at startup as
+above, and any live filing attempt fails loudly.
 
 The GitHub and GitLab tokens (`GITHUB_TOKEN`, `GITLAB_TOKEN` for the default host, `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` per host) are
 passed the same way (`-e GITHUB_TOKEN`, with the value pre-exported). Without a token the
@@ -944,7 +947,11 @@ GitHub source does the same. A rejected token fails the poll for
 that forge with a fixed "token rejected" string and the other
 forges still poll.
 
-The live executor passes the same set into the worker container:
+Host resolution and worker passthrough are different steps. On the host,
+the daemon resolves the default instance's credentials through the
+per-URL resolver above and constructs the shared OBS client with them.
+The live executor does not re-resolve credentials in the worker: it
+passes the same set of credential names into the worker container —
 the fixed `GEECTL_OBS_*` / `GITHUB_TOKEN` / `GITLAB_TOKEN`
 names, every per-host `GITHUB_TOKEN_<HOST>` /
 `GITLAB_TOKEN_<HOST>` present in the daemon's environment, and
@@ -952,7 +959,8 @@ the provider key derived from the configured model
 (`<PROVIDER>_API_KEY`). Only names present with a non-blank
 value are passed; credential values never leave the daemon's
 environment except through podman's `-e NAME` passthrough. The
-worker is pinned to the URL the daemon resolved, as an explicit
+worker re-resolves from the plain names in its own environment, pinned
+to the URL the daemon resolved, as an explicit
 `GEECTL_OBS_URL` value on the container.
 
 Notification webhooks are credentials too: pass the Discord and
