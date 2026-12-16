@@ -286,11 +286,16 @@ pub struct SourceReview {
 /// carries no verdict (a neutral or skipped conclusion) holds an
 /// entry here — unlike a review, a neutral check is still a run
 /// that happened, and the entry is what proves the aggregate was
-/// read, not assumed.
+/// read, not assumed. The check is keyed by (name, app): the same
+/// name from two publishers is two checks, never one hiding the
+/// other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceCheck {
     /// The check's name.
     pub name: String,
+    /// The publishing app's slug (`github-actions`); empty when
+    /// the run carried no app.
+    pub app: String,
     /// The latest run's state spelling.
     pub state: String,
     /// When the run finished (the server timestamp). None for a
