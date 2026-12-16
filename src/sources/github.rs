@@ -36,7 +36,7 @@ use crate::validate::no_whitespace;
 use geectl::pull_request::OpinionState;
 use serde::Deserialize;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The GitHub REST base for github.com. An Enterprise host reads
 /// `https://<host>/api/v3` instead.
@@ -910,15 +910,36 @@ fn is_github_enrichment_budget_exhausted(error: &SourceError) -> bool {
 }
 
 /// Note a failed detail read against the enrichment budgets: a
-/// rate limit, a spent page budget, or an auth rejection stops
-/// enrichment at once — the quota is gone, the budget is spent,
-/// or (for a 403) the token is rotated or GitHub is throttling,
-/// so no later detail read this poll can succeed. Any other
-/// failure spends one consecutive failure: a burst trips the
-/// fast stop, while a success resets it. The page budget is
+/// rate limit or a spent page budget stops enrichment at once —
+/// the quota is gone or the budget is spent, so no later detail
+/// read this poll can succeed. An auth rejection denies only the
+/// endpoint that failed, on the repository that failed it: a
+/// token that cannot read check runs on one repository (a 403
+/// for the check-runs endpoint) can still read reviews, and can
+/// still read check runs on another repository, so the other
+/// endpoint's reads — and the same endpoint on other repos —
+/// continue. A confirmed throttle is a rate limit, not an auth
+/// rejection (`map_keyed_error` maps a rate-limited 403 to the
+/// rate-limit message), so a rejection here is a permission, not
+/// a quota; and a rotated token fails the list phase first, so a
+/// rejection on a detail read is endpoint-specific by
+/// construction. The loud token path is unaffected: the list
+/// phase still propagates an auth rejection out of the poll. Any
+/// other failure spends one consecutive failure: a burst trips
+/// the fast stop, while a success resets it. The page budget is
 /// charged by the fetches themselves, so this never sees a page
-/// count — it only decides whether to stop.
-fn note_enrichment_error(error: &SourceError, failures: &mut u32, stopped: &mut bool) {
+/// count — it only decides whether to stop. `endpoint_denied`
+/// is the denied set for the endpoint that failed, keyed by
+/// `owner/repo`; the caller passes its own set, so a denial
+/// silences only that endpoint on that repository for the rest
+/// of the poll.
+fn note_enrichment_error(
+    error: &SourceError,
+    failures: &mut u32,
+    stopped: &mut bool,
+    repo_key: &str,
+    endpoint_denied: &mut HashSet<String>,
+) {
     if is_github_rate_limit(error) {
         // The quota is gone: no later detail read this poll can
         // succeed, so stop now instead of burning the budget.
@@ -932,15 +953,15 @@ fn note_enrichment_error(error: &SourceError, failures: &mut u32, stopped: &mut 
             "github: enrichment page budget reached ({GITHUB_MAX_ENRICHMENT_PAGES} pages): leaving the remaining review/check states unread this poll"
         );
     } else if matches!(error, SourceError::AuthRejected(_)) {
-        // A 403 is either a rotated token or GitHub throttling
-        // (secondary rate limits answer 403): either way no later
-        // detail read this poll can succeed, so stop now instead
-        // of burning the budget one failure at a time. The loud
-        // token path is unaffected: the list phase still
-        // propagates an auth rejection out of the poll.
-        *stopped = true;
+        // An endpoint-specific denial, scoped to this
+        // repository: this endpoint is denied on this repo for
+        // the rest of the poll, but the other endpoint's reads
+        // — and this endpoint on other repos — continue. The
+        // denial is recorded once and then skipped, so it spends
+        // no consecutive-failure budget.
+        endpoint_denied.insert(repo_key.to_string());
         eprintln!(
-            "github: auth rejected on a detail read: leaving the remaining review/check states unread this poll"
+            "github: auth rejected on a detail read for {repo_key}: leaving the remaining reads on this endpoint for this repository unread this poll"
         );
     } else {
         *failures = failures.saturating_add(1);
@@ -1244,16 +1265,31 @@ impl ForgeSource for GitHubSource<'_> {
         // failed, so alternating failures and successes — and a
         // poll full of successful reads — still stop at the same
         // bound instead of consuming the whole poll. A rate-limit
-        // failure, a spent page budget, or an auth rejection stops
-        // enrichment at once instead of spending the budget: the
-        // quota is gone, the budget is spent, or (for a 403) the
-        // token is rotated or GitHub is throttling, so no later
-        // detail read this poll can succeed.
+        // failure or a spent page budget stops enrichment at once
+        // instead of spending the budget: the quota is gone or the
+        // budget is spent, so no later detail read this poll can
+        // succeed. An auth rejection denies only its endpoint
+        // (see `note_enrichment_error`): the other endpoint's
+        // reads continue.
         let mut enrichment_failures: u32 = 0;
         let mut enrichment_pages: u32 = 0;
         let mut enrichment_stopped = false;
+        // An endpoint denied on a repository this poll reads no
+        // further on that endpoint for that repository — but the
+        // other endpoint's reads continue, and the same endpoint
+        // on other repositories continues too (see
+        // `note_enrichment_error`): a denied check read on one
+        // repo must not stop every later review, nor the checks
+        // of another repo, and vice versa. Each set is keyed by
+        // `owner/repo`.
+        let mut reviews_denied: HashSet<String> = HashSet::new();
+        let mut checks_denied: HashSet<String> = HashSet::new();
         let mut items: Vec<SourceItem> = Vec::new();
         for pending in pending {
+            // The denial key for this item's repository: an
+            // endpoint denial scopes to the repository that
+            // failed it, never to the whole poll.
+            let repo_key = format!("{}/{}", pending.owner, pending.name);
             // The state was read at this poll's head — whether
             // current or stale, the determination happened against
             // it — so the item carries that head as the SHA the
@@ -1261,6 +1297,7 @@ impl ForgeSource for GitHubSource<'_> {
             // record keeps its last-known state at ingest.
             let (review_state, reviews, review_sha) = if pending.head.is_empty()
                 || enrichment_stopped
+                || reviews_denied.contains(&repo_key)
                 || enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES
             {
                 (String::new(), Vec::new(), String::new())
@@ -1291,6 +1328,8 @@ impl ForgeSource for GitHubSource<'_> {
                             &error,
                             &mut enrichment_failures,
                             &mut enrichment_stopped,
+                            &repo_key,
+                            &mut reviews_denied,
                         );
                         (String::new(), Vec::new(), String::new())
                     }
@@ -1298,6 +1337,7 @@ impl ForgeSource for GitHubSource<'_> {
             };
             let (check_state, checks, check_sha) = if pending.head.is_empty()
                 || enrichment_stopped
+                || checks_denied.contains(&repo_key)
                 || enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES
             {
                 (String::new(), Vec::new(), String::new())
@@ -1323,6 +1363,8 @@ impl ForgeSource for GitHubSource<'_> {
                             &error,
                             &mut enrichment_failures,
                             &mut enrichment_stopped,
+                            &repo_key,
+                            &mut checks_denied,
                         );
                         (String::new(), Vec::new(), String::new())
                     }
@@ -2206,6 +2248,275 @@ mod tests {
     }
 
     #[test]
+    fn poll_keeps_reading_reviews_when_check_runs_are_denied() {
+        // Review-only permissions: the token reads reviews but
+        // not check runs. A denied check read must not stop every
+        // later review — the denial silences only the check
+        // endpoint, so all twelve reviews still read this poll
+        // while every check state stays empty. The denied check
+        // is attempted once, then skipped: the remaining check
+        // reads spend no pages and no failure budget.
+        let count = 12u64;
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            &many_pulls_with_heads_json(count),
+        );
+        for n in 1..=count {
+            http = http
+                .with(&reviews_url("geckonia", "freshcrab", n), reviews_json())
+                .with_status(
+                    &check_runs_url("geckonia", "freshcrab", &format!("head{n}")),
+                    403,
+                    "{\"message\": \"Resource not accessible by integration\"}",
+                );
+        }
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 12);
+        for item in page.items.iter() {
+            assert!(
+                !item.review_state.is_empty(),
+                "review unread: {}",
+                item.handle
+            );
+            assert!(item.check_state.is_empty(), "check read: {}", item.handle);
+        }
+        let gets = http.bearer_gets();
+        let detail: Vec<&str> = gets
+            .iter()
+            .map(String::as_str)
+            .filter(|url| url.contains("/reviews") || url.contains("/check-runs"))
+            .collect();
+        // Twelve review reads plus the one denied check read; the
+        // remaining eleven check reads are skipped, not attempted.
+        assert_eq!(detail.len(), 13);
+        assert_eq!(
+            detail
+                .iter()
+                .filter(|url| url.contains("/check-runs"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn poll_scopes_check_denial_to_the_denied_repo() {
+        // Mixed-permission repositories: the token reads check
+        // runs on geectl but not on freshcrab. A 403 on
+        // freshcrab's check-runs must deny only freshcrab's
+        // checks — geectl's check runs still read this poll.
+        let mut http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                &many_pulls_with_heads_json(1),
+            )
+            .with(
+                &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
+                &many_pulls_with_heads_json(1),
+            );
+        http = http
+            .with(&reviews_url("geckonia", "freshcrab", 1), reviews_json())
+            .with_status(
+                &check_runs_url("geckonia", "freshcrab", "head1"),
+                403,
+                "{\"message\": \"Resource not accessible by integration\"}",
+            )
+            .with(&reviews_url("geckonia", "geectl", 1), reviews_json())
+            .with(
+                &check_runs_url("geckonia", "geectl", "head1"),
+                success_check_runs_json(),
+            );
+        let source = new_source(&http, &repos());
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        let freshcrab = page
+            .items
+            .iter()
+            .find(|item| item.handle.contains("freshcrab"))
+            .unwrap();
+        assert!(!freshcrab.review_state.is_empty());
+        assert!(freshcrab.check_state.is_empty());
+        let geectl = page
+            .items
+            .iter()
+            .find(|item| item.handle.contains("geectl"))
+            .unwrap();
+        assert!(!geectl.review_state.is_empty());
+        assert_eq!(geectl.check_state, "success");
+        assert!(
+            http.bearer_gets()
+                .contains(&check_runs_url("geckonia", "geectl", "head1")),
+            "geectl check runs were never attempted: {:?}",
+            http.bearer_gets()
+        );
+    }
+
+    #[test]
+    fn poll_scopes_review_denial_to_the_denied_repo() {
+        // The mirror case for reviews: a 403 on freshcrab's
+        // reviews must deny only freshcrab's reviews — geectl's
+        // reviews still read this poll, and both repos' check
+        // runs still read.
+        let mut http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                &many_pulls_with_heads_json(1),
+            )
+            .with(
+                &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
+                &many_pulls_with_heads_json(1),
+            );
+        http = http
+            .with_status(
+                &reviews_url("geckonia", "freshcrab", 1),
+                403,
+                "{\"message\": \"Resource not accessible by integration\"}",
+            )
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "head1"),
+                success_check_runs_json(),
+            )
+            .with(&reviews_url("geckonia", "geectl", 1), reviews_json())
+            .with(
+                &check_runs_url("geckonia", "geectl", "head1"),
+                success_check_runs_json(),
+            );
+        let source = new_source(&http, &repos());
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        let freshcrab = page
+            .items
+            .iter()
+            .find(|item| item.handle.contains("freshcrab"))
+            .unwrap();
+        assert!(freshcrab.review_state.is_empty());
+        assert_eq!(freshcrab.check_state, "success");
+        let geectl = page
+            .items
+            .iter()
+            .find(|item| item.handle.contains("geectl"))
+            .unwrap();
+        assert!(!geectl.review_state.is_empty());
+        assert_eq!(geectl.check_state, "success");
+        assert!(
+            http.bearer_gets()
+                .contains(&reviews_url("geckonia", "geectl", 1)),
+            "geectl reviews were never attempted: {:?}",
+            http.bearer_gets()
+        );
+    }
+
+    #[test]
+    fn poll_discovers_pull_with_null_user() {
+        // A pull request by a deleted user (`"user": null`) is
+        // still a pull request: it is discovered with an empty
+        // author instead of being dropped as a malformed row.
+        let pulls = r#"[
+            {"number": 12, "title": "fix the thing", "state": "open", "head": {"sha": "aaa1111"}, "user": null, "assignees": [], "requested_reviewers": [], "requested_teams": []},
+            {"number": 13, "title": "another", "state": "open", "head": {"sha": "bbb2222"}, "user": {"login": "dave"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}
+        ]"#;
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            pulls,
+        );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(!page.truncated);
+        let null_user = page
+            .items
+            .iter()
+            .find(|item| item.title == "fix the thing")
+            .unwrap();
+        assert_eq!(null_user.author, "");
+        let named = page
+            .items
+            .iter()
+            .find(|item| item.title == "another")
+            .unwrap();
+        assert_eq!(named.author, "dave");
+    }
+
+    #[test]
+    fn poll_rotates_enrichment_across_repeated_identical_polls() {
+        // Repeated identical polls: the 20-page budget covers
+        // only ten of twelve PRs, so the first poll leaves the
+        // tail unread — but the second poll must refresh it. The
+        // start advances by the items enriched, so the tail is
+        // covered on the next poll while each poll still spends
+        // exactly twenty detail pages (the cap is preserved).
+        let count = 12u64;
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            &many_pulls_with_heads_json(count),
+        );
+        for n in 1..=count {
+            http = http
+                .with(&reviews_url("geckonia", "freshcrab", n), reviews_json())
+                .with(
+                    &check_runs_url("geckonia", "freshcrab", &format!("head{n}")),
+                    success_check_runs_json(),
+                );
+        }
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let first = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(first.items.len(), 12);
+        for item in first.items.iter().take(10) {
+            assert!(
+                !item.review_state.is_empty(),
+                "first poll unread: {}",
+                item.handle
+            );
+            assert!(
+                !item.check_state.is_empty(),
+                "first poll unchecked: {}",
+                item.handle
+            );
+        }
+        for item in first.items.iter().skip(10) {
+            assert!(
+                item.review_state.is_empty(),
+                "first poll read the tail: {}",
+                item.handle
+            );
+            assert!(
+                item.check_state.is_empty(),
+                "first poll checked the tail: {}",
+                item.handle
+            );
+        }
+        let detail_after_first = http
+            .bearer_gets()
+            .iter()
+            .filter(|url| url.contains("/reviews") || url.contains("/check-runs"))
+            .count();
+        assert_eq!(detail_after_first, 20);
+
+        let second = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(second.items.len(), 12);
+        for item in second.items.iter().skip(10) {
+            assert!(
+                !item.review_state.is_empty(),
+                "second poll left the tail unread: {}",
+                item.handle
+            );
+            assert!(
+                !item.check_state.is_empty(),
+                "second poll left the tail unchecked: {}",
+                item.handle
+            );
+        }
+        let detail_total = http
+            .bearer_gets()
+            .iter()
+            .filter(|url| url.contains("/reviews") || url.contains("/check-runs"))
+            .count();
+        assert_eq!(detail_total - detail_after_first, 20);
+    }
+
+    #[test]
     fn poll_bounds_enrichment_on_alternating_failures() {
         // Alternating failures never trip the consecutive-failure
         // budget — every success resets it — so only the shared
@@ -2244,25 +2555,35 @@ mod tests {
     }
 
     #[test]
-    fn poll_stops_enrichment_on_auth_rejected() {
-        // A 403 on a detail read stops enrichment at once: GitHub
-        // returns 403 for throttling as well as for a rejected
-        // token, so either way no later detail read this poll can
-        // succeed — a rotated token fails every read and a throttle
-        // fails every read — and the budget is not burned waiting
-        // for them to fail.
+    fn poll_denies_only_the_rejected_endpoint_on_auth_rejected() {
+        // A 403 on a detail read denies only that endpoint: a
+        // token that cannot read reviews can still read check
+        // runs, so the check reads continue even after the review
+        // read is rejected. A confirmed throttle is a rate limit,
+        // not a rejection — it still stops all enrichment (see
+        // `poll_stops_enrichment_on_rate_limit`) — and a rotated
+        // token fails the list phase first, so a rejection on a
+        // detail read is endpoint-specific by construction.
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
             .with(
                 &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
                 pulls_json(),
             )
-            .with_status(&reviews_url("geckonia", "freshcrab", 12), 403, "forbidden");
+            .with_status(&reviews_url("geckonia", "freshcrab", 12), 403, "forbidden")
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "aaa1111"),
+                success_check_runs_json(),
+            )
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "bbb2222"),
+                success_check_runs_json(),
+            );
         let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
         let page = source.poll(&PollScope::default()).unwrap();
         assert_eq!(page.items.len(), 2);
         assert!(page.items.iter().all(|item| item.review_state.is_empty()));
-        assert!(page.items.iter().all(|item| item.check_state.is_empty()));
+        assert!(page.items.iter().all(|item| !item.check_state.is_empty()));
         let gets = http.bearer_gets();
         let detail: Vec<&str> = gets
             .iter()
@@ -2271,7 +2592,11 @@ mod tests {
             .collect();
         assert_eq!(
             detail,
-            vec![reviews_url("geckonia", "freshcrab", 12).as_str()]
+            vec![
+                reviews_url("geckonia", "freshcrab", 12).as_str(),
+                check_runs_url("geckonia", "freshcrab", "aaa1111").as_str(),
+                check_runs_url("geckonia", "freshcrab", "bbb2222").as_str(),
+            ]
         );
     }
 
