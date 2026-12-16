@@ -67,7 +67,7 @@ use crate::queue::{
 };
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::is_newer;
-use geectl::changelog::{PackageSnapshot, ValidateOptions};
+use geectl::changelog::{ExpectedRefs, PackageSnapshot, ValidateOptions};
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, PrCreateOptions};
 use geectl::obs::{
@@ -76,7 +76,7 @@ use geectl::obs::{
 use geectl::pull_request::MaintenanceTarget;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::Path;
 
@@ -167,6 +167,10 @@ pub enum Execution {
     /// stamps a check Pass only for an attested step, and reads every
     /// other executor-bound check Unknown — a bare Completed with no
     /// attested steps proves nothing, so the run stays NOT-PROVEN.
+    /// Branch and the adversarial audit gate their own attestation
+    /// checks (BranchAttestation, AdversarialAudit), not the
+    /// changelog check: an unattested branch or audit leaves its
+    /// attestation check Unknown.
     Completed(CompletedSteps, OcrVerdict),
     /// Live: the update was handed to an agent backend, which
     /// runs the steps asynchronously. The spawn record carries
@@ -181,7 +185,8 @@ pub enum Execution {
 /// (see [`Execution::Completed`]): branch, bump, spec-cleaner, OBS
 /// build, rpmcrab, and the adversarial audit — the step list the
 /// [`UpdateExecutor`] trait promises. A step the executor does not
-/// attest leaves its checks Unknown, never Pass.
+/// attest leaves its checks Unknown, never Pass: branch gates
+/// BranchAttestation and the adversarial audit gates AdversarialAudit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompletedSteps {
@@ -3126,18 +3131,20 @@ impl<'a> Worker<'a> {
     /// ran `%prep` on the server; SpecCleaner, SpecHeader,
     /// SpecComments, and PatchTags need the spec-cleaner step;
     /// BuildSummary needs the OBS build; SpecNotices needs the
-    /// rpmcrab step. A step the executor did not attest leaves its
-    /// checks Unknown, so the run stays NOT-PROVEN. ChangesGuard and
-    /// ChangesEntry need the branch, bump and adversarial-audit
-    /// steps attested and the branch tree's latest `.changes`
-    /// entry matching the plan's entry: the filing files the branch
-    /// tree, so a plan alone proves nothing about it. ChangelogValidate
-    /// carries the real geectl validation outcome (see
-    /// `changelog_outcome`); ChangesRange is a note only.
+    /// rpmcrab step. BranchAttestation and AdversarialAudit need
+    /// the branch and adversarial-audit steps: the audit and branch
+    /// attestations stay mandatory independently of template text —
+    /// dropping the plan-entry match did not drop them. A step the
+    /// executor did not attest leaves its checks Unknown, so the
+    /// run stays NOT-PROVEN. ChangelogValidate carries the real
+    /// geectl validation outcome (see `changelog_outcome`) and is
+    /// the only changelog gate: the executor generates the real
+    /// entry from upstream (`geectl changelog generate`, TODO
+    /// filled in), so no plan-entry match is asked for.
+    /// ChangesRange is a note only.
     fn completed_gate_outcomes(
         steps: &CompletedSteps,
         changelog: CheckOutcome,
-        branch_entry_matches: bool,
     ) -> Vec<(GateCheck, CheckOutcome)> {
         let pass_or_unknown = |attested: bool, steps_named: &str| {
             if attested {
@@ -3161,25 +3168,6 @@ impl<'a> Worker<'a> {
                     ),
                 }
             }
-        };
-        // The `.changes` proof: the branch, bump and
-        // adversarial-audit steps attested, and the branch entry
-        // matching the plan's entry. An unattested step and a
-        // mismatched entry are different failures, so they read
-        // different reasons.
-        let changes_proof = || {
-            if !(steps.branch && steps.bump && steps.adversarial_audit) {
-                return CheckOutcome::Unknown {
-                    reason: "no branch, bump and adversarial-audit steps attested by the executor"
-                        .to_string(),
-                };
-            }
-            if !branch_entry_matches {
-                return CheckOutcome::Unknown {
-                    reason: "the branch .changes entry does not match the plan entry".to_string(),
-                };
-            }
-            CheckOutcome::Pass
         };
         vec![
             (GateCheck::Target, CheckOutcome::Pass),
@@ -3210,7 +3198,14 @@ impl<'a> Worker<'a> {
                 pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
             ),
             (GateCheck::ChangelogValidate, changelog),
-            (GateCheck::ChangesGuard, changes_proof()),
+            (
+                GateCheck::BranchAttestation,
+                pass_or_unknown(steps.branch, "branch step"),
+            ),
+            (
+                GateCheck::AdversarialAudit,
+                pass_or_unknown(steps.adversarial_audit, "adversarial-audit step"),
+            ),
             (
                 GateCheck::ChangesRange,
                 CheckOutcome::Note {
@@ -3237,7 +3232,6 @@ impl<'a> Worker<'a> {
                 GateCheck::PatchTags,
                 pass_or_unknown(steps.spec_cleaner, "spec-cleaner step"),
             ),
-            (GateCheck::ChangesEntry, changes_proof()),
         ]
     }
 
@@ -3309,8 +3303,8 @@ impl<'a> Worker<'a> {
         // branch carries the devel name, not the Factory name, so
         // addressing it by the entry name 404s the local read into
         // Unknown instead of the real baseline. Both the gate-tree
-        // read inside the match and the branch-entry check after
-        // it need the stem, so it is computed here.
+        // read inside the match and the changelog read after it
+        // need the stem, so it is computed here.
         let (branch_package, local_stem): (&str, &str) = match maintenance_target {
             Some(MaintenanceTarget::Obs(payload)) => (
                 payload
@@ -3338,8 +3332,17 @@ impl<'a> Worker<'a> {
         };
         queue.staged_comparison = None;
         let mut comparison = None;
+        // The changelog gate is `geectl changelog validate` over
+        // the branch snapshot (see `changelog_outcome`): the
+        // executor generates the real entry from upstream, so no
+        // plan-entry match is asked for.
         let (files, changelog, local_snapshot) = match maintenance_target {
-            Some(MaintenanceTarget::Gitea { repo, options, .. }) => {
+            Some(MaintenanceTarget::Gitea {
+                owner,
+                repo,
+                options,
+                ..
+            }) => {
                 let Some((login, branch)) = options.head.split_once(':') else {
                     return Err(GeectlError::new(
                         ErrorKind::InternalError,
@@ -3357,8 +3360,16 @@ impl<'a> Worker<'a> {
                             format!("gate tree read failed for {}: {e}", plan.package),
                         )
                     })?;
-                let (changelog, local_snapshot) =
-                    self.gitea_changelog_outcome(plan, gateway, login, repo, branch)?;
+                let (changelog, local_snapshot) = self.gitea_changelog_outcome(
+                    plan,
+                    gateway,
+                    login,
+                    repo,
+                    branch,
+                    owner,
+                    &options.base,
+                    &files,
+                )?;
                 (files, changelog, local_snapshot)
             }
             _ => {
@@ -3389,28 +3400,13 @@ impl<'a> Worker<'a> {
                     branch_package,
                     local_stem,
                     changelog_target,
+                    &files,
                 )?;
                 comparison = baseline.map(|pin| (pin, target_snapshot));
                 (files, changelog, local_snapshot)
             }
         };
-        // The branch entry check: the branch tree's latest `.changes`
-        // entry must carry the plan's change — the filing files the
-        // branch tree, so a plan the executor never wrote proves
-        // nothing about it. The comparison is semantic (see
-        // `crate::submitter::changes_entries_match`): the date and
-        // author header are ignored, so a generated entry matches
-        // the plan entry it was generated from.
-        let branch_entry_matches = local_snapshot.as_ref().is_some_and(|snapshot| {
-            snapshot
-                .files
-                .get(&format!("{local_stem}.changes"))
-                .and_then(|changes| crate::submitter::latest_changes_entry(changes))
-                .is_some_and(|entry| {
-                    crate::submitter::changes_entries_match(&plan.changes_entry, &entry)
-                })
-        });
-        let outcomes = Self::completed_gate_outcomes(steps, changelog, branch_entry_matches);
+        let outcomes = Self::completed_gate_outcomes(steps, changelog);
         let run = evaluate_gate(outcomes);
         let record = queue.stamp_gate_run_for(
             &plan.package,
@@ -3462,13 +3458,30 @@ impl<'a> Worker<'a> {
     /// Note, never Pass. Releases stay unfetched: the
     /// upstream-releases skip is whitelisted by version match in
     /// `validate_changelog_snapshots`. The branch entry is the
-    /// plan's entry by the attestation in `changes_proof` — no
-    /// second attestation.
+    /// generated entry, judged on its own by the validator — no
+    /// plan-entry match is asked for.
     fn changelog_validate_options() -> ValidateOptions<'static> {
         ValidateOptions {
             expected_author: Some(CHANGELOG_AUTHOR),
             ..Default::default()
         }
+    }
+
+    /// The CVEs the plan's submission claims to fix, as the
+    /// strings the changelog validator's expected-refs check
+    /// matches against (see `ExpectedRefs`): the plan carries
+    /// them parsed (`CveId`), so `as_str` is already the
+    /// uppercase `CVE-YYYY-NNNNN` form, and the leaf
+    /// canonicalizes both sides of the match — a zero-padded
+    /// citation names the same id either way. Empty for routine
+    /// bumps: no expectations means the completeness half does
+    /// not run. The plan claims CVEs only — no bug references
+    /// are carried — so the expected refs never name bugs.
+    fn changelog_expected_cve_ids(plan: &UpdatePlan) -> BTreeSet<String> {
+        plan.cves
+            .iter()
+            .map(|cve| cve.as_str().to_string())
+            .collect()
     }
 
     /// The changelog check for a completed plan: the real geectl
@@ -3483,6 +3496,7 @@ impl<'a> Worker<'a> {
     /// target snapshot (the Gitea arm has no OBS target). A file
     /// the branch has no copy of (404) is skipped; any other failed
     /// read is an error, like the OBS arm.
+    #[allow(clippy::too_many_arguments)]
     fn gitea_changelog_outcome(
         &self,
         plan: &UpdatePlan,
@@ -3490,6 +3504,9 @@ impl<'a> Worker<'a> {
         owner: &str,
         repo: &str,
         branch: &str,
+        base_owner: &str,
+        base_branch: &str,
+        listing: &BTreeMap<String, String>,
     ) -> Result<(CheckOutcome, Option<PackageSnapshot>), GeectlError> {
         let local = match self.read_gitea_changelog_snapshot(
             gateway,
@@ -3508,15 +3525,68 @@ impl<'a> Worker<'a> {
                 ));
             }
         };
-        Ok((
-            validate_changelog_snapshots(
-                &local,
+        // The snapshot and the listing are two reads of the same
+        // branch tip: verify the validated bytes against the
+        // stamped hashes before judging them, so a branch that
+        // moved between the reads cannot stamp one tree while
+        // validating another's.
+        if let Some(moved) = snapshot_mismatch(
+            &local,
+            &[
+                format!("{}.spec", plan.package),
+                format!("{}.changes", plan.package),
+            ],
+            listing,
+            gitea_blob_sha,
+        ) {
+            return Ok((
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "fix branch moved between the tree read and the changelog read for {}: {moved} changed",
+                        plan.package
+                    ),
+                },
                 None,
-                &Self::changelog_validate_options(),
-                Self::planned_spec_version(plan),
-            ),
-            Some(local),
-        ))
+            ));
+        }
+        // The validation target is the pool base the pull
+        // request files against: without it every
+        // target-dependent rule skips, the outcome reads Note,
+        // and the run can never be GREEN — a completed Leap
+        // 16.0 run would escalate no matter how clean the
+        // branch is. A base with no .changes degrades to
+        // targetless validation (Note, never Pass), so a
+        // missing base escalates instead of filing. The target
+        // is advisory for validation, like the OBS arm's: its
+        // movement cannot misbind the stamp, which binds the
+        // fix branch tree alone.
+        let target = self.read_gitea_changelog_snapshot(
+            gateway,
+            base_owner,
+            repo,
+            base_branch,
+            &plan.package,
+        )?;
+        // The claimed CVEs ride into the validator as expected
+        // refs, so the rewritten branch entry must name each one:
+        // a mention in older history never satisfies the check.
+        let expected_cves = Self::changelog_expected_cve_ids(plan);
+        let expected = ExpectedRefs {
+            cves: if expected_cves.is_empty() {
+                None
+            } else {
+                Some(&expected_cves)
+            },
+            bugs: None,
+        };
+        let outcome = validate_changelog_snapshots(
+            &local,
+            target.as_ref(),
+            &Self::changelog_validate_options(),
+            Self::planned_spec_version(plan),
+            &expected,
+        );
+        Ok((outcome, Some(local)))
     }
 
     fn read_gitea_changelog_snapshot(
@@ -3545,6 +3615,7 @@ impl<'a> Worker<'a> {
         Ok(Some(PackageSnapshot { files }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn changelog_outcome(
         &self,
         plan: &UpdatePlan,
@@ -3553,6 +3624,7 @@ impl<'a> Worker<'a> {
         branch_package: &str,
         file_stem: &str,
         target: Option<(&str, &str)>,
+        listing: &BTreeMap<String, String>,
     ) -> Result<
         (
             CheckOutcome,
@@ -3578,11 +3650,46 @@ impl<'a> Worker<'a> {
                 ));
             }
         };
+        // The snapshot and the listing are two reads of the same
+        // branch: verify the validated bytes against the stamped
+        // hashes before judging them, so a branch that moved
+        // between the reads cannot stamp one tree while validating
+        // another's. The target snapshot is not stamp-bound, so
+        // its movement cannot misbind the stamp.
+        if let Some(moved) = snapshot_mismatch(
+            &local,
+            &[format!("{file_stem}.spec"), format!("{file_stem}.changes")],
+            listing,
+            obs_content_md5,
+        ) {
+            return Ok((
+                CheckOutcome::Unknown {
+                    reason: format!(
+                        "branch moved between the tree read and the changelog read for {}: {moved} changed",
+                        plan.package
+                    ),
+                },
+                None,
+                None,
+            ));
+        }
         let target_snapshot = match target {
             None => None,
             Some((project, package)) => {
                 self.read_changelog_snapshot(gateway, project, package, package)?
             }
+        };
+        // The claimed CVEs ride into the validator as expected
+        // refs, so the rewritten branch entry must name each one:
+        // a mention in older history never satisfies the check.
+        let expected_cves = Self::changelog_expected_cve_ids(plan);
+        let expected = ExpectedRefs {
+            cves: if expected_cves.is_empty() {
+                None
+            } else {
+                Some(&expected_cves)
+            },
+            bugs: None,
         };
         Ok((
             validate_changelog_snapshots(
@@ -3590,6 +3697,7 @@ impl<'a> Worker<'a> {
                 target_snapshot.as_ref(),
                 &Self::changelog_validate_options(),
                 Self::planned_spec_version(plan),
+                &expected,
             ),
             Some(local),
             target_snapshot,
@@ -4081,14 +4189,13 @@ fn pending_filing_mismatch(
     if expected.description != actual.description {
         return Some("description");
     }
-    // The entries are dated at build time (second precision), so
-    // the plan's entry and the agent's entry never match exactly:
-    // compare the bodies, like the submitter does — a date or
-    // author difference is the same change, a body difference is
-    // not (see `submitter::changes_entries_match`).
-    if !crate::submitter::changes_entries_match(&expected.changes_entry, &actual.changes_entry) {
-        return Some("changes_entry");
-    }
+    // The `.changes` entry is not compared: the plan carries the
+    // generated template entry while the agent carries the real
+    // entry it generated from upstream (`geectl changelog
+    // generate`, TODO filled in) — the two are expected to
+    // differ, and the validator already judged the branch
+    // entry, so a body difference here proves nothing about
+    // the filing. Every other field still compares.
     if expected.cves != actual.cves {
         return Some("cves");
     }
@@ -4221,6 +4328,55 @@ fn filing_for_maintenance_gitea(
 /// The sha of the audited plan: the executor's adversarial audit
 /// is the daemon's change review, and the review sub-record binds
 /// it by this sha (the plan it reviewed) to the tree's prefix.
+/// The OBS source md5 of file content: the listing's per-file hash.
+pub(crate) fn obs_content_md5(content: &str) -> String {
+    format!("{:x}", md5::compute(content.as_bytes()))
+}
+
+/// The git blob SHA of file content: the Gitea listing's per-file hash.
+pub(crate) fn gitea_blob_sha(content: &str) -> String {
+    use sha1::{Digest, Sha1};
+    let mut hasher = Sha1::new();
+    hasher.update(format!("blob {}\0", content.len()).as_bytes());
+    hasher.update(content.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// The first snapshot file whose bytes do not match the tree listing
+/// under `hash`, or whose expected name the listing carries but the
+/// snapshot lacks: either means the branch moved between the tree
+/// read (which the stamp binds) and the changelog read (which the
+/// validation judges). A listing entry of `-` carries no hash to
+/// compare against, so for a validated file it cannot prove the
+/// bytes match and reads as a mismatch; for any other snapshot file
+/// it is skipped. None when every validated byte matches the
+/// stamped hashes.
+fn snapshot_mismatch(
+    snapshot: &PackageSnapshot,
+    expected: &[String],
+    listing: &BTreeMap<String, String>,
+    hash: fn(&str) -> String,
+) -> Option<String> {
+    for (name, content) in &snapshot.files {
+        match listing.get(name) {
+            None => return Some(name.clone()),
+            Some(listed) if listed == "-" && expected.iter().any(|e| e == name) => {
+                return Some(name.clone());
+            }
+            Some(listed) if listed != "-" && hash(content) != *listed => {
+                return Some(name.clone());
+            }
+            _ => {}
+        }
+    }
+    for name in expected {
+        if listing.contains_key(name) && !snapshot.files.contains_key(name) {
+            return Some(name.clone());
+        }
+    }
+    None
+}
+
 fn audit_sha_for_plan(plan: &UpdatePlan) -> String {
     let mut hasher = Sha256::new();
     for part in [
@@ -4435,6 +4591,48 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_mismatch_dash_for_a_validated_file_is_a_mismatch() {
+        let mut files = BTreeMap::new();
+        files.insert("foo.spec".to_string(), "spec".to_string());
+        files.insert("foo.changes".to_string(), "changes".to_string());
+        let snapshot = PackageSnapshot { files };
+        let mut listing = BTreeMap::new();
+        listing.insert("foo.spec".to_string(), obs_content_md5("spec"));
+        listing.insert("foo.changes".to_string(), "-".to_string());
+        assert_eq!(
+            snapshot_mismatch(
+                &snapshot,
+                &["foo.spec".to_string(), "foo.changes".to_string()],
+                &listing,
+                obs_content_md5,
+            ),
+            Some("foo.changes".to_string())
+        );
+    }
+
+    #[test]
+    fn snapshot_mismatch_dash_for_an_unvalidated_file_is_skipped() {
+        let mut files = BTreeMap::new();
+        files.insert("foo.spec".to_string(), "spec".to_string());
+        files.insert("foo.changes".to_string(), "changes".to_string());
+        files.insert("foo-crash.patch".to_string(), "patch".to_string());
+        let snapshot = PackageSnapshot { files };
+        let mut listing = BTreeMap::new();
+        listing.insert("foo.spec".to_string(), obs_content_md5("spec"));
+        listing.insert("foo.changes".to_string(), obs_content_md5("changes"));
+        listing.insert("foo-crash.patch".to_string(), "-".to_string());
+        assert_eq!(
+            snapshot_mismatch(
+                &snapshot,
+                &["foo.spec".to_string(), "foo.changes".to_string()],
+                &listing,
+                obs_content_md5,
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn changelog_validate_options_threads_the_submitter_identity() {
         let options = Worker::changelog_validate_options();
         assert_eq!(options.expected_author, Some(CHANGELOG_AUTHOR));
@@ -4449,7 +4647,8 @@ mod tests {
                 &local,
                 Some(&target),
                 &Worker::changelog_validate_options(),
-                "1.1"
+                "1.1",
+                &ExpectedRefs::default()
             ),
             CheckOutcome::Pass
         );
@@ -4463,6 +4662,7 @@ mod tests {
             Some(&target),
             &Worker::changelog_validate_options(),
             "1.1",
+            &ExpectedRefs::default(),
         ) {
             CheckOutcome::Fail { reason } => {
                 assert!(
@@ -4483,6 +4683,9 @@ mod tests {
         // shape through `gitea_changelog_outcome`.
         let dry = DryRun::new(true);
         let mut gateway = gateway_for_leap_16_foo();
+        let branch_spec = changelog_spec("1.9");
+        let branch_changes =
+            changelog_branch_changes_under_author("Someone Else <someone@example.com>");
         gateway.gitea_file_by_key.insert(
             (
                 "scarabeus_iv".to_string(),
@@ -4490,7 +4693,7 @@ mod tests {
                 "foo-leap-16.0".to_string(),
                 "foo.spec".to_string(),
             ),
-            changelog_spec("1.9"),
+            branch_spec.clone(),
         );
         gateway.gitea_file_by_key.insert(
             (
@@ -4499,8 +4702,10 @@ mod tests {
                 "foo-leap-16.0".to_string(),
                 "foo.changes".to_string(),
             ),
-            changelog_branch_changes_under_author("Someone Else <someone@example.com>"),
+            branch_changes.clone(),
         );
+        can_gitea_base_target(&mut gateway);
+        let listing = gitea_tree_files_for(&branch_spec, &branch_changes);
         let executor = DryRunExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
         let plan = worker
@@ -4517,6 +4722,9 @@ mod tests {
             "scarabeus_iv",
             "foo",
             "foo-leap-16.0",
+            "pool",
+            "slfo-1.2",
+            &listing,
         ) {
             Ok((CheckOutcome::Fail { reason }, _)) => {
                 assert!(
@@ -4525,6 +4733,576 @@ mod tests {
                 );
             }
             other => panic!("expected Fail on the mismatched author, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn changelog_outcome_unknown_when_branch_moves_between_reads() {
+        // The listing the gate read first names the old branch
+        // contents; the snapshot it then validates carries new
+        // contents. The validated bytes are not the stamped
+        // bytes, so the check reads Unknown naming the moved
+        // file instead of stamping a tree the gate never
+        // validated.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_foo("1.9", false);
+        let branch_spec = changelog_spec("2.0");
+        let branch_changes = changelog_branch_changes(None);
+        gateway.source_files = Ok(gate_tree_files_for(
+            &changelog_spec("1.9"),
+            &changelog_target_changes(),
+        ));
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            branch_spec,
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            branch_changes,
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let listing = gate_tree_files_for(&changelog_spec("1.9"), &changelog_target_changes());
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &entry("foo"),
+                Some("devel:languages:python"),
+                None,
+                Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
+            )
+            .unwrap();
+        match worker.changelog_outcome(
+            &plan,
+            &gateway,
+            "home:scarabeus_iv:branches:foo-2.0",
+            "foo",
+            "foo",
+            Some(("devel:languages:python", "foo")),
+            &listing,
+        ) {
+            Ok((CheckOutcome::Unknown { reason }, _, _)) => {
+                assert!(reason.contains("moved"), "unknown names the move: {reason}");
+                assert!(
+                    reason.contains("foo.changes"),
+                    "unknown names the moved file: {reason}"
+                );
+            }
+            other => panic!("expected Unknown on the moved branch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn changelog_outcome_passes_on_a_clean_backport() {
+        // A clean backport entry reads Pass with no
+        // template match asked for.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_leap_foo();
+        let branch_spec = changelog_spec("1.9");
+        let branch_changes = changelog_branch_changes_backport_cve("CVE-2026-12345");
+        gateway.source_files_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+            ),
+            gate_tree_files_for(&branch_spec, &branch_changes),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.spec".to_string(),
+            ),
+            branch_spec.clone(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
+                "foo.openSUSE_Leap_15.6_Update".to_string(),
+                "foo.changes".to_string(),
+            ),
+            branch_changes.clone(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Leap:15.6:Update".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let listing = gate_tree_files_for(&branch_spec, &branch_changes);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &leap_entry("foo"),
+                None,
+                None,
+                Some("home:scarabeus_iv:branches:OBS_Maintained:foo".to_string()),
+            )
+            .unwrap();
+        match worker.changelog_outcome(
+            &plan,
+            &gateway,
+            "home:scarabeus_iv:branches:OBS_Maintained:foo",
+            "foo.openSUSE_Leap_15.6_Update",
+            "foo",
+            Some(("openSUSE:Leap:15.6:Update", "foo")),
+            &listing,
+        ) {
+            Ok((CheckOutcome::Pass, _, _)) => (),
+            other => panic!("expected Pass on a clean backport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn changelog_outcome_fails_an_unchanged_entry() {
+        // A branch entry identical to the target entry carries no
+        // change: the validator refuses it, so the run cannot
+        // file on it. The run-level test pins the filing
+        // decision; this pins the verdict.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_foo("1.9", false);
+        let branch_spec = changelog_spec("2.0");
+        let branch_changes = changelog_target_changes();
+        gateway.source_files = Ok(gate_tree_files_for(&branch_spec, &branch_changes));
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            branch_spec.clone(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            branch_changes.clone(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let listing = gate_tree_files_for(&branch_spec, &branch_changes);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &entry("foo"),
+                Some("devel:languages:python"),
+                None,
+                Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
+            )
+            .unwrap();
+        match worker.changelog_outcome(
+            &plan,
+            &gateway,
+            "home:scarabeus_iv:branches:foo-2.0",
+            "foo",
+            "foo",
+            Some(("devel:languages:python", "foo")),
+            &listing,
+        ) {
+            Ok((CheckOutcome::Fail { reason }, _, _)) => {
+                assert!(
+                    reason.contains("submission-carries-entry"),
+                    "fail names the carried-entry rule: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the unchanged entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn changelog_outcome_fails_an_empty_entry() {
+        // A branch entry with a header but no body lines carries
+        // no change either: the validator refuses it, so the run
+        // cannot file on it.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_foo("1.9", false);
+        let branch_spec = changelog_spec("2.0");
+        let branch_changes = "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n".to_string()
+            + &changelog_target_changes();
+        gateway.source_files = Ok(gate_tree_files_for(&branch_spec, &branch_changes));
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            branch_spec.clone(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            branch_changes.clone(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let listing = gate_tree_files_for(&branch_spec, &branch_changes);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &entry("foo"),
+                Some("devel:languages:python"),
+                None,
+                Some("home:scarabeus_iv:branches:foo-2.0".to_string()),
+            )
+            .unwrap();
+        match worker.changelog_outcome(
+            &plan,
+            &gateway,
+            "home:scarabeus_iv:branches:foo-2.0",
+            "foo",
+            "foo",
+            Some(("devel:languages:python", "foo")),
+            &listing,
+        ) {
+            Ok((CheckOutcome::Fail { reason }, _, _)) => {
+                assert!(
+                    reason.contains("changes-file-format"),
+                    "fail names the format rule: {reason}"
+                );
+                assert!(
+                    reason.contains("entry has no body"),
+                    "fail names the empty entry: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the empty entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gitea_changelog_outcome_unknown_when_branch_moves_between_reads() {
+        // Gitea arm, same shape as the OBS moved-branch test:
+        // the listing names the old blob SHAs, the snapshot
+        // carries new contents.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_leap_16_foo();
+        let branch_spec = changelog_spec("1.9");
+        let branch_changes = changelog_branch_changes_backport();
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.spec".to_string(),
+            ),
+            branch_spec.clone(),
+        );
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.changes".to_string(),
+            ),
+            branch_changes.clone(),
+        );
+        can_gitea_base_target(&mut gateway);
+        let listing = gitea_tree_files_for(&changelog_spec("1.9"), &changelog_target_changes());
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &leap_16_entry("foo"),
+                None,
+                None,
+                Some("home:scarabeus_iv".to_string()),
+            )
+            .unwrap();
+        match worker.gitea_changelog_outcome(
+            &plan,
+            &gateway,
+            "scarabeus_iv",
+            "foo",
+            "foo-leap-16.0",
+            "pool",
+            "slfo-1.2",
+            &listing,
+        ) {
+            Ok((CheckOutcome::Unknown { reason }, _)) => {
+                assert!(reason.contains("moved"), "unknown names the move: {reason}");
+                assert!(
+                    reason.contains("foo.changes"),
+                    "unknown names the moved file: {reason}"
+                );
+            }
+            other => panic!("expected Unknown on the moved branch, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn gitea_changelog_outcome_passes_on_a_clean_backport() {
+        // Gitea arm, the valid shape: the pool base gives the
+        // validator its target, so a clean backport entry reads
+        // Pass — the arm can go GREEN, which it could not do targetless.
+        let dry = DryRun::new(true);
+        let mut gateway = gateway_for_leap_16_foo();
+        let branch_spec = changelog_spec("1.9");
+        let branch_changes = changelog_branch_changes_backport_cve("CVE-2026-12345");
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.spec".to_string(),
+            ),
+            branch_spec.clone(),
+        );
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.changes".to_string(),
+            ),
+            branch_changes.clone(),
+        );
+        can_gitea_base_target(&mut gateway);
+        let listing = gitea_tree_files_for(&branch_spec, &branch_changes);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let plan = worker
+            .build_plan(
+                &leap_16_entry("foo"),
+                None,
+                None,
+                Some("home:scarabeus_iv".to_string()),
+            )
+            .unwrap();
+        match worker.gitea_changelog_outcome(
+            &plan,
+            &gateway,
+            "scarabeus_iv",
+            "foo",
+            "foo-leap-16.0",
+            "pool",
+            "slfo-1.2",
+            &listing,
+        ) {
+            Ok((CheckOutcome::Pass, _)) => (),
+            other => panic!("expected Pass on a clean backport, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_live_missing_audit_escalates_naming_adversarial_audit() {
+        // A completed executor that attests everything except
+        // the adversarial audit: the run stays NOT-PROVEN and
+        // escalates naming the unattested check — the audit
+        // guarantee survives the template match going away.
+        struct NoAuditExecutor;
+        impl UpdateExecutor for NoAuditExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(
+                    CompletedSteps {
+                        adversarial_audit: false,
+                        ..CompletedSteps::all()
+                    },
+                    test_verdict(),
+                ))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.source_files = Ok(gate_tree_files_for(
+            &changelog_spec("2.0"),
+            &changelog_branch_changes(None),
+        ));
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes(None),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let executor = NoAuditExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let mut queue = test_queue();
+        queue
+            .add(entry("foo"), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry("foo"), &mut queue) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("adversarial-audit"),
+                    "escalation names the unattested audit: {reason}"
+                );
+            }
+            other => panic!("expected Escalated on the missing audit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_live_valid_rewrite_stamps_fixture_tree() {
+        // A valid non-template rewrite (the branch entry carries
+        // a detail line the plan entry lacks) files, and the
+        // stamp binds exactly the fixture tree the gate
+        // validated — not some other tree.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_foo("1.9", false);
+        let listing = gate_tree_files_for(&changelog_spec("2.0"), &changelog_branch_changes(None));
+        gateway.source_files = Ok(listing.clone());
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes(None),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let mut queue = test_queue();
+        queue
+            .add(entry("foo"), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry("foo"), &mut queue) {
+            WorkerOutcome::ReadyToFile { filing, .. } => {
+                assert_eq!(
+                    filing.tree,
+                    QueueEntry::gate_tree_key(&listing),
+                    "the stamp binds the validated fixture tree"
+                );
+            }
+            other => panic!("expected ReadyToFile, got {other:?}"),
         }
     }
 
@@ -5089,8 +5867,7 @@ mod tests {
     fn completed_gate_outcomes_all_steps_pass_except_changes_range() {
         // Every step attested and a real changelog Pass: every
         // check passes except ChangesRange, which is a note only.
-        let outcomes =
-            Worker::completed_gate_outcomes(&CompletedSteps::all(), CheckOutcome::Pass, true);
+        let outcomes = Worker::completed_gate_outcomes(&CompletedSteps::all(), CheckOutcome::Pass);
         assert_eq!(outcomes.len(), 18);
         for (check, outcome) in &outcomes {
             match check {
@@ -5114,7 +5891,6 @@ mod tests {
             CheckOutcome::Note {
                 detail: "skipped entry-author-matches-submitter".to_string(),
             },
-            false,
         );
         for check in [
             GateCheck::SourceValidator,
@@ -5122,13 +5898,13 @@ mod tests {
             GateCheck::Rpmspec,
             GateCheck::Prep,
             GateCheck::SpecCleaner,
+            GateCheck::BranchAttestation,
+            GateCheck::AdversarialAudit,
             GateCheck::BuildSummary,
             GateCheck::SpecNotices,
             GateCheck::SpecHeader,
             GateCheck::SpecComments,
             GateCheck::PatchTags,
-            GateCheck::ChangesGuard,
-            GateCheck::ChangesEntry,
         ] {
             match outcome_for(&outcomes, check) {
                 CheckOutcome::Unknown { reason } => {
@@ -5167,7 +5943,7 @@ mod tests {
             bump: true,
             ..Default::default()
         };
-        let outcomes = Worker::completed_gate_outcomes(&steps, CheckOutcome::Pass, true);
+        let outcomes = Worker::completed_gate_outcomes(&steps, CheckOutcome::Pass);
         assert_eq!(
             *outcome_for(&outcomes, GateCheck::SourceValidator),
             CheckOutcome::Pass
@@ -5180,6 +5956,8 @@ mod tests {
             GateCheck::Rpmspec,
             GateCheck::Prep,
             GateCheck::SpecCleaner,
+            GateCheck::BranchAttestation,
+            GateCheck::AdversarialAudit,
             GateCheck::BuildSummary,
             GateCheck::SpecNotices,
             GateCheck::SpecHeader,
@@ -5194,67 +5972,52 @@ mod tests {
     }
 
     #[test]
-    fn completed_gate_outcomes_branch_mismatch_leaves_changes_checks_unknown() {
-        // Every step attested, but the branch entry is not the
-        // plan's entry: only ChangesGuard and ChangesEntry read
-        // Unknown, naming the mismatch — the rest still pass.
-        let outcomes =
-            Worker::completed_gate_outcomes(&CompletedSteps::all(), CheckOutcome::Pass, false);
-        for check in [GateCheck::ChangesGuard, GateCheck::ChangesEntry] {
-            match outcome_for(&outcomes, check) {
-                CheckOutcome::Unknown { reason } => {
-                    assert!(
-                        reason.contains("does not match the plan entry"),
-                        "{check:?} names the mismatch: {reason}"
-                    );
-                }
-                other => panic!("{check:?} expected Unknown, got {other:?}"),
-            }
-        }
-        for (check, outcome) in &outcomes {
-            match check {
-                GateCheck::ChangesGuard | GateCheck::ChangesEntry => {}
-                GateCheck::ChangesRange => assert!(
-                    matches!(outcome, CheckOutcome::Note { .. }),
-                    "changes-range is a note: {outcome:?}"
-                ),
-                _ => assert_eq!(*outcome, CheckOutcome::Pass, "{check:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn completed_gate_outcomes_audit_unattested_leaves_changes_checks_unknown() {
-        // Every step but the adversarial audit attested, branch
-        // entry matching: ChangesGuard and ChangesEntry still read
-        // Unknown, naming the missing attestation — the rest still
-        // pass.
-        let steps = CompletedSteps {
-            adversarial_audit: false,
-            ..CompletedSteps::all()
-        };
-        let outcomes = Worker::completed_gate_outcomes(&steps, CheckOutcome::Pass, true);
-        for check in [GateCheck::ChangesGuard, GateCheck::ChangesEntry] {
-            match outcome_for(&outcomes, check) {
-                CheckOutcome::Unknown { reason } => {
-                    assert!(
-                        reason.contains("attested by the executor"),
-                        "{check:?} names the missing attestation: {reason}"
-                    );
-                }
-                other => panic!("{check:?} expected Unknown, got {other:?}"),
-            }
-        }
-        for (check, outcome) in &outcomes {
-            match check {
-                GateCheck::ChangesGuard | GateCheck::ChangesEntry => {}
-                GateCheck::ChangesRange => assert!(
-                    matches!(outcome, CheckOutcome::Note { .. }),
-                    "changes-range is a note: {outcome:?}"
-                ),
-                _ => assert_eq!(*outcome, CheckOutcome::Pass, "{check:?}"),
-            }
-        }
+    fn completed_gate_outcomes_has_no_plan_entry_check() {
+        // The abbreviated gate asks no plan-entry match: a
+        // generated entry that differs from the plan template
+        // does not unprove the run, and the only changelog
+        // checks are changelog-validate (which carries the
+        // outcome) and the changes-range note. The attestations
+        // are a different matter: an unattested adversarial
+        // audit or branch step leaves its own check Unknown, so
+        // the run stays NOT-PROVEN — the template match went,
+        // the audit and branch guarantees did not.
+        let outcomes = Worker::completed_gate_outcomes(&CompletedSteps::all(), CheckOutcome::Pass);
+        assert_eq!(outcomes.len(), 18);
+        assert!(
+            !outcomes
+                .iter()
+                .any(|(check, _)| matches!(check.name(), "changes-guard" | "changes-entry")),
+            "no plan-entry check survives: {outcomes:?}"
+        );
+        let unaudited = Worker::completed_gate_outcomes(
+            &CompletedSteps {
+                adversarial_audit: false,
+                ..CompletedSteps::all()
+            },
+            CheckOutcome::Pass,
+        );
+        assert!(
+            matches!(
+                outcome_for(&unaudited, GateCheck::AdversarialAudit),
+                CheckOutcome::Unknown { .. }
+            ),
+            "an unattested audit leaves adversarial-audit Unknown"
+        );
+        let unbranched = Worker::completed_gate_outcomes(
+            &CompletedSteps {
+                branch: false,
+                ..CompletedSteps::all()
+            },
+            CheckOutcome::Pass,
+        );
+        assert!(
+            matches!(
+                outcome_for(&unbranched, GateCheck::BranchAttestation),
+                CheckOutcome::Unknown { .. }
+            ),
+            "an unattested branch leaves branch-attestation Unknown"
+        );
     }
 
     #[test]
@@ -5383,8 +6146,8 @@ mod tests {
     /// A `.changes` file with one new entry for the Leap plan on top
     /// of the target entry: the branch snapshot a Leap changelog
     /// check reads. The entry body is the generated backport line
-    /// from the plan verbatim, so the branch-entry check matches; a
-    /// backport line names no version update, so the entry-needs-detail
+    /// from the plan verbatim; a backport line names no version
+    /// update, so the entry-needs-detail
     /// rule does not fire on it the way it would on a bare
     /// `Update to <version>` line. The entry is authored by the
     /// submitter identity.
@@ -5394,11 +6157,45 @@ mod tests {
         )
     }
 
+    /// A `.changes` file with one new entry for the Leap plan on
+    /// top of the target entry, the backport entry naming `cve`:
+    /// the branch snapshot a Leap changelog check reads when the
+    /// plan claims a CVE.
+    fn changelog_branch_changes_backport_cve(cve: &str) -> String {
+        format!(
+            "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - {CHANGELOG_AUTHOR}\n\n- Backport the upstream fix (Release bump, no version change).\n  * Fix {cve}.\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n"
+        )
+    }
+
+    /// The pool base snapshot the Gitea arm validates against:
+    /// the base branch's spec and .changes for the fix branch's
+    /// package.
+    fn can_gitea_base_target(gateway: &mut FakeObsGateway) {
+        gateway.gitea_file_by_key.insert(
+            (
+                "pool".to_string(),
+                "foo".to_string(),
+                "slfo-1.2".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.gitea_file_by_key.insert(
+            (
+                "pool".to_string(),
+                "foo".to_string(),
+                "slfo-1.2".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+    }
+
     /// A `.changes` file with one new entry for 2.0 on top of the
     /// target's entry: the branch snapshot a Factory changelog check
-    /// reads. The entry body is the plan's generated entry verbatim,
-    /// so the branch-entry check matches; the plan entry carries the
-    /// version move as its detail line, so entry-needs-detail does not
+    /// reads. The entry body is the plan's generated entry verbatim;
+    /// the plan entry carries the version move as its detail line, so
+    /// entry-needs-detail does not
     /// fire on it the way it would on a bare `Update to <version>`
     /// line. The entry is authored by the submitter identity.
     fn changelog_branch_changes_from_plan() -> String {
@@ -5417,32 +6214,52 @@ mod tests {
         )
     }
 
-    /// The two-file tree the gate stamps read: both files present
-    /// with real hashes.
-    fn gate_tree_files() -> std::collections::BTreeMap<String, String> {
+    /// The two-file tree the gate stamps read for the given branch
+    /// contents, with the listing hashes computed from those
+    /// contents: the gate verifies the validated snapshot bytes
+    /// against these hashes, so a placeholder hash would read as a
+    /// moved branch.
+    fn tree_files_for(
+        stem: &str,
+        spec: &str,
+        changes: &str,
+        hash: fn(&str) -> String,
+    ) -> std::collections::BTreeMap<String, String> {
         std::collections::BTreeMap::from([
-            (
-                "foo.spec".to_string(),
-                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
-            ),
-            (
-                "foo.changes".to_string(),
-                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
-            ),
+            (format!("{stem}.spec"), hash(spec)),
+            (format!("{stem}.changes"), hash(changes)),
         ])
     }
 
+    /// The OBS-arm listing for the `foo` branch files.
+    fn gate_tree_files_for(
+        spec: &str,
+        changes: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        tree_files_for("foo", spec, changes, obs_content_md5)
+    }
+
+    /// The Gitea-arm equivalent of `gate_tree_files_for`: blob SHAs,
+    /// not md5s.
+    fn gitea_tree_files_for(
+        spec: &str,
+        changes: &str,
+    ) -> std::collections::BTreeMap<String, String> {
+        tree_files_for("foo", spec, changes, gitea_blob_sha)
+    }
+
     #[test]
-    fn run_live_with_completed_executor_escalates_on_unproven_gate() {
-        // A completed executor in live mode escalates: the
-        // changelog check passes (the worker threads the
-        // submitter identity, so the author rule judges; the
+    fn run_live_with_completed_executor_files_generated_entry() {
+        // A completed executor in live mode files: the changelog
+        // check passes (the worker threads the submitter
+        // identity, so the author rule judges; the
         // upstream-releases skip is whitelisted by version
-        // match), but the branch entry carries the detail line
-        // the plan entry lacks, so the semantic match fails and
-        // changes-guard and changes-entry stay unproven. The
-        // gate run stays NOT-PROVEN and no filing is handed to
-        // the submitter.
+        // match), and the branch entry carries the detail line
+        // the plan entry lacks — a generated entry, not the
+        // plan template — with no plan-entry match asked for.
+        // The abbreviated gate is the validator alone, so the
+        // run is ReadyToFile and the filing is handed to the
+        // submitter.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -5459,7 +6276,10 @@ mod tests {
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
-        gateway.source_files = Ok(gate_tree_files());
+        gateway.source_files = Ok(gate_tree_files_for(
+            &changelog_spec("2.0"),
+            &changelog_branch_changes(None),
+        ));
         gateway.source_file_by_key.insert(
             (
                 "home:scarabeus_iv:branches:foo-2.0".to_string(),
@@ -5502,25 +6322,17 @@ mod tests {
             .add(entry.clone(), DedupChecks::none(), &dry)
             .expect("queue add");
         match worker.run(&entry, &mut queue) {
-            WorkerOutcome::Escalated { reason, .. } => {
-                assert!(
-                    reason.contains("not proven"),
-                    "escalation names the unproven gate: {reason}"
+            WorkerOutcome::ReadyToFile { filing, .. } => {
+                assert_eq!(
+                    filing.source_project, "home:scarabeus_iv:branches:foo-2.0",
+                    "the filing files from the branch project"
                 );
-                assert!(
-                    reason.contains("changes-guard"),
-                    "escalation names the unproven changes-guard check: {reason}"
-                );
-                assert!(
-                    reason.contains("changes-entry"),
-                    "escalation names the unproven changes-entry check: {reason}"
-                );
-                assert!(
-                    !reason.contains("changelog-validate"),
-                    "the changelog check is proven, so it is not named: {reason}"
+                assert_eq!(
+                    filing.target_project, "devel:languages:python",
+                    "the filing files to the devel project"
                 );
             }
-            other => panic!("expected Escalated, got {other:?}"),
+            other => panic!("expected ReadyToFile, got {other:?}"),
         }
     }
 
@@ -5531,7 +6343,9 @@ mod tests {
         // call names Factory as `own`, the entry package, and the
         // devel pair the step-1 lookup already resolved. A worker
         // that answered the plan target instead would fail this
-        // pin on the args, not on the outcome.
+        // pin on the args, not on the outcome. The run files: the
+        // generated branch entry passes the validator, and no
+        // plan-entry match is asked for.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -5548,7 +6362,10 @@ mod tests {
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_foo("1.9", false);
-        gateway.source_files = Ok(gate_tree_files());
+        gateway.source_files = Ok(gate_tree_files_for(
+            &changelog_spec("2.0"),
+            &changelog_branch_changes(None),
+        ));
         gateway.source_file_by_key.insert(
             (
                 "home:scarabeus_iv:branches:foo-2.0".to_string(),
@@ -5589,21 +6406,8 @@ mod tests {
             .add(entry.clone(), DedupChecks::none(), &dry)
             .expect("queue add");
         match worker.run(&entry, &mut queue) {
-            WorkerOutcome::Escalated { reason, .. } => {
-                assert!(
-                    reason.contains("not proven"),
-                    "escalation names the unproven gate: {reason}"
-                );
-                assert!(
-                    reason.contains("changes-guard"),
-                    "escalation names the unproven changes-guard check: {reason}"
-                );
-                assert!(
-                    reason.contains("changes-entry"),
-                    "escalation names the unproven changes-entry check: {reason}"
-                );
-            }
-            other => panic!("expected Escalated, got {other:?}"),
+            WorkerOutcome::ReadyToFile { .. } => {}
+            other => panic!("expected ReadyToFile, got {other:?}"),
         }
         assert_eq!(
             gateway.resolve_changelog_target_server_calls(),
@@ -5667,14 +6471,14 @@ mod tests {
     fn run_renamed_devel_reads_target_by_devel_name() {
         // A renamed devel package (Factory `foo`, devel
         // `foo-renamed`): the changelog target reads under the
-        // devel name, so the target resolves — no target-less
-        // skip. Without the fix the target read 404s under the
-        // Factory name and the leaf skips every target-relative
-        // rule, `submission-carries-entry` among them. The run
-        // still escalates: the target files carry the renamed
-        // stem, so the target-relative rules have no pair to
-        // judge and skip, and the branch entry does not match
-        // the plan entry.
+        // devel name, so the target snapshot resolves and the
+        // generated branch entry passes the validator against
+        // it — no target-less skip, and no plan-entry match is
+        // asked for. The branch snapshot reads under the devel
+        // name too (see the sibling test): a branch fixture
+        // keyed under the Factory name 404s the local read into
+        // Unknown before the validator ever runs, so this test
+        // keys the branch files under the devel name as well.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -5699,20 +6503,34 @@ mod tests {
             "devel:languages:python".to_string(),
             "foo-renamed".to_string(),
         )));
-        gateway.source_files = Ok(gate_tree_files());
-        gateway.source_file_by_key.insert(
-            (
-                "home:scarabeus_iv:branches:foo-2.0".to_string(),
-                "foo".to_string(),
-                "foo.spec".to_string(),
-            ),
-            changelog_spec("2.0"),
+        let branch_spec = "Name:           foo-renamed\nVersion:        2.0\nRelease:        0\nSummary:        foo-renamed test package\nLicense:        MIT\nSource0:        foo-renamed-2.0.tar.gz\n\n%description\nfoo-renamed test package.\n\n%changelog\n"
+            .to_string();
+        gateway.source_files = Ok(tree_files_for(
+            "foo-renamed",
+            &branch_spec,
+            &changelog_branch_changes(None),
+            obs_content_md5,
+        ));
+        // The subproject already holds the renamed branch package:
+        // the resolution must see it as this submission's own, not
+        // fall back on a foreign occupancy.
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:scarabeus_iv:branches:foo-2.0".to_string(),
+            Some(vec!["foo-renamed".to_string()]),
         );
         gateway.source_file_by_key.insert(
             (
                 "home:scarabeus_iv:branches:foo-2.0".to_string(),
-                "foo".to_string(),
-                "foo.changes".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.spec".to_string(),
+            ),
+            branch_spec,
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.changes".to_string(),
             ),
             changelog_branch_changes(None),
         );
@@ -5734,32 +6552,33 @@ mod tests {
         );
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
-        match worker.run(&entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason, .. } => {
-                assert!(
-                    reason.contains("changelog-validate"),
-                    "escalation names the unproven changelog check: {reason}"
-                );
-                assert!(
-                    !reason.contains("submission-carries-entry"),
-                    "the target resolved under the devel name, so no target-less skip: {reason}"
+        // The gate run stamps the queue entry, like the dispatcher
+        // dispatches entries that are in the queue: seat it first.
+        let entry = entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::ReadyToFile { filing, .. } => {
+                assert_eq!(
+                    filing.source_packages,
+                    vec!["foo-renamed".to_string()],
+                    "the filing files the branch package under the devel name"
                 );
             }
-            other => panic!("expected Escalated, got {other:?}"),
+            other => panic!("expected ReadyToFile, got {other:?}"),
         }
     }
 
     #[test]
-    fn run_renamed_devel_reads_branch_by_devel_name() {
-        // A renamed devel package (Factory `foo`, devel
-        // `foo-renamed`): the gate reads the branch snapshot under
-        // the devel name too, so the changelog check resolves
-        // against the real baseline. Without the fix the branch
-        // read 404s under the Factory name and the changelog check
-        // reads Unknown instead. The run still escalates: the
-        // branch entry does not match the plan entry, so the
-        // changes-guard and changes-entry checks stay unproven —
-        // but the changelog check itself is proven.
+    fn run_unchanged_entry_escalates_instead_of_filing() {
+        // A renamed devel package whose branch entry is unchanged
+        // from the target: the validator refuses it
+        // (`submission-carries-entry`), so the gate reads RED and
+        // the run escalates instead of filing. The direct
+        // changelog_outcome tests pin the validator's verdict;
+        // this pins the filing decision on it.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -5784,7 +6603,110 @@ mod tests {
             "devel:languages:python".to_string(),
             "foo-renamed".to_string(),
         )));
-        gateway.source_files = Ok(gate_tree_files());
+        let branch_spec = "Name:           foo-renamed\nVersion:        2.0\nRelease:        0\nSummary:        foo-renamed test package\nLicense:        MIT\nSource0:        foo-renamed-2.0.tar.gz\n\n%description\nfoo-renamed test package.\n\n%changelog\n"
+            .to_string();
+        gateway.source_files = Ok(tree_files_for(
+            "foo-renamed",
+            &branch_spec,
+            &changelog_target_changes(),
+            obs_content_md5,
+        ));
+        gateway.branch_subproject_packages_by_key.insert(
+            "home:scarabeus_iv:branches:foo-2.0".to_string(),
+            Some(vec!["foo-renamed".to_string()]),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.spec".to_string(),
+            ),
+            branch_spec,
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo-renamed".to_string(),
+                "foo-renamed.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let entry = entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Escalated { reason, .. } => {
+                assert!(
+                    reason.contains("changelog-validate"),
+                    "escalation names the failed changelog check: {reason}"
+                );
+            }
+            other => panic!("expected Escalated, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_renamed_devel_reads_branch_by_devel_name() {
+        // A renamed devel package (Factory `foo`, devel
+        // `foo-renamed`): the gate reads the branch snapshot under
+        // the devel name too, so the changelog check resolves
+        // against the real baseline. Without the fix the branch
+        // read 404s under the Factory name and the changelog check
+        // reads Unknown instead. The run files: the generated
+        // branch entry passes the validator, and no plan-entry
+        // match is asked for.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "foo-renamed".to_string(),
+        )));
+        gateway.resolve_changelog_target_server = Ok(Some((
+            "devel:languages:python".to_string(),
+            "foo-renamed".to_string(),
+        )));
+        let branch_spec = "Name:           foo-renamed\nVersion:        2.0\nRelease:        0\nSummary:        foo-renamed test package\nLicense:        MIT\nSource0:        foo-renamed-2.0.tar.gz\n\n%description\nfoo-renamed test package.\n\n%changelog\n"
+        .to_string();
+        gateway.source_files = Ok(tree_files_for(
+            "foo-renamed",
+            &branch_spec,
+            &changelog_branch_changes(None),
+            obs_content_md5,
+        ));
         // The subproject already holds the renamed branch package:
         // the resolution must see it as this submission's own, not
         // fall back on a foreign occupancy.
@@ -5798,8 +6720,7 @@ mod tests {
                 "foo-renamed".to_string(),
                 "foo-renamed.spec".to_string(),
             ),
-            "Name:           foo-renamed\nVersion:        2.0\nRelease:        0\nSummary:        foo-renamed test package\nLicense:        MIT\nSource0:        foo-renamed-2.0.tar.gz\n\n%description\nfoo-renamed test package.\n\n%changelog\n"
-                .to_string(),
+            branch_spec,
         );
         gateway.source_file_by_key.insert(
             (
@@ -5828,18 +6749,22 @@ mod tests {
         );
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
-        match worker.run(&entry("foo"), &mut test_queue()) {
-            WorkerOutcome::Escalated { reason, .. } => {
-                assert!(
-                    reason.contains("changes-guard"),
-                    "escalation names the unproven changes-guard check: {reason}"
-                );
-                assert!(
-                    !reason.contains("changelog-validate"),
-                    "the changelog check is proven, so it is not named: {reason}"
+        // The gate run stamps the queue entry, like the dispatcher
+        // dispatches entries that are in the queue: seat it first.
+        let entry = entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::ReadyToFile { filing, .. } => {
+                assert_eq!(
+                    filing.source_packages,
+                    vec!["foo-renamed".to_string()],
+                    "the filing files the branch package under the devel name"
                 );
             }
-            other => panic!("expected Escalated, got {other:?}"),
+            other => panic!("expected ReadyToFile, got {other:?}"),
         }
     }
 
@@ -6353,9 +7278,10 @@ mod tests {
     #[test]
     fn run_maintenance_live_with_completed_executor_escalates_on_unproven_gate() {
         // A completed Leap executor in live mode escalates: the
-        // changelog check reads Note (default options, so the
-        // identity rule always skips), so the gate run stays
-        // NOT-PROVEN and no incident filing is handed over.
+        // changelog check reads Note (the branch spec is 2.0
+        // against the planned 1.9, so the upstream-releases skip
+        // is not whitelisted), so the gate run stays NOT-PROVEN
+        // and no incident filing is handed over.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -6383,7 +7309,10 @@ mod tests {
                 "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
                 "foo.openSUSE_Leap_15.6_Update".to_string(),
             ),
-            gate_tree_files(),
+            gate_tree_files_for(
+                &changelog_spec("2.0"),
+                &changelog_branch_changes(Some("CVE-2026-12345")),
+            ),
         );
         gateway.source_file_by_key.insert(
             (
@@ -6469,7 +7398,10 @@ mod tests {
                 "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
                 "foo.openSUSE_Leap_15.6_Update".to_string(),
             ),
-            gate_tree_files(),
+            gate_tree_files_for(
+                &changelog_spec("2.0"),
+                &changelog_branch_changes(Some("CVE-2026-12345")),
+            ),
         );
         gateway.source_file_by_key.insert(
             (
@@ -6567,7 +7499,7 @@ mod tests {
                 "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
                 "foo.openSUSE_Leap_15.6_Update".to_string(),
             ),
-            gate_tree_files(),
+            gate_tree_files_for(&changelog_spec("1.9"), &changelog_branch_changes_backport()),
         );
         gateway.source_file_by_key.insert(
             (
@@ -6638,6 +7570,87 @@ mod tests {
     }
 
     #[test]
+    fn run_maintenance_gitea_live_ready_to_file() {
+        // A completed Leap 16.0 executor in live mode files: the
+        // pool base gives the Gitea changelog check its target,
+        // so a clean backport entry naming the claimed CVE reads
+        // Pass, the gate goes GREEN, and the stamp binds the
+        // fixture tree. Before the base target existed, this
+        // shape read Note and escalated no matter how clean the
+        // branch was.
+        struct VerdictExecutor {
+            verdict: OcrVerdict,
+        }
+        impl UpdateExecutor for VerdictExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    self.verdict.clone(),
+                ))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_leap_16_foo();
+        let branch_spec = changelog_spec("1.9");
+        let branch_changes = changelog_branch_changes_backport_cve("CVE-2026-12345");
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.spec".to_string(),
+            ),
+            branch_spec.clone(),
+        );
+        gateway.gitea_file_by_key.insert(
+            (
+                "scarabeus_iv".to_string(),
+                "foo".to_string(),
+                "foo-leap-16.0".to_string(),
+                "foo.changes".to_string(),
+            ),
+            branch_changes.clone(),
+        );
+        can_gitea_base_target(&mut gateway);
+        let listing = gitea_tree_files_for(&branch_spec, &branch_changes);
+        gateway.gitea_branch_files = Ok(listing.clone());
+        let executor = VerdictExecutor {
+            verdict: test_verdict(),
+        };
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let entry = leap_16_entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::ReadyToFile {
+                plan,
+                filing,
+                ocr_verdict,
+            } => {
+                assert_eq!(plan.package, "foo");
+                assert_eq!(filing.kind, "maintenance-gitea");
+                assert_eq!(
+                    filing.tree,
+                    QueueEntry::gate_tree_key(&listing),
+                    "the stamp binds the validated fixture tree"
+                );
+                assert_eq!(*ocr_verdict, test_verdict());
+            }
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn run_maintenance_gitea_routes_16x_to_pool_pr() {
         // A Leap 16.0 entry routes to the Gitea arm: the target
         // names the pool repo, the codestream branch, and the fix
@@ -6689,11 +7702,9 @@ mod tests {
     #[test]
     fn run_maintenance_gitea_escalates_on_unproven_gate() {
         // A completed Leap 16.0 executor in live mode escalates:
-        // the changelog check reads Note (the Gitea arm validates
-        // with default options, so the identity rule always
-        // skips), so the gate run stays NOT-PROVEN — even with a
-        // GREEN gate stamp on the entry — and no pool stamp is
-        // bound, no filing handed over.
+        // the changelog check reads Note, so the gate run stays
+        // NOT-PROVEN — even with a GREEN gate stamp on the entry —
+        // and no pool stamp is bound, no filing handed over.
         struct CompletedExecutor;
         impl UpdateExecutor for CompletedExecutor {
             fn execute(
@@ -6710,7 +7721,10 @@ mod tests {
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_16_foo();
-        gateway.gitea_branch_files = Ok(gate_tree_files());
+        gateway.gitea_branch_files = Ok(gitea_tree_files_for(
+            &changelog_spec("2.0"),
+            &changelog_branch_changes(Some("CVE-2026-12345")),
+        ));
         gateway.gitea_file_by_key.insert(
             (
                 "scarabeus_iv".to_string(),
@@ -6788,7 +7802,10 @@ mod tests {
         }
         let dry = DryRun::new(false);
         let mut gateway = gateway_for_leap_16_foo();
-        gateway.gitea_branch_files = Ok(gate_tree_files());
+        gateway.gitea_branch_files = Ok(gitea_tree_files_for(
+            &changelog_spec("2.0"),
+            &changelog_branch_changes(Some("CVE-2026-12345")),
+        ));
         gateway.gitea_file_by_key.insert(
             (
                 "scarabeus_iv".to_string(),
@@ -7301,12 +8318,14 @@ mod tests {
     /// `run_maintenance_live_ready_to_file_carries_verdict`.
     fn can_leap_branch_files(gateway: &mut FakeObsGateway) {
         gateway.source_files = Err(GeectlError::new(ErrorKind::NotFound, "no listing canned"));
+        let branch_spec = changelog_spec("1.9");
+        let branch_changes = changelog_branch_changes_backport();
         gateway.source_files_by_key.insert(
             (
                 "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
                 "foo.openSUSE_Leap_15.6_Update".to_string(),
             ),
-            gate_tree_files(),
+            gate_tree_files_for(&branch_spec, &branch_changes),
         );
         gateway.source_file_by_key.insert(
             (
@@ -7314,7 +8333,7 @@ mod tests {
                 "foo.openSUSE_Leap_15.6_Update".to_string(),
                 "foo.spec".to_string(),
             ),
-            changelog_spec("1.9"),
+            branch_spec,
         );
         gateway.source_file_by_key.insert(
             (
@@ -7322,7 +8341,7 @@ mod tests {
                 "foo.openSUSE_Leap_15.6_Update".to_string(),
                 "foo.changes".to_string(),
             ),
-            changelog_branch_changes_backport(),
+            branch_changes,
         );
         gateway.source_file_by_key.insert(
             (
@@ -7807,7 +8826,10 @@ mod tests {
 
     pub(crate) fn factory_gateway() -> FakeObsGateway {
         let mut gateway = gateway_for_foo("1.9", false);
-        gateway.source_files = Ok(gate_tree_files());
+        gateway.source_files = Ok(gate_tree_files_for(
+            &changelog_spec("2.0"),
+            &changelog_branch_changes_from_plan(),
+        ));
         gateway.source_file_by_key.insert(
             (
                 "home:scarabeus_iv:branches:foo-2.0".to_string(),
@@ -7887,7 +8909,10 @@ mod tests {
     #[test]
     fn collect_go_with_nits_files() {
         let mut gateway = gateway_for_foo("1.9", false);
-        gateway.source_files = Ok(gate_tree_files());
+        gateway.source_files = Ok(gate_tree_files_for(
+            &changelog_spec("2.0"),
+            &changelog_branch_changes_from_plan(),
+        ));
         gateway.source_file_by_key.insert(
             (
                 "home:scarabeus_iv:branches:foo-2.0".to_string(),
@@ -9899,22 +10924,19 @@ mod tests {
     }
 
     #[test]
-    fn pending_filing_mismatch_ignores_changes_entry_date_and_author() {
-        // High 3: the plan's entry is dated at plan-build time
-        // and the agent's entry when the branch was written, so
-        // the same change never matches exactly — the bodies must
-        // match, like the submitter's comparison.
-        let entry = "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n";
-        let redated = "-------------------------------------------------------------------\nWed Dec 2 07:00:05 UTC 2026 - bob@example.com\n\n- Update to 2.0\n";
-        let changed = "-------------------------------------------------------------------\nWed Dec 2 07:00:05 UTC 2026 - bob@example.com\n\n- Update to 2.1\n";
-        let expected = test_filing(entry);
+    fn pending_filing_mismatch_ignores_changes_entry() {
+        // The plan carries the generated template entry while the
+        // agent carries the real entry it generated from upstream,
+        // so the two are expected to differ — the validator already
+        // judged the branch entry, and a body difference here
+        // proves nothing about the filing. Every other field
+        // still compares.
+        let template = "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to version 2.0.\n- Update foo from 1.9 to 2.0.\n";
+        let generated = "-------------------------------------------------------------------\nWed Dec 2 07:00:05 UTC 2026 - bob@example.com\n\n- Update to 2.0.\n  * No user-visible changes.\n";
+        let expected = test_filing(template);
         assert_eq!(
-            pending_filing_mismatch(&expected, &test_filing(redated)),
+            pending_filing_mismatch(&expected, &test_filing(generated)),
             None
-        );
-        assert_eq!(
-            pending_filing_mismatch(&expected, &test_filing(changed)),
-            Some("changes_entry")
         );
     }
 

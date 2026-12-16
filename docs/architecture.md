@@ -916,14 +916,31 @@ not queued. An unknown date, or a failed date fetch, keeps the string verdict.
   are fixed at the cause. Info-severity findings stay informational.
 - Pre-submit checks, one call, one verdict: target, tracked,
   skill-scripts, source_validator, download_files, rpmspec, prep,
-  spec-cleaner, changelog-validate, changes-guard, build-summary,
-  spec-notices, spec-header, spec-comments, patch-tags,
-  changes-entry. The list is the skill's `gate.sh` at the merged
+  spec-cleaner, changelog-validate, branch-attestation,
+  adversarial-audit, build-summary,
+  spec-notices, spec-header, spec-comments, patch-tags.
+  The list is the skill's `gate.sh` at the merged
   skill state: `changes-patches` is gone —
   the patch-mention rule is rule V4 of `geectl changelog validate`
   — and `source-binaries` is gone with the gate's `--rpms` flow
   (a shipped prebuilt binary is refused by the RPM check over the
-  built RPMs). A check that ends UNKNOWN (host
+  built RPMs). `changes-guard` and `changes-entry` are gone too:
+  they demanded the branch `.changes` entry match the plan's
+  generated template entry, but the executor generates the real
+  entry from upstream (`geectl changelog generate`, TODO filled
+  in), so the two can never match — `geectl changelog validate`
+  is the only changelog gate. The audit and the branch step stay
+  mandatory independently of the template text:
+  `adversarial-audit` passes only when the executor attested the
+  adversarial-audit step, `branch-attestation` only when it
+  attested the branch step — an unattested step leaves its check
+  UNKNOWN and the run NOT-PROVEN. `changelog-validate` also
+  verifies the validated snapshot bytes against the stamped
+  listing hashes, so a branch that moved between the reads reads
+  UNKNOWN instead of stamping a tree it never validated. The
+  Leap 16.0 arm validates against the pool base branch it files
+  against, so its target-dependent rules are judged instead of
+  skipped. A check that ends UNKNOWN (host
   limits) is "not proven on this host", never green.
 - `rpmspec` and `%prep` run only inside an OS-enforced sandbox (no
   network, read-only inputs, fresh HOME, empty env); without a

@@ -40,6 +40,10 @@ yanked = "deny"
 [sources]
 unknown-registry = "deny"
 unknown-git = "deny"
-# No git sources: the geectl library comes from crates.io; its
+# One git source, temporary: the geectl library is pinned to the main
+# branch until the 0.4.1 release carries the expected-refs API
+# (geectl #1256, merged but unreleased). Remove this allow when the
+# dependency switches back to a crates.io version pin. The geectl
 # OBS surface (Factory reads, devel lookup, open-SR check, SR filing)
 # lives in geectl.
+allow-git = ["https://github.com/geckonia/geectl"]

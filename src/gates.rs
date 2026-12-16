@@ -26,13 +26,17 @@
 //! the runtime capability surface is a geectl item (G-193-1),
 //! not this module.
 //!
-//! The check list is the skill's 16 red-able checks, in `gate.sh`
+//! The check list is the skill's 14 red-able checks, in `gate.sh`
 //! order — `target`, `tracked`, `skill-scripts`, `parse-surface`
 //! (never red), `source_validator`, `download_files`, `rpmspec`,
-//! `prep`, `spec-cleaner`, `changelog-validate`, `changes-guard`,
+//! `prep`, `spec-cleaner`, `changelog-validate`,
 //! `changes-range` (note only), `build-summary`, `spec-notices`,
-//! `spec-header`, `spec-comments`, `patch-tags`, `changes-entry`.
-//! Two checks the old 18-check inventory carried are gone, and the
+//! `spec-header`, `spec-comments`, `patch-tags` — plus two
+//! daemon-side attestation checks, `branch-attestation` and
+//! `adversarial-audit`, which keep the executor's branch and
+//! adversarial-audit attestations mandatory independently of
+//! template text (see below). Sixteen red-able checks in all.
+//! Four checks the old 18-check inventory carried are gone, and the
 //! inventory is pinned to the merged skill state: `changes-patches` left
 //! — the patch-mention rule is now rule V4 (`patches-mentioned-in-changelog`)
 //! of `geectl changelog validate`, judged by that leaf with target
@@ -40,7 +44,18 @@
 //! in skill commit `69f0708` with the gate's `--rpms` flow: a
 //! shipped prebuilt binary is refused by the RPM check over the
 //! built RPMs, which is the stamp's separable RPM-check
-//! sub-record, not a gate check.
+//! sub-record, not a gate check. `changes-guard` and
+//! `changes-entry` left too: they demanded the branch `.changes`
+//! entry match the plan's generated template entry, but the
+//! executor generates the real entry from upstream (`geectl
+//! changelog generate`, TODO filled in), so the two can never
+//! match — `geectl changelog validate` over the branch snapshot
+//! is the only changelog gate. Their attestation half did not
+//! leave with them: `branch-attestation` and `adversarial-audit`
+//! read Pass only on the executor's attested branch and
+//! adversarial-audit steps, so a run no executor audited stays
+//! NOT-PROVEN and stamps nothing, however clean the changelog
+//! validation reads.
 //! A gate that ends UNKNOWN-not-red (host limits: `rpmspec` and
 //! `%prep` execute package code, so without an OS-enforced sandbox
 //! on the host they end UNKNOWN) surfaces as "not proven on this
@@ -73,7 +88,7 @@ use crate::dry_run::DryRun;
 use crate::factory::parse_spec_version;
 use crate::notify::strip_newlines;
 use crate::queue::{GateBuild, Queue, QueueEntry};
-use geectl::changelog::validate::{Rule, ValidationReport};
+use geectl::changelog::validate::{ExpectedRefs, Rule, ValidationReport};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
 use geectl::validators::{ChangelogValidator, EffectivePackage, SourceValidator, ValidationCtx};
 use std::collections::BTreeMap;
@@ -101,9 +116,16 @@ pub enum GateCheck {
     /// spec-cleaner in full mode is clean.
     SpecCleaner,
     /// The `.changes` entries validate (`geectl changelog validate`).
+    /// This is the only changelog gate: the executor generates the
+    /// real entry from upstream (`geectl changelog generate`, TODO
+    /// filled in) and the validator judges it.
     ChangelogValidate,
-    /// The `.changes` guard (one entry per SR, net change) passes.
-    ChangesGuard,
+    /// The executor attested the branch step: the branch tree the
+    /// gate reads is one the executor claims to have built.
+    BranchAttestation,
+    /// The executor attested the adversarial-audit step: an
+    /// independent grader reviewed the exact final diff.
+    AdversarialAudit,
     /// The build summary is clean (only with a build log).
     BuildSummary,
     /// The spec notices (rpmlint notices in the spec) are sound.
@@ -114,8 +136,6 @@ pub enum GateCheck {
     SpecComments,
     /// The patch tags are sound.
     PatchTags,
-    /// The `.changes` entry describes the net change.
-    ChangesEntry,
     /// The parse surface (always rc 0, never red).
     ParseSurface,
     /// The changes range (a note, never red).
@@ -135,13 +155,13 @@ impl GateCheck {
             GateCheck::Prep => "prep",
             GateCheck::SpecCleaner => "spec-cleaner",
             GateCheck::ChangelogValidate => "changelog-validate",
-            GateCheck::ChangesGuard => "changes-guard",
+            GateCheck::BranchAttestation => "branch-attestation",
+            GateCheck::AdversarialAudit => "adversarial-audit",
             GateCheck::BuildSummary => "build-summary",
             GateCheck::SpecNotices => "spec-notices",
             GateCheck::SpecHeader => "spec-header",
             GateCheck::SpecComments => "spec-comments",
             GateCheck::PatchTags => "patch-tags",
-            GateCheck::ChangesEntry => "changes-entry",
             GateCheck::ParseSurface => "parse-surface",
             GateCheck::ChangesRange => "changes-range",
         }
@@ -156,7 +176,8 @@ impl GateCheck {
 
     /// The full check list, in the skill's (`gate.sh`) order:
     /// `parse-surface` runs 4th, right after `skill-scripts`, and
-    /// `changes-range` runs as a note right after `changes-guard`.
+    /// `changes-range` runs as a note right after
+    /// `changelog-validate`.
     pub fn all() -> Vec<GateCheck> {
         vec![
             GateCheck::Target,
@@ -169,14 +190,14 @@ impl GateCheck {
             GateCheck::Prep,
             GateCheck::SpecCleaner,
             GateCheck::ChangelogValidate,
-            GateCheck::ChangesGuard,
+            GateCheck::BranchAttestation,
+            GateCheck::AdversarialAudit,
             GateCheck::ChangesRange,
             GateCheck::BuildSummary,
             GateCheck::SpecNotices,
             GateCheck::SpecHeader,
             GateCheck::SpecComments,
             GateCheck::PatchTags,
-            GateCheck::ChangesEntry,
         ]
     }
 }
@@ -595,7 +616,11 @@ fn scoped_validator_represents(options: &ValidateOptions<'_>) -> bool {
 /// files-referenced-in-spec (the validator drops it by design —
 /// the source-files validator owns it, which the daemon does not
 /// run; the daemon's snapshots carry only spec plus changes, so
-/// it cannot fire there).
+/// it cannot fire there), and the completeness half of
+/// bug-references (the validator runs with no expected refs, so
+/// a missing expected id never fires there — only the
+/// completeness findings are carried over, never the format
+/// half, which the validator judges itself).
 ///
 /// Options the scoped validator cannot represent keep the
 /// original unscoped validation instead of the scoped merge:
@@ -635,8 +660,10 @@ pub fn validate_changelog_snapshots(
     target: Option<&PackageSnapshot>,
     options: &ValidateOptions<'_>,
     planned_version: &str,
+    expected: &ExpectedRefs<'_>,
 ) -> CheckOutcome {
-    let report = geectl::changelog::validate::validate(local, target, options);
+    let report =
+        geectl::changelog::validate::validate_with_expected_refs(local, target, options, expected);
     // The kept findings, as (rule, message) pairs. When the
     // caller's options are representable by the scoped validator
     // (see [`scoped_validator_represents`]), the scoped
@@ -672,12 +699,26 @@ pub fn validate_changelog_snapshots(
             .map(|finding| (finding.rule.to_string(), finding.message))
             .collect();
         for finding in &report.findings {
-            if matches!(
-                finding.rule,
-                Rule::EntryAuthorMatchesSubmitter
-                    | Rule::UpstreamReleases
-                    | Rule::FilesReferencedInSpec
-            ) {
+            // The scoped validator runs with no expected refs, so
+            // the completeness half of bug-references never fires
+            // there: its findings are carried over from the
+            // unscoped report, named by the leaf's own wording
+            // ("do not mention expected"). The format half stays
+            // with the scoped run — carrying it over too would
+            // duplicate what the scoped run already emitted, and
+            // the dedup below would not catch it (the two
+            // renderings differ: the scoped findings carry no
+            // file:line prefix).
+            let bug_references_completeness = finding.rule == Rule::BugReferences
+                && finding.message.contains("do not mention expected");
+            if bug_references_completeness
+                || matches!(
+                    finding.rule,
+                    Rule::EntryAuthorMatchesSubmitter
+                        | Rule::UpstreamReleases
+                        | Rule::FilesReferencedInSpec
+                )
+            {
                 let carried = (
                     finding.rule.id().to_string(),
                     format!("{}:{}: {}", finding.file, finding.line, finding.message),
@@ -998,6 +1039,7 @@ pub fn pool_gate_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn all_pass() -> Vec<(GateCheck, CheckOutcome)> {
         GateCheck::all()
@@ -1260,24 +1302,32 @@ mod tests {
         assert!(!GateCheck::ChangesRange.is_red_able());
         // The order is gate.sh's: parse-surface runs 4th, right
         // after skill-scripts, and changes-range runs as a note
-        // right after changes-guard.
+        // after changelog-validate — with the two daemon-side
+        // attestation checks between them.
         assert_eq!(all[3], GateCheck::ParseSurface);
         assert_eq!(all[9], GateCheck::ChangelogValidate);
+        assert_eq!(all[10], GateCheck::BranchAttestation);
+        assert_eq!(all[11], GateCheck::AdversarialAudit);
         assert_eq!(
             all.iter()
                 .position(|c| *c == GateCheck::ChangesRange)
                 .unwrap(),
             all.iter()
-                .position(|c| *c == GateCheck::ChangesGuard)
+                .position(|c| *c == GateCheck::ChangelogValidate)
                 .unwrap()
-                + 1
+                + 3
         );
-        // The two checks the old inventory carried are gone:
+        // The four checks the old inventory carried are gone:
         // `changes-patches` is rule V4 of `changelog-validate`
-        // now, and `source-binaries` left with the gate's --rpms
-        // flow — neither name survives in the list.
+        // now, `source-binaries` left with the gate's --rpms
+        // flow, and `changes-guard` / `changes-entry` left with
+        // the plan-entry match — `geectl changelog validate` is
+        // the only changelog gate. None of the names survives
+        // in the list.
         assert!(!all.iter().any(|c| c.name() == "changes-patches"));
         assert!(!all.iter().any(|c| c.name() == "source-binaries"));
+        assert!(!all.iter().any(|c| c.name() == "changes-guard"));
+        assert!(!all.iter().any(|c| c.name() == "changes-entry"));
     }
 
     fn gate_files() -> BTreeMap<String, String> {
@@ -1521,7 +1571,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            validate_changelog_snapshots(&local, Some(&target), &options, "1.1"),
+            validate_changelog_snapshots(
+                &local,
+                Some(&target),
+                &options,
+                "1.1",
+                &ExpectedRefs::default()
+            ),
             CheckOutcome::Pass
         );
         let _ = std::fs::remove_dir_all(&local_dir);
@@ -1542,7 +1598,13 @@ mod tests {
             expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
             ..Default::default()
         };
-        match validate_changelog_snapshots(&local, Some(&target), &options, "2.0") {
+        match validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &options,
+            "2.0",
+            &ExpectedRefs::default(),
+        ) {
             CheckOutcome::Note { detail } => {
                 assert!(
                     detail.contains("upstream-releases"),
@@ -1562,7 +1624,13 @@ mod tests {
         let (local_dir, target_dir) = changelog_pair(true);
         let local = PackageSnapshot::from_dir(&local_dir).expect("local snapshot");
         let target = PackageSnapshot::from_dir(&target_dir).expect("target snapshot");
-        match validate_changelog_snapshots(&local, Some(&target), &validate_options(), "1.1") {
+        match validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &validate_options(),
+            "1.1",
+            &ExpectedRefs::default(),
+        ) {
             CheckOutcome::Note { detail } => {
                 assert!(
                     detail.contains("entry-author-matches-submitter"),
@@ -1581,7 +1649,13 @@ mod tests {
         let local = PackageSnapshot::from_dir(&local_dir).expect("local snapshot");
         let target = PackageSnapshot::from_dir(&target_dir).expect("target snapshot");
         assert_eq!(
-            validate_changelog_snapshots(&local, Some(&target), &validate_options_full(), "1.1"),
+            validate_changelog_snapshots(
+                &local,
+                Some(&target),
+                &validate_options_full(),
+                "1.1",
+                &ExpectedRefs::default()
+            ),
             CheckOutcome::Pass
         );
         let _ = std::fs::remove_dir_all(&local_dir);
@@ -1666,7 +1740,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            validate_changelog_snapshots(&local, Some(&target), &options, "1.1"),
+            validate_changelog_snapshots(
+                &local,
+                Some(&target),
+                &options,
+                "1.1",
+                &ExpectedRefs::default()
+            ),
             CheckOutcome::Pass
         );
     }
@@ -1681,7 +1761,13 @@ mod tests {
             expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
             ..Default::default()
         };
-        match validate_changelog_snapshots(&local, Some(&target), &options, "1.1") {
+        match validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &options,
+            "1.1",
+            &ExpectedRefs::default(),
+        ) {
             CheckOutcome::Fail { reason } => {
                 assert!(
                     reason.contains("changes-file-format"),
@@ -1771,7 +1857,8 @@ mod tests {
             expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
             ..Default::default()
         };
-        match validate_changelog_snapshots(&local, None, &options, "1.1") {
+        match validate_changelog_snapshots(&local, None, &options, "1.1", &ExpectedRefs::default())
+        {
             CheckOutcome::Fail { reason } => {
                 assert!(
                     reason.contains("separator is 60 dashes"),
@@ -1794,7 +1881,13 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            validate_changelog_snapshots(&local, Some(&target), &options, "1.1"),
+            validate_changelog_snapshots(
+                &local,
+                Some(&target),
+                &options,
+                "1.1",
+                &ExpectedRefs::default()
+            ),
             CheckOutcome::Pass
         );
     }
@@ -1821,11 +1914,79 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(
-                validate_changelog_snapshots(&local, Some(&target), &options, "1.0"),
+                validate_changelog_snapshots(
+                    &local,
+                    Some(&target),
+                    &options,
+                    "1.0",
+                    &ExpectedRefs::default()
+                ),
                 CheckOutcome::Pass,
                 "allowed={downgrade_allowed} deferred={downgrade_deferred}"
             );
         }
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_fails_when_the_rewritten_entry_drops_a_claimed_cve() {
+        // plusky CR on #753 (and the OCR NO-GO on 781e638): the
+        // snapshot checks received no claimed CVEs, so a rewritten
+        // branch entry missing one claimed id passed even when the
+        // older history still contained it. The expected-refs
+        // completeness half judges the submission's newest entry
+        // only — a mention in frozen history never satisfies it.
+        let (local, target) = release_pair(
+            "1.1",
+            "1.0",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.\n",
+            "- Update to 1.0.\n  * Fix CVE-2026-12345.\n",
+        );
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        let expected_cves: BTreeSet<String> = ["CVE-2026-12345".to_string()].into_iter().collect();
+        let expected = ExpectedRefs {
+            cves: Some(&expected_cves),
+            bugs: None,
+        };
+        match validate_changelog_snapshots(&local, Some(&target), &options, "1.1", &expected) {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.contains("do not mention expected CVE-2026-12345"),
+                    "fail names the missing claimed CVE: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the dropped claimed CVE, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_passes_when_the_rewritten_entry_names_the_claimed_cve() {
+        // The same submission with the claimed CVE cited in the
+        // rewritten entry passes: the completeness half is
+        // satisfied by the submission's own entry.
+        let (local, target) = release_pair(
+            "1.1",
+            "1.0",
+            "- Update to 1.1.\n  * Fix CVE-2026-12345.\n",
+            "- Update to 1.0.\n  * Fix the crash when opening an empty file.\n",
+        );
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        let expected_cves: BTreeSet<String> = ["CVE-2026-12345".to_string()].into_iter().collect();
+        let expected = ExpectedRefs {
+            cves: Some(&expected_cves),
+            bugs: None,
+        };
+        assert_eq!(
+            validate_changelog_snapshots(&local, Some(&target), &options, "1.1", &expected),
+            CheckOutcome::Pass
+        );
     }
 
     /// A `.changes` pair for the upstream-releases sub-cases the
@@ -1905,7 +2066,13 @@ mod tests {
             expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
             ..Default::default()
         };
-        match validate_changelog_snapshots(&local, Some(&target), &options, "1.0") {
+        match validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &options,
+            "1.0",
+            &ExpectedRefs::default(),
+        ) {
             CheckOutcome::Fail { reason } => {
                 assert!(
                     reason.starts_with("upstream-releases (1 finding):"),
@@ -1933,7 +2100,13 @@ mod tests {
             expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
             ..Default::default()
         };
-        match validate_changelog_snapshots(&local, Some(&target), &options, "1.1") {
+        match validate_changelog_snapshots(
+            &local,
+            Some(&target),
+            &options,
+            "1.1",
+            &ExpectedRefs::default(),
+        ) {
             CheckOutcome::Fail { reason } => {
                 assert!(
                     reason.starts_with("upstream-releases (1 finding):"),
