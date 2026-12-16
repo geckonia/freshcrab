@@ -25,6 +25,7 @@
 //! escalated until a newer upstream version arrives (a new update) or a
 //! human clears it.
 
+use crate::build_observation::BuildObservation;
 use crate::cli::HEARTBEAT_STEPS;
 use crate::config::{AgentBackend, Priority};
 use crate::discovery::{LegOutcome, UnknownItem};
@@ -1614,6 +1615,17 @@ pub struct QueueEntry {
     /// Queue files without a `spawn_record` field load with `None`.
     #[serde(default)]
     pub spawn_record: Option<SpawnRecord>,
+    /// The latest OBS build observation for the worker branch
+    /// (#743): the branch build's per-repository/architecture
+    /// states as display data, keyed by the run that produced
+    /// them. Display-only: it never feeds the dispatch gate,
+    /// the wait judge or `GateStamp`. None until a cycle
+    /// observes a live run's branch; the observation survives
+    /// the run as last-known data, labelled by its age. Queue
+    /// files without a `build_observation` field load with
+    /// `None`; omitted from the serialized store while none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build_observation: Option<BuildObservation>,
     /// The append-only per-entry event journal (#632): board
     /// transitions recorded through `freshcrab event`, escalations,
     /// decisions, and claims, oldest first, capped at
@@ -1896,6 +1908,7 @@ impl QueueEntry {
             testing_graduation_streak: 0,
             testing_graduated: false,
             spawn_record: None,
+            build_observation: None,
             events: Vec::new(),
             escalation_notified: None,
             escalation_pending: None,
@@ -6795,6 +6808,103 @@ impl Queue {
         }
         entry.updated_at = now_iso();
         Ok(())
+    }
+
+    /// Record a branch-build observation for the entry (#743):
+    /// the observation binds only when the entry's live run
+    /// still carries the observation's run id and the lock's
+    /// progress still names the observation's branch project.
+    /// A late observation for a replaced run returns false and
+    /// records nothing. The entry's `updated_at` moves: the
+    /// observation is store state, and the dashboard reads the
+    /// store.
+    pub fn record_build_observation(
+        &mut self,
+        package: &str,
+        instance: &str,
+        observation: BuildObservation,
+    ) -> bool {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+        else {
+            return false;
+        };
+        let run_matches = entry
+            .spawn_record
+            .as_ref()
+            .is_some_and(|spawn| spawn.run_id == observation.run_id);
+        let project_matches = entry.lock.as_ref().is_some_and(|lock| {
+            lock.progress.branch_project.as_deref() == Some(observation.project.as_str())
+        });
+        if !run_matches || !project_matches {
+            return false;
+        }
+        entry.build_observation = Some(observation);
+        entry.updated_at = now_iso();
+        true
+    }
+
+    /// Mark a failed branch-build read for the entry (#743):
+    /// the last-known rows stay, with the error and a stale
+    /// mark; when no rows were ever read, an error-only
+    /// observation records the failure instead of silence.
+    /// Returns false when the entry's live run no longer
+    /// carries the run id, so a late failure never marks a
+    /// replaced run's observation.
+    pub fn mark_build_observation_failed(
+        &mut self,
+        package: &str,
+        instance: &str,
+        run_id: &str,
+        project: &str,
+        error: String,
+        now: u64,
+    ) -> bool {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+        else {
+            return false;
+        };
+        let run_matches = entry
+            .spawn_record
+            .as_ref()
+            .is_some_and(|spawn| spawn.run_id == run_id);
+        let project_matches = entry
+            .lock
+            .as_ref()
+            .is_some_and(|lock| lock.progress.branch_project.as_deref() == Some(project));
+        if !run_matches || !project_matches {
+            return false;
+        }
+        match &mut entry.build_observation {
+            Some(observation) => {
+                observation.incomplete = true;
+                observation.error = Some(error);
+                observation.error_at = Some(now);
+            }
+            None => {
+                entry.build_observation = Some(BuildObservation {
+                    run_id: run_id.to_string(),
+                    instance: instance.to_string(),
+                    project: project.to_string(),
+                    package: package.to_string(),
+                    revision: None,
+                    observed_at: now,
+                    rows: Vec::new(),
+                    incomplete: true,
+                    error: Some(error),
+                    error_at: Some(now),
+                    omitted: 0,
+                    package_url: None,
+                });
+            }
+        }
+        entry.updated_at = now_iso();
+        true
     }
 
     /// Release the assignment lock on the entry for `package`.

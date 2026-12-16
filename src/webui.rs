@@ -97,6 +97,7 @@ use geectl::config as geectl_config;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Serialize;
 
+use crate::build_observation::BuildObservation;
 use crate::config::{load_config, set_priority_override, valid_override_handle, Config, Priority};
 use crate::daemon::{effective_dry_run, PollSummary};
 use crate::dry_run::DryRun;
@@ -2464,6 +2465,14 @@ struct QueueRow {
     cooldown_remaining_secs: Option<u64>,
     /// Seconds of grace remaining, while a grace is running.
     grace_remaining_secs: Option<u64>,
+    /// The branch-build observation for an updater entry (#743):
+    /// counts, rows, age and the trusted OBS link, straight from
+    /// the store, so the read API carries it with no forge read
+    /// in a request handler. None for review records and for
+    /// entries with no observation. The dashboard table does not
+    /// render it — the running section carries the counts and
+    /// the item page the rows.
+    build_observation: Option<BuildObservation>,
 }
 
 /// The queue an updater entry belongs to (§2.3). Precedence is
@@ -2602,6 +2611,7 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config, now:
         lock_step: entry.lock.as_ref().and_then(|lock| lock.step.clone()),
         cooldown_remaining_secs: None,
         grace_remaining_secs: None,
+        build_observation: entry.build_observation.clone(),
     }
 }
 
@@ -2653,6 +2663,7 @@ fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
             None
         },
         grace_remaining_secs: remaining_secs(record.grace_until.as_deref(), now),
+        build_observation: None,
     }
 }
 
@@ -3202,13 +3213,34 @@ fn render_in_progress_section(snapshot: &QueueSnapshot) -> String {
     out.push_str("<ul>\n");
     for (entry, lock) in entries {
         let step = lock.step.as_deref().unwrap_or("no step yet");
-        out.push_str(&format!(
-            "<li><a href=\"{}\">{}</a> in progress &mdash; {} &mdash; {}</li>\n",
+        let mut line = format!(
+            "<li><a href=\"{}\">{}</a> in progress &mdash; {} &mdash; {}",
             escape_html(&item_href_updater(entry)),
             escape_html(&entry.package),
             escape_html(&lock.locked_by),
             escape_html(step),
-        ));
+        );
+        // The branch-build counts and age (#743): a worker
+        // waiting on OBS reads differently from a failed build
+        // or a clean gate. The age reads the snapshot stamp,
+        // the same clock the rest of the page uses.
+        if let Some(observation) = &entry.build_observation {
+            let counts = observation.counts();
+            line.push_str(&format!(
+                " &mdash; builds: {} pending, {} running, {} succeeded, {} failed, {} unknown ({})",
+                counts.pending,
+                counts.running,
+                counts.succeeded,
+                counts.failed,
+                counts.unknown,
+                age_text(&observation.observed_at.to_string(), snapshot.snapshot_at),
+            ));
+            if observation.incomplete {
+                line.push_str(" &mdash; incomplete");
+            }
+        }
+        line.push_str("</li>\n");
+        out.push_str(&line);
     }
     for (record, lock) in records {
         let step = lock.step.as_deref().unwrap_or("no step yet");
@@ -3594,6 +3626,90 @@ fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
 /// The item page (§2.4): the key fields as a readable list, the
 /// forge link, and the full record as JSON, so every field is
 /// present. Values are store-read, labelled as such.
+/// The branch-build observation block for one updater item
+/// (#743): the counts, the per-cell rows, the observation age
+/// with its exact UTC, and the trusted OBS link when the
+/// instance is the default OBS. Everything renders from the
+/// stored observation — no forge read in the handler — and
+/// every value is escaped. A revision that cannot be linked is
+/// shown as unlinked, never as the run's current build; missing
+/// evidence reads unknown, never success.
+fn render_build_observation(observation: &BuildObservation, now: u64) -> String {
+    let counts = observation.counts();
+    let mut out = String::new();
+    out.push_str("<h2>Build observation (store-read)</h2>\n");
+    out.push_str("<dl>\n");
+    item_field(&mut out, "Branch project", &observation.project);
+    item_field(&mut out, "Package", &observation.package);
+    item_field(&mut out, "Instance", &observation.instance);
+    match &observation.revision {
+        Some(revision) if !revision.is_empty() => {
+            item_field(&mut out, "Revision", revision);
+        }
+        _ => {
+            item_field(&mut out, "Revision", "not linked to a run revision");
+        }
+    }
+    item_field(
+        &mut out,
+        "Observed",
+        &format!(
+            "{} ({})",
+            age_text(&observation.observed_at.to_string(), now),
+            format_cycle_time(&observation.observed_at.to_string())
+        ),
+    );
+    item_field(
+        &mut out,
+        "Builds",
+        &format!(
+            "{} pending, {} running, {} succeeded, {} failed, {} unknown",
+            counts.pending, counts.running, counts.succeeded, counts.failed, counts.unknown
+        ),
+    );
+    if observation.incomplete {
+        item_field(
+            &mut out,
+            "Incomplete",
+            &observation
+                .error
+                .as_deref()
+                .map(|error| format!("showing last-known rows; last read failed: {error}"))
+                .unwrap_or_else(|| "showing last-known rows".to_string()),
+        );
+    }
+    if observation.omitted > 0 {
+        item_field(
+            &mut out,
+            "Omitted",
+            &format!("{} further rows beyond the cap", observation.omitted),
+        );
+    }
+    out.push_str("</dl>\n");
+    if let Some(url) = &observation.package_url {
+        out.push_str(&format!(
+            "<p>OBS: <a href=\"{}\">{}</a></p>\n",
+            escape_html(url),
+            escape_html(url)
+        ));
+    }
+    if observation.rows.is_empty() {
+        out.push_str("<p>No build cells recorded.</p>\n");
+    } else {
+        out.push_str("<table><thead><tr><th>Repository</th><th>Architecture</th><th>Status</th></tr></thead>\n<tbody>\n");
+        for row in &observation.rows {
+            out.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td></tr>\n",
+                escape_html(&row.repository),
+                escape_html(&row.arch),
+                escape_html(&row.state),
+            ));
+        }
+        out.push_str("</tbody></table>\n");
+    }
+    out
+}
+
 fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> String {
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>freshcrab item</title>\n<style>body{font-family:sans-serif;margin:1em;max-width:1200px}.store-read{color:#555}dt{font-weight:bold}dd{margin:0 0 4px 1em}</style></head>\n<body>\n");
@@ -3653,6 +3769,9 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                 );
             }
             out.push_str("</dl>\n");
+            if let Some(observation) = &entry.build_observation {
+                out.push_str(&render_build_observation(observation, snapshot.snapshot_at));
+            }
             if let Some(link) = forge_link_entry(entry) {
                 out.push_str(&format!(
                     "<p>Forge: <a href=\"{}\">{}</a></p>\n",
@@ -4599,6 +4718,7 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build_observation::BuildObservationRow;
     use crate::dispatcher::ForgeDispatchCounts;
     use crate::observer::TokenAttribution;
     use crate::queue::{
@@ -4610,6 +4730,59 @@ mod tests {
 
     fn test_entry(package: &str, kind: UpdateKind) -> QueueEntry {
         QueueEntry::new(package, "1.0", "1.1", "test", &Target::Factory, kind)
+    }
+
+    /// A branch-build observation two minutes old: one pending,
+    /// one running, two succeeded, one failed, one unknown.
+    fn test_observation() -> BuildObservation {
+        BuildObservation {
+            run_id: "run-1".to_string(),
+            instance: String::new(),
+            project: "home:worker:branches:factory".to_string(),
+            package: "alpha".to_string(),
+            revision: Some("abc123srcmd5".to_string()),
+            observed_at: 1_700_000_000 - 120,
+            rows: vec![
+                BuildObservationRow {
+                    repository: "openSUSE_Factory".to_string(),
+                    arch: "x86_64".to_string(),
+                    state: "succeeded".to_string(),
+                },
+                BuildObservationRow {
+                    repository: "openSUSE_Factory".to_string(),
+                    arch: "aarch64".to_string(),
+                    state: "running".to_string(),
+                },
+                BuildObservationRow {
+                    repository: "openSUSE_Tumbleweed".to_string(),
+                    arch: "x86_64".to_string(),
+                    state: "failed".to_string(),
+                },
+                BuildObservationRow {
+                    repository: "openSUSE_Tumbleweed".to_string(),
+                    arch: "aarch64".to_string(),
+                    state: "pending".to_string(),
+                },
+                BuildObservationRow {
+                    repository: "15.6".to_string(),
+                    arch: "x86_64".to_string(),
+                    state: "unknown".to_string(),
+                },
+                BuildObservationRow {
+                    repository: "15.6".to_string(),
+                    arch: "aarch64".to_string(),
+                    state: "succeeded".to_string(),
+                },
+            ],
+            incomplete: false,
+            error: None,
+            error_at: None,
+            omitted: 0,
+            package_url: Some(
+                "https://build.opensuse.org/package/show/home:worker:branches:factory/alpha"
+                    .to_string(),
+            ),
+        }
     }
 
     fn test_record(reference: &str, instance: &str) -> ReviewRecord {
@@ -5329,6 +5502,177 @@ mod tests {
         );
         let beta = rows.iter().find(|row| row.handle == "beta").unwrap();
         assert!(!beta.priority_overridden);
+    }
+
+    #[test]
+    fn in_progress_section_shows_build_counts_and_age() {
+        let mut snapshot = canned_snapshot();
+        let mut working = test_entry("working", UpdateKind::Routine);
+        working.lock = Some(ItemLock::new("worker-1", 1_700_000_000));
+        working.build_observation = Some(test_observation());
+        snapshot.entries.push(working);
+        let config = canned_config();
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::from_query(&parse_query("")),
+            Some(&HashSet::new()),
+            &CycleStatus::default(),
+            None,
+        );
+        assert!(
+            html.contains(
+                "builds: 1 pending, 1 running, 2 succeeded, 1 failed, 1 unknown (2m ago)"
+            ),
+            "running section carries the build counts and age:\n{html}"
+        );
+        // The locked review record carries no observation, so the
+        // counts appear exactly once.
+        assert_eq!(html.matches("builds:").count(), 1);
+    }
+
+    #[test]
+    fn in_progress_section_marks_incomplete_observation() {
+        let mut snapshot = canned_snapshot();
+        let mut working = test_entry("working", UpdateKind::Routine);
+        working.lock = Some(ItemLock::new("worker-1", 1_700_000_000));
+        let mut observation = test_observation();
+        observation.incomplete = true;
+        observation.error = Some("read timed out".to_string());
+        working.build_observation = Some(observation);
+        snapshot.entries.push(working);
+        let config = canned_config();
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::from_query(&parse_query("")),
+            Some(&HashSet::new()),
+            &CycleStatus::default(),
+            None,
+        );
+        assert!(
+            html.contains("builds: 1 pending, 1 running, 2 succeeded, 1 failed, 1 unknown (2m ago) &mdash; incomplete"),
+            "an incomplete observation says so in the running section:\n{html}"
+        );
+    }
+
+    #[test]
+    fn item_page_shows_build_observation_rows_and_link() {
+        let mut snapshot = canned_snapshot();
+        let mut working = test_entry("working", UpdateKind::Routine);
+        working.build_observation = Some(test_observation());
+        snapshot.entries.push(working);
+        let config = canned_config();
+        let response = route_test(
+            &get("/item?kind=updater&package=working&instance="),
+            &snapshot,
+            &config,
+        );
+        assert_eq!(response.status, 200);
+        assert!(response
+            .body
+            .contains("<h2>Build observation (store-read)</h2>"));
+        assert!(response.body.contains(
+            "<dt>Builds</dt><dd>1 pending, 1 running, 2 succeeded, 1 failed, 1 unknown</dd>"
+        ));
+        assert!(response
+            .body
+            .contains("<dt>Revision</dt><dd>abc123srcmd5</dd>"));
+        assert!(response.body.contains("2m ago (2023-11-14T22:11:20Z)"));
+        assert!(response
+            .body
+            .contains("<td>openSUSE_Factory</td><td>x86_64</td><td>succeeded</td>"));
+        assert!(response
+            .body
+            .contains("<td>openSUSE_Tumbleweed</td><td>x86_64</td><td>failed</td>"));
+        assert!(response.body.contains(
+            "href=\"https://build.opensuse.org/package/show/home:worker:branches:factory/alpha\""
+        ));
+    }
+
+    #[test]
+    fn item_page_marks_unlinked_revision_and_failed_read() {
+        let mut snapshot = canned_snapshot();
+        let mut working = test_entry("working", UpdateKind::Routine);
+        let mut observation = test_observation();
+        observation.revision = None;
+        observation.incomplete = true;
+        observation.error = Some("read timed out".to_string());
+        observation.error_at = Some(1_700_000_000 - 60);
+        working.build_observation = Some(observation);
+        snapshot.entries.push(working);
+        let config = canned_config();
+        let response = route_test(
+            &get("/item?kind=updater&package=working&instance="),
+            &snapshot,
+            &config,
+        );
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("not linked to a run revision"));
+        assert!(response
+            .body
+            .contains("showing last-known rows; last read failed: read timed out"));
+        // The rows are still shown, not hidden by the failure.
+        assert!(response
+            .body
+            .contains("<td>openSUSE_Factory</td><td>x86_64</td><td>succeeded</td>"));
+    }
+
+    #[test]
+    fn item_page_notes_omitted_build_rows() {
+        let mut snapshot = canned_snapshot();
+        let mut working = test_entry("working", UpdateKind::Routine);
+        let mut observation = test_observation();
+        observation.omitted = 3;
+        working.build_observation = Some(observation);
+        snapshot.entries.push(working);
+        let config = canned_config();
+        let response = route_test(
+            &get("/item?kind=updater&package=working&instance="),
+            &snapshot,
+            &config,
+        );
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("3 further rows beyond the cap"));
+    }
+
+    #[test]
+    fn item_page_without_observation_has_no_build_section() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let response = route_test(
+            &get("/item?kind=updater&package=alpha&instance="),
+            &snapshot,
+            &config,
+        );
+        assert_eq!(response.status, 200);
+        assert!(!response.body.contains("Build observation"));
+    }
+
+    #[test]
+    fn api_queue_row_carries_build_observation() {
+        let mut snapshot = canned_snapshot();
+        let mut working = test_entry("working", UpdateKind::Routine);
+        working.build_observation = Some(test_observation());
+        snapshot.entries.push(working);
+        let config = canned_config();
+        let response = route_test(&get("/api/queue"), &snapshot, &config);
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        let rows = json["rows"].as_array().unwrap();
+        let row = rows.iter().find(|row| row["handle"] == "working").unwrap();
+        let observation = &row["build_observation"];
+        assert_eq!(observation["package"], "alpha");
+        assert_eq!(observation["rows"].as_array().unwrap().len(), 6);
+        assert_eq!(
+            observation["package_url"],
+            "https://build.opensuse.org/package/show/home:worker:branches:factory/alpha"
+        );
+        // A review record carries no observation.
+        let record = rows.iter().find(|row| row["handle"] == "obs:1").unwrap();
+        assert!(record["build_observation"].is_null());
     }
 
     #[test]

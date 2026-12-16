@@ -14,6 +14,7 @@
 //! payload are logged, nothing is filed).
 
 pub mod atomic;
+pub mod build_observation;
 pub mod cleanup;
 pub mod cli;
 pub mod collectors;

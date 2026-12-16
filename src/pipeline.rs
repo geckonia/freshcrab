@@ -3397,6 +3397,33 @@ pub fn run_pipeline_once(
     // reviews, a filed forward saves the queue), so a second save
     // would persist nothing.
     queue.notifier().flush(dry_run);
+    // The branch-build observation step (#743): after the
+    // submitter flush, read the live OBS build matrix for
+    // entries with a locked run and a branch project, and
+    // record the display-only observation on the queue. Live
+    // runs only: a dry run plans nothing, and a report-only
+    // run must not touch the store. The step never fails the
+    // cycle: a failed read leaves the last-known rows with a
+    // stale mark. The daemon cycle mutex is held throughout,
+    // as it already is for the dispatcher's build-results
+    // reads.
+    if dry_run.live() && !config.report_only {
+        let source = PipelineBuildObservationSource::new(
+            obs,
+            &delta_obs,
+            submitter_filing_instance.clone(),
+            &gate_source,
+        );
+        let refresh = crate::build_observation::refresh_build_observations(
+            &mut *queue,
+            &source,
+            crate::queue::now_unix(),
+        );
+        eprintln!(
+            "build observations: refreshed {} entries, {} failed, {} skipped, {} deduplicated reads",
+            refresh.refreshed, refresh.failed, refresh.skipped, refresh.deduplicated
+        );
+    }
     eprintln!(
         "dispatched {} package(s), filed {} SR(s), {} planned, {} skipped, {} cap-stopped, {} escalated, {} stuck, {} parked, {} held",
         report.dispatched,
@@ -6226,6 +6253,108 @@ impl GateSource for PipelineGateSource<'_, '_> {
         let client = PullRequestClient::new(Some(obs), None);
         let results = client.build_results(&devel_project, &devel_package)?;
         Ok((results, devel_package))
+    }
+}
+
+/// The production branch-build observation source (#743):
+/// reads the live OBS build matrix for a worker branch project
+/// through the same per-instance clients the gate uses, plus the
+/// branch revision from the source listing. Lives in pipeline.rs
+/// because `PipelineGateSource` (and its devel resolution) is
+/// private to this file. Display-only: nothing here touches the
+/// gate, the wait judge or `GateStamp`.
+struct PipelineBuildObservationSource<'h, 'o> {
+    default_obs: &'o geectl::obs::ObsClient<'h>,
+    instance_obs: std::collections::HashMap<String, &'o geectl::obs::ObsClient<'h>>,
+    instance_urls: std::collections::HashMap<String, String>,
+    filing_alias: Option<String>,
+    gate_source: &'o PipelineGateSource<'h, 'o>,
+}
+
+impl<'h, 'o> PipelineBuildObservationSource<'h, 'o> {
+    fn new(
+        default_obs: &'o geectl::obs::ObsClient<'h>,
+        delta_obs: &'o std::collections::HashMap<String, (String, geectl::obs::ObsClient<'h>)>,
+        filing_alias: Option<String>,
+        gate_source: &'o PipelineGateSource<'h, 'o>,
+    ) -> Self {
+        PipelineBuildObservationSource {
+            default_obs,
+            instance_obs: delta_obs
+                .iter()
+                .map(|(alias, (_url, obs))| (alias.clone(), obs))
+                .collect(),
+            instance_urls: delta_obs
+                .iter()
+                .map(|(alias, (url, _obs))| (alias.clone(), url.clone()))
+                .collect(),
+            filing_alias,
+            gate_source,
+        }
+    }
+
+    /// The OBS client for one instance, resolved the way the
+    /// gate resolves a filing: the entry's instance client; for
+    /// an untagged instance the filing instance's client when
+    /// one is known, else the pipeline's own (default) client.
+    /// A tagged instance with no client is an error: the
+    /// observation fails closed for that entry instead of
+    /// reading another instance's builds.
+    fn client_for(&self, instance: &str) -> Result<&geectl::obs::ObsClient<'_>, GeectlError> {
+        if instance.is_empty() {
+            if let Some(alias) = &self.filing_alias {
+                if let Some(client) = self.instance_obs.get(alias) {
+                    return Ok(client);
+                }
+            }
+            return Ok(self.default_obs);
+        }
+        self.instance_obs.get(instance).copied().ok_or_else(|| {
+            GeectlError::new(
+                ErrorKind::ConfigError,
+                format!("no OBS client for instance {instance:?}"),
+            )
+        })
+    }
+}
+
+impl crate::build_observation::BuildObservationSource for PipelineBuildObservationSource<'_, '_> {
+    fn build_results(
+        &self,
+        instance: &str,
+        project: &str,
+        package: &str,
+    ) -> Result<BuildResults, GeectlError> {
+        let obs = self.client_for(instance)?;
+        let client = PullRequestClient::new(Some(obs), None);
+        client.build_results(project, package)
+    }
+
+    fn branch_revision(
+        &self,
+        instance: &str,
+        project: &str,
+        package: &str,
+    ) -> Result<Option<String>, GeectlError> {
+        let obs = self.client_for(instance)?;
+        Ok(obs.list_files(project, package, None, false)?.srcmd5)
+    }
+
+    fn devel_package(&self, entry: &QueueEntry) -> Result<Option<String>, GeectlError> {
+        let obs = self.client_for(&entry.instance)?;
+        let resolved = self.gate_source.devel_project(entry, &entry.package, obs)?;
+        Ok(resolved.map(|(_project, package)| package))
+    }
+
+    fn package_url(&self, instance: &str, project: &str, package: &str) -> Option<String> {
+        if instance.is_empty() {
+            return crate::notify::obs_package_url(project, package);
+        }
+        let url = self.instance_urls.get(instance)?;
+        match geectl::auth::same_api_url(url, geectl::obs::OBS_API_BASE) {
+            Ok(true) => crate::notify::obs_package_url(project, package),
+            _ => None,
+        }
     }
 }
 

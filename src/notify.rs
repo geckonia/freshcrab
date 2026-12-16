@@ -393,7 +393,7 @@ fn forge_web_base(
 /// package are built straight into the link line: a space, `?`,
 /// `#`, or newline in either would yield a malformed URL appended
 /// raw, so an unparsable pair links nothing.
-fn obs_package_url(project: &str, package: &str) -> Option<String> {
+pub(crate) fn obs_package_url(project: &str, package: &str) -> Option<String> {
     if is_url_path_segment(project) && is_url_path_segment(package) {
         Some(format!("{OBS_WEB_BASE}/package/show/{project}/{package}"))
     } else {
@@ -2502,6 +2502,7 @@ mod tests {
             testing_graduation_streak: 0,
             testing_graduated: false,
             spawn_record: None,
+            build_observation: None,
             events: Vec::new(),
             escalation_notified: None,
             escalation_pending: None,

@@ -805,6 +805,39 @@ queue twice) fails fast with a lock error and exits 1 — that run is
 skipped, not partial, and nothing is lost. Just re-run it; the next
 scheduled run picks the packages up.
 
+## OBS build progress on the dashboard
+
+Entries with a locked run and a branch project carry a display-only
+OBS build observation: the live build matrix for the worker branch,
+read once per cycle after the submitter flush. The dashboard's
+in-progress section shows the per-bucket counts and the observation
+age; the item page expands the repository/architecture rows, the
+branch revision, the observation time and the trusted OBS package
+link; the read API carries the same observation on the row
+(`GET /api/queue`, `build_observation`).
+
+```sh
+curl -s http://127.0.0.1:8080/api/queue | jq '.rows[] | select(.handle == "foo") | .build_observation'
+```
+
+Limitations:
+
+- Display only: observations never feed the gate, the wait judge or
+  `GateStamp`. A failed build never appears green — a cell with no
+  build outcome reads `unknown`, never `succeeded`.
+- One read per build per cycle, deduplicated across entries sharing
+  (instance, project, devel package); entries without a branch
+  project or a spawn record are skipped, and a read inside the
+  retry backoff (15 minutes after a failure) is skipped too.
+- A failed read leaves the last-known rows with an explicit stale
+  mark instead of clearing them. An observation for a replaced run
+  is discarded, and an observation whose revision cannot be linked
+  is shown as not current, never as the run's build.
+- The OBS link appears only for the default OBS instance; other
+  instances have no trusted web base, so no link is invented.
+- Rows are capped at 200 per observation; further rows are counted
+  as omitted, not silently dropped.
+
 ## Hotfix arrivals
 
 A hotfix arrival means a review record was graded FIXABLE: an
