@@ -77,6 +77,14 @@ time = { version = "0.3", default-features = false, features = ["parsing", "form
 # Regex for the scope predicates (src/scope.rs): the literal
 # Factory/Leap repo patterns and the optional widening patterns.
 regex = "1"
+# Lock-free published dashboard state (src/webui.rs): the daemon
+# publishes the snapshot + budget + cycle + poll as one Arc, and
+# the server thread loads it without taking any lock — a read
+# never 503s on a contended slot, and a decision refresh swaps
+# it in with an RCU update that cannot be silently skipped.
+# Its one transitive dependency (rustversion) is already in the
+# tree, so this adds no new crate to the lock.
+arc-swap = "1"
 # The OBS library: the Factory reads, the devel lookup, the open-SR
 # check, and SR filing all come from geectl.
 # Dependabot's weekly cargo updates propose each new geectl release

@@ -11517,14 +11517,12 @@ impl TodayActionUsage {
     }
 }
 
-/// Count today's landed review actions over `records`: the
-/// per-kind counts the budget caps and the status view shows,
-/// from the one `action_history` every landed action writes —
-/// no second store, no second window. An action whose name is
-/// none of the three kinds still counts in the total, like
-/// `can_spend` counted it before this helper existed.
-pub fn today_action_usage(records: &[ReviewRecord]) -> TodayActionUsage {
-    let now = now_unix();
+/// Count landed review actions over `records` on the UTC day
+/// containing `now`: the dated half of `today_action_usage`.
+/// The budget panel reads this at the queue snapshot's stamp,
+/// so its caps and the snapshot's frozen daily SR count share
+/// one budget date instead of straddling midnight.
+pub fn today_action_usage_at(records: &[ReviewRecord], now: u64) -> TodayActionUsage {
     let mut usage = TodayActionUsage::default();
     for action in records
         .iter()
@@ -11544,6 +11542,16 @@ pub fn today_action_usage(records: &[ReviewRecord]) -> TodayActionUsage {
         }
     }
     usage
+}
+
+/// Count today's landed review actions over `records`: the
+/// per-kind counts the budget caps and the status view shows,
+/// from the one `action_history` every landed action writes —
+/// no second store, no second window. An action whose name is
+/// none of the three kinds still counts in the total, like
+/// `can_spend` counted it before this helper existed.
+pub fn today_action_usage(records: &[ReviewRecord]) -> TodayActionUsage {
+    today_action_usage_at(records, now_unix())
 }
 
 /// One row of the review-action cap table: a kind's landed
@@ -44189,6 +44197,29 @@ mod tests {
         assert_eq!(summary.total_used, 4);
         assert_eq!(summary.total_cap, Some(5));
         assert!(!summary.total_reached);
+    }
+
+    #[test]
+    fn today_action_usage_at_counts_on_the_given_day() {
+        // The dated half of `today_action_usage`: the count
+        // follows the instant passed in, not the clock — the
+        // budget panel reads it at the snapshot's stamp.
+        let _clock = crate::observer::PinnedToday::pin_at((2026, 12, 16));
+        let now = crate::queue::now_unix();
+        let mut record = review_record("obs:123");
+        record.action_history.push(ReviewAction {
+            action: "comment".to_string(),
+            id: "c0".to_string(),
+            at: (now - 13 * 3600).to_string(),
+            fingerprint: "fp-c0".to_string(),
+        });
+        // On the snapshot's night the action counts; on the next
+        // morning it is yesterday's.
+        assert_eq!(
+            today_action_usage_at(&[record.clone()], now - 12 * 3600 - 1800).total,
+            1
+        );
+        assert_eq!(today_action_usage_at(&[record], now).total, 0);
     }
 
     #[test]
