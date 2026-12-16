@@ -47,6 +47,12 @@ use crate::live_executor::{
     reports_missing_container, CompletionFile, ContainerInspector, ContainerState, LiveExecutor,
     PodmanInspector, WorkdirReadError, LOG_FILE,
 };
+use crate::metrics::{
+    Metrics, STAGE_COLLECT, STAGE_DELTA_WATCH, STAGE_DISPATCH, STAGE_RECLAIM, STAGE_RECONCILE,
+    STAGE_REVIEWER_DISCOVERY, STAGE_REVIEWER_VERDICT, STAGE_REVIEW_CLASSIFY, STAGE_REVIEW_COMMENT,
+    STAGE_REVIEW_DISCOVERY, STAGE_REVIEW_FOLLOWUP, STAGE_REVIEW_REQUEST_CHANGES,
+    STAGE_REVIEW_SIGNALS, STAGE_REVIEW_TRIVIAL, STAGE_SPAWN_TO_COLLECT, STAGE_WORKER_RUN,
+};
 use crate::notify::strip_newlines;
 use crate::obs_gateway::OBS_CREDENTIAL_SOURCES;
 use crate::observer::Observer;
@@ -922,6 +928,7 @@ pub(crate) fn collect_finished_runs(
                 &spawn.workdir,
                 &reason,
                 dry_run,
+                worker.metrics(),
             )?;
             cleared_any = true;
             continue;
@@ -944,6 +951,7 @@ pub(crate) fn collect_finished_runs(
                         &spawn.workdir,
                         &format!("completion file invalid: {e}"),
                         dry_run,
+                        worker.metrics(),
                     )?;
                     cleared_any = true;
                     continue;
@@ -959,6 +967,7 @@ pub(crate) fn collect_finished_runs(
                     &spawn.workdir,
                     &format!("completion file unreadable: {e}"),
                     dry_run,
+                    worker.metrics(),
                 )?;
                 cleared_any = true;
                 continue;
@@ -977,6 +986,7 @@ pub(crate) fn collect_finished_runs(
             dry_run,
             testing,
             now,
+            worker.metrics(),
         )? {
             cleared_any = true;
         }
@@ -1020,6 +1030,7 @@ fn escalate_revoked_finished_run(
     dry_run: &DryRun,
     testing: bool,
     now: u64,
+    metrics: Option<&Metrics>,
 ) -> Result<bool, String> {
     let workdir = std::path::Path::new(&spawn.workdir);
     let completion = match MuseCompletion::read_from_opt(workdir) {
@@ -1034,6 +1045,7 @@ fn escalate_revoked_finished_run(
                 &spawn.workdir,
                 &format!("completion file unreadable: {e}"),
                 dry_run,
+                metrics,
             )?;
             return Ok(true);
         }
@@ -1059,6 +1071,7 @@ fn escalate_revoked_finished_run(
             &spawn.workdir,
             &format!("completion file invalid: {e}"),
             dry_run,
+            metrics,
         )?;
         return Ok(true);
     }
@@ -1089,6 +1102,7 @@ fn escalate_revoked_finished_run(
         dry_run,
         testing,
         now,
+        metrics,
     )
 }
 
@@ -1212,6 +1226,7 @@ fn collect_handover_entry(
                 &spawn.workdir,
                 &format!("handover file unreadable: {e}"),
                 dry_run,
+                worker.metrics(),
             )?;
             return Ok(true);
         }
@@ -1234,6 +1249,7 @@ fn collect_handover_entry(
                 handover.run_id, spawn.run_id
             ),
             dry_run,
+            worker.metrics(),
         )?;
         return Ok(true);
     }
@@ -1249,6 +1265,7 @@ fn collect_handover_entry(
             &spawn.workdir,
             "handover state is failed: the watcher reported a terminal stop without a completion file",
             dry_run,
+            worker.metrics(),
         )?;
         return Ok(true);
     }
@@ -1318,8 +1335,17 @@ fn collect_handover_entry(
                     })?;
                 if elapsed > crate::handover::ATTESTATION_WINDOW_SECS {
                     return escalate_revoked_finished_run(
-                        queue, observer, router, report, entry, spawn, config, dry_run, testing,
+                        queue,
+                        observer,
+                        router,
+                        report,
+                        entry,
+                        spawn,
+                        config,
+                        dry_run,
+                        testing,
                         now,
+                        worker.metrics(),
                     );
                 }
             }
@@ -1363,6 +1389,7 @@ fn collect_handover_entry(
                         fresh.run_id, spawn.run_id
                     ),
                     dry_run,
+                    worker.metrics(),
                 )?;
                 return Ok(true);
             }
@@ -1376,6 +1403,7 @@ fn collect_handover_entry(
                     &spawn.workdir,
                     "handover state is failed: the watcher reported a terminal stop without a completion file",
                     dry_run,
+                    worker.metrics(),
                 )?;
                 return Ok(true);
             }
@@ -1389,12 +1417,23 @@ fn collect_handover_entry(
                     &spawn.workdir,
                     &format!("handover file unreadable: {e}"),
                     dry_run,
+                    worker.metrics(),
                 )?;
                 return Ok(true);
             }
             _ => {
                 return escalate_revoked_finished_run(
-                    queue, observer, router, report, entry, spawn, config, dry_run, testing, now,
+                    queue,
+                    observer,
+                    router,
+                    report,
+                    entry,
+                    spawn,
+                    config,
+                    dry_run,
+                    testing,
+                    now,
+                    worker.metrics(),
                 );
             }
         }
@@ -1418,6 +1457,7 @@ fn collect_handover_entry(
                 &spawn.workdir,
                 &format!("completion file unreadable: {e}"),
                 dry_run,
+                worker.metrics(),
             )?;
             return Ok(true);
         }
@@ -1437,6 +1477,7 @@ fn collect_handover_entry(
                 &spawn.workdir,
                 "handover state is completed but the completion file is missing",
                 dry_run,
+                worker.metrics(),
             )?;
             return Ok(true);
         }
@@ -1502,6 +1543,7 @@ fn collect_handover_entry(
             &spawn.workdir,
             &format!("{backend_name} worker still running: {why}"),
             dry_run,
+            worker.metrics(),
         )?;
         return Ok(true);
     };
@@ -1519,6 +1561,7 @@ fn collect_handover_entry(
             &spawn.workdir,
             &format!("completion file invalid: {e}"),
             dry_run,
+            worker.metrics(),
         )?;
         return Ok(true);
     }
@@ -1538,6 +1581,7 @@ fn collect_handover_entry(
                 &spawn.workdir,
                 &format!("verdict file unreadable: {e}"),
                 dry_run,
+                worker.metrics(),
             )?;
             return Ok(true);
         }
@@ -1557,6 +1601,7 @@ fn collect_handover_entry(
             &spawn.workdir,
             "handover state is completed but the verdict sidecar is missing",
             dry_run,
+            worker.metrics(),
         )?;
         return Ok(true);
     }
@@ -1671,6 +1716,7 @@ fn collect_handover_entry(
         dry_run,
         testing,
         now,
+        worker.metrics(),
     )?;
     if routed && dry_run.live() {
         // The daemon's own collect mark (design §2): the outcome
@@ -1706,6 +1752,84 @@ fn collect_handover_entry(
     Ok(routed)
 }
 
+/// Record one collected run's spawn-to-collect dwell (queue dwell
+/// plus the run, from the spawn record). Called only from
+/// `route_and_clear_spawn`, once per retained clear — every collect
+/// path that clears a spawn flows through there, so the dwell
+/// records once per run on the normal route, the None-completion
+/// route, and the crash handoff alike, including a routing failure
+/// after mutation (the clear is retained for the rescue to persist,
+/// so the run is collected, never re-collected), and never on a
+/// cap-stopped or rolled-back collect. Reclaim and reconcile clear
+/// spawns outside collect (the run is abandoned, not collected),
+/// and the dispatcher rollback clears a spawn that never landed
+/// on disk after an outcome-save failure — none of them records a
+/// dwell, by design. The `now` is the collection timestamp, read
+/// fresh at the recording point: the sample ends when the run is
+/// collected, not when the pipeline started, so discovery and delta
+/// watch between pipeline start and collection count toward the
+/// dwell. (A rescue that fails to persist a mutated clear lets the
+/// next cycle re-collect the same run, so one run can record twice
+/// — a save-failure pathology, not a second run.) The
+/// seconds-to-ms conversion is checked: an unrepresentable duration
+/// skips the recording and logs once; the routing stands.
+fn record_spawn_to_collect(metrics: &Metrics, spawn: &SpawnRecord, package: &str, now: u64) {
+    if let Ok(started) = spawn.started_at.parse::<u64>() {
+        if now >= started {
+            match now
+                .checked_sub(started)
+                .and_then(|secs| secs.checked_mul(1000))
+            {
+                Some(duration_ms) => {
+                    metrics.record_observation(STAGE_SPAWN_TO_COLLECT, duration_ms, now);
+                }
+                None => {
+                    eprintln!(
+                        "collect: {package}: spawn_to_collect duration overflows milliseconds; skipping"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Record one collected run's worker-run timing (spawn to
+/// completion, from the completion file's timestamps). Called only
+/// once the spawn cleared, so a cap-stopped collect that
+/// re-collects the same run next cycle never records it twice.
+/// The seconds-to-ms conversion is checked: a completion's
+/// timestamps are only validated nonzero and ordered, so a
+/// far-future `finished_at` would otherwise wrap the product past
+/// `u64::MAX`. An unrepresentable or out-of-order duration skips
+/// the recording and logs once; the filing stands.
+fn record_collected_run(
+    metrics: Option<&Metrics>,
+    completion: &CompletionFile,
+    entry: &QueueEntry,
+    now: u64,
+) {
+    let Some(metrics) = metrics else {
+        return;
+    };
+    if completion.started_at > 0 && completion.finished_at >= completion.started_at {
+        match completion
+            .finished_at
+            .checked_sub(completion.started_at)
+            .and_then(|secs| secs.checked_mul(1000))
+        {
+            Some(duration_ms) => {
+                metrics.record_observation(STAGE_WORKER_RUN, duration_ms, now);
+            }
+            None => {
+                eprintln!(
+                    "collect: {}: worker_run duration overflows milliseconds ({}-{}s); skipping",
+                    entry.package, completion.finished_at, completion.started_at
+                );
+            }
+        }
+    }
+}
+
 /// Route one collected outcome: the cap pre-check, the
 /// spawn-clearing route, and the metered-spend commit, shared by
 /// the opencode and Muse collectors — the two backends differ
@@ -1716,7 +1840,13 @@ fn collect_handover_entry(
 /// opencode completion, or the converted Muse one; `None` when
 /// the outcome carries no completion to meter (a merge-Escalated
 /// Muse outcome without a converted completion) — the metered
-/// block is skipped, the routing stands.
+/// block is skipped, the routing stands. The run timings record
+/// once per run, after the routing save landed: a cap-stopped
+/// collect re-collects the same run next cycle, so recording in
+/// `Worker::collect` would count one execution once per capped
+/// cycle. The worker run records here, from the completion; the
+/// spawn-to-collect dwell records in `route_and_clear_spawn` on
+/// the clear, so the None-completion path records it too.
 #[allow(clippy::too_many_arguments)]
 fn route_collected_outcome(
     queue: &mut Queue,
@@ -1730,6 +1860,7 @@ fn route_collected_outcome(
     dry_run: &DryRun,
     testing: bool,
     now: u64,
+    metrics: Option<&Metrics>,
 ) -> Result<bool, String> {
     // Cap pre-check: a filing needs an SR slot, and the cap
     // is spent — cap-stop the entry instead of routing it.
@@ -1812,6 +1943,7 @@ fn route_collected_outcome(
         outcome,
         &mut *report,
         dry_run,
+        metrics,
     )
     .map_err(|e| format!("collect: {}: routing failed: {e}", entry.package))?;
     // A merge-Escalated outcome without a converted
@@ -1821,6 +1953,18 @@ fn route_collected_outcome(
     let Some(completion) = completion else {
         return Ok(true);
     };
+    // The worker run, recorded once the routing save landed the
+    // routed + cleared entry: the spawn is gone, so no later
+    // cycle re-collects this run and re-records it — the same
+    // once-per-run rule as the metered spend below. (The
+    // spawn-to-collect dwell already recorded in
+    // `route_and_clear_spawn`, on the clear.)
+    // The worker-run observation is stamped at collection, like the
+    // dwell: the duration comes from the completion's timestamps,
+    // but the observation time is when the run was collected, not
+    // when the pipeline started. The `now` param stays the decision
+    // clock (cap-stop heartbeat above).
+    record_collected_run(metrics, completion, entry, now_unix());
     // Metered spend, from the completion file, recorded only
     // once the routing save landed the routed + cleared entry:
     // the dispatch estimate already stands, so only the
@@ -1900,6 +2044,21 @@ fn route_collected_outcome(
 /// `revoked_at` (see `Queue::restore_spawn_for`):
 /// `record_spawn_for` alone clears it, which would restart the
 /// attestation window instead of keeping its deadline.
+/// The spawn-to-collect dwell records
+/// here, once per retained clear: every collect path that
+/// clears a spawn flows through this function, so the dwell is
+/// recorded once per run on the normal route, the None-completion
+/// route, and the crash handoff alike — including a routing failure
+/// after mutation, which keeps the spawn cleared for the rescue to
+/// persist — and never on a cap-stopped collect (which returns
+/// before this function runs) or a rolled-back one (the spawn is
+/// restored, so the next cycle re-collects the run and records
+/// then). The sample ends at collection: the dwell reads a fresh
+/// timestamp at the recording point, not the pipeline-start clock
+/// the caller passes for its decisions, so discovery and delta
+/// watch between pipeline start and collection count toward the
+/// run's dwell.
+#[allow(clippy::too_many_arguments)]
 fn route_and_clear_spawn(
     queue: &mut Queue,
     router: &CollectRouter<'_>,
@@ -1908,6 +2067,7 @@ fn route_and_clear_spawn(
     outcome: WorkerOutcome,
     report: &mut DispatchReport,
     dry_run: &DryRun,
+    metrics: Option<&Metrics>,
 ) -> Result<(), QueueError> {
     let spawn = entry.spawn_record.clone();
     let revoked_at = entry.revoked_at.clone();
@@ -1936,6 +2096,14 @@ fn route_and_clear_spawn(
                 "collect: {}: routing failed after mutating the entry; keeping the cleared spawn so the rescue persists the routed state: {e}",
                 entry.package
             );
+            // The clear is retained, so this run is collected and
+            // never re-collected: count it once, like the success
+            // path below. (The rollback arm restores the spawn
+            // instead, so it records nothing — the next cycle
+            // re-collects the run and records then.)
+            if let (Some(metrics), Some(spawn)) = (metrics, &spawn) {
+                record_spawn_to_collect(metrics, spawn, &entry.package, now_unix());
+            }
         } else if let Some(spawn) = spawn {
             if let Err(rollback) =
                 queue.restore_spawn_for(&entry.package, &entry.instance, spawn, revoked_at, dry_run)
@@ -1948,6 +2116,16 @@ fn route_and_clear_spawn(
         }
         return Err(e);
     }
+    // The clear landed: the routing save persisted the routed +
+    // cleared entry, so no later cycle re-collects this run — the
+    // dwell records once, here, for every collect clearing path.
+    // The sample ends at collection, not at the pipeline-start
+    // clock: the timestamp is read fresh, per entry, so the
+    // discovery and delta watch before this collect count toward
+    // the dwell.
+    if let (Some(metrics), Some(spawn)) = (metrics, &spawn) {
+        record_spawn_to_collect(metrics, spawn, &entry.package, now_unix());
+    }
     Ok(())
 }
 
@@ -1957,7 +2135,9 @@ fn route_and_clear_spawn(
 /// `route_and_clear_spawn`). The step is the lock's step, or
 /// "branch" when the run died before the lock recorded one; the
 /// unknown is the stable crash reason; the evidence pointer is
-/// the agent log in the per-run workdir.
+/// the agent log in the per-run workdir. The spawn-to-collect
+/// dwell records in `route_and_clear_spawn` on the clear, so a
+/// crash counts once like any other collected run.
 #[allow(clippy::too_many_arguments)]
 fn route_crash_handoff(
     queue: &mut Queue,
@@ -1968,6 +2148,7 @@ fn route_crash_handoff(
     workdir: &str,
     reason: &str,
     dry_run: &DryRun,
+    metrics: Option<&Metrics>,
 ) -> Result<(), String> {
     let step = entry
         .lock
@@ -2001,6 +2182,7 @@ fn route_crash_handoff(
         WorkerOutcome::Stuck { handoff },
         report,
         dry_run,
+        metrics,
     )
     .map_err(|e| format!("collect: {}: crash routing failed: {e}", entry.package))?;
     // No per-entry save here: the routing save inside route()
@@ -2365,6 +2547,7 @@ pub fn run_pipeline_once(
     testing: &Testing,
     mut observer: Option<&mut Observer>,
     down_set: DownSet,
+    metrics: &Metrics,
 ) -> Result<PipelineReport, String> {
     // The maintained-only default resolves once per pass, before
     // any candidate list is built: one membership list, never one
@@ -2595,6 +2778,7 @@ pub fn run_pipeline_once(
     // record: discovery runs before reviewer discovery, so its
     // report hands them over here.
     let mut queue_unresolved_devel_packages: Vec<String> = Vec::new();
+    let discovery_timer = metrics.timer(STAGE_REVIEW_DISCOVERY);
     match discover(
         config,
         &own_filings,
@@ -2638,6 +2822,7 @@ pub fn run_pipeline_once(
             eprintln!("review queue discovery failed: {e}");
         }
     }
+    drop(discovery_timer);
 
     // Reviewer discovery: the OBS and
     // Gitea legs over the same instances the review queue just
@@ -2660,6 +2845,7 @@ pub fn run_pipeline_once(
     // below borrows them.
     let github = github_discovery_sources(http, config);
     let gitlab = gitlab_discovery_sources(http, config);
+    let reviewer_discovery_timer = metrics.timer(STAGE_REVIEWER_DISCOVERY);
     let ReviewerDiscoveryRun {
         identities,
         fresh: fresh_discovery,
@@ -2682,6 +2868,7 @@ pub fn run_pipeline_once(
             ReviewerDiscoveryRun::empty()
         }
     };
+    drop(reviewer_discovery_timer);
 
     // The review queue reads the signal snapshot for every
     // non-terminal record on every run (step 2, report-only: it
@@ -2699,6 +2886,7 @@ pub fn run_pipeline_once(
         std::collections::HashSet::new();
     let mut refresh_failed_gitea: std::collections::HashSet<String> =
         std::collections::HashSet::new();
+    let signals_timer = metrics.timer(STAGE_REVIEW_SIGNALS);
     match refresh_signals(
         config,
         &own_filings,
@@ -2758,6 +2946,7 @@ pub fn run_pipeline_once(
             eprintln!("review queue signal refresh failed: {e}");
         }
     }
+    drop(signals_timer);
 
     // Delta watch: diff the review
     // records against the stored submission baseline and log NEW,
@@ -2799,6 +2988,7 @@ pub fn run_pipeline_once(
             eprintln!("delta watch: cannot enumerate instances for final-state reads: {e}");
         }
     }
+    let delta_watch_timer = metrics.timer(STAGE_DELTA_WATCH);
     let delta_save_failed = run_delta_watch(
         &mut *queue,
         &identities,
@@ -2807,6 +2997,7 @@ pub fn run_pipeline_once(
         &delta_obs,
         dry_run,
     );
+    drop(delta_watch_timer);
     // A failed reviewer-discovery or delta-watch save leaves an
     // in-memory mutation the file lacks: the cycle-end flush
     // shortcut would report clean and the next cycle's reload
@@ -2823,6 +3014,7 @@ pub fn run_pipeline_once(
     // classification is skipped, not defaulted). Like discovery
     // and refresh, a classification failure must not break the
     // update pipeline or its stdout JSON.
+    let classify_timer = metrics.timer(STAGE_REVIEW_CLASSIFY);
     match classify_records(review_ruleset_path, &mut *queue, dry_run, Some(&freshness)) {
         Ok(report) => {
             eprintln!(
@@ -2847,6 +3039,7 @@ pub fn run_pipeline_once(
             eprintln!("review queue classification failed: {e}");
         }
     }
+    drop(classify_timer);
 
     // The daemon reviewer stage: once per run,
     // after classification, record the verdict grades staged on
@@ -2858,6 +3051,7 @@ pub fn run_pipeline_once(
     // error is returned, the caller logs it loudly, the grades
     // stay staged, and the run continues, like the other review
     // stages.
+    let reviewer_verdict_timer = metrics.timer(STAGE_REVIEWER_VERDICT);
     match record_pending_verdicts(&mut *queue, dry_run, review_ruleset_path) {
         Ok(report) => {
             if report.pending > 0 {
@@ -2876,6 +3070,7 @@ pub fn run_pipeline_once(
             eprintln!("review queue verdict recording failed: {e}");
         }
     }
+    drop(reviewer_verdict_timer);
 
     // The fix-work router: a FIXABLE record's fix
     // is dispatched through the LLM handoff and queued as a
@@ -3019,18 +3214,22 @@ pub fn run_pipeline_once(
         // collected run files on its entry's instance, never
         // through the default client.
         let collect_worker =
-            Worker::new(&gateway, &collect_executor, &config.home_project, dry_run);
-        let collect = collect_finished_runs(
-            &mut *queue,
-            &mut observer,
-            config,
-            dry_run,
-            testing.enabled(),
-            &collect_worker,
-            &PodmanInspector,
-            now,
-        )
-        .map_err(|e| format!("error: collect failed: {e}"))?;
+            Worker::new(&gateway, &collect_executor, &config.home_project, dry_run)
+                .with_metrics(metrics);
+        let collect = {
+            let _collect_timer = metrics.timer(STAGE_COLLECT);
+            collect_finished_runs(
+                &mut *queue,
+                &mut observer,
+                config,
+                dry_run,
+                testing.enabled(),
+                &collect_worker,
+                &PodmanInspector,
+                now,
+            )
+            .map_err(|e| format!("error: collect failed: {e}"))?
+        };
         let ready = collect
             .outcomes
             .iter()
@@ -3061,7 +3260,9 @@ pub fn run_pipeline_once(
             .map(|agent| agent.claim_window_secs(backend))
             .unwrap_or(crate::config::DEFAULT_CLAIM_WINDOW_SECS)
     };
+    let reclaim_timer = metrics.timer(STAGE_RECLAIM);
     let reclaim = reclaim_for_cycle(queue, now, dry_run, &PodmanInspector, &claim_window)?;
+    drop(reclaim_timer);
     if dry_run.live() && (reclaim.queue_requeued > 0 || reclaim.queue_parked > 0) {
         eprintln!(
             "reclaimed {} stale locks ({} requeued, {} parked with unreconciled intent)",
@@ -3105,6 +3306,11 @@ pub fn run_pipeline_once(
     if config.report_only && config.review_comment_stage {
         eprintln!("review queue: comment stage skipped: report_only suppresses reviewer writes");
     }
+    // The timer exists only when the stage is ready: a suppressed
+    // stage records nothing, not a near-zero observation.
+    let comment_timer = crate::review_queue::review_stage_ready(config, ReviewStage::Comment)
+        .unwrap_or(false)
+        .then(|| metrics.timer(STAGE_REVIEW_COMMENT));
     match post_comments(
         config,
         &own_filings,
@@ -3150,6 +3356,7 @@ pub fn run_pipeline_once(
             eprintln!("review queue comment stage failed: {e}");
         }
     }
+    drop(comment_timer);
 
     // The review queue requests changes (step 6, reject stage):
     // records whose decided action is `request-changes`, through
@@ -3176,6 +3383,10 @@ pub fn run_pipeline_once(
             "review queue: request-changes stage skipped: report_only suppresses reviewer writes"
         );
     }
+    let request_changes_timer =
+        crate::review_queue::review_stage_ready(config, ReviewStage::RequestChanges)
+            .unwrap_or(false)
+            .then(|| metrics.timer(STAGE_REVIEW_REQUEST_CHANGES));
     match request_changes(
         config,
         &own_filings,
@@ -3221,6 +3432,7 @@ pub fn run_pipeline_once(
             eprintln!("review queue request-changes stage failed: {e}");
         }
     }
+    drop(request_changes_timer);
 
     // The review queue starts trivial-fix grace periods (step 7,
     // accept stage): records whose decided action is
@@ -3244,6 +3456,9 @@ pub fn run_pipeline_once(
     {
         eprintln!("review queue: accept stage skipped: report_only suppresses reviewer writes");
     }
+    let trivial_timer = crate::review_queue::review_stage_ready(config, ReviewStage::Accept)
+        .unwrap_or(false)
+        .then(|| metrics.timer(STAGE_REVIEW_TRIVIAL));
     match act_accept_trivial(
         config,
         &own_filings,
@@ -3291,6 +3506,7 @@ pub fn run_pipeline_once(
             eprintln!("review queue accept stage failed: {e}");
         }
     }
+    drop(trivial_timer);
 
     // The follow-up stage (stage 7b): acts on records whose
     // trivial-fix grace expired, after a human approved the exact
@@ -3310,6 +3526,9 @@ pub fn run_pipeline_once(
     {
         eprintln!("review queue: follow-up stage skipped: report_only suppresses reviewer writes");
     }
+    let followup_timer = crate::review_queue::review_stage_ready(config, ReviewStage::FollowUp)
+        .unwrap_or(false)
+        .then(|| metrics.timer(STAGE_REVIEW_FOLLOWUP));
     match act_follow_up(
         config,
         &own_filings,
@@ -3356,6 +3575,7 @@ pub fn run_pipeline_once(
             eprintln!("review queue follow-up stage failed: {e}");
         }
     }
+    drop(followup_timer);
 
     // The reconcile pass: parked records whose
     // follow-up intent is unreconciled get a server re-read before
@@ -3369,6 +3589,9 @@ pub fn run_pipeline_once(
     {
         eprintln!("review queue: reconcile stage skipped: report_only suppresses reviewer writes");
     }
+    let reconcile_timer = crate::review_queue::review_stage_ready(config, ReviewStage::FollowUp)
+        .unwrap_or(false)
+        .then(|| metrics.timer(STAGE_RECONCILE));
     match reconcile_parked(config, &own_filings, geectl_http, &mut *queue, dry_run) {
         Ok(report) => {
             eprintln!(
@@ -3399,6 +3622,7 @@ pub fn run_pipeline_once(
             eprintln!("review queue reconcile stage failed: {e}");
         }
     }
+    drop(reconcile_timer);
 
     // Report-only gates the dispatcher and the acting review
     // stages: the watcher above has already enqueued, and in live
@@ -3458,7 +3682,8 @@ pub fn run_pipeline_once(
     // fails closed instead of routing through it. The gateway
     // was built before collect above, so both halves resolve
     // through the same views.
-    let worker = Worker::new(&gateway, executor.as_ref(), &config.home_project, dry_run);
+    let worker = Worker::new(&gateway, executor.as_ref(), &config.home_project, dry_run)
+        .with_metrics(metrics);
     // The dispatch gate reads the
     // store's review records plus live OBS reads. The reviewer
     // record is this run's fresh one when discovery produced
@@ -3495,9 +3720,12 @@ pub fn run_pipeline_once(
         .with_down_set(down_set)
         .with_maintenance_gitea_alias(maintenance_gitea_alias)
         .with_filing_alias(filing_alias);
-    let mut report = dispatcher
-        .dispatch(&mut *queue, observer)
-        .map_err(|e| format!("error: dispatch failed: {e}"))?;
+    let mut report = {
+        let _dispatch_timer = metrics.timer(STAGE_DISPATCH);
+        dispatcher
+            .dispatch(&mut *queue, observer)
+            .map_err(|e| format!("error: dispatch failed: {e}"))?
+    };
 
     // Fold the collect report in: the collect ran before
     // dispatch, so its filings and escalations count in the run's
@@ -13961,6 +14189,61 @@ mod tests {
         }
     }
 
+    #[test]
+    fn misordered_review_stages_record_no_stage() {
+        // A misordered review config (request-changes on, comment
+        // off) refuses every review stage before any work -- and
+        // the refusal must record nothing: a timer created on the
+        // readiness error would drop at scope end and log a
+        // phantom near-zero sample for a stage that never ran.
+        // The comment stage is off, so it records nothing either.
+        use crate::http::FakeHttpClient;
+        let dir = test_dir("misordered-review-stages");
+        let mut queue = tmp_queue(&dir);
+        let mut config = test_config();
+        config.report_only = false;
+        config.review_comment_stage = false;
+        config.review_request_changes_stage = true;
+        config.review_accept_stage = true;
+        config.review_follow_up_stage = true;
+        let geectl_http = geectl::http::UreqClient::new(geectl::http::Timeout::default()).unwrap();
+        let fake = FakeHttpClient::new();
+        let http = &fake as &dyn crate::http::HttpClient;
+        let obs = crate::test_support::test_obs_client(&fake);
+        let factory = FactoryClient::new(&obs);
+        let dry_run = crate::test_support::dry();
+        let watcher = Watcher::new(http, factory, None, &dry_run);
+        let metrics = Metrics::new();
+        let _ = run_pipeline_once(
+            &geectl_http,
+            http,
+            &obs,
+            &factory,
+            &watcher,
+            &config,
+            &mut queue,
+            Some(&[]),
+            "review-ruleset.json",
+            &dry_run,
+            &Testing::new(false),
+            None,
+            DownSet::default(),
+            &metrics,
+        );
+        for stage in [
+            STAGE_REVIEW_COMMENT,
+            STAGE_REVIEW_REQUEST_CHANGES,
+            STAGE_REVIEW_TRIVIAL,
+            STAGE_REVIEW_FOLLOWUP,
+            STAGE_RECONCILE,
+        ] {
+            assert!(
+                metrics.stage(stage).is_none(),
+                "{stage} recorded a sample for a stage that never ran"
+            );
+        }
+    }
+
     fn leap_entry() -> QueueEntry {
         QueueEntry::new(
             "foo",
@@ -15454,6 +15737,30 @@ mod tests {
         .unwrap()
     }
 
+    fn muse_collect_with_metrics(
+        queue: &mut Queue,
+        dry: &DryRun,
+        observer: &mut Option<&mut Observer>,
+        metrics: &Metrics,
+    ) -> DispatchReport {
+        let gateway = leap_gateway();
+        let executor = DryRunExecutor;
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", dry).with_metrics(metrics);
+        let inspector = FakeInspector::new();
+        collect_finished_runs(
+            queue,
+            observer,
+            &test_config(),
+            dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn convert_handover_completion_matches_the_backend_explicitly() {
         // The metering conversion is per backend, not a
@@ -15890,6 +16197,47 @@ mod tests {
     }
 
     #[test]
+    fn collect_merge_escalation_without_completion_records_spawn_to_collect_once() {
+        // A merge-Escalated outcome without a converted completion
+        // carries nothing to meter, but the spawn still clears:
+        // the dwell records once from the spawn record, and no
+        // worker run records — there is no completion to time.
+        let (dir, mut queue, dry, workdir, completion, verdict) = muse_valid_setup_for(
+            AgentBackend::External,
+            "external-no-grader-metrics",
+            "completed",
+            false,
+        );
+        rewrite_handover_grader(&dir, "");
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let metrics = Metrics::new();
+        let report = muse_collect_with_metrics(&mut queue, &dry, &mut None, &metrics);
+        // An Escalated outcome with a handoff routes through the
+        // fix loop, like the NO-GO: stuck, not escalated.
+        assert_eq!(report.stuck, 1);
+        assert_eq!(report.escalated, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert_eq!(stored.status, "pending");
+        let handoff = stored.handoff.as_ref().unwrap();
+        assert_eq!(handoff.step, "collect");
+        assert_eq!(
+            handoff.unknown,
+            "handover file carries no expected grader for the external run"
+        );
+        assert!(
+            metrics.stage(STAGE_WORKER_RUN).is_none(),
+            "a merge escalation has no completion to time"
+        );
+        let dwell = metrics
+            .stage(STAGE_SPAWN_TO_COLLECT)
+            .expect("spawn_to_collect recorded on the merge-escalation path");
+        assert_eq!(dwell.count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn collect_muse_unbound_grader_escalates() {
         let (dir, mut queue, dry, workdir, completion, _) =
             muse_valid_setup("muse-grader", "completed", false);
@@ -15933,6 +16281,30 @@ mod tests {
             "unexpected unknown: {}",
             handoff.unknown
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_crash_records_spawn_to_collect_once_without_worker_run() {
+        // The crash path clears the spawn without a completion:
+        // the dwell still records once from the spawn record,
+        // and no worker run records — there are no completion
+        // timestamps to measure.
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+            muse_valid_setup("muse-failed-metrics", "failed", false);
+        let metrics = Metrics::new();
+        let report = muse_collect_with_metrics(&mut queue, &dry, &mut None, &metrics);
+        assert_eq!(report.stuck, 1);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert!(
+            metrics.stage(STAGE_WORKER_RUN).is_none(),
+            "a crash has no completion to time"
+        );
+        let dwell = metrics
+            .stage(STAGE_SPAWN_TO_COLLECT)
+            .expect("spawn_to_collect recorded on the crash path");
+        assert_eq!(dwell.count, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -16588,6 +16960,109 @@ mod tests {
     }
 
     #[test]
+    fn collect_exited_nonzero_crash_records_spawn_to_collect_once() {
+        // The opencode crash arm clears the spawn through the
+        // same crash handoff: the dwell records once, and no
+        // worker run records without a completion.
+        let (dir, mut queue, dry, _workdir) = crashed_setup("exited-nonzero-metrics");
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let metrics = Metrics::new();
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_metrics(&metrics);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 1 });
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert_eq!(report.stuck, 1);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert!(
+            metrics.stage(STAGE_WORKER_RUN).is_none(),
+            "a crash has no completion to time"
+        );
+        let dwell = metrics
+            .stage(STAGE_SPAWN_TO_COLLECT)
+            .expect("spawn_to_collect recorded on the opencode crash path");
+        assert_eq!(dwell.count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_crash_dwell_ends_at_collection_not_pipeline_start() {
+        // Plusky CR 2026-12-17T09:26:42Z: the dwell sample used to
+        // end at pipeline start — the `now` read before discovery
+        // and delta watch — so a run spawned at 100, with pipeline
+        // start at 110 and collection at 170, reported 10 s instead
+        // of 70 s. The sample now ends at collection: with the
+        // spawn backdated 70 s and the decision clock passed in
+        // 60 s stale (pipeline start), the dwell must read ~70 s,
+        // not the 10 s the stale clock would give. The decision
+        // clock itself is untouched — the crash still routes on it.
+        let dir = test_dir("crash-dwell-collection-time");
+        let workdir = dir.join("run-1");
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut queue = tmp_queue(&dir);
+        let dry = DryRun::new(false);
+        let gateway = gateway_for_leap_foo();
+        let executor = DryRunExecutor;
+        let metrics = Metrics::new();
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_metrics(&metrics);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 1 });
+        let mut entry = leap_entry();
+        entry.lock = Some(ItemLock::new("worker", now_unix()));
+        let mut spawn = SpawnRecord::new("run-1", "c1", "c1", workdir.to_str().unwrap());
+        spawn.started_at = (now_unix() - 70).to_string();
+        entry.spawn_record = Some(spawn);
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix() - 60,
+        )
+        .unwrap();
+        assert_eq!(report.stuck, 1);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert!(
+            metrics.stage(STAGE_WORKER_RUN).is_none(),
+            "a crash has no completion to time"
+        );
+        let dwell = metrics
+            .stage(STAGE_SPAWN_TO_COLLECT)
+            .expect("spawn_to_collect recorded on the crash path");
+        assert_eq!(dwell.count, 1);
+        // 70 s from spawn to collection, plus at most the seconds
+        // the test itself took between backdating the spawn and the
+        // record: the stale 60 s pipeline-start clock would give
+        // 10 s instead.
+        assert!(
+            (70_000..75_000).contains(&dwell.last_ms),
+            "dwell must end at collection (~70 s), got {} ms",
+            dwell.last_ms
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn route_and_clear_spawn_rolls_back_on_routing_failure() {
         // The spawn clears before routing so the route's save
         // lands the routed + cleared state in one save — but a
@@ -16636,6 +17111,7 @@ mod tests {
             dispatch_by_forge: std::collections::BTreeMap::new(),
             outcomes: Vec::new(),
         };
+        let metrics = Metrics::new();
         let spawn = SpawnRecord::new("run-1", "c1", "c1", workdir.to_str().unwrap());
         let err = route_and_clear_spawn(
             &mut queue,
@@ -16645,6 +17121,7 @@ mod tests {
             WorkerOutcome::Started { spawn },
             &mut report,
             &dry,
+            Some(&metrics),
         )
         .unwrap_err();
         assert!(
@@ -16660,6 +17137,10 @@ mod tests {
             stored.revoked_at.as_deref(),
             Some("4600"),
             "a failed route must roll the original revocation timestamp back too, or the attestation deadline restarts"
+        );
+        assert!(
+            metrics.stage(STAGE_SPAWN_TO_COLLECT).is_none(),
+            "a rolled-back collect must not record the dwell — the next cycle re-collects the run and records then"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -16727,7 +17208,9 @@ mod tests {
         let (dir, mut queue, dry, _workdir) = crashed_setup("crash-save-fails");
         let gateway = gateway_for_leap_foo();
         let executor = DryRunExecutor;
-        let worker = crash_worker(&gateway, &executor, &dry);
+        let metrics = Metrics::new();
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_metrics(&metrics);
         let inspector = FakeInspector::new();
         inspector.state("c1", ContainerState::Exited { exit_code: 1 });
         {
@@ -16760,6 +17243,13 @@ mod tests {
             err.contains("crash routing failed"),
             "unexpected error: {err}"
         );
+        // The routing mutated the entry before its save failed, so
+        // the retained clear counts once — the run is collected,
+        // never re-collected.
+        let dwell = metrics
+            .stage(STAGE_SPAWN_TO_COLLECT)
+            .expect("spawn_to_collect recorded on the retained clear");
+        assert_eq!(dwell.count, 1);
         {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -16793,6 +17283,13 @@ mod tests {
         .unwrap();
         assert_eq!(report.stuck, 0);
         assert_eq!(report.escalated, 0);
+        // The rescue persisted the routed + cleared entry, so the
+        // second collect leaves it alone — and records nothing
+        // more: the retained clear still counts exactly once.
+        let dwell = metrics
+            .stage(STAGE_SPAWN_TO_COLLECT)
+            .expect("spawn_to_collect recorded on the retained clear");
+        assert_eq!(dwell.count, 1);
         let stored = reloaded.find("foo").unwrap();
         assert_eq!(stored.handoff.as_ref().unwrap().attempt, 1);
         let _ = std::fs::remove_dir_all(&dir);
@@ -18312,6 +18809,130 @@ mod tests {
         assert!(parked.pending_filing.is_none());
         assert_eq!(parked.status, "in_progress");
         assert_eq!(observer.spent_in_current_month(), (3_500_000, 5500));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_records_one_worker_run_across_capped_cycles() {
+        // Two capped cycles and one release count one execution
+        // once: the run timings record when the spawn clears, not
+        // on every collect attempt — the cap-stopped cycles
+        // re-collect the same run, and recording there would
+        // count it three times.
+        let (dir, mut queue, dry, workdir, completion, verdict) = muse_valid_setup_for(
+            AgentBackend::Muse,
+            "metrics-once-per-run",
+            "completed",
+            false,
+        );
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let metrics = Metrics::new();
+        let gateway = leap_gateway();
+        let executor = DryRunExecutor;
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_metrics(&metrics);
+        let inspector = FakeInspector::new();
+        let mut config = test_config();
+        config.daily_sr_cap = Some(0);
+        for _ in 0..2 {
+            let report = collect_finished_runs(
+                &mut queue,
+                &mut None,
+                &config,
+                &dry,
+                false,
+                &worker,
+                &inspector,
+                now_unix(),
+            )
+            .unwrap();
+            assert_eq!(report.cap_stopped, 1);
+            assert!(
+                metrics.stage(STAGE_WORKER_RUN).is_none(),
+                "capped collect must not record the run"
+            );
+            assert!(
+                metrics.stage(STAGE_SPAWN_TO_COLLECT).is_none(),
+                "capped collect must not record the dwell"
+            );
+            let stored = queue.find("foo").unwrap();
+            assert!(stored.spawn_record.is_some());
+        }
+        // Release: the cap lifts, the run routes, the timings
+        // record once — the completion's fixed timestamps
+        // (2000 - 1000 seconds) give exactly 1,000,000 ms.
+        config.daily_sr_cap = None;
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &config,
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert_eq!(report.cap_stopped, 0);
+        let worker_run = metrics
+            .stage(STAGE_WORKER_RUN)
+            .expect("worker_run recorded on release");
+        assert_eq!(worker_run.count, 1);
+        assert_eq!(worker_run.last_ms, 1_000_000);
+        let dwell = metrics
+            .stage(STAGE_SPAWN_TO_COLLECT)
+            .expect("spawn_to_collect recorded on release");
+        assert_eq!(dwell.count, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_skips_an_overflowing_worker_run_and_still_files() {
+        // A completion whose run spans near the whole u64 range
+        // passes validation (nonzero, ordered) but its
+        // seconds-to-ms product overflows: the stage records
+        // nothing instead of wrapping, and the filing stands —
+        // the dwell still records from the spawn record.
+        let (dir, mut queue, dry, workdir, mut completion, verdict) = muse_valid_setup_for(
+            AgentBackend::Muse,
+            "metrics-overflow-run",
+            "completed",
+            false,
+        );
+        completion.started_at = 1;
+        completion.finished_at = u64::MAX;
+        write_muse_completion(&workdir, &completion);
+        write_muse_verdict(&workdir, &verdict);
+        let metrics = Metrics::new();
+        let gateway = leap_gateway();
+        let executor = DryRunExecutor;
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_metrics(&metrics);
+        let inspector = FakeInspector::new();
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert!(report
+            .outcomes
+            .iter()
+            .any(|o| o.package == "foo" && o.outcome == "pending-filing"));
+        assert!(
+            metrics.stage(STAGE_WORKER_RUN).is_none(),
+            "an overflowing worker run must not record"
+        );
+        let dwell = metrics
+            .stage(STAGE_SPAWN_TO_COLLECT)
+            .expect("spawn_to_collect recorded");
+        assert_eq!(dwell.count, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

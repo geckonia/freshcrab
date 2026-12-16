@@ -46,6 +46,9 @@ use crate::dry_run::DryRun;
 use crate::factory::FactoryClient;
 use crate::hygiene::resolve_hygiene_projects_for_obs;
 use crate::live_executor::PodmanInspector;
+use crate::metrics::{
+    Metrics, STAGE_CLEANUP, STAGE_CYCLE, STAGE_PIPELINE, STAGE_POLL, STAGE_RECLAIM, STAGE_SAVE,
+};
 use crate::notify::{Notifier, NotifyEvent};
 use crate::observer::{BudgetClient, BudgetDecision, BudgetError, Observer, TokenUsage};
 use crate::pipeline::{reclaim_for_cycle, run_pipeline_once};
@@ -770,6 +773,7 @@ pub fn poll_and_ingest(
     config: &Config,
     queue: &mut Queue,
     dry_run: &DryRun,
+    metrics: &Metrics,
 ) -> Result<PollSummary, String> {
     poll_and_ingest_with_tokens(
         geectl_http,
@@ -790,6 +794,7 @@ pub fn poll_and_ingest(
             &env_token,
         ),
         crate::sources::jira::jira_credentials(),
+        metrics,
     )
 }
 
@@ -831,6 +836,7 @@ fn poll_and_ingest_with_tokens(
     github_tokens: &HostTokens,
     gitlab_tokens: &HostTokens,
     jira_credentials: Option<(String, String)>,
+    metrics: &Metrics,
 ) -> Result<PollSummary, String> {
     let scan =
         enumerate_instances().map_err(|e| format!("cannot enumerate geectl instances: {e}"))?;
@@ -949,7 +955,10 @@ fn poll_and_ingest_with_tokens(
     // `Config::forge_scope` owns the per-forge split;
     // `scope_for_forge` derives the poll scope from it.
     let scope = watch_scope(config);
-    let report = registry.poll_all_scoped(|forge| scope_for_forge(config, &scope, forge));
+    let report = registry.poll_all_scoped(
+        |forge| scope_for_forge(config, &scope, forge),
+        Some(metrics),
+    );
     // An auth rejection stops the poll, loudly: a rotated token
     // must never degrade to per-forge skips with a green exit (the
     // worker path aborts the run on AuthRejected the same way).
@@ -1728,6 +1737,7 @@ fn cycle(
     dry_run: &DryRun,
     testing: &Testing,
     queue_clean: bool,
+    metrics: &Metrics,
 ) -> (CycleOutcome, bool, Option<PollSummary>) {
     // The observer caps reload every cycle: a tightened cap
     // applies from this cycle's budget gate, not from the next
@@ -1776,6 +1786,11 @@ fn cycle(
             );
         }
     }
+    // The cycle's stage timings start here: the budget gate
+    // and kill switch above are not cycle work, so a throttled
+    // or paused cycle records nothing.
+    let cycle_no = metrics.begin_cycle();
+    let _cycle_timer = metrics.timer(STAGE_CYCLE);
     // A failed poll or pipeline may have mutated the queue
     // without persisting it (the ingest saves itself, the
     // submitter saves inline, and either aborts on its save
@@ -1783,12 +1798,14 @@ fn cycle(
     // inline and report their failure on the pipeline report),
     // so the failure is carried to the cycle-end save: the flush
     // shortcut below is only safe when nothing failed.
+    let poll_timer = metrics.timer(STAGE_POLL);
     let (poll_failed, down_set, poll_summary) = match poll_and_ingest(
         geectl_http,
         http,
         config,
         queue,
         dry_run,
+        metrics,
     ) {
         Ok(summary) => {
             eprintln!(
@@ -1810,7 +1827,9 @@ fn cycle(
             (true, DownSet::default(), None)
         }
     };
+    drop(poll_timer);
     let mut last_cycle_changed = false;
+    let pipeline_timer = metrics.timer(STAGE_PIPELINE);
     let (pipeline_failed, pipeline_save_failed) = match run_pipeline_once(
         geectl_http,
         http,
@@ -1825,6 +1844,7 @@ fn cycle(
         testing,
         Some(observer),
         down_set,
+        metrics,
     ) {
         Ok(report) => {
             eprintln!(
@@ -1859,7 +1879,19 @@ fn cycle(
             (true, false)
         }
     };
+    drop(pipeline_timer);
+    let mut cleanup_timer = metrics.timer(STAGE_CLEANUP);
     let run = run_cleanup_if_due(obs, config, queue, queue_path, now, dry_run, live);
+    // A cleanup that never started (no trigger fired) records
+    // nothing: a near-zero observation would deflate the average
+    // of the cycles that really swept. An attempted cleanup — a
+    // trigger fired, even when the sweep failed — is timed: the
+    // failure is the signal, and a silent cycle hides it.
+    if run.trigger.is_none() {
+        cleanup_timer.cancel();
+    }
+    drop(cleanup_timer);
+    let save_timer = metrics.timer(STAGE_SAVE);
     let queue_clean = finish_cycle(
         queue,
         dry_run,
@@ -1868,6 +1900,18 @@ fn cycle(
         poll_failed || pipeline_failed || pipeline_save_failed,
         last_cycle_changed,
     );
+    drop(save_timer);
+    // The cycle timer drops here, not at function return: the
+    // cycle's own duration is recorded (and its log line prints)
+    // before the summary below reads it.
+    drop(_cycle_timer);
+    // The cycle-end summary: the one line a ticket starts from
+    // ("spinning machines takes X, the slowest step").
+    if let Some((total_ms, slowest, slowest_ms)) = metrics.cycle_summary() {
+        eprintln!(
+            "metrics cycle={cycle_no} total_ms={total_ms} slowest={slowest} slowest_ms={slowest_ms}"
+        );
+    }
     (CycleOutcome::Continue, queue_clean, poll_summary)
 }
 
@@ -1941,6 +1985,9 @@ pub fn run_daemon(
         eprintln!("{e}");
         return ExitCode::from(1);
     }
+    // The stage-timing store: one per daemon, passed into every
+    // cycle.
+    let metrics = Arc::new(Metrics::new());
     // The claim window is the configured per-backend window,
     // the same one backend selection reads: a watcher that touched
     // its marker inside it is live, so the startup reclaim
@@ -1952,7 +1999,10 @@ pub fn run_daemon(
             .map(|agent| agent.claim_window_secs(backend))
             .unwrap_or(crate::config::DEFAULT_CLAIM_WINDOW_SECS)
     };
-    match reclaim_at_startup(&mut queue, now_unix(), dry_run, &claim_window) {
+    let startup_reclaim_timer = metrics.timer(STAGE_RECLAIM);
+    let startup_reclaim = reclaim_at_startup(&mut queue, now_unix(), dry_run, &claim_window);
+    drop(startup_reclaim_timer);
+    match startup_reclaim {
         Ok(reclaim) => eprintln!(
             "reclaim at startup: queue requeued {} parked {} content-silence {}, review requeued {} parked {} content-silence {}",
             reclaim.queue_requeued,
@@ -2080,6 +2130,7 @@ pub fn run_daemon(
                 dry_run,
                 testing,
                 queue_clean,
+                &metrics,
             );
             // Publish the cycle-end state before releasing the
             // locks, so the dashboard always has a snapshot to
@@ -2560,6 +2611,7 @@ mod tests {
             &dry_run,
             &testing,
             true,
+            &Metrics::new(),
         );
         assert!(
             matches!(outcome, CycleOutcome::StopFailed(ref reason) if reason.contains("budget gate failed")),
@@ -2606,6 +2658,7 @@ mod tests {
             &dry_run,
             &testing,
             true,
+            &Metrics::new(),
         );
         assert!(
             matches!(outcome, CycleOutcome::StopFailed(ref reason) if reason.contains("budget check failed")),
@@ -6006,6 +6059,7 @@ mod tests {
             &token_map("github.com", "tok-github"),
             &token_map("gitlab.com", "tok-gitlab"),
             None,
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 2);
@@ -6038,6 +6092,7 @@ mod tests {
             &token_map("github.com", "tok-github"),
             &token_map("gitlab.com", "tok-gitlab"),
             None,
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.upserted, 2);
@@ -6067,6 +6122,7 @@ mod tests {
             &token_map("github.com", "tok-github"),
             &token_map("gitlab.com", "tok-gitlab"),
             None,
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 2);
@@ -6121,6 +6177,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             None,
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 1);
@@ -6174,6 +6231,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             None,
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.upserted, 1);
@@ -6189,6 +6247,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             None,
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.marked_terminal, 1);
@@ -6222,6 +6281,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             None,
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 0);
@@ -6312,6 +6372,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             jira_test_credentials(),
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 1);
@@ -6348,6 +6409,7 @@ mod tests {
             &HostTokens::new(),
             &HostTokens::new(),
             None,
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 0);
@@ -6390,6 +6452,7 @@ mod tests {
             &token_map("github.com", "tok-rotated"),
             &HostTokens::new(),
             None,
+            &Metrics::new(),
         )
         .unwrap_err();
         assert!(err.contains("github"), "{err}");
@@ -6426,6 +6489,7 @@ mod tests {
             &github_tokens,
             &HostTokens::new(),
             None,
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 2);
@@ -6474,6 +6538,7 @@ mod tests {
             &github_tokens,
             &HostTokens::new(),
             None,
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 1);
@@ -6505,6 +6570,7 @@ mod tests {
             &github_tokens,
             &HostTokens::new(),
             None,
+            &Metrics::new(),
         )
         .unwrap();
         assert_eq!(summary.polled_forges, 1);

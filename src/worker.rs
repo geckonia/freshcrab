@@ -59,6 +59,7 @@ use crate::gates::{
     evaluate_gate, validate_changelog_snapshots, CheckOutcome, GateCheck, GateRecord, GateVerdict,
 };
 use crate::live_executor::{read_workdir_file, CompletionFile, WorkdirReadError, VERDICT_FILE};
+use crate::metrics::{Metrics, STAGE_SPAWN};
 use crate::obs_gateway::{is_missing_gitea_arm, ObsGateway};
 use crate::queue::{
     now_unix, HandoffDecision, HandoffKind, HandoffProgress, HandoffRecord, PendingFiling, Queue,
@@ -1719,6 +1720,12 @@ pub struct Worker<'a> {
     /// `resolve_branch_project`).
     home_project: String,
     dry_run: &'a DryRun,
+    /// The shared stage-timing store, when the caller attached
+    /// one with [`Worker::with_metrics`]: spawn/run/collect
+    /// timings record into it. `None` keeps the worker
+    /// metric-free, so the existing `Worker::new` call sites
+    /// don't change.
+    metrics: Option<&'a Metrics>,
 }
 
 impl<'a> Worker<'a> {
@@ -1733,7 +1740,26 @@ impl<'a> Worker<'a> {
             executor,
             home_project: home_project.to_string(),
             dry_run,
+            metrics: None,
         }
+    }
+
+    /// Attach the shared stage-timing store: the spawn step in
+    /// [`Worker::run`] records into it, and the run timings record
+    /// in the collector when the spawn clears (see
+    /// `route_collected_outcome`). A builder, so the existing
+    /// `Worker::new` call sites don't change.
+    pub fn with_metrics(mut self, metrics: &'a Metrics) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// The shared stage-timing store, for the collector: the run
+    /// timings record when the spawn clears, not in
+    /// [`Worker::collect`], so the router reads it through the
+    /// worker instead of the worker recording on every attempt.
+    pub(crate) fn metrics(&self) -> Option<&Metrics> {
+        self.metrics
     }
 
     /// Stop the worker container for a spawn that never landed:
@@ -1900,6 +1926,11 @@ impl<'a> Worker<'a> {
         queue: &mut Queue,
         completion: &CompletionFile,
     ) -> WorkerOutcome {
+        // No stage timings here: the run timings record once, in
+        // `route_collected_outcome`, when the spawn clears — a
+        // cap-stopped collect re-collects the same run next cycle,
+        // and recording on every attempt would count one
+        // execution once per capped cycle.
         // Every step attested: a completion that does not attest
         // the whole run is not a finished run.
         if completion.steps != CompletedSteps::all() {
@@ -2726,6 +2757,15 @@ impl<'a> Worker<'a> {
             Err(outcome) => return outcome,
         };
         let mut report = self.progress_reporter(entry, queue);
+        // The spawn step: container spawn for the opencode
+        // backend, handover-file write for the Muse backend —
+        // the "spinning machines" step. Timed per entry, quiet:
+        // one log line per spawn would flood the log, and the
+        // aggregates carry the signal.
+        let mut spawn_timer = self
+            .metrics
+            .as_ref()
+            .map(|metrics| metrics.timer_quiet(STAGE_SPAWN));
         let execution = self.executor.execute(
             &plan,
             gateway,
@@ -2738,9 +2778,22 @@ impl<'a> Worker<'a> {
         let execution = match execution {
             Ok(execution) => execution,
             Err(reason) => {
+                // The spawn was attempted and failed: the
+                // attempt is timed.
+                drop(spawn_timer);
                 return self.escalate(entry, "execute", reason, plan.branch_project.as_deref());
             }
         };
+        // No spawn happened here, so no spawn is timed: a Planned
+        // execution never spawns, and a Completed execution in
+        // dry-run is downgraded to Planned below without a spawn
+        // either — only a live Completed run spins a machine.
+        if matches!(execution, Execution::Planned) || !self.dry_run.live() {
+            if let Some(timer) = spawn_timer.as_mut() {
+                timer.cancel();
+            }
+        }
+        drop(spawn_timer);
         match execution {
             Execution::Planned => WorkerOutcome::Planned {
                 plan,
@@ -2858,6 +2911,15 @@ impl<'a> Worker<'a> {
             Err(outcome) => return outcome,
         };
         let mut report = self.progress_reporter(entry, queue);
+        // The spawn step: container spawn for the opencode
+        // backend, handover-file write for the Muse backend —
+        // the "spinning machines" step. Timed per entry, quiet:
+        // one log line per spawn would flood the log, and the
+        // aggregates carry the signal.
+        let mut spawn_timer = self
+            .metrics
+            .as_ref()
+            .map(|metrics| metrics.timer_quiet(STAGE_SPAWN));
         let execution = self.executor.execute(
             &plan,
             gateway,
@@ -2870,9 +2932,22 @@ impl<'a> Worker<'a> {
         let execution = match execution {
             Ok(execution) => execution,
             Err(reason) => {
+                // The spawn was attempted and failed: the
+                // attempt is timed.
+                drop(spawn_timer);
                 return self.escalate(entry, "execute", reason, plan.branch_project.as_deref());
             }
         };
+        // No spawn happened here, so no spawn is timed: a Planned
+        // execution never spawns, and a Completed execution in
+        // dry-run is downgraded to Planned below without a spawn
+        // either — only a live Completed run spins a machine.
+        if matches!(execution, Execution::Planned) || !self.dry_run.live() {
+            if let Some(timer) = spawn_timer.as_mut() {
+                timer.cancel();
+            }
+        }
+        drop(spawn_timer);
         match execution {
             Execution::Planned => WorkerOutcome::Planned {
                 plan,
@@ -4158,6 +4233,7 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::metrics::{STAGE_SPAWN_TO_COLLECT, STAGE_WORKER_RUN};
     use crate::obs_gateway::FakeObsGateway;
     use crate::queue::DedupChecks;
     use crate::test_support::{
@@ -7447,13 +7523,15 @@ mod tests {
         can_leap_branch_files(&mut gateway);
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
-        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let metrics = Metrics::new();
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_metrics(&metrics);
         // A Leap 15.6 entry: the maintenance arm's plan entry is a
         // backport line, not an update line, so the changelog
         // validator passes it. The Factory arm is covered by
         // `collect_round_trips_a_completed_factory_run`: its plan
         // entry carries the version move as its detail line.
-        let entry = QueueEntry::new(
+        let mut entry = QueueEntry::new(
             "foo",
             "1.9",
             "2.0",
@@ -7489,12 +7567,73 @@ mod tests {
             filing.tree.clone(),
             filing.source_project.clone(),
         );
+        // The spawn record the collect reads for the dwell: the
+        // local entry is what collect sees (run wrote the queue's
+        // copy, not this one).
+        let mut spawn =
+            SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1");
+        spawn.started_at = (now_unix() - 5).to_string();
+        entry.spawn_record = Some(spawn);
         match worker.collect(&entry, &mut queue, &completion) {
             WorkerOutcome::ReadyToFile {
                 filing: collected, ..
             } => assert_eq!(*collected, *filing),
             other => panic!("expected ReadyToFile, got {other:?}"),
         }
+        // Collect alone records nothing: the run timings record
+        // once, when the spawn clears in `route_collected_outcome`
+        // — the once-per-run sequence is pinned at the pipeline
+        // level (`collect_records_one_worker_run_across_capped_cycles`).
+        assert!(
+            metrics.stage(STAGE_WORKER_RUN).is_none(),
+            "collect alone must not record the run"
+        );
+        assert!(
+            metrics.stage(STAGE_SPAWN_TO_COLLECT).is_none(),
+            "collect alone must not record the dwell"
+        );
+        // The live Completed run did spawn: the spawn step
+        // recorded once, from `run()`.
+        let spawn = metrics.stage(STAGE_SPAWN).expect("spawn recorded");
+        assert_eq!(spawn.count, 1);
+    }
+
+    #[test]
+    fn run_planned_records_no_spawn() {
+        // A Planned execution never spawns a machine, so the
+        // spawn step records nothing — the same rule as a
+        // Completed execution in dry-run, which downgrades to
+        // Planned without a spawn.
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.maintained_instances = Ok(vec![leap_15_6_instance()]);
+        can_leap_branch_files(&mut gateway);
+        let dry = DryRun::new(true);
+        let executor = DryRunExecutor;
+        let metrics = Metrics::new();
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_metrics(&metrics);
+        let entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Leap {
+                version: "15.6".to_string(),
+            },
+            UpdateKind::Routine,
+        );
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::Planned { .. } => {}
+            other => panic!("expected Planned, got {other:?}"),
+        }
+        assert!(
+            metrics.stage(STAGE_SPAWN).is_none(),
+            "a Planned run must not record a spawn"
+        );
     }
 
     #[test]

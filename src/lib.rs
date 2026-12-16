@@ -33,6 +33,7 @@ pub mod http;
 pub mod hygiene;
 pub mod ident;
 pub mod live_executor;
+pub mod metrics;
 pub mod notify;
 pub mod obs_gateway;
 pub mod observer;
