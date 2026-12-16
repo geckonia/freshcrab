@@ -1112,6 +1112,13 @@ fn remove_tree_entry_at(dirfd: &rustix::fd::OwnedFd, name: &std::ffi::CString) -
         ) else {
             return false;
         };
+        // Verify the identity before emptying, as well as after: a
+        // directory swapped in at the name between the open and the
+        // emptying must not have its contents removed before the
+        // post-check sees it.
+        if !dir_fd_matches_name_at(dirfd, name.as_c_str(), &child) {
+            return false;
+        }
         if !remove_tree_contents_at(&child) {
             return false;
         }
@@ -1120,10 +1127,18 @@ fn remove_tree_entry_at(dirfd: &rustix::fd::OwnedFd, name: &std::ffi::CString) -
         }
         rustix::fs::unlinkat(dirfd, name.as_c_str(), rustix::fs::AtFlags::REMOVEDIR).is_ok()
     } else {
+        // Open without blocking: a FIFO opens for reading only once
+        // a writer appears, and the swept directory's owner is dead
+        // — without NONBLOCK the sweep would hang the test binary.
+        // The fstat below proves the file is still the one statted,
+        // so the open is only ever used to verify, never to read.
         let Ok(file) = rustix::fs::openat(
             dirfd,
             name.as_c_str(),
-            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
         ) else {
             return false;
@@ -4401,11 +4416,31 @@ mod tests {
         assert!(!dead.exists(), "repaired dir was not reaped on retry");
     }
 
+    /// A FIFO inside a stale marked directory does not hang the
+    /// sweep: the file branch opens entries without blocking, so a
+    /// dead owner's FIFO is unlinked like any other file.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_reaps_a_stale_dir_containing_a_fifo() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let dead = owned_dir_under(root, &i32::MAX.to_string());
+        let status = std::process::Command::new("mkfifo")
+            .arg(dead.join("queue.json"))
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(!dead.exists(), "stale dir containing a FIFO was not reaped");
+    }
+
     /// A subdir named with this process's own pid is a recycled pid
-    /// from a previous run, not the current run's dir — the sweep
-    /// holds its lock, which proves the named owner dead — so it is
-    /// reaped; the current run's own dir survives because its lock
-    /// is held, not because of its name (#716).
     #[test]
     #[cfg(unix)]
     fn sweep_reaps_a_recycled_own_pid_subdir_and_keeps_the_current_locked_one() {
