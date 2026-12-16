@@ -2941,6 +2941,18 @@ impl Queue {
     /// succeeds instead of failing the open, while a lock held by a
     /// live writer still errors out after the bounded wait.
     pub fn open(path: &str) -> Result<Self, QueueError> {
+        Self::open_with_retry_hook(path, &mut || {})
+    }
+
+    /// Open the queue at `path`, calling `on_would_block` on every
+    /// `WouldBlock` while taking the writer lock. Production callers
+    /// pass a no-op through `open`; tests inject a hook that drives
+    /// the contention deterministically instead of depending on a
+    /// scheduling window.
+    fn open_with_retry_hook(
+        path: &str,
+        on_would_block: &mut dyn FnMut(),
+    ) -> Result<Self, QueueError> {
         // Take the exclusive lock before reading: the open → add →
         // save sequence is a read-modify-write, and the lock is what
         // makes it atomic against a second writer. The lock is taken
@@ -2964,6 +2976,7 @@ impl Queue {
                         && attempt < LOCK_RETRY_ATTEMPTS =>
                 {
                     attempt += 1;
+                    on_would_block();
                     std::thread::sleep(LOCK_RETRY_DELAY);
                 }
                 Err(e) => {
@@ -8708,26 +8721,39 @@ mod tests {
         // drops the queue shortly after the open starts must not fail
         // the open — the bounded retry absorbs the transient hold.
         // The holder signals acquisition before the open starts, so
-        // the open deterministically meets a held lock.
-        // The pin stays timing-based by construction: the holder
-        // sleeps 100ms against the 500ms retry budget (50 x 10ms),
-        // so only a scheduling stall over ~400ms in that window
-        // flakes it. A deterministic pin would need a test hook in
-        // the production lock path to observe a retry attempt, which
-        // is disproportionate for a test pin — the 5x margin stands.
+        // the open deterministically meets a held lock. No sleep as
+        // the mechanism: the open's retry hook releases the holder
+        // on the first `WouldBlock`, so the open must acquire on a
+        // later attempt. Asserting the hook ran proves the open
+        // actually retried instead of passing without ever contending.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
+
         let path = tmp_path();
         let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
         let holder_path = path.clone();
-        let holder = std::thread::spawn(move || {
-            let queue = Queue::open(&holder_path).unwrap();
+        let holder: Arc<Mutex<Option<Queue>>> = Arc::new(Mutex::new(None));
+        let holder_slot = Arc::clone(&holder);
+        let holder_thread = std::thread::spawn(move || {
+            *holder_slot.lock().unwrap() = Some(Queue::open(&holder_path).unwrap());
             acquired_tx.send(()).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            drop(queue);
         });
         acquired_rx.recv().unwrap();
-        let opened = Queue::open(&path).unwrap();
+        let released = Arc::new(AtomicBool::new(false));
+        let holder_for_hook = Arc::clone(&holder);
+        let released_for_hook = Arc::clone(&released);
+        let mut release_on_would_block = move || {
+            if holder_for_hook.lock().unwrap().take().is_some() {
+                released_for_hook.store(true, Ordering::SeqCst);
+            }
+        };
+        let opened = Queue::open_with_retry_hook(&path, &mut release_on_would_block).unwrap();
+        assert!(
+            released.load(Ordering::SeqCst),
+            "retry hook must have run: the open never observed WouldBlock, so the test proved nothing about the retry"
+        );
         drop(opened);
-        holder.join().unwrap();
+        holder_thread.join().unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
