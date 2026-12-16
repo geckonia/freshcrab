@@ -4,7 +4,8 @@
 # The published image tag `ghcr.io/geckonia/freshcrab:v<old>` is exempt
 # from the check only as an exact reference; a suffixed tag, a second
 # stale occurrence on the same line, and a binary hit still fail the
-# check (fail-closed). Each case runs the real script end to end in a
+# check (fail-closed), while two or three exact tags on one line pass.
+# Each case runs the real script end to end in a
 # scratch git repo with a stub `cargo` on PATH: the stub applies the
 # version already written to Cargo.toml to the lock entry and emits a
 # regenerated man page, so the script reaches the stale check without
@@ -156,6 +157,23 @@ make_fixture "$dir"
 printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.9 # pinned at 9.9.9\n' > "$dir/README.md"
 plant "$dir" "mixed line"
 run_case "mixed line fails" fail "$dir"
+
+# Two exact tags on one line, separated by a single space and with
+# trailing text after the second, still pass: the mid-line strip
+# consumes the character after the tag, which is also the left
+# boundary of the next tag, so a single pass leaves the second tag
+# behind (and with three tags, the middle one).
+dir="${TMP}/two-tags-one-line"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.9 ghcr.io/geckonia/freshcrab:v9.9.9 # trailing\n' > "$dir/README.md"
+plant "$dir" "two tags one line"
+run_case "two exact tags on one line pass" pass "$dir"
+
+dir="${TMP}/three-tags-one-line"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.9 ghcr.io/geckonia/freshcrab:v9.9.9 ghcr.io/geckonia/freshcrab:v9.9.9 # trailing\n' > "$dir/README.md"
+plant "$dir" "three tags one line"
+run_case "three exact tags on one line pass" pass "$dir"
 
 # A binary file carrying the old version fails closed: git grep
 # reports only `Binary file ... matches`, with no line to filter.
