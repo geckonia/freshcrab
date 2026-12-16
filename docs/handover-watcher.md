@@ -85,7 +85,28 @@ first, so a claimed run is never stranded. The watcher
 transitions a claimed file to `completed` (both files present)
 or `failed` (terminal stop, no completion) and nothing else.
 The daemon transitions to `collected` after a successful
-collect, and to `revoked` on revoke.
+collect, and to `revoked` on revoke. Clearing a run's spawn
+also drops the run worktree's build cache
+(`<data-dir>/worktrees/freshcrab-muse-<run_id>/target`) — but
+only once the run is confirmed terminal: the handover reads
+`completed` or `failed`, or the file is gone. A run still
+`revoked`, `requested`, or claimed keeps its cache: publishing
+`revoked` proves only that the daemon wrote the file, not that
+the watcher observed it or the worker stopped, so deleting the
+cache then could race a live Cargo build. The deletion defers
+to a later reclaim cycle, which re-checks the file and deletes
+the cache once the watcher reports the terminal stop. The run
+id is never reused, so a cleared spawn's worktree is dead once
+the spawn clears — the sources stay for forensics, only the
+cargo `target/` dir goes. A symlinked `worktrees` or run
+directory is refused: the cleanup removes only a real directory
+under the data dir. A dry run removes nothing.
+Daemon-side cleanup runs on the daemon host: it reaches the
+worker's actual build dir only when the daemon's data dir is
+shared with the worker host at the same path (a shared mount).
+Without the shared mount the daemon deletes its own copy and
+the worker host keeps its own `target/` — mount the data dir
+for the cleanup to reach the build cache.
 
 ## Watcher liveness
 
@@ -248,7 +269,11 @@ marks it `completed` instead of dropping it, and the daemon
 escalates it for triage — the verdict cannot be filed
 without the watcher's attestation, but the finished work is
 not lost. A handover already `collected` stays parked for
-collect and is never revoked.
+collect and is never revoked. The daemon deletes the run's
+build cache only after the terminal-stop report lands: a
+`revoked` file keeps its cache until the watcher writes
+`failed` (or `completed`, when the run finished anyway), and
+a later reclaim cycle does the deletion.
 
 ## Run time
 

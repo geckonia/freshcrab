@@ -21,7 +21,7 @@ use crate::dry_run::DryRun;
 use crate::live_executor::{read_workdir_file, WorkdirReadError, MAX_COMPLETION_FILE_BYTES};
 use crate::obs_gateway::ObsGateway;
 use crate::queue::{
-    now_unix, HandoffDecision, HandoffProgress, HandoffRecord, SpawnRecord, UpdateKind,
+    now_unix, HandoffDecision, HandoffProgress, HandoffRecord, Queue, SpawnRecord, UpdateKind,
 };
 use crate::target::Target;
 use crate::worker::{Execution, UpdateExecutor, UpdatePlan};
@@ -622,9 +622,7 @@ pub fn render_muse_brief(
         // The worktree lives under the daemon's data dir, beside
         // the handover dir — never a hardcoded host path: the
         // worker clones fresh into it on the configured worker host.
-        let worktree = data_dir
-            .join("worktrees")
-            .join(format!("freshcrab-muse-{run_id}"));
+        let worktree = muse_worktree_path(data_dir, run_id);
         // Single pass, one token per context: the plain tokens
         // carry the raw paths for literal uses (the clone
         // destination), the `-quoted` tokens carry the
@@ -1239,6 +1237,284 @@ pub(crate) fn remove_orphan_handover_file(path: &str, dry_run: &DryRun, context:
     }
 }
 
+/// The run worktree for a Muse run:
+/// `<data-dir>/worktrees/freshcrab-muse-<run_id>`. The one
+/// worktree-path formula: the brief renderer names it for the
+/// worker, and the spawn-clear cleanup removes its build cache
+/// from the same path, so a rename lands once.
+pub(crate) fn muse_worktree_path(data_dir: &Path, run_id: &str) -> PathBuf {
+    data_dir
+        .join("worktrees")
+        .join(format!("freshcrab-muse-{run_id}"))
+}
+
+/// Remove a finished Muse run's worktree build cache
+/// (`<worktree>/target`), live only: a dry run plans, it never
+/// deletes. Best-effort: a missing `target/` is already gone,
+/// any other failure is logged and the caller carries on — the
+/// cleanup is hygiene, never a reason to fail a collect or a
+/// spawn clear. The sources stay: only the cargo build cache
+/// goes, so a finished run keeps its tree for forensics while
+/// the build artifacts stop piling up one `target/` per run.
+/// The run id is never reused (see `new_run_id`), so a cleared
+/// spawn's worktree is dead — nothing re-enters it to rebuild.
+/// This helper deletes whatever the confined walk finds — the
+/// decision that the run is finished belongs to the caller (see
+/// `run_worktree_cleanup_safe`): only a confirmed-terminal run
+/// reaches this call, a still-running one defers to the reclaim
+/// sweep instead. The deletion runs on the daemon host: it
+/// reaches the worker's actual build dir only when the daemon's
+/// data dir is shared with the worker host at the same path (see
+/// `docs/handover-watcher.md`); without the shared mount the
+/// daemon deletes its own copy and the worker host keeps its
+/// own `target/`.
+/// A run id naming a path is refused: the worktree component
+/// is one literal dirname, and a separator in the id would
+/// escape it — the confined walk below passes the run dirname
+/// to `openat` as one component, so a separator would resolve
+/// as several and follow symlinks in between. The deletion is
+/// anchored to the queue data dir and walks held directory
+/// fds, the same confinement as `confined_regular_file`: the
+/// data dir is opened once, then `worktrees`, the run dir and
+/// everything below are opened with `O_NOFOLLOW`, so a symlink
+/// at any depth refuses the cleanup instead of escaping the
+/// data dir, and no path is re-resolved after a check — the fds
+/// name the directories the opens saw, whatever the paths name
+/// afterwards. On a platform without a confined walk the cleanup
+/// is skipped outright and the `target/` stays: canonicalize-
+/// then-remove would validate one tree and delete whatever the
+/// path names afterwards, so there is no non-Unix removal.
+/// Returns true when the target is gone — removed, already
+/// missing, dry-run, refused, or skipped where no confined walk
+/// exists — so the caller drops the retry; false when the
+/// deletion was attempted and failed, so the caller keeps the
+/// retry for the next cycle instead of discarding a cleanup
+/// that never happened.
+pub(crate) fn remove_run_worktree_target(data_dir: &Path, run_id: &str, dry_run: &DryRun) -> bool {
+    if !dry_run.live() {
+        return true;
+    }
+    if run_id.is_empty() || run_id.contains('/') || run_id.contains('\\') {
+        eprintln!(
+            "refusing to clean run worktree target for run id {run_id:?}: not a plain run id"
+        );
+        return true;
+    }
+    #[cfg(unix)]
+    let cleaned = remove_run_worktree_target_confined(data_dir, run_id);
+    #[cfg(not(unix))]
+    let cleaned = remove_run_worktree_target_skip(data_dir, run_id);
+    cleaned
+}
+
+/// The deepest `target/` tree the confined removal recurses
+/// into: a cargo build cache is a dozen levels deep at most,
+/// and the bound keeps a hostile deep tree from exhausting the
+/// stack — the cleanup refuses instead of crashing the daemon.
+#[cfg(unix)]
+const MAX_WORKTREE_TARGET_DEPTH: usize = 64;
+
+/// Open `name` below held directory fd `dir` as a directory
+/// without following a symlink: `O_DIRECTORY` refuses
+/// non-directories and `O_NOFOLLOW` refuses symlinks, so the
+/// returned fd names the directory the path named at open
+/// time, whatever the path names afterwards.
+#[cfg(unix)]
+fn open_subdir_nofollow(
+    dir: &rustix::fd::BorrowedFd<'_>,
+    name: &std::ffi::CStr,
+) -> Result<rustix::fd::OwnedFd, rustix::io::Errno> {
+    use rustix::fs::{Mode, OFlags};
+    rustix::fs::openat(
+        dir,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+}
+
+/// The anchored removal: open the data dir once, then walk
+/// down through `worktrees` and the run dir with `O_NOFOLLOW`
+/// opens, and remove `target/` entry by entry through the held
+/// run-dir fd. A missing component is already gone; any other
+/// failure is logged and the cleanup stops — the spawn clear
+/// carries on regardless. Returns true when the target is gone,
+/// false when the deletion failed so the caller keeps the retry.
+#[cfg(unix)]
+fn remove_run_worktree_target_confined(data_dir: &Path, run_id: &str) -> bool {
+    use rustix::fd::AsFd as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    let anchor = match std::ffi::CString::new(data_dir.as_os_str().as_bytes()) {
+        Ok(path) => path,
+        Err(_) => {
+            eprintln!(
+                "refusing to clean run worktree target for run id {run_id:?}: data dir is not a valid path"
+            );
+            return false;
+        }
+    };
+    // The anchor is the daemon's own configured data dir: the
+    // open resolves it once, and the fd pins the result — the
+    // confinement boundary starts at the anchor, so the open
+    // carries no `O_NOFOLLOW` (an operator-symlinked data dir
+    // is legitimate configuration). Everything below the anchor
+    // is refused when symlinked.
+    let anchor = match rustix::fs::open(
+        anchor.as_c_str(),
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) if e == rustix::io::Errno::NOENT => return true,
+        Err(e) => {
+            eprintln!(
+                "failed to open queue data dir {} to clean run worktree target for run id {run_id:?}: {e}",
+                data_dir.display()
+            );
+            return false;
+        }
+    };
+    let worktrees = match open_subdir_nofollow(&anchor.as_fd(), c"worktrees") {
+        Ok(fd) => fd,
+        Err(e) if e == rustix::io::Errno::NOENT => return true,
+        Err(e) => {
+            eprintln!(
+                "failed to open worktrees dir to clean run worktree target for run id {run_id:?}: {e}"
+            );
+            return false;
+        }
+    };
+    let run_name = match std::ffi::CString::new(format!("freshcrab-muse-{run_id}")) {
+        Ok(name) => name,
+        Err(_) => {
+            eprintln!(
+                "refusing to clean run worktree target for run id {run_id:?}: run id is not a valid path component"
+            );
+            return false;
+        }
+    };
+    let run_dir = match open_subdir_nofollow(&worktrees.as_fd(), run_name.as_c_str()) {
+        Ok(fd) => fd,
+        Err(e) if e == rustix::io::Errno::NOENT => return true,
+        Err(e) => {
+            eprintln!("failed to open run worktree to clean its target for run id {run_id:?}: {e}");
+            return false;
+        }
+    };
+    if let Err(e) = remove_tree_entry(&run_dir.as_fd(), c"target", 0) {
+        eprintln!("failed to remove run worktree target for run id {run_id:?}: {e}");
+        return false;
+    }
+    true
+}
+
+/// Remove the entry `name` below held directory fd `dir`,
+/// never following a symlink: a symlink is unlinked as a link,
+/// a directory is emptied entry by entry through held fds and
+/// then removed, anything else is unlinked. The type comes
+/// from `statat` with `SYMLINK_NOFOLLOW`, never from a
+/// followed path, and the recursion is depth-bounded (see
+/// `MAX_WORKTREE_TARGET_DEPTH`). A missing entry is already
+/// gone; a directory that vanished while being emptied counts
+/// as gone too.
+#[cfg(unix)]
+fn remove_tree_entry(
+    dir: &rustix::fd::BorrowedFd<'_>,
+    name: &std::ffi::CStr,
+    depth: usize,
+) -> Result<(), String> {
+    use rustix::fd::AsFd as _;
+    use rustix::fs::AtFlags;
+    let stat = match rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
+        Err(e) if e == rustix::io::Errno::NOENT => return Ok(()),
+        Err(e) => {
+            return Err(format!("cannot stat {}: {e}", name.to_string_lossy()));
+        }
+    };
+    let file_type = rustix::fs::FileType::from_raw_mode(stat.st_mode);
+    if !file_type.is_dir() {
+        // A symlink is unlinked as a link, never followed; a
+        // regular file, FIFO or anything else goes the same way.
+        return rustix::fs::unlinkat(dir, name, AtFlags::empty())
+            .map_err(|e| format!("cannot remove {}: {e}", name.to_string_lossy()));
+    }
+    if depth >= MAX_WORKTREE_TARGET_DEPTH {
+        return Err(format!(
+            "refusing to recurse into {}: target tree is deeper than {MAX_WORKTREE_TARGET_DEPTH} levels",
+            name.to_string_lossy()
+        ));
+    }
+    let child = open_subdir_nofollow(dir, name)
+        .map_err(|e| format!("cannot open {}: {e}", name.to_string_lossy()))?;
+    {
+        let mut entries = rustix::fs::Dir::read_from(&child)
+            .map_err(|e| format!("cannot list {}: {e}", name.to_string_lossy()))?;
+        for entry in entries.by_ref() {
+            let entry =
+                entry.map_err(|e| format!("cannot list {}: {e}", name.to_string_lossy()))?;
+            let entry_name = entry.file_name();
+            if entry_name.to_bytes() == b"." || entry_name.to_bytes() == b".." {
+                continue;
+            }
+            remove_tree_entry(&child.as_fd(), entry_name, depth + 1)?;
+        }
+    }
+    match rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR) {
+        Ok(()) => Ok(()),
+        Err(e) if e == rustix::io::Errno::NOENT => Ok(()),
+        Err(e) => Err(format!("cannot remove {}: {e}", name.to_string_lossy())),
+    }
+}
+
+/// The non-Unix no-op for the anchored removal: without
+/// `openat` there is no race-free walk, so the cleanup is
+/// skipped outright and the `target/` stays — canonicalize-
+/// then-remove would validate one tree and delete whatever
+/// the path names afterwards. Best-effort hygiene only; the
+/// daemon never fails a collect or a spawn clear over it.
+#[cfg(not(unix))]
+fn remove_run_worktree_target_skip(data_dir: &Path, run_id: &str) -> bool {
+    // The paths name the tree that stays: nothing is removed.
+    // Log the skip only when a `target/` is actually there to
+    // skip — a missing target needs no explanation, and the
+    // probe decides logging only, never a deletion. Returns
+    // true: the skip is terminal on this platform, so the caller
+    // drops the retry rather than re-queueing a cleanup that
+    // can never run.
+    if muse_worktree_path(data_dir, run_id).join("target").exists() {
+        eprintln!(
+            "skipping run worktree target cleanup for run id {run_id:?}: no confined walk on this platform"
+        );
+    }
+    true
+}
+
+/// The queue's data dir as an absolute path: the one resolver
+/// for the handover dir, used for dispatch and for the
+/// spawn-clear worktree cleanup alike. A `current_dir()`
+/// failure refuses the dispatch instead of the daemon
+/// unwinding out of it (see `Queue::data_dir`). The dir is
+/// resolved to absolute once, here: a relative queue path with
+/// a directory component (`data/queue.json`) would otherwise
+/// hand the executor a relative parent, and the workdir,
+/// completion, verdict and log paths derived from it — plus the
+/// brief rendered from it — would resolve against the watcher's
+/// working directory instead of the daemon's. The cleanup
+/// resolves the same dir, so it removes the worktree the brief
+/// named even when the queue path is relative.
+pub(crate) fn handover_data_dir(queue: &Queue) -> Result<std::path::PathBuf, String> {
+    let dir = queue
+        .data_dir()
+        .map_err(|e| format!("cannot resolve queue data dir for handover dispatch: {e}"))?;
+    if dir.is_absolute() {
+        return Ok(dir);
+    }
+    std::env::current_dir()
+        .map(|cwd| cwd.join(dir))
+        .map_err(|e| format!("cannot resolve absolute queue data dir for handover dispatch: {e}"))
+}
+
 /// The grader string the handover file carries for a run:
 /// `{identity}:{run_id}`. The Muse backend pins the identity
 /// to the OCR delegate; the external backend takes it from
@@ -1803,49 +2079,54 @@ fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::i
 /// at its recorded path was never claimed, so no worker exists
 /// to close: it is removed instead, like the orphan cleanup
 /// before it. A file already gone is already gone.
-/// A file whose run already finished (`completed` state, or its
-/// completion file present) is left in place, never revoked:
-/// there is no worker left to close, and collect is a separate
-/// step — only the routed tail marks a finished run collected.
-/// A file the watcher already terminal-stopped (`failed`) is
-/// left in place too: the failure is collect's crash path, and
-/// revoking it would drop the report. The guard lives here, not
-/// only at the call site: reclaim can reach a finished run when
-/// the run finishes after reclaim's filter ran, or when reclaim
-/// reaches a run that finished long before. A malformed file
-/// errors: it stays for human triage, never silently deleted.
+/// A file whose run already finished (`completed` or `collected`
+/// state, the watcher-attested terminal states) is left in
+/// place, never revoked: there is no worker left to close, and
+/// collect is a separate step — only the routed tail marks a
+/// finished run collected. A completion file present with any
+/// other state proves nothing on its own: the watcher marks
+/// `completed` only once the verdict sidecar lands too, so a
+/// sidecar on a `revoked` or `requested` file is unattested,
+/// and it may belong to another run entirely — the revoke never
+/// reads it. A file the watcher already terminal-stopped
+/// (`failed`) is left in place too: the failure is collect's
+/// crash path, and revoking it would drop the report. The guard
+/// lives here, not only at the call site: reclaim can reach a
+/// finished run when the run finishes after reclaim's filter ran,
+/// or when reclaim reaches a run that finished long before. A
+/// malformed file errors: it stays for human triage, never
+/// silently deleted.
 ///
 /// The protocol, not a compensating rewrite: `revoked` is
 /// published once and never taken back — the watcher closes the
 /// worker on sight of it, and restoring the old bytes cannot
-/// undo that close. So the revoke decides completion before
+/// undo that close. So the revoke decides terminality before
 /// publishing, and after publishing it re-reads the handover
 /// and defers to whatever the watcher wrote since: a `completed`
 /// or `failed` state the watcher wrote after the revoke stands,
 /// and the outcome reports it, so reclaim preserves the spawn
-/// for collect. When the completion file appeared after the
-/// revoke write but the watcher has not marked `completed` yet,
-/// the outcome still reports completed and the spawn is
-/// preserved: the watcher-side half of the protocol marks the
-/// pair `completed` on seeing `revoked` with a completion file
-/// present (the work finished before the revoke landed; closing
-/// the worker is a no-op on a finished worker), so the run is
-/// collected, not dropped. The `revoked` bytes stay as published
-/// in that case — the daemon never rewrites history it already
-/// showed the watcher.
-/// The completed guard is re-checked on a fresh read immediately
-/// before any mutation, so a completion or claim landing after
-/// the first read is observed instead of clobbered — and the
-/// revoke write is conditional on the file still being the one
-/// just read, so a completion landing between the fresh read and
-/// the write refuses instead of overwriting it. A completion can
-/// still land in the separate sidecar while the handover bytes
-/// and mtime stay unchanged, which the hash guard cannot see:
-/// the post-write re-read catches it, and the outcome reports
-/// completed with the `revoked` bytes left standing. A
-/// completion landing after that last check is not caught — the
-/// check and the caller's spawn clear are still two separate
-/// operations.
+/// for collect. A completion file appearing after the revoke
+/// write changes nothing: the sidecar is unattested until the
+/// watcher marks the pair `completed`, so the outcome reports
+/// the revoke and reclaim requeues a fresh run — the finished
+/// run is redone, never filed on an untrusted verdict. The
+/// `revoked` bytes stay as published in that case — the daemon
+/// never rewrites history it already showed the watcher.
+/// The terminal guard is re-checked on a fresh read immediately
+/// before any mutation, so a claim landing after the first read
+/// is observed — a claimed file is revoked, never removed as
+/// unclaimed — and the revoke write is conditional on the file
+/// still being the one just read, so a change landing between
+/// the fresh read and the write refuses instead of overwriting
+/// it. A completion can still land in the separate sidecar while
+/// the handover bytes and mtime stay unchanged, which the hash
+/// guard cannot see: the post-write re-read sees it too and
+/// still reports the revoke, for the same reason. A completion
+/// landing after that last check is caught by the caller's spawn
+/// clear instead: the clear re-checks terminality at the funnel
+/// (see `run_worktree_cleanup_safe`) and deletes the cache only
+/// for a confirmed-terminal run, deferring the rest — so a late
+/// completion only delays the cleanup, never races it.
 const REVOKE_RECHECK_ATTEMPTS: usize = 3;
 
 /// The outcome of re-checking the revoke target on a fresh read
@@ -1925,15 +2206,19 @@ fn permanent_read_failure(message: &str) -> bool {
     message.contains("not a regular file") || message.contains("-byte cap")
 }
 
-/// The terminal outcome for a handover file as it stands: a
-/// finished run reports completed (the `completed` state, or its
-/// completion file present — the watcher marks `completed` only
-/// once the verdict sidecar lands too, so a run awaiting its
-/// delegate still shows a completion file with a pre-completed
-/// state), a watcher-stopped run reports failed. Anything else
-/// is still revocable.
-fn terminal_revoke_outcome(file: &HandoverFile, live: &Path) -> Option<RevokeOutcome> {
-    if file.state == HANDOVER_STATE_COMPLETED || completion_file_present(file, live) {
+/// The terminal outcome for a handover file as it stands: only
+/// watcher-confirmed terminal state counts — `completed` (or
+/// `collected`, which the daemon only writes after `completed`)
+/// reports completed, a watcher-stopped run reports failed. A
+/// completion file present with any other state proves nothing:
+/// the watcher marks `completed` only once the verdict sidecar
+/// lands too, so a run awaiting its delegate still shows a
+/// completion file with a pre-completed state, and the sidecar
+/// may belong to another run entirely — this helper never reads
+/// it, so it cannot check its run id. Anything else is still
+/// revocable.
+fn terminal_revoke_outcome(file: &HandoverFile) -> Option<RevokeOutcome> {
+    if file.state == HANDOVER_STATE_COMPLETED || file.state == HANDOVER_STATE_COLLECTED {
         return Some(RevokeOutcome::Completed);
     }
     if file.state == HANDOVER_STATE_FAILED {
@@ -1944,11 +2229,13 @@ fn terminal_revoke_outcome(file: &HandoverFile, live: &Path) -> Option<RevokeOut
 
 /// Re-read the live handover file and re-run the terminal guard
 /// on the fresh read: a completion landing between the first read
-/// and the revoke mutation must park the file, not be clobbered
-/// to revoked, and a claim landing in the same window must be
-/// observed — a claimed file is revoked, never removed as
-/// unclaimed. A watcher `failed` landing in the same window
-/// parks too: the failure is collect's crash path, not a revoke.
+/// and the revoke mutation no longer parks the file — the sidecar
+/// is unattested until the watcher marks the pair `completed`,
+/// so the revoke proceeds and the outcome reports the revoke —
+/// and a claim landing in the same window must be observed — a
+/// claimed file is revoked, never removed as unclaimed. A watcher
+/// `failed` landing in the same window parks too: the failure is
+/// collect's crash path, not a revoke.
 /// A vanished file is already gone; a parse failure is permanent
 /// (the file will not un-malform itself), any other read failure
 /// is transient, so the file stays for the next cycle.
@@ -1973,7 +2260,7 @@ fn recheck_revoke_target(path: &Path) -> Result<RecheckedRevoke, RevokeError> {
             live.display()
         ))
     })?;
-    if let Some(outcome) = terminal_revoke_outcome(&file, &live) {
+    if let Some(outcome) = terminal_revoke_outcome(&file) {
         return Ok(RecheckedRevoke::Park(outcome));
     }
     let mtime = std::fs::metadata(&live).and_then(|m| m.modified()).ok();
@@ -2016,7 +2303,46 @@ pub fn inspect_handover_for_revoke(path: &Path) -> Result<Option<RevokeOutcome>,
             live.display()
         ))
     })?;
-    Ok(terminal_revoke_outcome(&file, &live))
+    Ok(terminal_revoke_outcome(&file))
+}
+
+/// Whether the run behind a handover file is confirmed terminal
+/// for worktree cleanup: the watcher attested the stop for the
+/// run being cleaned — the file at `path` names `run_id` and
+/// reads `completed`, `collected`, or `failed` — or the file is
+/// gone (never claimed, or removed as unclaimed — no worker can
+/// exist). A completion sidecar proves nothing on its own:
+/// anything else — `requested`, claimed, or `revoked` — proves
+/// only that the daemon published the revoke; the watcher may
+/// not have observed it yet and the worker may still be
+/// mid-build, so the build cache must stay. A file naming
+/// another run proves nothing about this one either: a stale or
+/// replaced file must never delete a live run's cache. An
+/// unreadable file proves nothing either: fail closed and keep
+/// the cache. This is the shared terminality oracle for the
+/// spawn-clearing funnel (see `Queue::clear_spawn_for`) and the
+/// deferred-cleanup sweep (see
+/// `Queue::sweep_pending_target_cleanups`): both decide from the
+/// file, never from the revoke call's outcome — a completion
+/// landing after the revoke is caught by the clear's own
+/// re-check, so a late completion only delays the cleanup,
+/// never races it.
+pub(crate) fn run_worktree_cleanup_safe(path: &Path, run_id: &str) -> bool {
+    let text = match read_live_handover(path) {
+        Ok((_, text)) => text,
+        Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let Ok(file) = serde_json::from_str::<HandoverFile>(&text) else {
+        return false;
+    };
+    if file.run_id != run_id {
+        return false;
+    }
+    matches!(
+        terminal_revoke_outcome(&file),
+        Some(RevokeOutcome::Completed) | Some(RevokeOutcome::Failed)
+    )
 }
 
 pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, RevokeError> {
@@ -2082,9 +2408,11 @@ fn classify_guard_error(result: Result<bool, String>) -> Result<bool, RevokeErro
 /// the mutation publishes is final: the write arm re-reads the
 /// handover after the write lands and reports what the watcher
 /// wrote since — `completed` or `failed` stands as the watcher
-/// left it, a completion file that appeared since stands as
-/// completed with the `revoked` bytes left in place for the
-/// watcher to attest — and nothing is ever restored. A restore
+/// left it, a completion file that appeared since reports the
+/// revoke instead: the sidecar is unattested until the watcher
+/// marks the pair `completed`, so the outcome is `Revoked` and
+/// reclaim requeues a fresh run rather than parking an untrusted
+/// verdict for collect — and nothing is ever restored. A restore
 /// would rewrite history the watcher may already have acted on
 /// (it closes the worker on sight of `revoked`).
 fn revoke_fresh_file(
@@ -2124,12 +2452,16 @@ fn revoke_fresh_file(
 /// Re-read the handover after the `revoked` write landed and
 /// settle the outcome from what the watcher wrote since: a
 /// `completed` or `failed` state stands as the watcher left it,
-/// a completion file that appeared since reports completed with
-/// the `revoked` bytes left standing for the watcher to attest,
-/// and a `revoked` file with no completion evidence is a clean
-/// revoke. A non-terminal state the watcher wrote over the
-/// revoked bytes is a change: the caller re-checks and retries.
-/// A file that vanished since the write is already gone.
+/// a completion file that appeared since reports the revoke, not
+/// the completion — the sidecar is unattested until the watcher
+/// marks the pair `completed`, so reclaim requeues a fresh run
+/// instead of parking an untrusted verdict for collect — and a
+/// `revoked` file is a clean revoke either way. The `revoked`
+/// bytes stay as published: the daemon never rewrites history it
+/// already showed the watcher. A non-terminal state the watcher
+/// wrote over the revoked bytes is a change: the caller re-checks
+/// and retries. A file that vanished since the write is already
+/// gone.
 fn recheck_after_revoke(path: &Path) -> Result<RevokeAttempt, RevokeError> {
     match read_live_handover(path) {
         Ok((live, text)) => {
@@ -2139,7 +2471,7 @@ fn recheck_after_revoke(path: &Path) -> Result<RevokeAttempt, RevokeError> {
                     live.display()
                 ))
             })?;
-            if let Some(outcome) = terminal_revoke_outcome(&file, &live) {
+            if let Some(outcome) = terminal_revoke_outcome(&file) {
                 return Ok(RevokeAttempt::Done(outcome));
             }
             if file.state == HANDOVER_STATE_REVOKED {
@@ -2373,10 +2705,12 @@ fn restore_removed_handover(trash: &Path, live: &Path) -> Result<RevokeAttempt, 
 /// validation and the move is caught after the fact: the moved
 /// file is put back when the recorded path is still absent, and
 /// left for triage when the path is taken again. A completion
-/// file that appeared since the re-check reports completed: the
-/// run finished, so reclaim preserves the spawn — the file stays
-/// gone, and the next cycle requeues the entry once the revoke
-/// reads the handover as gone.
+/// file that appeared since the re-check changes nothing: the
+/// sidecar is unattested until the watcher marks the pair
+/// `completed`, so the outcome reports removed and reclaim
+/// requeues a fresh run instead of parking an untrusted verdict
+/// for collect — the file stays gone, and the next cycle sees
+/// the handover as gone.
 fn remove_unclaimed_handover(fresh: RecheckedFile) -> Result<RevokeAttempt, RevokeError> {
     // Validate the opened file against the fresh read: the
     // claim rename moves the recorded path away, and a watcher
@@ -2469,14 +2803,12 @@ fn remove_unclaimed_handover(fresh: RecheckedFile) -> Result<RevokeAttempt, Revo
             // landing between the re-check and this removal
             // leaves a finished run with no handover file at
             // all. The file stays gone — the bytes are never
-            // rewritten after a visible removal — but the
-            // outcome reports completed, so reclaim preserves
-            // the spawn for one cycle and the next cycle
-            // requeues the entry once the revoke reads the
-            // handover as gone.
-            if completion_file_present(&fresh.file, &fresh.live) {
-                return Ok(RevokeAttempt::Done(RevokeOutcome::Completed));
-            }
+            // rewritten after a visible removal — and the
+            // outcome reports removed, so reclaim requeues a
+            // fresh run: the sidecar is unattested (the watcher
+            // never marked the pair `completed`), so it cannot
+            // park the spawn for a collect that has no file to
+            // read.
             Ok(RevokeAttempt::Done(RevokeOutcome::Removed))
         }
         Err((_, e)) => {
@@ -3089,6 +3421,256 @@ mod tests {
         // A missing file is already gone: no panic, no log.
         remove_orphan_handover_file(&live_path, &DryRun::new(false), "after dispatch error");
         let _ = std::fs::remove_file(&dry_path);
+    }
+
+    #[test]
+    fn run_worktree_target_removal_keeps_sources() {
+        // The spawn-clear cleanup removes the run worktree's
+        // build cache and nothing else: the sources stay for
+        // forensics, and a missing `target/` is already gone.
+        // Only the deletion itself is Unix-gated — without a
+        // confined walk the cleanup skips and the target stays,
+        // so the sources-kept, missing-target and dry-run pins
+        // run on every platform.
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let worktree = muse_worktree_path(&dir, "run-1");
+        std::fs::create_dir_all(worktree.join("target").join("debug")).unwrap();
+        std::fs::write(
+            worktree.join("target").join("debug").join("foo"),
+            "build artifact",
+        )
+        .unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("Cargo.toml"), "[package]").unwrap();
+        remove_run_worktree_target(&dir, "run-1", &DryRun::new(false));
+        #[cfg(unix)]
+        assert!(!worktree.join("target").exists());
+        #[cfg(not(unix))]
+        assert!(
+            worktree.join("target").exists(),
+            "without a confined walk the cleanup skips and the target stays"
+        );
+        assert!(worktree.join("Cargo.toml").exists());
+        assert!(worktree.join("src").exists());
+        // A missing `target/` is already gone: no panic.
+        remove_run_worktree_target(&dir, "run-1", &DryRun::new(false));
+        // A dry run plans, it never deletes.
+        std::fs::create_dir_all(worktree.join("target")).unwrap();
+        remove_run_worktree_target(&dir, "run-1", &DryRun::new(true));
+        assert!(worktree.join("target").exists());
+    }
+
+    #[test]
+    fn run_worktree_target_removal_refuses_a_path_run_id() {
+        // The worktree component is one literal dirname: a run
+        // id naming a path must not escape it. The fixture builds
+        // the walk the guard refuses: `worktrees/` and the
+        // `freshcrab-muse-..` intermediate exist, so an unchecked
+        // `remove_dir_all` on the joined path would resolve
+        // through them to `worktrees/outside/target` and delete
+        // it — the sentinel survives only because the run-id
+        // validation refuses before any walk. A fixture without
+        // the intermediate would pass vacuously: the walk would
+        // stop at the missing directory before reaching the
+        // sentinel. `freshcrab-muse-..` is one literal
+        // component, so `../../outside` resolves to
+        // `worktrees/outside`, not to `outside` beside the data
+        // dir: the sentinel goes at the reachable destination.
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        std::fs::create_dir_all(dir.join("worktrees").join("freshcrab-muse-..")).unwrap();
+        let outside = dir.join("worktrees").join("outside");
+        std::fs::create_dir_all(outside.join("target")).unwrap();
+        std::fs::write(outside.join("target").join("keep"), "unrelated").unwrap();
+        remove_run_worktree_target(&dir, "../../outside", &DryRun::new(false));
+        assert!(
+            outside.join("target").join("keep").exists(),
+            "a run id naming a path must not remove anything"
+        );
+        // A backslash id is refused the same way: on a Windows
+        // host the separators would resolve as a path, so the
+        // validation refuses them on every platform. The literal
+        // dirname exists, so survival pins the refusal, not a
+        // missing directory.
+        let backslash = dir.join("worktrees").join("freshcrab-muse-..\\..\\outside");
+        std::fs::create_dir_all(backslash.join("target")).unwrap();
+        std::fs::write(backslash.join("target").join("keep"), "unrelated").unwrap();
+        remove_run_worktree_target(&dir, "..\\..\\outside", &DryRun::new(false));
+        assert!(
+            backslash.join("target").join("keep").exists(),
+            "a run id with backslash separators must not remove anything"
+        );
+        remove_run_worktree_target(&dir, "", &DryRun::new(false));
+    }
+
+    #[test]
+    fn run_worktree_cleanup_safe_requires_a_watcher_confirmed_state() {
+        // A completion sidecar on a `revoked` or `requested`
+        // handover is unattested: the watcher marks `completed`
+        // only once the verdict sidecar lands too, so the cache
+        // stays. `collected` counts: the daemon only writes it
+        // after `completed`.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        for state in [HANDOVER_STATE_REVOKED, HANDOVER_STATE_REQUESTED] {
+            let recorded = write_handover_file(dir.path(), "run-1.json", state);
+            std::fs::write(
+                dir.path()
+                    .join("work")
+                    .join("run-1")
+                    .join("completion.json"),
+                "{}",
+            )
+            .unwrap();
+            assert!(
+                !run_worktree_cleanup_safe(&recorded, "run-1"),
+                "an unattested sidecar on a {state} handover must not clear the cache"
+            );
+        }
+        let collected = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COLLECTED);
+        assert!(run_worktree_cleanup_safe(&collected, "run-1"));
+        let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        assert!(run_worktree_cleanup_safe(&completed, "run-1"));
+        let failed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_FAILED);
+        assert!(run_worktree_cleanup_safe(&failed, "run-1"));
+        assert!(run_worktree_cleanup_safe(
+            &dir.path().join("run-9.json"),
+            "run-9"
+        ));
+    }
+
+    #[test]
+    fn run_worktree_cleanup_safe_requires_the_matching_run() {
+        // A terminal handover naming another run proves nothing
+        // about this run: the file may be stale or replaced, so
+        // the cache stays.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        let mut file = read_handover_file(&recorded);
+        file.run_id = "run-2".to_string();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert!(!run_worktree_cleanup_safe(&recorded, "run-1"));
+        assert!(run_worktree_cleanup_safe(&recorded, "run-2"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_worktree_target_removal_refuses_symlinked_worktrees() {
+        // A `worktrees` symlink must not redirect the cleanup
+        // outside the data dir: the unrelated tree survives.
+        use std::os::unix::fs::symlink;
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        std::fs::create_dir_all(&dir).unwrap();
+        let elsewhere = crate::test_support::test_tempdir().unwrap();
+        let sentinel = elsewhere
+            .path()
+            .join("freshcrab-muse-run-1")
+            .join("target")
+            .join("keep");
+        std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        std::fs::write(&sentinel, "unrelated").unwrap();
+        symlink(elsewhere.path(), dir.join("worktrees")).unwrap();
+        remove_run_worktree_target(&dir, "run-1", &DryRun::new(false));
+        assert!(
+            sentinel.exists(),
+            "a symlinked worktrees dir must not redirect the cleanup outside the data dir"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_worktree_target_removal_refuses_symlinked_run_dir() {
+        // A symlinked per-run directory must not redirect the
+        // cleanup: the unrelated tree survives.
+        use std::os::unix::fs::symlink;
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let worktrees = dir.join("worktrees");
+        std::fs::create_dir_all(&worktrees).unwrap();
+        let elsewhere = crate::test_support::test_tempdir().unwrap();
+        let sentinel = elsewhere.path().join("target").join("keep");
+        std::fs::create_dir_all(sentinel.parent().unwrap()).unwrap();
+        std::fs::write(&sentinel, "unrelated").unwrap();
+        symlink(elsewhere.path(), worktrees.join("freshcrab-muse-run-1")).unwrap();
+        remove_run_worktree_target(&dir, "run-1", &DryRun::new(false));
+        assert!(
+            sentinel.exists(),
+            "a symlinked run dir must not redirect the cleanup outside the data dir"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_worktree_target_removal_unlinks_symlinked_target_only() {
+        // A symlinked `target/` is unlinked as a link, never
+        // followed: the unrelated tree survives, and the link
+        // itself is gone.
+        use std::os::unix::fs::symlink;
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let worktree = muse_worktree_path(&dir, "run-1");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let elsewhere = crate::test_support::test_tempdir().unwrap();
+        let sentinel = elsewhere.path().join("keep");
+        std::fs::write(&sentinel, "unrelated").unwrap();
+        symlink(elsewhere.path(), worktree.join("target")).unwrap();
+        remove_run_worktree_target(&dir, "run-1", &DryRun::new(false));
+        assert!(
+            sentinel.exists(),
+            "a symlinked target must not redirect the cleanup outside the data dir"
+        );
+        assert!(
+            !worktree.join("target").exists(),
+            "the symlinked target link itself is removed"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn run_worktree_target_removal_unlinks_symlink_inside_target() {
+        // A symlink planted inside the build cache is unlinked
+        // as a link, never followed: the unrelated tree survives
+        // while the cache itself goes.
+        use std::os::unix::fs::symlink;
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().join("data");
+        let worktree = muse_worktree_path(&dir, "run-1");
+        let target = worktree.join("target");
+        std::fs::create_dir_all(target.join("debug")).unwrap();
+        std::fs::write(target.join("debug").join("foo"), "build artifact").unwrap();
+        let elsewhere = crate::test_support::test_tempdir().unwrap();
+        let sentinel = elsewhere.path().join("keep");
+        std::fs::create_dir_all(elsewhere.path()).unwrap();
+        std::fs::write(&sentinel, "unrelated").unwrap();
+        symlink(elsewhere.path(), target.join("debug").join("escape")).unwrap();
+        remove_run_worktree_target(&dir, "run-1", &DryRun::new(false));
+        assert!(!target.exists(), "the run worktree target dir is removed");
+        assert!(
+            sentinel.exists(),
+            "a symlink inside the target must not redirect the cleanup outside the data dir"
+        );
+    }
+
+    #[test]
+    #[cfg(not(unix))]
+    fn run_worktree_target_removal_skips_without_a_confined_walk() {
+        // Without a confined walk the cleanup is a no-op: the
+        // target/ stays, whatever it contains.
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let worktree = muse_worktree_path(&dir, "run-1");
+        std::fs::create_dir_all(worktree.join("target").join("debug")).unwrap();
+        std::fs::write(
+            worktree.join("target").join("debug").join("foo"),
+            "build artifact",
+        )
+        .unwrap();
+        remove_run_worktree_target(&dir, "run-1", &DryRun::new(false));
+        assert!(
+            worktree.join("target").exists(),
+            "without a confined walk the cleanup skips and the target stays"
+        );
     }
 
     #[test]
@@ -5777,13 +6359,21 @@ always `null`
     }
 
     #[test]
-    fn revoke_leaves_run_with_completion_file_parked() {
-        // The completion file alone proves the run finished:
-        // the watcher marks `completed` only once the verdict
-        // sidecar lands too, so a run awaiting its delegate
-        // still shows a completion file with a pre-completed state.
+    fn revoke_revokes_requested_file_with_completion_file() {
+        // A completion file alone proves nothing: the watcher
+        // marks `completed` only once the verdict sidecar lands
+        // too, so a run awaiting its delegate still shows a
+        // completion file with a pre-completed state — and the
+        // sidecar may belong to another run entirely. The revoke
+        // proceeds; collect's revoked-with-completion path owns
+        // the finished run from there.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        // The claimed variant: the watcher claimed the run, so
+        // the revoke takes the write path, not the removal path
+        // for a never-claimed file.
+        let claimed = dir.path().join("run-1.claimed.json");
+        std::fs::rename(&recorded, &claimed).unwrap();
         std::fs::write(
             dir.path()
                 .join("work")
@@ -5793,24 +6383,27 @@ always `null`
         )
         .unwrap();
         let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
-        assert_eq!(outcome, RevokeOutcome::Completed);
-        let parked = read_handover_file(&recorded);
-        assert_eq!(parked.revoked, None);
-        assert_eq!(parked.state, HANDOVER_STATE_REQUESTED);
+        assert_eq!(outcome, RevokeOutcome::Revoked);
+        let revoked = read_handover_file(&claimed);
+        assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
+        assert_eq!(revoked.state, HANDOVER_STATE_REVOKED);
     }
 
     #[test]
-    fn revoke_parks_when_completion_lands_between_recheck_and_write() {
+    fn revoke_reports_revoked_when_completion_lands_between_recheck_and_write() {
         // The sidecar lands after the re-check read the file as
         // live and before the revoke mutation writes: the
         // hash/mtime guard cannot see it, so the post-write
-        // re-read must report completed instead of Revoked —
-        // Revoked would clear the only collect pointer to the
-        // finished run. The `revoked` bytes stay as published:
-        // the watcher saw them, so restoring the pre-revoke
-        // bytes would rewrite history it already acted on. The
-        // file is `working` at its recorded path so the
-        // attempt takes the write path, not the removal path.
+        // re-read sees it too — and still reports the revoke,
+        // not the completion: the sidecar is unattested until
+        // the watcher marks the pair `completed`, so reclaim
+        // requeues a fresh run instead of parking an untrusted
+        // verdict for collect. The `revoked` bytes stay as
+        // published: the watcher saw them, so restoring the
+        // pre-revoke bytes would rewrite history it already
+        // acted on. The file is `working` at its recorded path
+        // so the attempt takes the write path, not the removal
+        // path.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", "working");
         let fresh = match recheck_revoke_target(&recorded).unwrap() {
@@ -5828,22 +6421,22 @@ always `null`
         let attempt = revoke_fresh_file(&recorded, fresh, "reclaimed stale lock").unwrap();
         assert!(matches!(
             attempt,
-            RevokeAttempt::Done(RevokeOutcome::Completed)
+            RevokeAttempt::Done(RevokeOutcome::Revoked)
         ));
-        let parked = read_handover_file(&recorded);
-        assert_eq!(parked.revoked.as_deref(), Some("reclaimed stale lock"));
-        assert_eq!(parked.state, HANDOVER_STATE_REVOKED);
+        let revoked = read_handover_file(&recorded);
+        assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
+        assert_eq!(revoked.state, HANDOVER_STATE_REVOKED);
     }
 
     #[test]
-    fn revoke_parks_when_completion_lands_between_recheck_and_remove() {
+    fn revoke_reports_removed_when_completion_lands_between_recheck_and_remove() {
         // The same window on the removal path: the sidecar lands
         // after the re-check and before the removal of an
         // unclaimed `requested` file. The file stays gone — the
-        // bytes are never rewritten after a visible removal — but
-        // the outcome reports completed, so reclaim preserves the
-        // spawn for one cycle and the next cycle requeues the
-        // entry once the revoke reads the handover as gone.
+        // bytes are never rewritten after a visible removal — and
+        // the outcome reports removed, so reclaim requeues a
+        // fresh run: the sidecar is unattested, so it cannot park
+        // the spawn for a collect that has no file to read.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let fresh = match recheck_revoke_target(&recorded).unwrap() {
@@ -5861,7 +6454,7 @@ always `null`
         let attempt = revoke_fresh_file(&recorded, fresh, "reclaimed stale lock").unwrap();
         assert!(matches!(
             attempt,
-            RevokeAttempt::Done(RevokeOutcome::Completed)
+            RevokeAttempt::Done(RevokeOutcome::Removed)
         ));
         assert!(!recorded.exists());
     }
@@ -5950,10 +6543,12 @@ always `null`
     }
 
     #[test]
-    fn recheck_after_revoke_reports_completed_when_the_sidecar_appears() {
+    fn recheck_after_revoke_reports_revoked_when_the_sidecar_appears() {
         // The completion file appears after the revoke write: the
-        // outcome reports completed, but the `revoked` bytes stay
-        // as published for the watcher to attest.
+        // outcome reports the revoke, not the completion — the
+        // sidecar is unattested until the watcher marks the pair
+        // `completed` — but the `revoked` bytes stay as published
+        // for the watcher to attest.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", "working");
         let mut revoked = read_handover_file(&recorded);
@@ -5971,11 +6566,11 @@ always `null`
         let attempt = recheck_after_revoke(&recorded).unwrap();
         assert!(matches!(
             attempt,
-            RevokeAttempt::Done(RevokeOutcome::Completed)
+            RevokeAttempt::Done(RevokeOutcome::Revoked)
         ));
-        let parked = read_handover_file(&recorded);
-        assert_eq!(parked.revoked.as_deref(), Some("reclaimed stale lock"));
-        assert_eq!(parked.state, HANDOVER_STATE_REVOKED);
+        let revoked = read_handover_file(&recorded);
+        assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
+        assert_eq!(revoked.state, HANDOVER_STATE_REVOKED);
     }
 
     #[test]
@@ -6263,7 +6858,9 @@ always `null`
     }
 
     #[test]
-    fn recheck_parks_a_run_with_a_completion_file() {
+    fn recheck_proceeds_for_a_run_with_a_completion_file() {
+        // A completion file alone no longer parks the re-check:
+        // the sidecar is unattested, so the revoke proceeds.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         std::fs::write(
@@ -6276,7 +6873,7 @@ always `null`
         .unwrap();
         assert!(matches!(
             recheck_revoke_target(&recorded).unwrap(),
-            RecheckedRevoke::Park(RevokeOutcome::Completed)
+            RecheckedRevoke::Proceed(_)
         ));
     }
 

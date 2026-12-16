@@ -827,6 +827,23 @@ pub struct ReclaimReport {
     pub cleared_handover_paths: Vec<(String, String)>,
 }
 
+/// One deferred run-worktree cleanup: a Muse spawn cleared
+/// while its run was not yet confirmed terminal (see
+/// `Queue::clear_spawn_for`). The cache deletion waits until the
+/// watcher reports the terminal stop; the reclaim sweep
+/// re-checks the handover file each cycle (see
+/// `Queue::sweep_pending_target_cleanups`). Persisted with the
+/// store, so a restart does not lose the deferral — the list is
+/// daemon-owned, never written by the heartbeat CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTargetCleanup {
+    /// The run whose `target/` waits for deletion.
+    pub run_id: String,
+    /// The handover file proving the run's terminality: the
+    /// sweep re-reads it (claimed variant first) each cycle.
+    pub handover_path: String,
+}
+
 /// What one reclaim pass did, across both stores: the updater
 /// queue and the review records. The startup reclaim and the
 /// per-cycle reclaim are the same pass (`reclaim_for_cycle` in
@@ -2683,6 +2700,11 @@ struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
     /// pass has recorded yet).
     #[serde(default)]
     last_cycle_dispatch: Option<LastCycleDispatch>,
+    /// The deferred run-worktree cleanups (see
+    /// `PendingTargetCleanup`): runs cleared while unconfirmed.
+    /// Queue files without the field load with none.
+    #[serde(default)]
+    pending_target_cleanups: Vec<PendingTargetCleanup>,
 }
 
 /// The last pipeline pass's per-forge dispatch counts: what the cycle
@@ -2771,6 +2793,14 @@ pub struct Queue {
     /// the same oracle for review records, keyed by (instance,
     /// reference).
     loaded_reviews: std::collections::HashMap<(String, String), ReviewRecord>,
+    /// The run ids of the pending target cleanups as loaded (or
+    /// as last successfully saved): the oracle for the disk merge
+    /// in `save` (see `merge_disk_changes`) — a disk cleanup
+    /// whose run id is in neither memory nor this snapshot is a
+    /// CLI addition and is adopted; one in the snapshot but not
+    /// in memory was swept by this daemon since the load, so the
+    /// disk copy carrying it is stale and must not resurrect it.
+    loaded_pending_cleanups: std::collections::HashSet<String>,
     /// Entries whose assignment lock this process took since the
     /// load, keyed by (package, instance): a lock the live daemon
     /// took wins a merge even when the snapshot — refreshed by our
@@ -2821,6 +2851,11 @@ pub struct Queue {
     /// before the first pass has recorded.
     /// Persisted with the store (see `QueueStoreFile`).
     last_cycle_dispatch: Option<LastCycleDispatch>,
+    /// The deferred run-worktree cleanups (see
+    /// `PendingTargetCleanup`): runs cleared while their handover
+    /// was not yet terminal, waiting for the reclaim sweep.
+    /// Persisted with the store (see `QueueStoreFile`).
+    pending_target_cleanups: Vec<PendingTargetCleanup>,
     /// Daily-SR-cap slots the dispatcher has reserved for handoffs
     /// this run. In-memory only, never persisted (see
     /// `QueueStoreFile`): a restart starts with none reserved, and
@@ -3044,6 +3079,7 @@ impl Queue {
             loaded_hash: None,
             loaded_entries: std::collections::HashMap::new(),
             loaded_reviews: std::collections::HashMap::new(),
+            loaded_pending_cleanups: std::collections::HashSet::new(),
             entry_locks_taken: std::collections::HashSet::new(),
             record_locks_taken: std::collections::HashSet::new(),
             entries: Vec::new(),
@@ -3059,6 +3095,7 @@ impl Queue {
             llm_backend_outage: None,
             llm_outage_packages: std::collections::HashSet::new(),
             last_cycle_dispatch: None,
+            pending_target_cleanups: Vec::new(),
             reserved_sr_slots: 0,
             lock_file,
             notifier: Notifier::disabled(),
@@ -3131,6 +3168,7 @@ impl Queue {
                 llm_backend_outage: None,
                 llm_outage_packages: std::collections::HashSet::new(),
                 last_cycle_dispatch: None,
+                pending_target_cleanups: Vec::new(),
             }
         } else {
             serde_json::from_str(text)
@@ -3182,6 +3220,7 @@ impl Queue {
         self.llm_backend_outage = store.llm_backend_outage;
         self.llm_outage_packages = store.llm_outage_packages;
         self.last_cycle_dispatch = store.last_cycle_dispatch;
+        self.pending_target_cleanups = store.pending_target_cleanups;
         // A (re)load means nothing in memory was taken by this
         // process: every lock in the store came from the file, so
         // a CLI takeover of one is adopted like any other disk
@@ -3210,6 +3249,11 @@ impl Queue {
             .reviews
             .iter()
             .map(|r| ((r.instance.clone(), r.reference.clone()), r.clone()))
+            .collect();
+        self.loaded_pending_cleanups = self
+            .pending_target_cleanups
+            .iter()
+            .map(|c| c.run_id.clone())
             .collect();
         // A lock this process took stays taken only while the entry
         // or record still holds a lock: releasing it (or dropping
@@ -3240,17 +3284,27 @@ impl Queue {
     /// so without this a CLI mutation landing mid-cycle returns
     /// Written and is then overwritten with the daemon's stale copy
     /// — a silent loss that erases a queued entry, a claim, and its
-    /// journal. The merge covers entries and review records alike:
-    /// a disk-only entry or record is adopted wholesale; a shared
-    /// one merges field by field, with the load-time snapshot as the
-    /// oracle — a field the daemon did not touch since the load
-    /// adopts the disk value, a field the daemon touched keeps the
-    /// in-memory value. The journal always unions (it is append-only,
-    /// so both actors' events survive), and a lock the daemon holds
-    /// keeps its heartbeat fields merged from the disk lock of the
-    /// same identity (see `ItemLock::merge_heartbeat`). Queue-level
-    /// fields stay in-memory: no CLI act mutates them (the CLI acts
-    /// are entry and record mutations), so there is nothing to adopt.
+    /// journal. The merge covers entries, review records, and the pending
+    /// target cleanups alike: a disk-only entry, record, or cleanup
+    /// is adopted wholesale; a shared one merges field by field,
+    /// with the load-time snapshot as the oracle — a field the
+    /// daemon did not touch since the load adopts the disk value,
+    /// a field the daemon touched keeps the in-memory value. The
+    /// journal always unions (it is append-only, so both actors'
+    /// events survive), and a lock the daemon holds keeps its
+    /// heartbeat fields merged from the disk lock of the same
+    /// identity (see `ItemLock::merge_heartbeat`). Queue-level
+    /// fields stay in-memory, with one exception: the pending
+    /// target cleanups — a CLI takeover defers a cleanup into
+    /// them (see `clear_spawn_for`), so a disk cleanup whose
+    /// run id is in neither memory nor the load-time snapshot
+    /// is adopted by run id, and a shared run keeps the
+    /// in-memory path. A run in the snapshot but not in memory
+    /// was swept by this daemon since the load, so its stale
+    /// disk copy must not resurrect it. Every other
+    /// queue-level field stays in-memory: no
+    /// CLI act mutates them (the CLI acts are entry, record, and
+    /// pending-cleanup mutations), so there is nothing to adopt.
     /// The entry's `updated_at` keeps the newer of the in-memory and
     /// disk stamps when anything was adopted — adopting the disk
     /// stamp unconditionally would rewind an entry the daemon moved
@@ -3349,6 +3403,31 @@ impl Queue {
                 .any(|r| r.matches_review(&disk_record.instance, &disk_record.reference))
             {
                 self.reviews.push(disk_record.clone());
+                merged = true;
+            }
+        }
+        // Pending target cleanups are the one queue-level list a
+        // lock-bypassing writer mutates: a CLI takeover defers a
+        // cleanup into it (see `clear_spawn_for`), so a daemon
+        // save that wrote its own list would drop the CLI's
+        // addition. Adopt a disk cleanup by run id only when it
+        // is in neither memory nor the load-time snapshot — one
+        // entry per run, so a shared run keeps the in-memory
+        // path (the daemon's copy wins on conflict, like a
+        // shared entry). A run in the snapshot but not in memory
+        // was swept by this daemon since the load: the disk copy
+        // carrying it is stale (it predates the sweep), so it
+        // must not come back — adopting it would re-queue a
+        // cleanup the sweep already finished, and the next
+        // cycle's save would keep resurrecting it.
+        for disk_cleanup in &disk.pending_target_cleanups {
+            if !self
+                .pending_target_cleanups
+                .iter()
+                .any(|c| c.run_id == disk_cleanup.run_id)
+                && !self.loaded_pending_cleanups.contains(&disk_cleanup.run_id)
+            {
+                self.pending_target_cleanups.push(disk_cleanup.clone());
                 merged = true;
             }
         }
@@ -3815,6 +3894,7 @@ impl Queue {
             llm_backend_outage: self.llm_backend_outage.clone(),
             llm_outage_packages: self.llm_outage_packages.clone(),
             last_cycle_dispatch: self.last_cycle_dispatch.clone(),
+            pending_target_cleanups: self.pending_target_cleanups.clone(),
         };
         let mut text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -5144,6 +5224,11 @@ impl Queue {
     /// caller can remove the orphaned handover file. In dry-run,
     /// logs the would-do and changes nothing, like every other
     /// queue mutator.
+    /// The run worktree's build cache goes only for a confirmed-
+    /// terminal run (see `run_worktree_cleanup_safe`): a still-
+    /// running worker keeps its cache, and the cleanup defers
+    /// to the reclaim sweep (see `sweep_pending_target_cleanups`)
+    /// instead of racing the live build.
     pub fn clear_spawn_for(
         &mut self,
         package: &str,
@@ -5162,7 +5247,171 @@ impl Queue {
             return Ok(None);
         };
         entry.updated_at = now_iso();
+        // A cleared Muse spawn's worktree is dead: the run id
+        // is never reused (see `new_run_id`), so no later run
+        // re-enters it — drop its build cache here, at the one
+        // spawn-clearing funnel, instead of leaving a
+        // multi-gigabyte `target/` per finished run. Only the
+        // Muse backend clones into a data-dir worktree (see
+        // `render_muse_brief`); the external backend works
+        // container-locally and owns no daemon-side worktree,
+        // and an opencode spawn has none either. Best-effort:
+        // a cleanup failure never fails the clear — the spawn
+        // record is already taken, the failure is logged by the
+        // helper, and the cleanup is recorded for the reclaim
+        // sweep instead of being lost (see
+        // `sweep_pending_target_cleanups`). The clear itself
+        // stays live-only through the `allow` gate above, like
+        // every other queue mutator. The entry borrow ends at
+        // the timestamp write above, so the data-dir resolution
+        // below borrows the queue after it.
+        // The build cache goes only once the run is confirmed
+        // terminal: the handover file reads `completed`,
+        // `collected`, or `failed` for the matching run (the
+        // watcher attesting the worker stopped), or the file is
+        // gone (never claimed, or removed as unclaimed — no
+        // worker can exist). A completion sidecar proves nothing
+        // on its own, and a file naming another run proves
+        // nothing about this one. A file still `revoked`,
+        // `requested`, or claimed proves only that the daemon
+        // published the revoke; the watcher may not have observed
+        // it yet and the worker may still be mid-build, so
+        // deleting `target/` under it would race the live Cargo
+        // build. An unconfirmed run defers: the cleanup is
+        // recorded on the queue and the reclaim sweep deletes it
+        // once the watcher reports the terminal stop (see
+        // `sweep_pending_target_cleanups`).
+        // A spawn with no handover path cannot be confirmed
+        // terminal: there is no file to re-check, so the cache
+        // stays and nothing is recorded for the sweep — the
+        // sweep could never confirm a run with no file. Only a
+        // pre-handover record loads with None; `new_muse`
+        // always records a path.
+        if spawn.backend == AgentBackend::Muse {
+            let terminal = spawn.handover_path.as_deref().is_some_and(|path| {
+                crate::handover::run_worktree_cleanup_safe(
+                    std::path::Path::new(path),
+                    &spawn.run_id,
+                )
+            });
+            if terminal {
+                match crate::handover::handover_data_dir(self) {
+                    Ok(dir) => {
+                        if !crate::handover::remove_run_worktree_target(
+                            &dir,
+                            &spawn.run_id,
+                            dry_run,
+                        ) {
+                            // A transient deletion failure keeps
+                            // the retry: the sweep re-checks the
+                            // (still terminal) handover next cycle
+                            // and deletes the cache then, instead
+                            // of leaking it forever.
+                            if let Some(path) = &spawn.handover_path {
+                                self.record_pending_target_cleanup(&spawn.run_id, path);
+                            }
+                        }
+                    }
+                    Err(e) => eprintln!(
+                        "failed to clean run worktree target for {}: {e}",
+                        spawn.run_id
+                    ),
+                }
+            } else if let Some(path) = &spawn.handover_path {
+                self.record_pending_target_cleanup(&spawn.run_id, path);
+            } else {
+                eprintln!(
+                    "keeping run worktree target for run {}: no handover file to confirm terminality",
+                    spawn.run_id
+                );
+            }
+        }
         Ok(spawn.handover_path)
+    }
+
+    /// The deferred run-worktree cleanups waiting for the reclaim
+    /// sweep: one entry per Muse run cleared while its handover
+    /// was not yet terminal. Test-only: production code reads the
+    /// field directly in the sweep.
+    #[cfg(test)]
+    pub(crate) fn pending_target_cleanups(&self) -> &[PendingTargetCleanup] {
+        &self.pending_target_cleanups
+    }
+
+    /// Record a deferred run-worktree cleanup: the run's cache
+    /// deletion waits until the watcher reports the terminal stop
+    /// (see `sweep_pending_target_cleanups`). One entry per run
+    /// id — a run is recorded once, however many clears name it.
+    fn record_pending_target_cleanup(&mut self, run_id: &str, handover_path: &str) {
+        if self
+            .pending_target_cleanups
+            .iter()
+            .any(|pending| pending.run_id == run_id)
+        {
+            return;
+        }
+        self.pending_target_cleanups.push(PendingTargetCleanup {
+            run_id: run_id.to_string(),
+            handover_path: handover_path.to_string(),
+        });
+        eprintln!(
+            "deferring run worktree target cleanup for run {run_id}: handover not yet terminal"
+        );
+    }
+
+    /// Sweep the deferred run-worktree cleanups (see
+    /// `clear_spawn_for`): a run whose cache deletion deferred
+    /// because its handover was not yet terminal is re-checked
+    /// here, once per reclaim cycle. A run the watcher has
+    /// since stopped (`failed`, `completed`, `collected`, or its
+    /// file gone) has its `target/` deleted and leaves the list;
+    /// a run still unconfirmed stays pending — the cache leaks
+    /// rather than racing a live build, and a permanently
+    /// unreadable file never cleans up (it stays for human
+    /// triage). A deletion that fails transiently stays pending
+    /// too: the retry is kept, not discarded, so the next cycle
+    /// deletes the cache once the failure heals. Live only
+    /// through the `allow` gate, like every other queue mutator;
+    /// in dry-run nothing is deleted and nothing leaves the list.
+    pub(crate) fn sweep_pending_target_cleanups(&mut self, dry_run: &DryRun) {
+        if self.pending_target_cleanups.is_empty() {
+            return;
+        }
+        if !dry_run.allow("sweep deferred run worktree target cleanups") {
+            return;
+        }
+        let dir = match crate::handover::handover_data_dir(self) {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!("failed to sweep deferred run worktree target cleanups: {e}");
+                return;
+            }
+        };
+        let pending = std::mem::take(&mut self.pending_target_cleanups);
+        let mut kept = Vec::new();
+        let mut cleaned = 0;
+        for cleanup in pending {
+            if crate::handover::run_worktree_cleanup_safe(
+                std::path::Path::new(&cleanup.handover_path),
+                &cleanup.run_id,
+            ) {
+                if crate::handover::remove_run_worktree_target(&dir, &cleanup.run_id, dry_run) {
+                    cleaned += 1;
+                } else {
+                    // A transient deletion failure keeps the
+                    // retry: the entry stays pending for the
+                    // next cycle instead of discarding a cleanup
+                    // that never happened.
+                    kept.push(cleanup);
+                }
+            } else {
+                kept.push(cleanup);
+            }
+        }
+        self.pending_target_cleanups = kept;
+        if cleaned > 0 {
+            eprintln!("swept {cleaned} deferred run worktree target cleanups");
+        }
     }
 
     /// The handover path of the live-executor spawn record for the
@@ -7141,6 +7390,14 @@ impl Queue {
                 }
             }
         }
+        // Sweep the deferred worktree cleanups: a spawn cleared
+        // while its run was still unconfirmed waits here until
+        // the watcher reports the terminal stop — see
+        // `sweep_pending_target_cleanups`. The sweep runs every
+        // reclaim cycle whether or not anything was reclaimable
+        // this cycle, so a deferred cleanup is never stranded
+        // behind an idle queue.
+        self.sweep_pending_target_cleanups(dry_run);
         Ok(report)
     }
 
@@ -8073,6 +8330,81 @@ mod tests {
         // Shares the construction with the daemon poll tests via
         // `unique_tmp_path`; the `queue` prefix keeps the filenames.
         super::unique_tmp_path("queue")
+    }
+
+    /// Write a handover file for a queue test: the run id, state,
+    /// and completion path are the test's, the rest is the minimal
+    /// valid shape (see the reclaim tests' inline JSON). The
+    /// completion file itself is the test's to create: its
+    /// presence is the unattested sidecar, its absence the
+    /// unstarted run. The completion path is absolute under the
+    /// test dir, so the presence check never resolves against a
+    /// shared directory.
+    fn write_test_handover(
+        dir: &std::path::Path,
+        name: &str,
+        run_id: &str,
+        state: &str,
+    ) -> std::path::PathBuf {
+        let workdir = dir.join("work").join(run_id);
+        std::fs::create_dir_all(&workdir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(
+            &path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "run_id": run_id,
+                "backend": "muse",
+                "package": "foo",
+                "instance": "",
+                "factory_version": "1.9",
+                "upstream_version": "2.0",
+                "target": "factory",
+                "kind": "routine",
+                "brief_text": "brief",
+                "plan": {
+                    "package": "foo",
+                    "instance": "",
+                    "factory_version": "1.9",
+                    "upstream_version": "2.0",
+                    "source": "repology",
+                    "devel_project": null,
+                    "devel_package": null,
+                    "branch_project": null,
+                    "kind": "routine",
+                    "target": "factory",
+                    "changes_entry": "- Update to 2.0.",
+                    "description": "Update foo to 2.0.",
+                    "cves": [],
+                    "cve_regression_test": null
+                },
+                "workdir": workdir.to_string_lossy(),
+                "completion_path": workdir.join("completion.json").to_string_lossy(),
+                "verdict_path": workdir.join("verdict.json").to_string_lossy(),
+                "log_path": workdir.join("agent-log.txt").to_string_lossy(),
+                "heartbeat": {"package": "foo", "instance": ""},
+                "max_run_secs": 21600,
+                "state": state,
+                "created_at": "2026-12-12T09:58:29Z"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        path
+    }
+
+    /// Build a Muse spawn's worktree with a build cache in it:
+    /// the `target/` the cleanup removes and the sources it keeps.
+    fn build_muse_worktree_with_cache(dir: &std::path::Path, run_id: &str) -> std::path::PathBuf {
+        let worktree = crate::handover::muse_worktree_path(dir, run_id);
+        std::fs::create_dir_all(worktree.join("target").join("debug")).unwrap();
+        std::fs::write(
+            worktree.join("target").join("debug").join("foo"),
+            "build artifact",
+        )
+        .unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("Cargo.toml"), "[package]").unwrap();
+        worktree
     }
 
     #[test]
@@ -14631,6 +14963,467 @@ mod tests {
     }
 
     #[test]
+    fn clear_spawn_for_removes_muse_worktree_target() {
+        // Clearing a Muse spawn drops the run worktree's build
+        // cache with it: the run id is never reused, so the
+        // worktree is dead — but the sources stay for
+        // forensics, so only `target/` goes. The funnel is the
+        // one spawn-clearing call, so collect, reclaim and the
+        // stale-lock takeover all clean up through it.
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let run_id = format!(
+            "run-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse(&run_id, "/tmp/handover/run-1.json", "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let worktree = crate::handover::muse_worktree_path(&dir, &run_id);
+        std::fs::create_dir_all(worktree.join("target").join("debug")).unwrap();
+        std::fs::write(
+            worktree.join("target").join("debug").join("foo"),
+            "build artifact",
+        )
+        .unwrap();
+        std::fs::create_dir_all(worktree.join("src")).unwrap();
+        std::fs::write(worktree.join("Cargo.toml"), "[package]").unwrap();
+        std::fs::write(worktree.join("src").join("lib.rs"), "").unwrap();
+        let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
+        assert_eq!(cleared.as_deref(), Some("/tmp/handover/run-1.json"));
+        assert!(q.find("foo").unwrap().spawn_record.is_none());
+        #[cfg(unix)]
+        assert!(
+            !worktree.join("target").exists(),
+            "clearing a Muse spawn must remove the run worktree target dir"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            worktree.join("target").exists(),
+            "clearing a Muse spawn skips the run worktree target without a confined walk"
+        );
+        assert!(
+            worktree.join("Cargo.toml").exists(),
+            "clearing a Muse spawn must keep the run worktree sources"
+        );
+        assert!(worktree.join("src").join("lib.rs").exists());
+        drop(q);
+    }
+
+    #[test]
+    fn clear_spawn_for_defers_an_unattested_completion_sidecar() {
+        // A completion file on a `revoked` handover is unattested:
+        // the watcher marks `completed` only once the verdict
+        // sidecar lands too, so the sidecar alone must not delete
+        // the cache — the clear defers, and the sweep keeps the
+        // cleanup pending until the watcher attests the pair. The
+        // safety pins run on every platform; only the deletion
+        // itself is Unix-gated (without a confined walk the
+        // cleanup skips and the target stays).
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let handover_path = write_test_handover(&dir, "run-1.json", "run-1", "revoked");
+        std::fs::write(dir.join("work").join("run-1").join("completion.json"), "{}").unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let worktree = build_muse_worktree_with_cache(&dir, "run-1");
+        let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
+        assert_eq!(cleared.as_deref(), Some(handover_path.to_str().unwrap()));
+        assert!(q.find("foo").unwrap().spawn_record.is_none());
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "an unattested sidecar must not delete the cache"
+        );
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        assert_eq!(q.pending_target_cleanups()[0].run_id, "run-1");
+        // The deferred sweep keeps it pending while the handover
+        // is still revoked.
+        q.sweep_pending_target_cleanups(&live());
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "the sweep must not delete the cache for an unattested run"
+        );
+        // Once the watcher attests the pair, the sweep deletes
+        // the cache and drops the entry.
+        write_test_handover(&dir, "run-1.json", "run-1", "completed");
+        q.sweep_pending_target_cleanups(&live());
+        assert!(q.pending_target_cleanups().is_empty());
+        #[cfg(unix)]
+        assert!(
+            !worktree.join("target").exists(),
+            "the sweep deletes the cache once the watcher attests the run terminal"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            worktree.join("target").exists(),
+            "without a confined walk the cleanup skips and the target stays"
+        );
+        drop(q);
+    }
+
+    #[test]
+    fn clear_spawn_for_defers_a_mismatched_terminal_file() {
+        // A `completed` handover naming another run proves nothing
+        // about this run: the file may be stale or replaced, so
+        // the clear defers, and the sweep keeps the cleanup pending
+        // until the file names this run.
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let handover_path = write_test_handover(&dir, "run-1.json", "run-2", "completed");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let worktree = build_muse_worktree_with_cache(&dir, "run-1");
+        let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
+        assert_eq!(cleared.as_deref(), Some(handover_path.to_str().unwrap()));
+        assert!(q.find("foo").unwrap().spawn_record.is_none());
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "a terminal file for another run must not delete this run's cache"
+        );
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        // The deferred sweep keeps it pending while the file still
+        // names the other run.
+        q.sweep_pending_target_cleanups(&live());
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        // Once the file names this run, the sweep deletes the
+        // cache and drops the entry.
+        write_test_handover(&dir, "run-1.json", "run-1", "completed");
+        q.sweep_pending_target_cleanups(&live());
+        assert!(q.pending_target_cleanups().is_empty());
+        #[cfg(unix)]
+        assert!(
+            !worktree.join("target").exists(),
+            "the sweep deletes the cache once the file names this run"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            worktree.join("target").exists(),
+            "without a confined walk the cleanup skips and the target stays"
+        );
+        drop(q);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn sweep_keeps_a_pending_cleanup_when_the_deletion_fails() {
+        // A transient deletion failure keeps the retry: the entry
+        // stays pending for the next cycle instead of discarding a
+        // cleanup that never happened. The failure is a read-only
+        // build dir (unlink refuses), healed by restoring write
+        // permission — the next sweep then deletes the cache.
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let handover_path = write_test_handover(&dir, "run-1.json", "run-1", "revoked");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let worktree = build_muse_worktree_with_cache(&dir, "run-1");
+        q.clear_spawn_for("foo", "", &live()).unwrap();
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        // The watcher attests the pair, so the sweep attempts the
+        // deletion — but the build dir is read-only.
+        write_test_handover(&dir, "run-1.json", "run-1", "completed");
+        let debug = worktree.join("target").join("debug");
+        std::fs::set_permissions(&debug, std::fs::Permissions::from_mode(0o555)).unwrap();
+        q.sweep_pending_target_cleanups(&live());
+        assert_eq!(
+            q.pending_target_cleanups().len(),
+            1,
+            "a failed deletion must keep the retry entry"
+        );
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "a failed deletion must leave the cache in place"
+        );
+        std::fs::set_permissions(&debug, std::fs::Permissions::from_mode(0o755)).unwrap();
+        q.sweep_pending_target_cleanups(&live());
+        assert!(q.pending_target_cleanups().is_empty());
+        assert!(
+            !worktree.join("target").exists(),
+            "the retry deletes the cache once the failure heals"
+        );
+        drop(q);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn clear_spawn_for_defers_when_the_immediate_deletion_fails() {
+        // A transient deletion failure at the spawn clear records
+        // the retry instead of losing the cleanup: the spawn still
+        // clears, the cache stays, and the sweep deletes it once
+        // the failure heals.
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let handover_path = write_test_handover(&dir, "run-1.json", "run-1", "completed");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let worktree = build_muse_worktree_with_cache(&dir, "run-1");
+        let debug = worktree.join("target").join("debug");
+        std::fs::set_permissions(&debug, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
+        assert_eq!(cleared.as_deref(), Some(handover_path.to_str().unwrap()));
+        assert!(q.find("foo").unwrap().spawn_record.is_none());
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "a failed immediate deletion must leave the cache in place"
+        );
+        assert_eq!(
+            q.pending_target_cleanups().len(),
+            1,
+            "a failed immediate deletion must record the retry"
+        );
+        std::fs::set_permissions(&debug, std::fs::Permissions::from_mode(0o755)).unwrap();
+        q.sweep_pending_target_cleanups(&live());
+        assert!(q.pending_target_cleanups().is_empty());
+        assert!(
+            !worktree.join("target").exists(),
+            "the retry deletes the cache once the failure heals"
+        );
+        drop(q);
+    }
+
+    #[test]
+    fn clear_spawn_for_keeps_non_muse_worktree_target() {
+        // The spawn-clear cleanup is Muse-only: an opencode
+        // spawn owns no daemon-side worktree, so clearing it
+        // removes no build cache and records no deferred
+        // cleanup — the gate is pinned, not just the Muse arm.
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new("run-1", "cid-1", "freshcrab-worker-run-1", "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let worktree = crate::handover::muse_worktree_path(&dir, "run-1");
+        std::fs::create_dir_all(worktree.join("target").join("debug")).unwrap();
+        std::fs::write(
+            worktree.join("target").join("debug").join("foo"),
+            "build artifact",
+        )
+        .unwrap();
+        let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
+        assert_eq!(cleared, None);
+        assert!(q.find("foo").unwrap().spawn_record.is_none());
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "clearing a non-Muse spawn must keep the run worktree target dir"
+        );
+        assert!(
+            q.pending_target_cleanups().is_empty(),
+            "a non-Muse clear records no deferred cleanup"
+        );
+        drop(q);
+    }
+
+    #[test]
+    fn clear_spawn_for_keeps_target_for_muse_spawn_without_handover_path() {
+        // Fail closed: a Muse spawn with no handover path cannot
+        // be confirmed terminal — there is no file to re-check —
+        // so its cache stays and nothing defers (the sweep could
+        // never confirm a run with no file). Only a pre-handover
+        // record loads with None; `new_muse` always records one.
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord {
+                run_id: "run-1".to_string(),
+                backend: AgentBackend::Muse,
+                container_id: None,
+                container_name: None,
+                started_at: now_iso(),
+                workdir: "/tmp/run-1".to_string(),
+                handover_path: None,
+            },
+            &live(),
+        )
+        .unwrap();
+        let worktree = crate::handover::muse_worktree_path(&dir, "run-1");
+        std::fs::create_dir_all(worktree.join("target").join("debug")).unwrap();
+        std::fs::write(
+            worktree.join("target").join("debug").join("foo"),
+            "build artifact",
+        )
+        .unwrap();
+        let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
+        assert_eq!(cleared, None);
+        assert!(q.find("foo").unwrap().spawn_record.is_none());
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "clearing a Muse spawn with no handover file keeps its build cache"
+        );
+        assert!(
+            q.pending_target_cleanups().is_empty(),
+            "a spawn with no handover file records no deferred cleanup"
+        );
+        drop(q);
+    }
+
+    #[test]
+    fn pending_target_cleanups_survive_save_and_load() {
+        // The deferral is durable: a restart between the clear
+        // and the reclaim sweep must not lose the pending
+        // cleanup, or the cache would leak forever. Recording
+        // the same run twice stays one entry.
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.record_pending_target_cleanup("run-1", "/tmp/handover/run-1.json");
+        q.record_pending_target_cleanup("run-1", "/tmp/handover/run-1.json");
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        q.save(&live()).unwrap();
+        drop(q);
+        let q = Queue::open(path.to_str().unwrap()).unwrap();
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        assert_eq!(q.pending_target_cleanups()[0].run_id, "run-1");
+        assert_eq!(
+            q.pending_target_cleanups()[0].handover_path,
+            "/tmp/handover/run-1.json"
+        );
+        drop(q);
+    }
+
+    #[test]
     fn reset_stale_in_progress_skips_a_live_lock_and_resets_a_stale_one() {
         // The dispatch-start reset moves entries out of working
         // through `set_status_for`, which clears the lock: a live
@@ -16649,6 +17442,66 @@ mod tests {
         assert!(daemon.merge_disk_changes().unwrap());
         assert_eq!(daemon.entries.len(), 1);
         assert_eq!(daemon.entries[0].attempts, 3);
+    }
+
+    #[test]
+    fn merge_disk_changes_adopts_cli_pending_target_cleanups() {
+        // A CLI takeover defers a target cleanup into the pending
+        // list while the daemon holds the queue: the daemon's save
+        // must adopt the addition, not write its own list over it.
+        // A shared run keeps the daemon's path; a disk-only run is
+        // adopted whole.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        add_entry(&mut daemon, "foo", UpdateKind::Routine);
+        daemon.record_pending_target_cleanup("run-1", "/tmp/handover/run-1.json");
+        daemon.save(&live()).unwrap();
+        // The CLI takes over while the daemon holds the queue: it
+        // re-records the daemon's run and defers its own run's
+        // cleanup.
+        let mut cli = Queue::open_read(&path).unwrap();
+        cli.record_pending_target_cleanup("run-1", "/tmp/handover/run-1-other.json");
+        cli.record_pending_target_cleanup("run-2", "/tmp/handover/run-2.json");
+        assert!(matches!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(cli);
+        // The daemon's own change is a new entry; its save must
+        // keep that, keep its own cleanup path for the shared run,
+        // and adopt the CLI's run.
+        add_entry(&mut daemon, "bar", UpdateKind::Routine);
+        daemon.save(&live()).unwrap();
+        assert_eq!(daemon.pending_target_cleanups().len(), 2);
+        assert_eq!(daemon.pending_target_cleanups()[0].run_id, "run-1");
+        assert_eq!(
+            daemon.pending_target_cleanups()[0].handover_path,
+            "/tmp/handover/run-1.json"
+        );
+        assert_eq!(daemon.pending_target_cleanups()[1].run_id, "run-2");
+        assert_eq!(
+            daemon.pending_target_cleanups()[1].handover_path,
+            "/tmp/handover/run-2.json"
+        );
+        // The daemon then sweeps run-1 (the cache is deleted and
+        // the entry leaves the list — the sweep itself is covered
+        // by the reclaim tests); the next save must not resurrect
+        // it from the disk copy, which still carries the CLI's
+        // re-record of the swept run. The snapshot is the oracle:
+        // run-1 was loaded, so its disk copy is stale.
+        daemon
+            .pending_target_cleanups
+            .retain(|c| c.run_id != "run-1");
+        daemon.save(&live()).unwrap();
+        assert_eq!(daemon.pending_target_cleanups().len(), 1);
+        assert_eq!(daemon.pending_target_cleanups()[0].run_id, "run-2");
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        assert_eq!(q.pending_target_cleanups()[0].run_id, "run-2");
+        assert!(q.find("bar").is_some());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
