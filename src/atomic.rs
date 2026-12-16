@@ -604,28 +604,21 @@ mod tests {
         // writer contends, so a later attempt must succeed.
         // Asserting the hook ran proves the waiter actually
         // retried instead of passing without ever contending.
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
-
+        // The holder and the waiter live in this thread: the waiter
+        // is an independent open of the same guard lock, so it
+        // contends with the held guard exactly like a second writer
+        // would, with no thread or channel.
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("state");
-        let holder = Arc::new(Mutex::new(Some(guard_lock(&path).unwrap())));
-        let released = Arc::new(AtomicBool::new(false));
-        let waiter_path = path.clone();
-        let waiter = std::thread::spawn({
-            let holder = Arc::clone(&holder);
-            let released = Arc::clone(&released);
-            move || {
-                guard_lock_with_retry_hook(&waiter_path, &mut || {
-                    if holder.lock().unwrap().take().is_some() {
-                        released.store(true, Ordering::SeqCst);
-                    }
-                })
+        let mut holder = Some(guard_lock(&path).unwrap());
+        let mut released = false;
+        let acquired = guard_lock_with_retry_hook(&path, &mut || {
+            if holder.take().is_some() {
+                released = true;
             }
         });
-        let acquired = waiter.join().unwrap();
         assert!(
-            released.load(Ordering::SeqCst),
+            released,
             "retry hook must have run: the waiter never observed WouldBlock, so the test proved nothing about the retry"
         );
         assert!(
@@ -717,27 +710,16 @@ mod tests {
         // write succeed and trip the `unwrap_err`. Asserting the hook
         // ran past one full window proves the helper actually retried
         // instead of succeeding on its first attempt.
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-        use std::sync::{Arc, Mutex};
-        use std::time::Duration;
-
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("ledger.json");
         std::fs::write(&path, "v0").unwrap();
         let (current_bytes, mtime) = read_guarded_bytes(&path, None).unwrap().unwrap();
         let hash = hash_bytes(&current_bytes);
-        let holder: Arc<Mutex<Option<std::fs::File>>> = Arc::new(Mutex::new(None));
-        let (held, acquired) = mpsc::channel();
-        let holder_path = path.clone();
-        let holder_slot = Arc::clone(&holder);
-        std::thread::spawn(move || {
-            *holder_slot.lock().unwrap() = Some(guard_lock(&holder_path).unwrap());
-            let _ = held.send(());
-        });
-        acquired
-            .recv_timeout(Duration::from_secs(10))
-            .expect("holder never took the guard lock");
+        // The holder is local: the direct and retrying writes are
+        // independent opens of the same guard lock, so they contend
+        // with the held guard in this thread, with no holder thread
+        // or channel needed to order the hold.
+        let mut holder = Some(guard_lock(&path).unwrap());
         // The direct write burns its whole window against the held
         // guard and errors: the fixture really does block.
         let err =
@@ -749,13 +731,11 @@ mod tests {
         // The retrying write: the hook releases the holder on the
         // first `WouldBlock` after one full window, so the helper's
         // first attempt times out and its second lands.
-        let would_blocks = Arc::new(AtomicUsize::new(0));
-        let holder_for_hook = Arc::clone(&holder);
-        let would_blocks_for_hook = Arc::clone(&would_blocks);
-        let mut release_on_second_window = move || {
-            let observed = would_blocks_for_hook.fetch_add(1, Ordering::SeqCst);
-            if observed == GUARD_LOCK_RETRY_ATTEMPTS {
-                drop(holder_for_hook.lock().unwrap().take());
+        let mut would_blocks = 0usize;
+        let mut release_on_second_window = || {
+            would_blocks += 1;
+            if would_blocks == GUARD_LOCK_RETRY_ATTEMPTS + 1 {
+                drop(holder.take());
             }
         };
         assert!(
@@ -771,7 +751,7 @@ mod tests {
             "retrying write must win once the holder releases"
         );
         assert!(
-            would_blocks.load(Ordering::SeqCst) > GUARD_LOCK_RETRY_ATTEMPTS,
+            would_blocks > GUARD_LOCK_RETRY_ATTEMPTS,
             "retry hook must have run past one full window: the helper never observed a timeout, so the test proved nothing about retries"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "v1");

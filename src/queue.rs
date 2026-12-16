@@ -2945,10 +2945,12 @@ impl Queue {
     }
 
     /// Open the queue at `path`, calling `on_would_block` on every
-    /// `WouldBlock` while taking the writer lock. Production callers
-    /// pass a no-op through `open`; tests inject a hook that drives
-    /// the contention deterministically instead of depending on a
-    /// scheduling window.
+    /// `WouldBlock` with retries remaining while taking the writer
+    /// lock: the terminal `WouldBlock` that exhausts the retry
+    /// budget errors out without invoking the hook. Production
+    /// callers pass a no-op through `open`; tests inject a hook that
+    /// drives the contention deterministically instead of depending
+    /// on a scheduling window.
     fn open_with_retry_hook(
         path: &str,
         on_would_block: &mut dyn FnMut(),
@@ -8720,40 +8722,29 @@ mod tests {
         // The lock-retry half of the queue-lock flake: a holder that
         // drops the queue shortly after the open starts must not fail
         // the open — the bounded retry absorbs the transient hold.
-        // The holder signals acquisition before the open starts, so
-        // the open deterministically meets a held lock. No sleep as
-        // the mechanism: the open's retry hook releases the holder
-        // on the first `WouldBlock`, so the open must acquire on a
-        // later attempt. Asserting the hook ran proves the open
-        // actually retried instead of passing without ever contending.
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::{Arc, Mutex};
-
+        // The holder is local: flock is per file descriptor, so a
+        // second open of the same path in this thread contends with
+        // the held queue exactly like a second writer would, and no
+        // holder thread or channel is needed to order the hold. No
+        // sleep as the mechanism: the open's retry hook releases
+        // the holder on the first `WouldBlock`, so the open must
+        // acquire on a later attempt. Asserting the hook ran proves
+        // the open actually retried instead of passing without ever
+        // contending.
         let path = tmp_path();
-        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
-        let holder_path = path.clone();
-        let holder: Arc<Mutex<Option<Queue>>> = Arc::new(Mutex::new(None));
-        let holder_slot = Arc::clone(&holder);
-        let holder_thread = std::thread::spawn(move || {
-            *holder_slot.lock().unwrap() = Some(Queue::open(&holder_path).unwrap());
-            acquired_tx.send(()).unwrap();
-        });
-        acquired_rx.recv().unwrap();
-        let released = Arc::new(AtomicBool::new(false));
-        let holder_for_hook = Arc::clone(&holder);
-        let released_for_hook = Arc::clone(&released);
-        let mut release_on_would_block = move || {
-            if holder_for_hook.lock().unwrap().take().is_some() {
-                released_for_hook.store(true, Ordering::SeqCst);
+        let mut holder = Some(Queue::open(&path).unwrap());
+        let mut released = false;
+        let mut release_on_would_block = || {
+            if holder.take().is_some() {
+                released = true;
             }
         };
         let opened = Queue::open_with_retry_hook(&path, &mut release_on_would_block).unwrap();
         assert!(
-            released.load(Ordering::SeqCst),
+            released,
             "retry hook must have run: the open never observed WouldBlock, so the test proved nothing about the retry"
         );
         drop(opened);
-        holder_thread.join().unwrap();
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
@@ -8761,21 +8752,14 @@ mod tests {
     #[test]
     fn queue_open_still_fails_on_a_held_lock() {
         // The fail-fast half: a lock held past the retry budget still
-        // errors out — the retry never waits on a live writer.
+        // errors out — the retry never waits on a live writer. The
+        // holder is local: the open contends with the held queue in
+        // this thread, so no holder thread or channel is needed to
+        // keep the lock held for the whole retry window.
         let path = tmp_path();
-        let (acquired_tx, acquired_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
-        let holder_path = path.clone();
-        let holder = std::thread::spawn(move || {
-            let queue = Queue::open(&holder_path).unwrap();
-            acquired_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-            drop(queue);
-        });
-        acquired_rx.recv().unwrap();
+        let holder = Queue::open(&path).unwrap();
         assert!(Queue::open(&path).is_err());
-        release_tx.send(()).unwrap();
-        holder.join().unwrap();
+        drop(holder);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }
