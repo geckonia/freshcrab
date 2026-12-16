@@ -2502,6 +2502,7 @@ mod tests {
             testing_graduation_streak: 0,
             testing_graduated: false,
             spawn_record: None,
+            revoked_at: None,
             events: Vec::new(),
             escalation_notified: None,
             escalation_pending: None,
