@@ -1244,11 +1244,15 @@ impl ForgeSource for GitHubSource<'_> {
                             .map(|reviewer| reviewer.login)
                             .filter(|login| !login.is_empty())
                             .collect(),
+                        // An empty slug stays in the ask list: discovery
+                        // reads it as UNKNOWN ("team review carries
+                        // no team slug: membership cannot be
+                        // verified"). Dropping it here would
+                        // silently erase an unverifiable ask.
                         asked_teams: pull
                             .requested_teams
                             .into_iter()
                             .map(|team| team.slug)
-                            .filter(|slug| !slug.is_empty())
                             .collect(),
                         head: pull
                             .head
@@ -1956,10 +1960,13 @@ mod tests {
     #[test]
     fn poll_discovers_pull_with_loginless_user() {
         // A pull request whose user object carries no login —
-        // and whose assignee, requested reviewer and requested
-        // team are loginless too — is still a pull request: it
-        // is discovered with an empty author and empty asks
-        // instead of being dropped as a malformed row.
+        // and whose assignee and requested reviewer are loginless
+        // too — is still a pull request: it is discovered with an
+        // empty author and empty asks instead of being dropped as
+        // a malformed row. The loginless team keeps its empty slug
+        // in the ask list: discovery reads it as UNKNOWN ("team
+        // review carries no team slug"), so the unverifiable ask
+        // is listed, never silently dropped.
         let pulls = r#"[
             {"number": 12, "title": "fix the thing", "state": "open", "head": {"sha": "aaa1111"}, "user": {}, "assignees": [{}], "requested_reviewers": [{}], "requested_teams": [{}]},
             {"number": 13, "title": "another", "state": "open", "head": {"sha": "bbb2222"}, "user": {"login": "dave"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}
@@ -1980,7 +1987,7 @@ mod tests {
         assert_eq!(loginless.author, "");
         assert!(loginless.assignees.is_empty());
         assert!(loginless.asked_reviewers.is_empty());
-        assert!(loginless.asked_teams.is_empty());
+        assert_eq!(loginless.asked_teams, vec!["".to_string()]);
         let named = page
             .items
             .iter()
