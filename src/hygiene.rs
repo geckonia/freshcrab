@@ -935,6 +935,20 @@ fn git_scope_skipped_project_line(project: &str, reason: &str) -> String {
 /// error as `gitea_error`: the leg-level failure carries it
 /// instead of the no-token wording, so a configured token
 /// whose client failed to build is not misreported.
+/// Record one scope failure, once: the same undetermined
+/// set can reach the lookup through two channels -- discovery
+/// records an unreadable devel link as unresolved, and the
+/// matched-names loop records the same failed alias again.
+/// One fact, one warning, one entry; `GitScopeFailure`
+/// compares by (project, packages, error), so only an exact
+/// duplicate is skipped.
+fn record_git_scope_failure(scope: &mut GitMaintainedScope, failure: GitScopeFailure) {
+    if !scope.failures.contains(&failure) {
+        eprintln!("{}", git_scope_failure_line(&failure));
+        scope.failures.push(failure);
+    }
+}
+
 pub fn lookup_git_maintained_packages(
     obs: &ObsClient,
     gitea: Option<&GiteaClient>,
@@ -1004,13 +1018,11 @@ pub fn lookup_git_maintained_packages(
             Ok(outcome) => {
                 scope.packages.extend(outcome.packages);
                 for failure in outcome.partial_failures {
-                    eprintln!("{}", git_scope_failure_line(&failure));
-                    scope.failures.push(failure);
+                    record_git_scope_failure(&mut scope, failure);
                 }
             }
             Err(failure) => {
-                eprintln!("{}", git_scope_failure_line(&failure));
-                scope.failures.push(failure);
+                record_git_scope_failure(&mut scope, failure);
             }
         }
     }
@@ -3505,5 +3517,72 @@ mod tests {
             outcome.partial_failures[0].packages,
             vec!["foo".to_string()]
         );
+    }
+
+    /// An unreadable alias is recorded exactly once on the
+    /// package-scmsync path: `foo` and `foo2` both devel-link
+    /// to `devel:bar/bar`, the file names `bar` for alice, and
+    /// `foo2`'s Factory meta read 500s. Discovery already
+    /// records the unreadable link as unresolved, so the
+    /// matched-names loop must not record the same failed
+    /// alias a second time -- one warning, one failure entry.
+    #[test]
+    fn git_scope_unreadable_alias_is_recorded_once_on_the_package_path() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\nfoo2 devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
+            )
+            .with_status(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo2/_meta",
+                500,
+                "boom",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/devel:bar/bar\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["alice"], "groups": []}}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let scope = lookup_git_maintained_packages(
+            &obs,
+            Some(&gitea),
+            None,
+            &["foo".to_string(), "foo2".to_string()],
+            "alice",
+        );
+        assert_eq!(scope.packages, vec!["foo".to_string()]);
+        assert_eq!(scope.failures.len(), 1);
+        assert_eq!(scope.failures[0].packages, vec!["foo2".to_string()]);
     }
 }
