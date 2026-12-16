@@ -2031,14 +2031,30 @@ mod tests {
         // and sends nothing must fail on socket inactivity, not
         // on the total deadline — the deadline here is 30 s, so a
         // failure around 10 s can only be the per-read inactivity
-        // timeout `DeadlineReader` sets. Slow by construction
-        // (the inactivity bound is 10 s); one test carries it.
+        // timeout `DeadlineReader` sets. The pin is the failure
+        // mechanism as well as the time: a timed-out read surfaces
+        // as WouldBlock on Unix (TimedOut on Windows), while a peer
+        // that merely disconnects fails with the EOF panic instead
+        // — so a total-deadline-only read cannot pass. Slow by
+        // construction (the inactivity bound is 10 s); one test
+        // carries it.
         let (result, elapsed) =
             read_headers_from_peer(std::time::Duration::from_secs(30), |stream| {
                 std::thread::sleep(std::time::Duration::from_secs(12));
                 drop(stream);
             });
         assert!(result.is_err());
+        // The mechanism, not just the timing: a socket inactivity
+        // timeout surfaces as WouldBlock on Unix (TimedOut on
+        // Windows). A peer that merely disconnects fails with
+        // "scripted request closed before sending a complete head"
+        // instead, so this assertion is what makes the test
+        // discriminate inactivity from the total deadline.
+        let message = failed_read_message(&result);
+        assert!(
+            message.contains("WouldBlock") || message.contains("TimedOut"),
+            "silent read failed as: {message}"
+        );
         assert!(
             elapsed >= std::time::Duration::from_secs(9)
                 && elapsed < std::time::Duration::from_secs(20),
