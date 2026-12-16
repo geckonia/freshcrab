@@ -424,11 +424,18 @@ pub enum SourceError {
     /// The forge does not answer. The registry records the skip and
     /// keeps working on the other forges until it returns.
     Down(String),
-    /// The forge rejected the credentials (401/403). Never a skip:
-    /// the poll stops the cycle loudly instead of polling on with
-    /// the other forges; the forge's items wait until the token is
-    /// fixed.
+    /// The forge rejected the credentials (401: bad or expired
+    /// token). Never a skip: the poll stops the cycle loudly
+    /// instead of polling on with the other forges; the forge's
+    /// items wait until the token is fixed.
     AuthRejected(String),
+    /// The forge refused the request (403: the credentials are
+    /// valid but the token may not do this here). Unlike an auth
+    /// rejection this is not automatically loud: the caller
+    /// decides — the GitHub enrichment loop reads it as a
+    /// per-repository endpoint denial, while the registry reads
+    /// it as loud as an auth rejection when it escapes the poll.
+    Forbidden(String),
     /// The forge answered with something unusable (a malformed
     /// response). Carries only a fixed description of the failure,
     /// never the forge's own text, so no proxy-echoed body can land
@@ -446,6 +453,9 @@ impl fmt::Display for SourceError {
             SourceError::Down(reason) => write!(f, "source down: {reason}"),
             SourceError::AuthRejected(reason) => {
                 write!(f, "source auth rejected: {reason}")
+            }
+            SourceError::Forbidden(reason) => {
+                write!(f, "source forbidden: {reason}")
             }
             SourceError::WrongResponse(trace) => {
                 write!(f, "malformed forge response: {trace}")

@@ -433,6 +433,7 @@ impl<'a> GitHubSource<'a> {
                     error,
                     GITHUB_RATE_LIMIT_MESSAGE,
                     "github token rejected",
+                    "github request forbidden",
                     "github request failed",
                 ),
             })?;
@@ -488,6 +489,7 @@ impl<'a> GitHubSource<'a> {
                     error,
                     GITHUB_RATE_LIMIT_MESSAGE,
                     "github token rejected",
+                    "github request forbidden",
                     "github request failed",
                 ))
             }
@@ -555,6 +557,7 @@ impl<'a> GitHubSource<'a> {
                     error,
                     GITHUB_RATE_LIMIT_MESSAGE,
                     "github token rejected",
+                    "github request forbidden",
                     "github request failed",
                 ))
             }
@@ -608,6 +611,7 @@ impl<'a> GitHubSource<'a> {
                     error,
                     GITHUB_RATE_LIMIT_MESSAGE,
                     "github token rejected",
+                    "github request forbidden",
                     "github request failed",
                 )
             })?;
@@ -778,6 +782,7 @@ impl<'a> GitHubSource<'a> {
                     error,
                     GITHUB_RATE_LIMIT_MESSAGE,
                     "github token rejected",
+                    "github request forbidden",
                     "github request failed",
                 )
             })?;
@@ -948,29 +953,31 @@ fn is_github_enrichment_budget_exhausted(error: &SourceError) -> bool {
 }
 
 /// Note a failed detail read against the enrichment budgets: a
-/// rate limit or a spent page budget stops enrichment at once —
-/// the quota is gone or the budget is spent, so no later detail
-/// read this poll can succeed. An auth rejection denies only the
+/// rate limit or a spent page budget stops enrichment at once — the
+/// quota is gone or the budget is spent, so no later detail read
+/// this poll can succeed. A credential rejection (401) stops
+/// enrichment at once too: the token is dead, so no later detail
+/// read this poll can succeed either — it is global, never a
+/// per-repository denial. A forbidden (403) denies only the
 /// endpoint that failed, on the repository that failed it: a
 /// token that cannot read check runs on one repository (a 403
 /// for the check-runs endpoint) can still read reviews, and can
 /// still read check runs on another repository, so the other
 /// endpoint's reads — and the same endpoint on other repos —
-/// continue. A confirmed throttle is a rate limit, not an auth
-/// rejection (`map_keyed_error` maps a rate-limited 403 to the
-/// rate-limit message), so a rejection here is a permission, not
-/// a quota; and a rotated token fails the list phase first, so a
-/// rejection on a detail read is endpoint-specific by
-/// construction. The loud token path is unaffected: the list
-/// phase still propagates an auth rejection out of the poll. Any
-/// other failure spends one consecutive failure: a burst trips
-/// the fast stop, while a success resets it. The page budget is
-/// charged by the fetches themselves, so this never sees a page
-/// count — it only decides whether to stop. `endpoint_denied`
-/// is the denied set for the endpoint that failed, keyed by
-/// `owner/repo`; the caller passes its own set, so a denial
-/// silences only that endpoint on that repository for the rest
-/// of the poll.
+/// continue. A confirmed throttle is a rate limit, not a
+/// forbidden (`map_keyed_error` maps a rate-limited 403 to the
+/// rate-limit message), so a throttle here is a quota, not a
+/// permission; a rotated token fails the list phase first, so a
+/// credential rejection on a detail read means the token died
+/// mid-poll. The loud token path is unaffected: the list phase
+/// still propagates an auth rejection out of the poll. Any other
+/// failure spends one consecutive failure: a burst trips the fast
+/// stop, while a success resets it. The page budget is charged by
+/// the fetches themselves, so this never sees a page count — it
+/// only decides whether to stop. `endpoint_denied` is the denied
+/// set for the endpoint that failed, keyed by `owner/repo`; the
+/// caller passes its own set, so a denial silences only that
+/// endpoint on that repository for the rest of the poll.
 fn note_enrichment_error(
     error: &SourceError,
     failures: &mut u32,
@@ -991,6 +998,16 @@ fn note_enrichment_error(
             "github: enrichment page budget reached ({GITHUB_MAX_ENRICHMENT_PAGES} pages): leaving the remaining review/check states unread this poll"
         );
     } else if matches!(error, SourceError::AuthRejected(_)) {
+        // A credential rejection is global: the token is dead, so
+        // no later detail read this poll can succeed. Stop
+        // enrichment at once, like a rate limit — never record it
+        // as a per-repository denial, which would keep polling
+        // other repositories with a dead token.
+        *stopped = true;
+        eprintln!(
+            "github: credentials rejected on a detail read: leaving the remaining review/check states unread this poll"
+        );
+    } else if matches!(error, SourceError::Forbidden(_)) {
         // An endpoint-specific denial, scoped to this
         // repository: this endpoint is denied on this repo for
         // the rest of the poll, but the other endpoint's reads
@@ -999,7 +1016,7 @@ fn note_enrichment_error(
         // no consecutive-failure budget.
         endpoint_denied.insert(repo_key.to_string());
         eprintln!(
-            "github: auth rejected on a detail read for {repo_key}: leaving the remaining reads on this endpoint for this repository unread this poll"
+            "github: forbidden on a detail read for {repo_key}: leaving the remaining reads on this endpoint for this repository unread this poll"
         );
     } else {
         *failures = failures.saturating_add(1);
@@ -1310,9 +1327,11 @@ impl ForgeSource for GitHubSource<'_> {
         // failure or a spent page budget stops enrichment at once
         // instead of spending the budget: the quota is gone or the
         // budget is spent, so no later detail read this poll can
-        // succeed. An auth rejection denies only its endpoint
-        // (see `note_enrichment_error`): the other endpoint's
-        // reads continue.
+        // succeed. A forbidden denies only its endpoint (see
+        // `note_enrichment_error`): the other endpoint's reads
+        // continue. An auth rejection stops enrichment at once
+        // instead: the token is dead, so no later detail read
+        // this poll can succeed.
         let mut enrichment_failures: u32 = 0;
         let mut enrichment_pages: u32 = 0;
         let mut enrichment_stopped = false;
@@ -2638,15 +2657,16 @@ mod tests {
     }
 
     #[test]
-    fn poll_denies_only_the_rejected_endpoint_on_auth_rejected() {
+    fn poll_denies_only_the_forbidden_endpoint() {
         // A 403 on a detail read denies only that endpoint: a
         // token that cannot read reviews can still read check
         // runs, so the check reads continue even after the review
-        // read is rejected. A confirmed throttle is a rate limit,
-        // not a rejection — it still stops all enrichment (see
-        // `poll_stops_enrichment_on_rate_limit`) — and a rotated
-        // token fails the list phase first, so a rejection on a
-        // detail read is endpoint-specific by construction.
+        // read is forbidden. A confirmed throttle is a rate limit,
+        // not a forbidden — it still stops all enrichment (see
+        // `poll_stops_enrichment_on_rate_limit`) — and a credential
+        // rejection stops all enrichment too (see
+        // `poll_stops_enrichment_on_credential_rejection`): only
+        // a forbidden is endpoint-specific by construction.
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
             .with(
@@ -3212,6 +3232,61 @@ mod tests {
     }
 
     #[test]
+    fn poll_stops_enrichment_on_credential_rejection() {
+        // A 401 on a detail read is a dead token, so enrichment
+        // stops at once like a rate limit: the check-runs read for
+        // the same item and every read for the next item never run
+        // — and no per-repo denial is recorded for it.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with_status(
+                &reviews_url("geckonia", "freshcrab", 12),
+                401,
+                "unauthorized",
+            );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(page.items.iter().all(|item| item.review_state.is_empty()));
+        assert!(page.items.iter().all(|item| item.check_state.is_empty()));
+        let gets = http.bearer_gets();
+        let detail: Vec<&str> = gets
+            .iter()
+            .map(String::as_str)
+            .filter(|url| url.contains("/reviews") || url.contains("/check-runs"))
+            .collect();
+        assert_eq!(
+            detail,
+            vec![reviews_url("geckonia", "freshcrab", 12).as_str()]
+        );
+    }
+
+    #[test]
+    fn poll_list_forbidden_is_loud() {
+        // A 403 on the list fetch escapes the poll as Forbidden:
+        // the registry reads it loud, like an auth rejection, and
+        // the error carries neither the token nor the request URL.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with_status(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                403,
+                "forbidden",
+            );
+        let source = new_source(&http, &repos());
+        let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::Forbidden(_)));
+        let text = err.to_string();
+        assert_eq!(text, "source forbidden: github request forbidden");
+        assert!(!text.contains(TOKEN));
+        assert!(!text.contains("api.github.com"));
+    }
+
+    #[test]
     fn poll_reports_truncated_when_a_repo_entry_is_malformed() {
         // A malformed entry is never read, so the list omits its
         // items and reports truncated the same way a 404 does.
@@ -3499,7 +3574,7 @@ mod tests {
     }
 
     #[test]
-    fn auth_rejection_with_fixed_string() {
+    fn auth_rejection_and_forbidden_with_fixed_string() {
         // A rejected token fails the poll with a fixed string: the
         // error carries neither the token nor the request URL. The
         // rejection surfaces at the list fetch: the identity read
@@ -3518,7 +3593,10 @@ mod tests {
         assert_eq!(text, "source auth rejected: github token rejected");
         assert!(!text.contains(TOKEN));
         assert!(!text.contains("api.github.com"));
-        // The same rejection on a repo list reads the same way.
+        // A 403 on the list is a forbidden, not a rejection:
+        // the credentials are fine, the repo is not accessible.
+        // The fixed string still carries neither the token nor
+        // the request URL.
         let http = FakeHttpClient::new()
             .with(&user_url(), user_json())
             .with_status(
@@ -3528,9 +3606,10 @@ mod tests {
             );
         let source = new_source(&http, &repos());
         let err = source.poll(&PollScope::default()).unwrap_err();
+        assert!(matches!(err, SourceError::Forbidden(_)));
         assert_eq!(
             err.to_string(),
-            "source auth rejected: github token rejected"
+            "source forbidden: github request forbidden"
         );
         assert!(!err.to_string().contains(TOKEN));
     }

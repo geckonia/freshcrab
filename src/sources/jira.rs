@@ -367,6 +367,7 @@ impl<'a> JiraSource<'a> {
                     error,
                     "jira rate limit reached",
                     "jira rejected the credentials",
+                    "jira request forbidden",
                     "jira request failed",
                 ),
             })?;
@@ -1032,8 +1033,20 @@ mod tests {
     }
 
     #[test]
-    fn poll_maps_auth_rejection_to_auth_rejected() {
-        for status in [401, 403] {
+    fn poll_maps_auth_rejection_and_forbidden() {
+        // A 401 is a credential rejection, a 403 a forbidden:
+        // the credentials are fine, the project is not
+        // accessible.
+        for (status, expected) in [
+            (
+                401,
+                SourceError::AuthRejected("jira rejected the credentials".to_string()),
+            ),
+            (
+                403,
+                SourceError::Forbidden("jira request forbidden".to_string()),
+            ),
+        ] {
             let http = FakeHttpClient::new().with_status(
                 &expected_url(None, POLL_LIMIT),
                 status,
@@ -1041,10 +1054,7 @@ mod tests {
             );
             let source = configured_source(&http);
             let err = source.poll(&PollScope::default()).unwrap_err();
-            assert_eq!(
-                err,
-                SourceError::AuthRejected("jira rejected the credentials".to_string())
-            );
+            assert_eq!(err, expected);
         }
     }
 

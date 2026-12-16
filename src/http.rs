@@ -17,11 +17,13 @@ pub const USER_AGENT: &str = "freshcrab/0.1 (https://github.com/scarabeusiv/fres
 
 /// Error from an HTTP request.
 ///
-/// A 401/403 on a credentialed call (bad or rotated credentials) is
-/// a distinct variant: the caller can tell an auth rejection apart
-/// from a 500 or a transport failure, so credential rotation fails
-/// the run loudly instead of yielding per-package skips. A 401/403
-/// on an unauthenticated read is [`HttpError::Other`] — a proxy 401 on
+/// A 401 on a credentialed call (bad or rotated credentials) is
+/// an auth rejection and a 403 is a forbidden, each a distinct
+/// variant: the caller can tell an auth rejection apart from a 500
+/// or a transport failure, so credential rotation fails the run
+/// loudly instead of yielding per-package skips, while a denied
+/// endpoint stays scoped. A 401/403 on an unauthenticated read is
+/// [`HttpError::Other`] — a proxy 401 on
 /// a public read leaves the run going. A 404 is a distinct variant too
 /// ([`HttpError::NotFound`]): the status, not the error text, decides
 /// it, so a mapping matches a missing resource only by its status.
@@ -34,9 +36,21 @@ pub const USER_AGENT: &str = "freshcrab/0.1 (https://github.com/scarabeusiv/fres
 /// [`HttpError::Other`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
-    /// The server rejected the credentials (HTTP 401/403). Carries
-    /// the underlying error text (e.g. `http status: 401`).
+    /// The server rejected the credentials (HTTP 401: bad or
+    /// expired token). Carries the underlying error text (e.g.
+    /// `http status: 401`). A 403 is not this: a 403 means the
+    /// credentials are fine but the request is not allowed, so it
+    /// reads `Forbidden` — the two must never collapse, because a
+    /// dead token is a global failure while a denied endpoint is
+    /// scoped to one repository.
     AuthRejected(String),
+    /// The server refused the request (HTTP 403: the credentials
+    /// are valid but the token may not do this here). Carries the
+    /// underlying error text (e.g. `http status: 403`). A caller
+    /// that needs the distinction — a credential rejection stops
+    /// everything, a permission denial silences one endpoint on
+    /// one repository — reads this variant, not the error text.
+    Forbidden(String),
     /// The server rejected the request (HTTP 400). Carries the
     /// underlying error text (e.g. `http status: 400`). A caller
     /// that needs the distinction — a JQL the server refuses, a
@@ -61,9 +75,14 @@ pub enum HttpError {
 }
 
 impl HttpError {
-    /// True when the server rejected the credentials (401/403).
+    /// True when the server rejected the credentials (401).
     pub fn is_auth_rejected(&self) -> bool {
         matches!(self, HttpError::AuthRejected(_))
+    }
+
+    /// True when the server refused the request (403).
+    pub fn is_forbidden(&self) -> bool {
+        matches!(self, HttpError::Forbidden(_))
     }
 
     /// True when the server rejected the request (HTTP 400).
@@ -91,6 +110,7 @@ impl fmt::Display for HttpError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             HttpError::AuthRejected(msg) => write!(f, "http error (auth rejected): {msg}"),
+            HttpError::Forbidden(msg) => write!(f, "http error (forbidden): {msg}"),
             HttpError::BadRequest(msg) => write!(f, "http error (bad request): {msg}"),
             HttpError::NotFound(msg) => write!(f, "http error (not found): {msg}"),
             HttpError::RateLimited(msg) => write!(f, "http error (rate limited): {msg}"),
@@ -156,21 +176,20 @@ fn map_ureq_webhook_error(url: &str, e: ureq::Error) -> HttpError {
 }
 
 /// Map a ureq error to [`HttpError`] for a credentialed call
-/// (`get_auth`, `get_bearer`, `post` with credentials): 401/403 is
-/// an auth rejection, 429 is a rate limit, everything else is a
-/// plain failure. This is the transport-error fallback only: the
-/// credentialed call sites read error responses themselves (see
-/// `map_credentialed_error_response`), because a 403 that carries
-/// a rate-limit signal is a rate limit, never an auth rejection —
-/// and that signal lives in the response, which a bare
+/// (`get_auth`, `get_bearer`, `post` with credentials): 401 is an
+/// auth rejection, 403 is a forbidden, 429 is a rate limit,
+/// everything else is a plain failure. This is the transport-error
+/// fallback only: the credentialed call sites read error responses
+/// themselves (see `map_credentialed_error_response`), because a
+/// 403 that carries a rate-limit signal is a rate limit, never a
+/// forbidden — and that signal lives in the response, which a bare
 /// `Error::StatusCode` does not carry. The status arms below are a
 /// defensive fallback for a caller that maps a bare status.
 fn map_ureq_auth_error(e: ureq::Error) -> HttpError {
     match e {
         ureq::Error::StatusCode(400) => HttpError::BadRequest(e.to_string()),
-        ureq::Error::StatusCode(401) | ureq::Error::StatusCode(403) => {
-            HttpError::AuthRejected(e.to_string())
-        }
+        ureq::Error::StatusCode(401) => HttpError::AuthRejected(e.to_string()),
+        ureq::Error::StatusCode(403) => HttpError::Forbidden(e.to_string()),
         ureq::Error::StatusCode(404) => HttpError::NotFound(e.to_string()),
         ureq::Error::StatusCode(429) => HttpError::RateLimited(e.to_string()),
         ureq::Error::Timeout(_) => HttpError::Timeout(e.to_string()),
@@ -227,53 +246,101 @@ const RATE_LIMIT_BODY_CAP: u64 = 65536;
 /// truncated body the parse fails, and the message value is read
 /// straight out of the prefix instead — a string cut short by
 /// the cap still counts when what arrived already names the
-/// limit. Only the value of a `"message"` key is ever read,
-/// never incidental text elsewhere in the body.
+/// limit. Only the value of a top-level "message" key is
+/// ever read, never a nested message or incidental text
+/// elsewhere in the body.
 fn error_body_message(body: &str) -> Option<String> {
-    if let Some(message) = serde_json::from_str::<serde_json::Value>(body)
-        .ok()
-        .and_then(|value| value.get("message")?.as_str().map(str::to_string))
-    {
-        return Some(message);
+    match serde_json::from_str::<serde_json::Value>(body) {
+        // A well-formed body reads exactly its top-level
+        // message: a body that parses but carries no top-level
+        // string message has no message to recover, so a nested
+        // message never stands in for the error's own message.
+        Ok(value) => value.get("message")?.as_str().map(str::to_string),
+        // A body the cap cut is not well-formed JSON: recover
+        // the top-level message out of the prefix instead.
+        Err(_) => error_message_from_prefix(body),
     }
-    error_message_from_prefix(body)
 }
 
 /// The `message` string value out of a JSON prefix whose tail
-/// was cut: find the `"message"` key, then read the string that
-/// follows it, honouring backslash escapes so an escaped quote
-/// cannot end the value early. A missing closing quote means
-/// the cap cut the string: the partial content is the message
-/// as far as it arrived. A key whose value is not a string is
-/// not a message — the scan moves on to the next key.
-fn error_message_from_prefix(body: &str) -> Option<String> {
-    let mut rest = body;
-    while let Some(found) = rest.find("\"message\"") {
-        let mut after = &rest[found + "\"message\"".len()..];
-        after = after.trim_start();
-        match after.strip_prefix(':') {
-            Some(stripped) => {
-                let value = stripped.trim_start();
-                let Some(value) = value.strip_prefix('"') else {
-                    rest = value;
-                    continue;
+/// was cut: only a top-level `message` — a direct member of the
+/// outermost object — is ever read, so a nested message cannot
+/// stand in for the error's own message. The scan tracks
+/// object/array depth outside strings, honouring backslash
+/// escapes so an escaped quote cannot end a string early and a
+/// brace inside a string cannot move the depth. A missing
+/// closing quote means the cap cut the string: the partial
+/// content is the message as far as it arrived. A key whose
+/// value is not a string is not a message — the scan moves on
+/// to the next key.
+///
+/// Read a JSON string starting at the opening quote at
+/// `chars[start]`: the content with backslash escapes collapsed
+/// to the escaped char, the index just past the closing quote,
+/// and whether the string terminated. A cut string runs to the
+/// end of the input, unterminated, with the partial content.
+fn read_prefix_string(chars: &[char], start: usize) -> (String, usize, bool) {
+    let mut message = String::new();
+    let mut i = start + 1;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => {
+                let Some(escaped) = chars.get(i + 1) else {
+                    return (message, chars.len(), false);
                 };
-                let mut message = String::new();
-                let mut chars = value.chars();
-                while let Some(ch) = chars.next() {
-                    match ch {
-                        '\\' => match chars.next() {
-                            Some(escaped) => message.push(escaped),
-                            None => break,
-                        },
-                        '"' => return Some(message),
-                        other => message.push(other),
+                message.push(*escaped);
+                i += 2;
+            }
+            '"' => return (message, i + 1, true),
+            other => {
+                message.push(other);
+                i += 1;
+            }
+        }
+    }
+    (message, chars.len(), false)
+}
+
+fn error_message_from_prefix(body: &str) -> Option<String> {
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    let mut depth = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '{' | '[' => {
+                depth = depth.saturating_add(1);
+                i += 1;
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            '"' => {
+                let (string, next, _) = read_prefix_string(&chars, i);
+                if depth == 1 && string == "message" {
+                    let mut j = next;
+                    while j < chars.len() && chars[j].is_whitespace() {
+                        j += 1;
+                    }
+                    if j < chars.len() && chars[j] == ':' {
+                        j += 1;
+                        while j < chars.len() && chars[j].is_whitespace() {
+                            j += 1;
+                        }
+                        if j < chars.len() && chars[j] == '"' {
+                            let (message, _, _) = read_prefix_string(&chars, j);
+                            return Some(message);
+                        }
+                        // A non-string value is not a message:
+                        // keep scanning from the value.
+                        i = j;
+                        continue;
                     }
                 }
-                return Some(message);
+                i = next;
             }
-            None => {
-                rest = after;
+            _ => {
+                i += 1;
             }
         }
     }
@@ -292,12 +359,17 @@ fn response_is_rate_limited(resp: &mut ureq::http::Response<ureq::Body>) -> bool
         return true;
     }
     use std::io::Read as _;
-    let mut body = String::new();
+    let mut bytes = Vec::new();
     let _ = resp
         .body_mut()
         .as_reader()
         .take(RATE_LIMIT_BODY_CAP)
-        .read_to_string(&mut body);
+        .read_to_end(&mut bytes);
+    // The cap may cut the body in the middle of a multi-byte
+    // character: decoding the capped bytes lossily keeps the
+    // prefix that arrived instead of dropping it whole when the
+    // tail is not valid UTF-8.
+    let body = String::from_utf8_lossy(&bytes);
     // The signal is the error's own message, not any text in
     // the body: a rate-limit error names the limit in its
     // `message`, while incidental help text elsewhere in the
@@ -310,7 +382,7 @@ fn response_is_rate_limited(resp: &mut ureq::http::Response<ureq::Body>) -> bool
 
 /// Map a credentialed error response to [`HttpError`]: the status
 /// decides, except a 403 that carries a rate-limit signal, which
-/// is a rate limit, never an auth rejection (see
+/// is a rate limit, never a forbidden (see
 /// `response_is_rate_limited`). The message is a fixed string,
 /// never the body text: server text never reaches an error
 /// message.
@@ -321,7 +393,8 @@ fn map_credentialed_error_response(resp: &mut ureq::http::Response<ureq::Body>) 
     }
     match status {
         400 => HttpError::BadRequest("http status: 400".to_string()),
-        401 | 403 => HttpError::AuthRejected(format!("http status: {status}")),
+        401 => HttpError::AuthRejected(format!("http status: {status}")),
+        403 => HttpError::Forbidden(format!("http status: {status}")),
         404 => HttpError::NotFound("http status: 404".to_string()),
         429 => HttpError::RateLimited("http status: 429".to_string()),
         _ => HttpError::Other(format!("http status: {status}")),
@@ -1014,7 +1087,10 @@ fn canned(
         400 => Err(HttpError::BadRequest(format!(
             "http status: {status} for {url}"
         ))),
-        401 | 403 if auth => Err(HttpError::AuthRejected(format!(
+        401 if auth => Err(HttpError::AuthRejected(format!(
+            "http status: {status} for {url}"
+        ))),
+        403 if auth => Err(HttpError::Forbidden(format!(
             "http status: {status} for {url}"
         ))),
         404 => Err(HttpError::NotFound(format!(
@@ -1059,8 +1135,8 @@ impl HttpClient for FakeHttpClient {
         // Only the URL is recorded, never the token: the token is a
         // credential, and a recorded token would leak into test
         // output on a failure. The canned status mapping is the
-        // credentialed one, like `get_auth`: a 401/403 is an auth
-        // rejection. A URL with a required token rejects any other
+        // credentialed one, like `get_auth`: a 401 is an auth
+        // rejection, a 403 a forbidden. A URL with a required token rejects any other
         // token first: the required token is a fixture the test
         // supplied, not a presented token recorded here.
         self.stall_if_stalled(url);
@@ -2474,12 +2550,17 @@ mod tests {
             .get("https://example.invalid/forbidden")
             .unwrap_err()
             .is_auth_rejected());
-        // The same statuses on a credentialed call are auth rejections.
+        // A 401 on a credentialed call is an auth rejection, a
+        // 403 a forbidden.
         assert!(http
             .get_auth("https://example.invalid/denied", "u", "p")
             .unwrap_err()
             .is_auth_rejected());
         assert!(http
+            .get_auth("https://example.invalid/forbidden", "u", "p")
+            .unwrap_err()
+            .is_forbidden());
+        assert!(!http
             .get_auth("https://example.invalid/forbidden", "u", "p")
             .unwrap_err()
             .is_auth_rejected());
@@ -2572,13 +2653,17 @@ mod tests {
         );
         assert!(http.gets().is_empty());
         assert!(http.authed_gets().is_empty());
-        // A 401/403 on a bearer call is an auth rejection, like on
-        // a Basic call; a 500 is a plain failure.
+        // A 401 on a bearer <redacted> is an auth rejection, a 403 a
+        // forbidden, like on a Basic call; a 500 is a plain failure.
         assert!(http
             .get_bearer("https://example.invalid/denied", "tok-secret")
             .unwrap_err()
             .is_auth_rejected());
         assert!(http
+            .get_bearer("https://example.invalid/forbidden", "tok-secret")
+            .unwrap_err()
+            .is_forbidden());
+        assert!(!http
             .get_bearer("https://example.invalid/forbidden", "tok-secret")
             .unwrap_err()
             .is_auth_rejected());
@@ -2748,16 +2833,37 @@ mod tests {
     }
 
     #[test]
-    fn credentialed_get_maps_plain_403_to_auth_rejected() {
-        // A 403 with no rate-limit signal is still an auth
-        // rejection: a token the forge will not accept, or a
-        // permission the integration lacks. The body text never
+    fn error_body_message_ignores_nested_message_in_valid_json() {
+        // A well-formed body with no top-level string message has
+        // no message to recover: a nested message must never
+        // stand in for the error's own message — and neither must
+        // a top-level message that is not a string.
+        assert_eq!(
+            error_body_message(r#"{"error": {"message": "API rate limit exceeded"}}"#),
+            None
+        );
+        assert_eq!(
+            error_body_message(r#"{"message": {"text": "API rate limit exceeded"}}"#),
+            None
+        );
+        assert_eq!(
+            error_body_message(r#"{"message": "API rate limit exceeded"}"#),
+            Some("API rate limit exceeded".to_string())
+        );
+    }
+
+    #[test]
+    fn credentialed_get_maps_plain_403_to_forbidden() {
+        // A 403 with no rate-limit signal is a forbidden, not an
+        // auth rejection: the credentials are fine, the permission
+        // is what the integration lacks. The body text never
         // reaches the error: the message is the fixed status.
         scripted_gets(
             &["403 Forbidden\r\n\r\n{\"message\": \"Resource not accessible by integration\"}"],
             |client, url| {
                 let err = client.get_bearer(url, "token").unwrap_err();
-                assert!(err.is_auth_rejected(), "{err:?}");
+                assert!(err.is_forbidden(), "{err:?}");
+                assert!(!err.is_auth_rejected(), "{err:?}");
                 assert!(!err.is_rate_limited(), "{err:?}");
                 assert!(!err.to_string().contains("Resource not accessible"));
             },
@@ -2765,7 +2871,7 @@ mod tests {
     }
 
     #[test]
-    fn credentialed_get_maps_403_with_rate_limit_only_in_help_text_to_auth_rejected() {
+    fn credentialed_get_maps_403_with_rate_limit_only_in_help_text_to_forbidden() {
         // A 403 whose body names the rate limit only in
         // incidental help text — outside the error message —
         // is a permission denial, not a throttle: global
@@ -2774,7 +2880,8 @@ mod tests {
             &["403 Forbidden\r\n\r\n{\"message\": \"Forbidden\", \"detail\": \"see the rate limit documentation for details\"}"],
             |client, url| {
                 let err = client.get_bearer(url, "token").unwrap_err();
-                assert!(err.is_auth_rejected(), "{err:?}");
+                assert!(err.is_forbidden(), "{err:?}");
+                assert!(!err.is_auth_rejected(), "{err:?}");
                 assert!(!err.is_rate_limited(), "{err:?}");
             },
         );
@@ -2897,7 +3004,8 @@ mod tests {
         let reply = format!("403 Forbidden\r\n\r\n{body}");
         scripted_gets(&[reply.as_str()], |client, url| {
             let err = client.get_bearer(url, "token").unwrap_err();
-            assert!(err.is_auth_rejected(), "{err:?}");
+            assert!(err.is_forbidden(), "{err:?}");
+            assert!(!err.is_auth_rejected(), "{err:?}");
             assert!(!err.is_rate_limited(), "{err:?}");
         });
     }
@@ -2914,7 +3022,8 @@ mod tests {
         let reply = format!("403 Forbidden\r\n\r\n{body}");
         scripted_gets(&[reply.as_str()], |client, url| {
             let err = client.get_bearer(url, "token").unwrap_err();
-            assert!(err.is_auth_rejected(), "{err:?}");
+            assert!(err.is_forbidden(), "{err:?}");
+            assert!(!err.is_auth_rejected(), "{err:?}");
             assert!(!err.is_rate_limited(), "{err:?}");
         });
     }
@@ -2928,8 +3037,79 @@ mod tests {
         let reply = format!("403 Forbidden\r\n\r\n{body}");
         scripted_gets(&[reply.as_str()], |client, url| {
             let err = client.get_bearer(url, "token").unwrap_err();
-            assert!(err.is_auth_rejected(), "{err:?}");
+            assert!(err.is_forbidden(), "{err:?}");
+            assert!(!err.is_auth_rejected(), "{err:?}");
             assert!(!err.is_rate_limited(), "{err:?}");
+        });
+    }
+
+    #[test]
+    fn credentialed_get_maps_403_with_rate_limit_only_in_nested_message_to_forbidden() {
+        // The rate-limit phrase lives only in a nested message,
+        // not in the error's own top-level message: the 403 is a
+        // permission denial, not a throttle.
+        scripted_gets(
+            &["403 Forbidden\r\n\r\n{\"error\": {\"message\": \"API rate limit exceeded for user ID 1.\"}}"],
+            |client, url| {
+                let err = client.get_bearer(url, "token").unwrap_err();
+                assert!(err.is_forbidden(), "{err:?}");
+                assert!(!err.is_auth_rejected(), "{err:?}");
+                assert!(!err.is_rate_limited(), "{err:?}");
+            },
+        );
+    }
+
+    #[test]
+    fn truncated_body_with_rate_limit_only_in_nested_message_is_not_a_throttle() {
+        // The body is cut by the cap and its first message key is
+        // nested: only a top-level message is ever recovered from
+        // a cut prefix, so the 403 reads as a permission denial.
+        let body = format!(
+            "{{\"error\": {{\"message\": \"API rate limit exceeded.\"}}, \"pad\": \"{}",
+            "x".repeat(70_000)
+        );
+        let reply = format!("403 Forbidden\r\n\r\n{body}");
+        scripted_gets(&[reply.as_str()], |client, url| {
+            let err = client.get_bearer(url, "token").unwrap_err();
+            assert!(err.is_forbidden(), "{err:?}");
+            assert!(!err.is_auth_rejected(), "{err:?}");
+            assert!(!err.is_rate_limited(), "{err:?}");
+        });
+    }
+
+    #[test]
+    fn truncated_body_with_top_level_message_after_nested_object_is_a_throttle() {
+        // The cut prefix carries a nested object first, then the
+        // error's own top-level message naming the limit: the
+        // recovery reads the top-level message, not the nested
+        // object, so the 403 still reads as a throttle.
+        let body = format!(
+            "{{\"error\": {{\"code\": 403}}, \"message\": \"API rate limit exceeded.\", \"pad\": \"{}",
+            "x".repeat(70_000)
+        );
+        let reply = format!("403 Forbidden\r\n\r\n{body}");
+        scripted_gets(&[reply.as_str()], |client, url| {
+            let err = client.get_bearer(url, "token").unwrap_err();
+            assert!(err.is_rate_limited(), "{err:?}");
+            assert!(!err.is_auth_rejected(), "{err:?}");
+        });
+    }
+
+    #[test]
+    fn rate_limited_403_with_utf8_split_at_cap_is_a_throttle() {
+        // The pad is multi-byte characters, and the cap cuts the
+        // body in the middle of one: the message arrived whole
+        // before the split, so the 403 still reads as a throttle
+        // instead of losing the whole prefix to the cut character.
+        let body = format!(
+            "{{\"message\": \"API rate limit exceeded.\", \"pad\": \"{}",
+            "\u{20ac}".repeat(30_000)
+        );
+        let reply = format!("403 Forbidden\r\n\r\n{body}");
+        scripted_gets(&[reply.as_str()], |client, url| {
+            let err = client.get_bearer(url, "token").unwrap_err();
+            assert!(err.is_rate_limited(), "{err:?}");
+            assert!(!err.is_auth_rejected(), "{err:?}");
         });
     }
 

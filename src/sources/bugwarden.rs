@@ -201,6 +201,7 @@ impl<'a> BugwardenSource<'a> {
                 // string, as before.
                 "bugzilla request failed",
                 "bugzilla rejected the API key",
+                "bugzilla request forbidden",
                 "bugzilla request failed",
             ),
         })?;
@@ -255,6 +256,7 @@ impl<'a> BugwardenSource<'a> {
                         error,
                         "bugzilla request failed",
                         "bugzilla rejected the API key",
+                        "bugzilla request forbidden",
                         "bugzilla request failed",
                     ),
                 });

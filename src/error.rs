@@ -75,6 +75,10 @@ pub(crate) fn http_to_geectl(e: &HttpError) -> geectl::error::GeectlError {
     use geectl::error::{ErrorKind, GeectlError};
     match e {
         HttpError::AuthRejected(msg) => GeectlError::new(ErrorKind::AuthFailed, msg.clone()),
+        // Geectl has one kind for authorization failures (401/403),
+        // so the distinction does not survive this hop: it only
+        // matters inside freshcrab's own sources.
+        HttpError::Forbidden(msg) => GeectlError::new(ErrorKind::AuthFailed, msg.clone()),
         HttpError::BadRequest(msg) => GeectlError::new(ErrorKind::NetworkError, msg.clone()),
         HttpError::NotFound(msg) => GeectlError::new(ErrorKind::NotFound, msg.clone()),
         HttpError::RateLimited(msg) => {
@@ -97,18 +101,21 @@ pub(crate) fn is_rate_limited_geectl(e: &geectl::error::GeectlError) -> bool {
 
 /// Map a keyed-call failure to a source error with fixed strings:
 /// the error text may echo the request URL, and the token travels
-/// in the header, so no failure carries either. The three strings
+/// in the header, so no failure carries either. The four strings
 /// are the forge's own: the rate-limit string, the auth-rejection
-/// string, and the generic failure string. A forge with no
-/// distinct rate-limit string passes its generic string for both.
-/// This is the single mapping point for keyed source calls: a
-/// rate limit reads `Down` (skip, keep polling), an auth rejection
-/// reads `AuthRejected` (stop the cycle, fail loudly), and any
-/// other failure reads `Down`.
+/// string, the forbidden string, and the generic failure string.
+/// A forge with no distinct rate-limit string passes its generic
+/// string for both. This is the single mapping point for keyed
+/// source calls: a rate limit reads `Down` (skip, keep polling),
+/// an auth rejection reads `AuthRejected` (stop the cycle, fail
+/// loudly), a forbidden reads `Forbidden` (the caller decides
+/// whether it is per-repo or loud), and any other failure reads
+/// `Down`.
 pub(crate) fn map_keyed_error(
     error: HttpError,
     rate_limited: &str,
     rejected: &str,
+    forbidden: &str,
     failed: &str,
 ) -> SourceError {
     if error.is_rate_limited() {
@@ -116,6 +123,7 @@ pub(crate) fn map_keyed_error(
     }
     match error {
         HttpError::AuthRejected(_) => SourceError::AuthRejected(rejected.to_string()),
+        HttpError::Forbidden(_) => SourceError::Forbidden(forbidden.to_string()),
         _ => SourceError::Down(failed.to_string()),
     }
 }
@@ -244,6 +252,11 @@ mod tests {
     fn http_to_geectl_preserves_auth_and_not_found_kinds() {
         let auth = http_to_geectl(&HttpError::AuthRejected("http status: 401".to_string()));
         assert_eq!(auth.kind(), GeectlErrorKind::AuthFailed);
+        // Geectl has one kind for authorization failures, so a
+        // forbidden crosses the hop as an auth failure too — the
+        // 401/403 distinction only matters inside freshcrab.
+        let forbidden = http_to_geectl(&HttpError::Forbidden("http status: 403".to_string()));
+        assert_eq!(forbidden.kind(), GeectlErrorKind::AuthFailed);
         let missing = http_to_geectl(&HttpError::NotFound("http status: 404".to_string()));
         assert_eq!(missing.kind(), GeectlErrorKind::NotFound);
     }
@@ -256,6 +269,7 @@ mod tests {
                 HttpError::AuthRejected("http status: 401".to_string()),
                 "rate limited",
                 "auth rejected",
+                "forbidden",
                 "failed",
             ),
             SourceError::AuthRejected(_)
@@ -265,6 +279,7 @@ mod tests {
                 HttpError::RateLimited("http status: 429".to_string()),
                 "rate limited",
                 "auth rejected",
+                "forbidden",
                 "failed",
             ),
             SourceError::Down(_)
@@ -274,9 +289,37 @@ mod tests {
                 HttpError::Other("timeout".to_string()),
                 "rate limited",
                 "auth rejected",
+                "forbidden",
                 "failed",
             ),
             SourceError::Down(_)
+        ));
+    }
+
+    #[test]
+    fn map_keyed_error_routes_forbidden_to_forbidden() {
+        // A 403 is a permission denial, not a credential rejection:
+        // it reads Forbidden, never AuthRejected, so the caller can
+        // scope it per repository instead of stopping loudly.
+        assert!(matches!(
+            map_keyed_error(
+                HttpError::Forbidden("http status: 403".to_string()),
+                "rate limited",
+                "auth rejected",
+                "forbidden",
+                "failed",
+            ),
+            SourceError::Forbidden(_)
+        ));
+        assert!(!matches!(
+            map_keyed_error(
+                HttpError::Forbidden("http status: 403".to_string()),
+                "rate limited",
+                "auth rejected",
+                "forbidden",
+                "failed",
+            ),
+            SourceError::AuthRejected(_)
         ));
     }
 
