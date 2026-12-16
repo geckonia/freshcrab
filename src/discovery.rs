@@ -35,7 +35,7 @@ use crate::review_queue::PullRequestSource;
 use crate::sources::github::GitHubSource;
 use crate::sources::{ForgeKind, SourceItem};
 use geectl::error::GeectlError;
-use geectl::obs::{NamedRole, ObsClient, RevisionSpec};
+use geectl::obs::{NamedRole, ObsClient, Request, RevisionSpec};
 use geectl::pull_request::{
     OpinionState, PullRequestBackend, PullRequestRef, PullRequestSearch, PullRequestStatus,
     PullRequestSummary,
@@ -2437,46 +2437,71 @@ fn is_maintenance(handle: &str) -> bool {
     handle.starts_with("maintenance_incident:") || handle.starts_with("maintenance_release:")
 }
 
-/// Fetch the final state for RESOLVE lines, for outgoing OBS SRs
-/// only (the script's `--resolve` shape): `accepted by X` /
-/// `declined by X: "…"` / `superseded by #N` / `revoked by X`.
-/// A fetch failure for one id reads "final state unknown", never
-/// a fabricated outcome. PR RESOLVE lines never fetch, and NEW
-/// INCOMING lines never fetch anything.
-pub fn fetch_final_states(source: &dyn PullRequestSource, ids: &[u64]) -> Vec<(u64, String)> {
-    let mut states = Vec::new();
-    for id in ids {
-        match source.obs_request(*id) {
-            Ok(request) => {
-                let state = &request.state;
-                let rendered = match state.name {
-                    geectl::obs::RequestState::Accepted => {
-                        format!("accepted by {}", state.who)
-                    }
-                    geectl::obs::RequestState::Declined => {
-                        if state.comment.is_empty() {
-                            format!("declined by {}", state.who)
-                        } else {
-                            format!("declined by {}: {:?}", state.who, state.comment)
-                        }
-                    }
-                    geectl::obs::RequestState::Superseded => match state.superseded_by {
-                        Some(by) => format!("superseded by #{by}"),
-                        None => "superseded".to_string(),
-                    },
-                    geectl::obs::RequestState::Revoked => {
-                        format!("revoked by {}", state.who)
-                    }
-                    other => format!("state {}", other.as_str()),
-                };
-                states.push((*id, rendered));
-            }
-            Err(error) => {
-                states.push((*id, format!("final state unknown: {error}")));
+/// Fetch the full request for RESOLVE lines, for outgoing and
+/// incoming OBS SRs: the structured request the rendered final
+/// state comes from, so the caller can read the creator, the
+/// actions, and the decline comment instead of parsing the
+/// rendered line. A fetch failure for one id reads as an Err,
+/// never a fabricated request.
+pub fn fetch_final_requests(
+    source: &dyn PullRequestSource,
+    ids: &[u64],
+) -> Vec<(u64, Result<Request, GeectlError>)> {
+    ids.iter()
+        .map(|id| (*id, source.obs_request(*id)))
+        .collect()
+}
+
+/// Render one fetched request's final state, as the delta watch
+/// logs it: `accepted by X` / `declined by X: "…"` /
+/// `superseded by #N` / `revoked by X`.
+pub fn render_final_state(request: &Request) -> String {
+    let state = &request.state;
+    match state.name {
+        geectl::obs::RequestState::Accepted => {
+            format!("accepted by {}", state.who)
+        }
+        geectl::obs::RequestState::Declined => {
+            if state.comment.is_empty() {
+                format!("declined by {}", state.who)
+            } else {
+                format!("declined by {}: {:?}", state.who, state.comment)
             }
         }
+        geectl::obs::RequestState::Superseded => match state.superseded_by {
+            Some(by) => format!("superseded by #{by}"),
+            None => "superseded".to_string(),
+        },
+        geectl::obs::RequestState::Revoked => {
+            format!("revoked by {}", state.who)
+        }
+        other => format!("state {}", other.as_str()),
     }
-    states
+}
+
+/// Compatibility wrapper for the pre-#766 `fetch_final_states`
+/// (#766): the final state strings for RESOLVE lines, for
+/// outgoing OBS SRs only (the script's `--resolve` shape):
+/// `accepted by X` / `declined by X: "…"` / `superseded by #N` /
+/// `revoked by X`. A fetch failure for one id reads "final state
+/// unknown", never a fabricated outcome. PR RESOLVE lines never
+/// fetch, and NEW INCOMING lines never fetch anything. The
+/// introducing commit renamed this to `fetch_final_requests` +
+/// `render_final_state`; the wrapper keeps the old exported name
+/// working for callers outside the crate.
+pub fn fetch_final_states(source: &dyn PullRequestSource, ids: &[u64]) -> Vec<(u64, String)> {
+    fetch_final_requests(source, ids)
+        .into_iter()
+        .map(|(id, result)| {
+            (
+                id,
+                match result {
+                    Ok(request) => render_final_state(&request),
+                    Err(error) => format!("final state unknown: {error}"),
+                },
+            )
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -3275,6 +3300,69 @@ mod tests {
 
     fn geectl_error(message: &str) -> GeectlError {
         GeectlError::new(geectl::error::ErrorKind::ServerError, message.to_string())
+    }
+
+    #[test]
+    fn fetch_final_states_wrapper_renders_like_the_old_function() {
+        // #766 (OCR F1): the introducing commit renamed this to
+        // `fetch_final_requests` + `render_final_state`; the
+        // wrapper keeps the old exported name working, with the
+        // old contract (rendered strings, "final state unknown"
+        // on a fetch failure).
+        fn request(id: u64, state: geectl::obs::RequestState, who: &str, comment: &str) -> Request {
+            Request {
+                id,
+                creator: "freshcrab".to_string(),
+                title: None,
+                description: String::new(),
+                actions: Vec::new(),
+                priority: None,
+                state: geectl::obs::RequestStateInfo {
+                    name: state,
+                    who: who.to_string(),
+                    when: String::new(),
+                    created: None,
+                    superseded_by: None,
+                    approver: None,
+                    comment: comment.to_string(),
+                },
+                reviews: Vec::new(),
+                history: Vec::new(),
+                accept_at: None,
+            }
+        }
+        let source = FakeSource::new(vec![])
+            .with_obs_request(
+                1400001,
+                Ok(request(
+                    1400001,
+                    geectl::obs::RequestState::Declined,
+                    "carol",
+                    "please fix the spec",
+                )),
+            )
+            .with_obs_request(
+                1400002,
+                Ok(request(
+                    1400002,
+                    geectl::obs::RequestState::Accepted,
+                    "dave",
+                    "",
+                )),
+            )
+            .with_obs_request(1400003, Err(geectl_error("boom")));
+        let states = fetch_final_states(&source, &[1400001, 1400002, 1400003]);
+        assert_eq!(states.len(), 3);
+        assert_eq!(
+            states[0],
+            (
+                1400001,
+                "declined by carol: \"please fix the spec\"".to_string()
+            )
+        );
+        assert_eq!(states[1], (1400002, "accepted by dave".to_string()));
+        assert!(states[2].1.starts_with("final state unknown:"));
+        assert!(states[2].1.contains("boom"));
     }
 
     struct FakeHeads {

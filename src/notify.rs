@@ -2490,6 +2490,8 @@ mod tests {
             wait: None,
             sr_id: Some("1401757".to_string()),
             filed_at: None,
+            filed_filing: None,
+            declined_filing: None,
             cves: Vec::new(),
             escalation_reason: Some("no devel project".to_string()),
             escalated_at: None,

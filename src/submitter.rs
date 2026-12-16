@@ -401,6 +401,36 @@ fn run_direct_filings(
             });
             continue;
         }
+        // A prior filing whose outcome the delta watch could not
+        // read is unresolved: the request left the open list, but
+        // its final state is unknown — it may have been declined.
+        // Filing this entry now would file the same version blind
+        // (#766). The dispatcher skips such entries before the
+        // worker runs; this is the backstop for a filing recorded
+        // before the read failed. Like the backoff skip, the
+        // deferral is a decision, so the cap slot is released.
+        if let Some(filed) = &entry.filed_filing {
+            let unresolved = queue
+                .submission_baseline()
+                .is_some_and(|baseline| baseline.filing_unresolved(&filed.instance, &filed.sr_id));
+            if unresolved {
+                queue.release_sr_slot(&entry);
+                report.count_direct_skipped(ForgeKind::Obs.as_str(), &instance);
+                report.outcomes.push(SubmitterEntryOutcome {
+                    package: package.clone(),
+                    forge: ForgeKind::Obs.as_str().to_string(),
+                    instance: instance.clone(),
+                    outcome: "skipped".to_string(),
+                    reason: format!(
+                        "prior filing {} on {} unresolved: the delta watch has not read its outcome",
+                        filed.sr_id, filed.instance
+                    ),
+                    sr_id: Some(filed.sr_id.clone()),
+                    forward: false,
+                });
+                continue;
+            }
+        }
         // Testing mode holds the filing: the work is real, the filing
         // is not filed. The hold reads the run's mode or the entry's
         // mark — a filing recorded in a testing run stays held even
@@ -486,7 +516,26 @@ fn run_direct_filings(
                 // fails loudly instead of refiling next cycle. The
                 // open-SR dedup is the backstop, not the plan.
                 queue
-                    .mark_filed_for(&package, &instance, &id, dry_run)
+                    .mark_filed_for(
+                        &package,
+                        &instance,
+                        &id,
+                        // An unresolvable filing alias records "":
+                        // the delta watch only observes enumerated
+                        // instances, so a decline on an unlisted
+                        // URL is never seen on any instance — ""
+                        // matches no real alias (fail-closed, never
+                        // a wrong match).
+                        filing_instance.unwrap_or(""),
+                        // The package name as filed: the SR source
+                        // package (the devel name when renamed).
+                        filing
+                            .source_packages
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or(&package),
+                        dry_run,
+                    )
                     .map_err(|err| {
                         store_error(&format!("cannot mark {package} filed as {id}: {err}"))
                     })?;
@@ -5733,6 +5782,66 @@ mod tests {
         assert_eq!(report.direct_skipped, 0);
         assert!(report.outcomes.is_empty());
         assert_eq!(queue.find("foo").unwrap().status, "pending");
+    }
+
+    #[test]
+    fn submitter_defers_filing_with_unresolved_prior_filing() {
+        // #766 (backstop): a filing recorded before the delta
+        // watch failed to read the prior filing's outcome is
+        // not executed — the same version is never re-filed
+        // blind while the outcome is unknown.
+        let dry = live();
+        let mut queue = test_queue();
+        let tree = add_stamped_entry(&mut queue);
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry)
+            .unwrap();
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the submitter runs.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry,
+            )
+            .unwrap();
+        queue
+            .record_pending_filing("foo", submit_filing(tree), &dry)
+            .expect("record filing");
+        let mut unresolved = std::collections::BTreeSet::new();
+        unresolved.insert("api::obs:1400001".to_string());
+        queue.set_submission_baseline(
+            crate::queue::SubmissionBaseline {
+                outgoing: std::collections::BTreeMap::new(),
+                incoming: std::collections::BTreeMap::new(),
+                prs: std::collections::BTreeMap::new(),
+                unresolved_obs: unresolved,
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry,
+        );
+        let mut gateway = FakeObsGateway::new();
+        gateway.source_files = Ok(gate_files());
+        gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
+        let report = run_submitter(&mut queue, &gateway, &config(Some(10)), None, &dry, false)
+            .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(report.outcomes[0].reason.contains("unresolved"));
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.pending_filing.is_some());
+        assert_eq!(stored.sr_id, None);
     }
 
     #[test]
