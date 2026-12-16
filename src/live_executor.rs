@@ -2823,16 +2823,7 @@ mod tests {
         // Medium 2: the completion file is agent-written, so the
         // read is bounded — a file over the cap fails instead of
         // loading.
-        let dir = crate::test_support::test_tmp_root().join(format!(
-            "freshcrab-oversized-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        crate::test_support::test_tmp_mark_owned(&dir).unwrap();
+        let dir = crate::test_support::test_tmp_fixture_dir("freshcrab-oversized").unwrap();
         let big = "x".repeat((MAX_COMPLETION_FILE_BYTES + 1) as usize);
         std::fs::write(dir.join("completion.json"), big).unwrap();
         let err = CompletionFile::read_from(&dir).unwrap_err();
@@ -2847,16 +2838,7 @@ mod tests {
         // metadata pre-check passes it — but read_to_string would
         // block forever on it. The read refuses non-regular files
         // before opening, so this must fail promptly instead.
-        let dir = crate::test_support::test_tmp_root().join(format!(
-            "freshcrab-fifo-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        crate::test_support::test_tmp_mark_owned(&dir).unwrap();
+        let dir = crate::test_support::test_tmp_fixture_dir("freshcrab-fifo").unwrap();
         let status = std::process::Command::new("mkfifo")
             .arg(dir.join("completion.json"))
             .status()
@@ -2880,22 +2862,9 @@ mod tests {
         // and O_NOFOLLOW on the open for a link swapped in after
         // the check — so this must fail instead. The target's
         // content is valid, so only the link itself refuses it.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = crate::test_support::test_tmp_root().join(format!(
-            "freshcrab-symlink-work-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        crate::test_support::test_tmp_mark_owned(&dir).unwrap();
-        let outside = crate::test_support::test_tmp_root().join(format!(
-            "freshcrab-symlink-outside-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&outside).unwrap();
-        crate::test_support::test_tmp_mark_owned(&outside).unwrap();
+        let dir = crate::test_support::test_tmp_fixture_dir("freshcrab-symlink-work").unwrap();
+        let outside =
+            crate::test_support::test_tmp_fixture_dir("freshcrab-symlink-outside").unwrap();
         std::fs::write(
             outside.join("completion.json"),
             r#"{"run_id": "run-1", "package": "foo", "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true}, "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo", "started_at": 1000, "finished_at": 2000, "log_tail": []}"#,

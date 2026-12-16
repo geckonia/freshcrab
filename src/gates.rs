@@ -1360,17 +1360,8 @@ mod tests {
     }
 
     fn changelog_fixture_dir(name: &str) -> std::path::PathBuf {
-        // Tests run in parallel in one process (one pid), so the
-        // dir needs a per-call counter, not just the pid.
-        static FIXTURE_COUNTER: std::sync::atomic::AtomicUsize =
-            std::sync::atomic::AtomicUsize::new(0);
-        let n = FIXTURE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir = crate::test_support::test_tmp_root()
-            .join(format!("freshcrab-gate-{name}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("fixture dir");
-        crate::test_support::test_tmp_mark_owned(&dir).expect("mark fixture dir");
-        dir
+        crate::test_support::test_tmp_fixture_dir(&format!("freshcrab-gate-{name}"))
+            .expect("fixture dir")
     }
 
     fn write_fixture(dir: &std::path::Path, name: &str, content: &str) {

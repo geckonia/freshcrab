@@ -8226,16 +8226,7 @@ mod tests {
     }
 
     fn muse_test_workdir() -> std::path::PathBuf {
-        let dir = crate::test_support::test_tmp_root().join(format!(
-            "freshcrab-muse-m4-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::test_support::test_tmp_fixture_dir("freshcrab-muse-m4").unwrap()
     }
 
     fn skill_tree() -> String {

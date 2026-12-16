@@ -13899,21 +13899,8 @@ mod tests {
     };
     use geectl::error::{ErrorKind, GeectlError};
     use std::collections::{BTreeMap, BTreeSet, HashMap};
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    // A unique temp dir per test: the process id, a counter, and
-    // the clock keep parallel tests apart.
     fn test_dir(tag: &str) -> std::path::PathBuf {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = crate::test_support::test_tmp_root()
-            .join(format!("freshcrab-collect-{tag}-{n}-{nanos}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::test_support::test_tmp_fixture_dir(&format!("freshcrab-collect-{tag}")).unwrap()
     }
 
     fn test_config() -> Config {
@@ -14110,7 +14097,11 @@ mod tests {
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n != "queue.json" && n != "queue.json.lock")
+            .filter(|n| {
+                n != "queue.json"
+                    && n != "queue.json.lock"
+                    && !crate::test_support::is_test_tmp_ownership_entry(n)
+            })
             .collect();
         assert!(leftovers.is_empty(), "unexpected files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -14151,7 +14142,11 @@ mod tests {
             .unwrap()
             .filter_map(|e| e.ok())
             .map(|e| e.file_name().to_string_lossy().into_owned())
-            .filter(|n| n != "queue.json" && n != "queue.json.lock")
+            .filter(|n| {
+                n != "queue.json"
+                    && n != "queue.json.lock"
+                    && !crate::test_support::is_test_tmp_ownership_entry(n)
+            })
             .collect();
         assert!(leftovers.is_empty(), "unexpected files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);

@@ -5742,10 +5742,8 @@ mod tests {
         // reporting the filing as done — a lost save loses the
         // filed decision, so the same forward would refile.
         let dry = live();
-        let dir = crate::test_support::test_tmp_root()
-            .join(format!("freshcrab-144-save-fail-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = crate::test_support::test_tmp_fixture_dir("freshcrab-144-save-fail")
+            .expect("create temp dir");
         let path = dir.join("queue.json");
         let mut queue =
             Queue::open(path.to_str().expect("temp path")).expect("open queue in temp dir");
@@ -5770,10 +5768,8 @@ mod tests {
     /// path (a gateway hook reading the file at POST time). The
     /// caller removes the dir.
     fn temp_queue_dir(name: &str) -> (std::path::PathBuf, String) {
-        let dir = crate::test_support::test_tmp_root()
-            .join(format!("freshcrab-leaf6-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let dir = crate::test_support::test_tmp_fixture_dir(&format!("freshcrab-leaf6-{name}"))
+            .expect("create temp dir");
         let path = dir.join("queue.json");
         (dir, path.to_str().expect("temp path").to_string())
     }
