@@ -195,7 +195,8 @@ pub trait ObsGateway {
     fn acting_login(&self) -> Option<String>;
     /// The host of the Gitea instance this view reads
     /// maintainership through: the host of its Gitea client's
-    /// base URL, or None when the view carries no Gitea client.
+    /// base URL, with its explicit port when one is present,
+    /// or None when the view carries no Gitea client.
     /// A caller holding a scmsync URL compares its host against
     /// this before reusing the view's maintainership — a URL on
     /// another host must not read (or 404 into an abstain on)
@@ -633,18 +634,20 @@ pub(crate) fn is_missing_gitea_arm(err: &GeectlError) -> bool {
     err.kind() == ErrorKind::ConfigError && err.to_string().contains(MISSING_GITEA_ARM_MESSAGE)
 }
 
-/// The host of a scmsync URL, if it names one: the authority
-/// of a `scheme://` URL (minus any `user@` and `:port`), or
-/// the `user@host:` / `host:` prefix of a scp-like URL. None
-/// for a bare path, which names no host. A bracketed IPv6 host
-/// is kept whole: the colons inside `[2001:db8::1]` are address
-/// data, never a port separator, so two addresses in one prefix
-/// never collapse to the same host.
+/// The endpoint of a scmsync URL, if it names one: the
+/// authority of a `scheme://` URL (minus any `user@`, keeping
+/// an explicit `:port` -- two instances on one host with
+/// different ports are different endpoints, and must never
+/// share maintainership), or the `user@host:` / `host:` prefix
+/// of a scp-like URL. None for a bare path, which names no
+/// host. A bracketed IPv6 host is kept whole: the colons inside
+/// `[2001:db8::1]` are address data, never a port separator,
+/// so two addresses in one prefix never collapse to the same
+/// host.
 pub fn scmsync_host(url: &str) -> Option<&str> {
     if let Some((_, rest)) = url.split_once("://") {
         let authority = rest.split(['/', '#', '?']).next().unwrap_or("");
-        let hostport = authority.rsplit('@').next().unwrap_or(authority);
-        let host = host_without_port(hostport);
+        let host = authority.rsplit('@').next().unwrap_or(authority);
         return if host.is_empty() { None } else { Some(host) };
     }
     if let Some((prefix, _)) = scp_split(url) {
@@ -1417,12 +1420,12 @@ mod tests {
 
     /// A bracketed IPv6 host is the host, not its first colon
     /// segment: `[2001:db8::1]` and `[2001:db8::2]` are different
-    /// endpoints, and the port after the bracket is not the host.
+    /// endpoints, and the port after the bracket is part of the endpoint.
     #[test]
     fn scmsync_host_keeps_bracketed_ipv6_whole() {
         assert_eq!(
             scmsync_host("https://[2001:db8::1]:8443/owner/repo"),
-            Some("[2001:db8::1]")
+            Some("[2001:db8::1]:8443")
         );
         assert_eq!(
             scmsync_host("https://user:pass@[2001:db8::1]/owner/repo"),
@@ -1436,10 +1439,30 @@ mod tests {
             scmsync_host("https://[2001:db8::1]/owner/repo"),
             scmsync_host("https://[2001:db8::2]/owner/repo")
         );
-        // A plain host with a port still strips the port.
+        // A plain host with a port keeps the port: the endpoint
+        // is the identity, and two ports on one host differ.
         assert_eq!(
             scmsync_host("https://src.opensuse.org:8443/owner/repo"),
-            Some("src.opensuse.org")
+            Some("src.opensuse.org:8443")
+        );
+    }
+
+    /// An explicit port is part of the endpoint: two instances
+    /// on one host with different ports are different endpoints,
+    /// and the same host without a port is the same endpoint.
+    #[test]
+    fn scmsync_host_keeps_explicit_ports_distinct() {
+        assert_eq!(
+            scmsync_host("https://host.example:8443/owner/repo"),
+            Some("host.example:8443")
+        );
+        assert_ne!(
+            scmsync_host("https://host.example:8443/owner/repo"),
+            scmsync_host("https://host.example:9443/owner/repo")
+        );
+        assert_eq!(
+            scmsync_host("https://host.example/owner/repo"),
+            scmsync_host("https://host.example/owner/other")
         );
     }
     use super::*;
