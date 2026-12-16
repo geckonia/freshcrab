@@ -453,6 +453,29 @@ All signals are read through geectl:
   borderline FIXABLE grade escalates to a human for the grade, and
   a FIXABLE grade touching secrets, auth, or the secrecy rule is
   refused.
+- A contributor submission review is dispatched through a review
+handover, once per daemon run, after the verdict stage: for a
+non-terminal, unparked contributor record on a package the acting user
+maintains, with no verdict for the current stamp key, the daemon
+writes `<data-dir>/handover/review-<instance>-<handle>-<stamp-key>.json`
+carrying the handle, the stamp key, and the expected grader
+(`skill-incoming-review`). A record counts as needing review when
+the fresh reviewer-discovery record lists its handle in the
+buckets for its instance; own submissions never dispatch. One
+handover per (record, stamp key): an outstanding file skips the
+record, a moved head yields a new file, and a `failed` file — or a
+`completed` file whose outcome never landed — re-dispatches. An
+escalated record whose escalation fingerprint still matches its
+current snapshot stays parked and never re-dispatches: the review
+for this key already happened and its outcome escalated to a human,
+so a second review is requested only once the server state changes
+and the park releases. Only OBS records dispatch: the current stamp key
+is re-derived from the snapshot's held stamp-key inputs, and a
+Gitea key needs head and merge-base trees the snapshot does not
+hold. The watcher's review agent stages its PASS/FIXABLE/BLOCK
+through the existing `record-verdict` path; the reviewer stage
+records it unchanged. No accept, decline, or comment comes from
+the handover. See `docs/handover-watcher.md`.
 - A FIXABLE record's fix work is queued as an `UpdateKind::Hotfix`
   entry and dispatched through the LLM handoff, ahead of routine
   work and behind security work. The handoff names the submission

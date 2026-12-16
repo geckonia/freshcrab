@@ -64,12 +64,12 @@ use crate::queue::{
 };
 use crate::review_queue::{
     act_accept_trivial, act_follow_up, acting_login, classify_records, discover,
-    effective_obs_url_and_instances, enumerate_instances, filing_obs_instance, format_cap,
-    freshness_token, human_handoff_report, instance_clients, is_maintenance_target,
-    notify_expired_cooldowns, notify_hotfix_arrivals, own_filings, post_comments, reconcile_parked,
-    record_pending_verdicts, refresh_signals, request_changes, review_stage_ready,
-    route_hotfix_fix_work, ActionBudget, Instance, InstanceScan, PullRequestSource,
-    ReviewActionKind, ReviewQueue, ReviewStage,
+    dispatch_review_handovers, effective_obs_url_and_instances, enumerate_instances,
+    filing_obs_instance, format_cap, freshness_token, human_handoff_report, instance_clients,
+    is_maintenance_target, notify_expired_cooldowns, notify_hotfix_arrivals, own_filings,
+    post_comments, reconcile_parked, record_pending_verdicts, refresh_signals, request_changes,
+    review_stage_ready, route_hotfix_fix_work, ActionBudget, Instance, InstanceScan,
+    PullRequestSource, ReviewActionKind, ReviewQueue, ReviewStage,
 };
 use crate::sources::github::GitHubSource;
 use crate::sources::gitlab::GitLabSource;
@@ -3260,6 +3260,52 @@ pub fn run_pipeline_once(
         }
     }
     drop(reviewer_verdict_timer);
+
+    // The review-handover dispatch: once per run, after the
+    // verdict stage, write a review handover for every
+    // non-terminal contributor record on a maintained package
+    // with no verdict for the current stamp key (see
+    // `dispatch_review_handovers`). It runs after the verdict
+    // stage, so a grade recorded this run suppresses its
+    // handover in the same run, and a grade staged but not yet
+    // recorded defers it (the staged grade is reconciled from
+    // the record and from the stored queue file before any
+    // completed handover is replaced). `report_only` suppresses it like
+    // the other reviewer writes: a handover wakes a review agent,
+    // so it is a dispatch, not a record. A failure is logged
+    // loudly and the run continues, like the other review stages.
+    if config.report_only {
+        eprintln!("review queue: review handover dispatch skipped: report_only suppresses reviewer dispatch");
+    } else {
+        match handover_data_dir(queue) {
+            Ok(data_dir) => {
+                let report = dispatch_review_handovers(
+                    queue,
+                    dry_run,
+                    fresh_discovery.as_ref(),
+                    &identities,
+                    &freshness,
+                    &data_dir.join("handover"),
+                    &config.path,
+                    review_ruleset_path,
+                    queue.path(),
+                );
+                if report.dispatched > 0 || report.deferred > 0 || report.retired > 0 {
+                    eprintln!(
+                        "review queue: {} review handover(s) written, {} already dispatched, {} deferred, {} skipped, {} retired",
+                        report.dispatched,
+                        report.already_dispatched,
+                        report.deferred,
+                        report.skipped,
+                        report.retired
+                    );
+                }
+            }
+            Err(e) => {
+                eprintln!("review queue review handover dispatch skipped: {e}");
+            }
+        }
+    }
 
     // The fix-work router: a FIXABLE record's fix
     // is dispatched through the LLM handoff and queued as a

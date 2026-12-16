@@ -191,11 +191,115 @@ fn check_event_text_nonblank(text: &str, field: &str) -> Result<(), ExitCode> {
     check_event_text(text, field)
 }
 
-/// Run a review-record operator action: open the queue store, act on
-/// the review queue, save, and report. The act returns true when it
-/// matched a record, false for no record. Any store failure (open,
-/// act, save) exits 1 — the operator-action contract: exit 2 is
-/// reserved for usage errors, so a store error never exits 2.
+/// Run a review-queue operator action through the coordinated write
+/// path: load the queue without the exclusive lock, run the act on
+/// the review view, and save only when the file has not moved under
+/// the load — reloading and re-applying the act when it has. The
+/// daemon holds the exclusive queue lock across cycles, so the
+/// exclusive open the review actions used to take always failed
+/// while the daemon ran; the coordinated save is the write path
+/// these actions share with the heartbeat (see `guarded_save_retry`),
+/// with the same attempt bound and backoff. The act runs once per
+/// attempt, so it must be re-runnable: a grade value is cloned per
+/// attempt, never moved in. The view borrows the store, so it lives
+/// only inside one attempt: a Changed save drops it with its
+/// unlanded mutation and the next attempt rebuilds it over a
+/// freshly reloaded store. The view's notifier is the store's, so
+/// a successful save flushes what the act recorded and a refused
+/// save discards the pending notifications — the same rule
+/// `save_and_flush` applies. The act returns its value and whether
+/// it changed the store, so a read-only act never writes. Any store
+/// failure (open, act, save) exits 1 — the operator-action
+/// contract: exit 2 is reserved for usage errors, so a store
+/// error never exits 2.
+fn run_review_queue_action<F, T>(
+    queue_path: &str,
+    dry_run: &freshcrab::dry_run::DryRun,
+    mut act: F,
+) -> Result<T, ExitCode>
+where
+    F: FnMut(&mut ReviewQueue) -> Result<(T, bool), freshcrab::review_queue::ReviewQueueError>,
+{
+    let mut store = match Queue::open_read(queue_path) {
+        Ok(store) => store,
+        Err(e) => {
+            eprintln!("{e}");
+            return Err(ExitCode::from(1));
+        }
+    };
+    for attempt in 1..=HEARTBEAT_SAVE_ATTEMPTS {
+        {
+            let mut queue = ReviewQueue::new(&mut store);
+            let notifier = queue.notifier().clone();
+            match act(&mut queue) {
+                Ok((value, changed)) => {
+                    if !changed {
+                        return Ok(value);
+                    }
+                    match queue.save_if_unmodified(dry_run) {
+                        Ok(GuardedSave::Written) => {
+                            notifier.flush(dry_run);
+                            // A flush that delivered a pending
+                            // notification must persist the delivery
+                            // marker before the CLI exits, or the
+                            // marker stays pending and the next run
+                            // re-sends it. The promotion save is
+                            // best-effort: the delivery already
+                            // landed, so a failed save only risks
+                            // one duplicate, never a loss.
+                            if queue.promote_delivered_notifications() {
+                                if let Err(e) = queue.save_if_unmodified(dry_run) {
+                                    eprintln!(
+                                        "could not persist delivered-notification markers ({e}): the next run may re-send once"
+                                    );
+                                }
+                            }
+                            return Ok(value);
+                        }
+                        Ok(GuardedSave::Changed) => {
+                            notifier.discard_pending();
+                        }
+                        Err(e) => {
+                            notifier.discard_pending();
+                            eprintln!("{e}");
+                            return Err(ExitCode::from(1));
+                        }
+                    }
+                }
+                Err(e) => {
+                    notifier.discard_pending();
+                    eprintln!("{e}");
+                    return Err(ExitCode::from(1));
+                }
+            }
+        }
+        // The view dropped with its unlanded mutation; reload and
+        // re-apply the act. Only a Changed save reaches here — every
+        // other outcome returned above.
+        if attempt == HEARTBEAT_SAVE_ATTEMPTS {
+            break;
+        }
+        std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+        match Queue::open_read(queue_path) {
+            Ok(reloaded) => {
+                store = reloaded;
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                return Err(ExitCode::from(1));
+            }
+        }
+    }
+    eprintln!("queue {queue_path}: changed concurrently, retries exhausted");
+    Err(ExitCode::from(1))
+}
+
+/// Run a review-record operator action: act on the review queue
+/// through the coordinated write path, save, and report. The act
+/// returns true when it matched a record, false for no record. Any
+/// store failure (open, act, save) exits 1 — the operator-action
+/// contract: exit 2 is reserved for usage errors, so a store
+/// error never exits 2.
 fn run_review_record_action<F>(
     queue_path: &str,
     dry_run: &freshcrab::dry_run::DryRun,
@@ -203,41 +307,27 @@ fn run_review_record_action<F>(
     reference: &str,
     would_message: &str,
     did_message: &str,
-    act: F,
+    mut act: F,
 ) -> ExitCode
 where
-    F: FnOnce(&mut ReviewQueue) -> Result<bool, freshcrab::review_queue::ReviewQueueError>,
+    F: FnMut(&mut ReviewQueue) -> Result<bool, freshcrab::review_queue::ReviewQueueError>,
 {
-    match Queue::open(queue_path) {
-        Ok(mut store) => {
-            let mut queue = ReviewQueue::new(&mut store);
-            match act(&mut queue) {
-                Ok(true) => {
-                    if let Err(e) = queue.save(dry_run) {
-                        eprintln!("{e}");
-                        return ExitCode::from(1);
-                    }
-                    if dry_run.enabled() {
-                        eprintln!("{would_message}");
-                    } else {
-                        eprintln!("{did_message}");
-                    }
-                    ExitCode::from(0)
-                }
-                Ok(false) => {
-                    eprintln!("no review record for {reference} on {instance}");
-                    ExitCode::from(1)
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    ExitCode::from(1)
-                }
+    match run_review_queue_action(queue_path, dry_run, |queue| {
+        act(queue).map(|matched| (matched, matched))
+    }) {
+        Ok(true) => {
+            if dry_run.enabled() {
+                eprintln!("{would_message}");
+            } else {
+                eprintln!("{did_message}");
             }
+            ExitCode::from(0)
         }
-        Err(e) => {
-            eprintln!("{e}");
+        Ok(false) => {
+            eprintln!("no review record for {reference} on {instance}");
             ExitCode::from(1)
         }
+        Err(code) => code,
     }
 }
 
@@ -1206,7 +1296,7 @@ fn main() -> ExitCode {
             reference,
             &would_message,
             &did_message,
-            |queue| queue.stage_pending_grade(instance, reference, grade),
+            |queue| queue.stage_pending_grade(instance, reference, grade.clone()),
         );
     }
 
