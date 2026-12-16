@@ -589,7 +589,9 @@ pub struct ReviewRecord {
     /// with an empty one — a dismissed verdict must not linger.
     #[serde(default)]
     pub reviews: Vec<ReviewEntry>,
-    /// The head SHA the `review_state` was read at; empty when the
+    /// The head SHA the `review_state` was read at — the pull-list
+    /// SHA the poll captured, not an atomic snapshot: the head may
+    /// move between the list and the review read; empty when the
     /// reviews were never read at a known head (or the record was
     /// written before the field existed). The upsert marks the
     /// state `stale` when this SHA differs from a re-polled head
@@ -628,10 +630,11 @@ pub struct ReviewRecord {
     /// check must not linger.
     #[serde(default)]
     pub checks: Vec<CheckEntry>,
-    /// The head SHA the `check_state` was read at; empty when the
-    /// check runs were never read at a known head (or the record
-    /// was written before the field existed). Same staleness rule
-    /// as `review_sha`.
+    /// The head SHA the `check_state` was read at — the pull-list
+    /// SHA the poll captured, not an atomic snapshot; empty when
+    /// the check runs were never read at a known head (or the
+    /// record was written before the field existed). Same
+    /// staleness rule as `review_sha`.
     #[serde(default)]
     pub check_sha: String,
     /// The triage tier: empty means unclassified (steps 2-3 set it);
@@ -1418,9 +1421,11 @@ impl ReviewRecord {
     /// not silently dropped. A missing incoming head cannot prove
     /// a move, so it never marks anything stale. An incoming state
     /// without a SHA falls back to the incoming head — the poll
-    /// reads both in the same cycle. Call this before any field is
-    /// moved out of `incoming`: it borrows the whole record.
-    fn refresh_polled_review_state(&mut self, incoming: &ReviewRecord) {
+    /// reads both in the same cycle. The refresh moves the review
+    /// and check entry lists out of `incoming` (leaving them empty
+    /// there), so call it before moving any other field out of the
+    /// incoming record.
+    fn refresh_polled_review_state(&mut self, incoming: &mut ReviewRecord) {
         if !incoming.head.is_empty() {
             self.head = incoming.head.clone();
         }
@@ -1431,7 +1436,7 @@ impl ReviewRecord {
         self.asked_teams = incoming.asked_teams.clone();
         if !incoming.review_state.is_empty() {
             self.review_state = incoming.review_state.clone();
-            self.reviews = incoming.reviews.clone();
+            self.reviews = std::mem::take(&mut incoming.reviews);
             self.review_sha = if incoming.review_sha.is_empty() {
                 incoming.head.clone()
             } else {
@@ -1459,7 +1464,7 @@ impl ReviewRecord {
         }
         if !incoming.check_state.is_empty() {
             self.check_state = incoming.check_state.clone();
-            self.checks = incoming.checks.clone();
+            self.checks = std::mem::take(&mut incoming.checks);
             self.check_sha = if incoming.check_sha.is_empty() {
                 incoming.head.clone()
             } else {
@@ -3978,7 +3983,7 @@ impl<'a> ReviewQueue<'a> {
     /// with it — consumed without notifying when the dropped
     /// record was hotfix past its deadline — so a rebind never
     /// re-emits an expiry already notified for the period.
-    pub fn upsert(&mut self, record: ReviewRecord) -> bool {
+    pub fn upsert(&mut self, mut record: ReviewRecord) -> bool {
         let now = now_iso();
         if let Some(i) = self.position(&record.instance, &record.reference) {
             let stored_url = self.records[i].instance_url.clone();
@@ -4022,7 +4027,6 @@ impl<'a> ReviewQueue<'a> {
                 // the outstanding event is withdrawn with it.
                 let pending = self.records[i].cooldown_expired_pending && !consumed;
                 self.records.remove(i);
-                let mut record = record;
                 record.self_filed = self_filed;
                 record.cooldown_until = cooldown_until;
                 record.self_filed_id = self_filed_id;
@@ -4075,7 +4079,7 @@ impl<'a> ReviewQueue<'a> {
                     // once the head moves past it. The refresh
                     // runs first, before any field is moved out
                     // of the incoming record.
-                    existing.refresh_polled_review_state(&record);
+                    existing.refresh_polled_review_state(&mut record);
                     if !record.bugzilla_status.is_empty() {
                         existing.bugzilla_status = record.bugzilla_status;
                     }
@@ -4280,7 +4284,7 @@ impl<'a> ReviewQueue<'a> {
                 // server-derived display state, not triage. The
                 // refresh runs here, before any field is moved
                 // out of the incoming record below.
-                existing.refresh_polled_review_state(&record);
+                existing.refresh_polled_review_state(&mut record);
                 existing.title = record.title;
                 existing.author = record.author;
                 existing.binding = incoming_binding;

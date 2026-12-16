@@ -360,34 +360,49 @@ pub struct SourceItem {
     pub head: String,
     /// The collapsed review state of the pull request:
     /// `approved` | `changes_requested` | `asked_pending` |
-    /// `none`; empty when the reviews were not read. Only GitHub
-    /// carries it today.
+    /// `stale` | `none`; empty when the reviews were not read.
+    /// `stale` means verdicts exist but none for the listed
+    /// head — no verdict was submitted against `head` (an older
+    /// head's verdict, or one with no commit id, never reads as
+    /// this head's). The state is the state of the listed head,
+    /// as read at `review_sha`. Only GitHub carries it today.
     pub review_state: String,
     /// One entry per reviewer holding a submitted verdict, latest
     /// verdict each, in first-seen order; empty when the reviews
-    /// were not read or no reviewer holds a verdict. Only GitHub
-    /// carries it today.
+    /// were not read or no reviewer holds a verdict. Each entry
+    /// carries the SHA it was reviewed at, so a stale verdict
+    /// stays visible with its SHA instead of being dropped.
+    /// Only GitHub carries it today.
     pub reviews: Vec<SourceReview>,
-    /// The head SHA the `review_state` was read at (the poll's
-    /// head when the read happened); empty when the reviews were
-    /// not read. A state whose SHA differs from `head` is stale
-    /// for that head — it was read before the push that moved it
-    /// — and the upsert marks it so instead of passing the old
-    /// head's verdicts off as the current head's. Only GitHub
+    /// The head SHA from the pull list — the head the listing
+    /// reported when the poll captured the row — that the
+    /// `review_state` was read against; empty when the reviews
+    /// were not read. It is the pull-list SHA, not an atomic
+    /// snapshot: the head may move between the list and the
+    /// review read, so the state is the state of the listed
+    /// head. The upsert carries this SHA onto the record, where
+    /// staleness is judged against a re-polled head. Only GitHub
     /// carries it today.
     pub review_sha: String,
     /// The collapsed check state of the pull request: `failed` |
     /// `pending` | `success` | `none`; empty when the check runs
-    /// were not read. Only GitHub carries it today.
+    /// were not read. The state is the state of the listed head,
+    /// as read at `check_sha`. (`stale` exists only at the record
+    /// layer, where the upsert judges a stored state against a
+    /// re-polled head — the collapse itself never emits it.)
+    /// Only GitHub carries it today.
     pub check_state: String,
-    /// One entry per check name, latest run each, in first-seen
-    /// order; empty when the check runs were not read or no check
-    /// ran. Only GitHub carries it today.
+    /// One entry per check identity — the check name and the
+    /// publishing app — latest run each, in first-seen order;
+    /// empty when the check runs were not read or no check ran.
+    /// The same name from two publishers is two checks, never
+    /// one hiding the other. Only GitHub carries it today.
     pub checks: Vec<SourceCheck>,
-    /// The head SHA the `check_state` was read at (the poll's
-    /// head when the read happened); empty when the check runs
-    /// were not read. Same staleness rule as `review_sha`. Only
-    /// GitHub carries it today.
+    /// The head SHA from the pull list that the `check_state`
+    /// was read against; empty when the check runs were not
+    /// read. Same pull-list SHA (not an atomic snapshot) and
+    /// staleness rule as `review_sha`. Only GitHub carries it
+    /// today.
     pub check_sha: String,
 }
 
