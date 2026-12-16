@@ -329,7 +329,11 @@ fn find_heading_line(text: &str, heading: &str) -> Option<usize> {
 /// are inconsistent, and applying the splices would panic — a
 /// later splice reuses a range an earlier one already shortened
 /// — or delete the wrong text. Fail closed before mutating
-/// anything. Empty ranges never overlap.
+/// anything. An empty range is disjoint only on a replaced
+/// span's boundary or outside it: an empty insertion strictly
+/// inside a replaced span is rejected -- the splices apply in
+/// reverse-start order, so the later replacement would swallow
+/// the insertion, while an insertion on the boundary survives it.
 fn check_ranges_disjoint(ranges: &[(&str, usize, usize)]) -> Result<(), String> {
     let mut sorted = ranges.to_vec();
     sorted.sort_unstable_by_key(|&(_, start, end)| (start, end));
@@ -3897,6 +3901,9 @@ mod tests {
             "/srv/freshcrab/queue.json",
         )
         .unwrap();
+        // The inserted mention is base-brief prose before
+        // the section, so it must survive the splice.
+        assert!(rendered.contains("See ## Steps (in order) for the order."));
         assert!(rendered.contains("Hand the filing over — you never file in this run"));
         assert!(rendered.contains("1. **Branch from the devel project.**"));
     }
@@ -3919,6 +3926,9 @@ mod tests {
             "/srv/freshcrab/queue.json",
         )
         .unwrap();
+        // The inserted mention is base-brief prose before
+        // the section, so it must survive the splice.
+        assert!(rendered.contains("See ## Steps (in order) for the order."));
         assert!(rendered.contains("Hand the filing over — you never file in this run"));
         assert!(rendered.contains("1. **Branch from the devel project.**"));
     }
@@ -3941,6 +3951,9 @@ mod tests {
             "/srv/freshcrab/queue.json",
         )
         .unwrap();
+        // The inserted mention is base-brief prose before
+        // the section, so it must survive the splice.
+        assert!(rendered.contains("See ## Tools in the container for the tools."));
         assert!(rendered.contains("## Tools via SSH"));
         // The genuine Tools section body must be gone: on the
         // old code the splice only covered up to the genuine
@@ -3972,6 +3985,9 @@ mod tests {
             "/srv/freshcrab/queue.json",
         )
         .unwrap();
+        // The inserted mention is base-brief prose before
+        // the section, so it must survive the splice.
+        assert!(rendered.contains("See ## Tools in the container for the tools."));
         assert!(rendered.contains("## Tools on PATH"));
         // The genuine Tools section body must be gone: on the
         // old code the splice only covered up to the genuine
@@ -3990,20 +4006,24 @@ mod tests {
         // would panic or delete the wrong text.
         assert!(check_ranges_disjoint(&[("a", 0, 10), ("b", 10, 20), ("c", 30, 40)]).is_ok());
         assert!(check_ranges_disjoint(&[("a", 0, 10), ("b", 20, 30)]).is_ok());
-        // Empty ranges never overlap, and ranges touching at a
-        // point are disjoint.
+        // An empty range on a replaced span's boundary, and two
+        // empty ranges at one point, are disjoint -- but an empty
+        // insertion strictly inside a replaced span is rejected:
+        // the later replacement would swallow the insertion.
         assert!(check_ranges_disjoint(&[("a", 5, 5), ("b", 5, 5)]).is_ok());
         assert!(check_ranges_disjoint(&[("a", 0, 10), ("b", 10, 10)]).is_ok());
+        assert!(check_ranges_disjoint(&[("a", 0, 10), ("b", 0, 0)]).is_ok());
+        assert!(check_ranges_disjoint(&[("a", 0, 10), ("b", 5, 5)]).is_err());
         // A partial overlap, and a range nested inside another.
         assert!(check_ranges_disjoint(&[("a", 0, 10), ("b", 5, 15)]).is_err());
         assert!(check_ranges_disjoint(&[("a", 0, 20), ("b", 5, 10)]).is_err());
         assert!(check_ranges_disjoint(&[("a", 10, 20), ("b", 0, 10), ("c", 15, 25)]).is_err());
-        // The error names the overlapping sections, not just
-        // the byte ranges, so a failure says which sections
-        // collided.
+        // The error names each overlapping section together with
+        // its byte range, so a failure says which sections
+        // collided and where.
         let err = check_ranges_disjoint(&[("Tools", 0, 10), ("Step 7", 5, 15)]).unwrap_err();
-        assert!(err.contains("Tools"), "{err}");
-        assert!(err.contains("Step 7"), "{err}");
+        assert!(err.contains("Tools 0..10"), "{err}");
+        assert!(err.contains("Step 7 5..15"), "{err}");
     }
 
     #[test]
