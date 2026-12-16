@@ -1510,6 +1510,40 @@ impl<'a> Dispatcher<'a> {
                 self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
                 continue;
             }
+            // A prior filing whose outcome the delta watch could
+            // not read is unresolved: the request left the open
+            // list, but its final state is unknown — it may have
+            // been declined. Re-running the worker now would
+            // rebuild the filing and the submitter would file the
+            // same version blind (#766). The entry waits, spending
+            // no batch slot, until the watch resolves the outcome
+            // (a decline escalates it, an acceptance clears it).
+            if let Some(filed) = &entry.filed_filing {
+                let unresolved = queue.submission_baseline().is_some_and(|baseline| {
+                    baseline.filing_unresolved(&filed.instance, &filed.sr_id)
+                });
+                if unresolved {
+                    let reason = format!(
+                        "prior filing {} on {} unresolved: the delta watch has not read its outcome",
+                        filed.sr_id, filed.instance
+                    );
+                    report.count_skipped(ForgeKind::Obs.as_str(), &entry.instance);
+                    report.outcomes.push(DispatchEntryOutcome {
+                        package: entry.package.clone(),
+                        forge: ForgeKind::Obs.as_str().to_string(),
+                        instance: entry.instance.clone(),
+                        outcome: "skipped".to_string(),
+                        reason,
+                        sr_id: Some(filed.sr_id.clone()),
+                        forward: false,
+                    });
+                    self.record_outcome(
+                        queue,
+                        report.outcomes.last().expect("outcome just pushed"),
+                    )?;
+                    continue;
+                }
+            }
             // An approved testing filing waits for the submitter,
             // not the worker: the human reviewed this exact tree,
             // and re-running the worker would rebuild the filing —
@@ -3135,6 +3169,74 @@ mod tests {
         assert_eq!(queue.find("foo").unwrap().status, "pending");
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_skips_entry_with_unresolved_prior_filing() {
+        // #766: a prior filing whose outcome the delta watch
+        // could not read defers the filing — the dispatcher
+        // skips before the worker runs, so the same version is
+        // never re-filed blind.
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let live = DryRun::new(false);
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &live)
+            .unwrap();
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before dispatch runs.
+        queue
+            .add(
+                entry("foo", UpdateKind::Routine),
+                DedupChecks::none(),
+                &live,
+            )
+            .unwrap();
+        let mut unresolved = std::collections::BTreeSet::new();
+        unresolved.insert("api::obs:1400001".to_string());
+        queue.set_submission_baseline(
+            crate::queue::SubmissionBaseline {
+                outgoing: std::collections::BTreeMap::new(),
+                incoming: std::collections::BTreeMap::new(),
+                prs: std::collections::BTreeMap::new(),
+                unresolved_obs: unresolved,
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &live,
+        );
+        queue.save(&live).unwrap();
+        drop(queue);
+
+        let mut queue = Queue::open(&path).unwrap();
+        let dry = DryRun::new(false);
+        let gateway = gateway_for_foo("1.9", false);
+        let executor = DryRunExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let cfg = config(4, Some(20));
+        let gate = allow_gate();
+        let dispatcher = Dispatcher::new(&worker, &cfg, &dry, false, &gate)
+            .with_filing_alias(Some("default".to_string()));
+        let report = dispatcher.dispatch(&mut queue, None).unwrap();
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].package, "foo");
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(report.outcomes[0].reason.contains("unresolved"));
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert_eq!(stored.pending_filing, None);
+        assert_eq!(stored.sr_id, None);
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

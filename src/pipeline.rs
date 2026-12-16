@@ -24,9 +24,9 @@ use std::collections::BTreeSet;
 
 use crate::config::{AgentBackend, AgentSettings, Config, DEFAULT_AGENT_MAX_RUN_SECS};
 use crate::discovery::{
-    classify_github, classify_gitlab, discover_leg, fetch_final_states, reviewer_discovery_split,
-    GateError, GateInput, GroupMembershipCache, LegOutcome, ProjectMetaRead, ReviewRow,
-    ReviewerDiscovery, ReviewerRoleRead, UnknownItem,
+    classify_github, classify_gitlab, discover_leg, fetch_final_requests, render_final_state,
+    reviewer_discovery_split, GateError, GateInput, GroupMembershipCache, LegOutcome,
+    ProjectMetaRead, ReviewRow, ReviewerDiscovery, ReviewerRoleRead, UnknownItem,
 };
 use crate::dispatcher::GateSource;
 use crate::dispatcher::{
@@ -4899,6 +4899,28 @@ fn key_deferred(handle: &str, deferred: &std::collections::BTreeSet<String>) -> 
     }
 }
 
+// Whether a baseline handle is an explicitly tracked filing: some
+// queue entry carries `filed_filing` evidence for this (instance,
+// request id) (#766, plusky CR 6386493844). Only a keyed OBS
+// handle can match: a bare key or a Gitea reference names no
+// filing, so it stays unknown — an unknown pre-baseline request
+// keeps the deferred skip, while a tracked filing earns the
+// final-state read its absence from a healthy listing implies.
+fn baseline_tracked_filing(queue: &Queue, handle: &str) -> bool {
+    let Some((instance, reference)) = handle.split_once("::") else {
+        return false;
+    };
+    let Some(sr_id) = reference.strip_prefix("obs:") else {
+        return false;
+    };
+    queue.entries().iter().any(|entry| {
+        entry
+            .filed_filing
+            .as_ref()
+            .is_some_and(|filed| filed.instance == instance && filed.sr_id == sr_id)
+    })
+}
+
 // Whether a previous baseline key belongs to an open record
 // skipped for lack of a binding: its old entry carries forward
 // at the save, so the diff must skip it like an unknown or
@@ -4993,11 +5015,113 @@ fn baseline_maintenance(
 /// first run that can read them adopts their keys silently.
 /// Maintenance items aggregate into one counted log line; the
 /// baseline itself stays per-handle, so a state change in one
-/// maintenance item still resolves it. A first run establishes
+/// maintenance item still resolves it. A resolved maintenance
+/// item still reads its final state, silently — the aggregated
+/// line is the only log line — so a declined maintenance filing
+/// of ours is recorded like any other incoming resolve (#766).
+/// A first run establishes
 /// the baseline without emitting NEW lines for everything it
 /// already holds. Returns true when a baseline save failed: the
 /// baseline is in memory only, so the caller must take the rescue
 /// save instead of the flush shortcut.
+/// Record a declined own devel filing on the queue entry (#731):
+/// the delta watch resolved an incoming OBS SR whose final state
+/// is Declined, with a submit action targeting a non-Factory
+/// project (a devel filing, not a forward). Each such action's
+/// package gets the decline recorded through
+/// `Queue::record_declined_filing`; a forward (Factory target)
+/// or a request with no devel submit action records nothing.
+/// The originating OBS instance rides along (#766): the queue
+/// matches the decline against the filing evidence for that
+/// instance, so equal numeric ids on two instances are two
+/// filings.
+/// Attribution: when the acting login is resolved, the decline
+/// is ours only when the request creator is the acting user —
+/// a foreign decline records nothing. When no login resolves
+/// (OBS bearer yields none in `review_queue::acting_login`),
+/// the creator check cannot run — but the queue's own filing
+/// evidence is the attribution instead: `record_declined_filing`
+/// matches (instance, request id, filed package) recorded when
+/// we filed, so a tracked filing's decline is recorded without
+/// a login, and a foreign decline (no filed evidence) records
+/// nothing. Never guess from the package alone.
+/// Returns false when the terminal outcome is not resolved and
+/// the caller must retain the baseline handle for a later run:
+/// the decline was observed but could not be recorded (a record
+/// error, or a tracked filing whose entry is busy — in progress —
+/// so no entry could record it right now). Every other case
+/// resolves the handle — a non-decline, a foreign decline, a
+/// non-devel action, or a decline with no filed evidence to
+/// record against.
+fn record_declined_devel_filing(
+    queue: &mut Queue,
+    request: &geectl::obs::Request,
+    instance: &str,
+    acting_login: Option<&str>,
+    dry_run: &DryRun,
+) -> bool {
+    if request.state.name != geectl::obs::RequestState::Declined {
+        return true;
+    }
+    if let Some(acting) = acting_login {
+        if request.creator != acting {
+            return true;
+        }
+    }
+    // A decline with no recordable entry still resolves the handle
+    // away — unless it is a tracked filing's on an entry in
+    // progress: the decline is unrecordable right now but not
+    // foreign, and the entry settles into a recordable state.
+    // Retain those handles; a later run re-reads them once the
+    // entry settles. An escalated entry never settles back on its
+    // own, so its handle resolves — retaining it would re-read a
+    // decline that can never record. A decline with no filed
+    // evidence at all is not ours to park, so it resolves like a
+    // foreign one.
+    let sr_id = request.id.to_string();
+    let mut unresolved = false;
+    for action in &request.actions {
+        let geectl::obs::RequestAction::Submit {
+            source_package,
+            target_project: Some(target),
+            ..
+        } = action
+        else {
+            continue;
+        };
+        if target == FACTORY_PROJECT {
+            continue;
+        }
+        match queue.record_declined_filing(
+            source_package,
+            instance,
+            &sr_id,
+            &request.state.who,
+            &request.state.comment,
+            dry_run,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                if queue.has_filed_filing_in_progress(instance, &sr_id, source_package) {
+                    unresolved = true;
+                }
+            }
+            Err(e) => {
+                eprintln!(
+                    "delta watch: cannot record declined filing obs:{} for {}: {e}",
+                    request.id,
+                    strip_newlines(source_package)
+                );
+                // The outcome is unknown, not resolved: the decline
+                // was observed but not recorded, so the handle is
+                // retained for a later run instead of consumed (#766).
+                return false;
+            }
+        }
+    }
+    !unresolved
+}
+
 fn run_delta_watch(
     queue: &mut Queue,
     identities: &InstanceIdentities,
@@ -5203,6 +5327,7 @@ fn run_delta_watch(
                 prs,
                 deferred_obs,
                 deferred_prs,
+                unresolved_obs: std::collections::BTreeSet::new(),
                 updated_at: now_iso(),
             },
             dry_run,
@@ -5216,8 +5341,21 @@ fn run_delta_watch(
     // NEW and state changes per leg; maintenance items count into
     // one line instead of one line each.
     let mut maintenance_changed = 0usize;
-    let mut maintenance_resolved: Vec<String> = Vec::new();
-    let mut resolve_outgoing: Vec<(String, u64)> = Vec::new();
+    // A resolved maintenance handle and its display text: the
+    // aggregate prints after the final-state reads, so a handle
+    // whose read failed — or whose detail is still open — is
+    // retained, not closed, and must not be counted (#766).
+    let mut maintenance_resolved: Vec<(String, String)> = Vec::new();
+    // Resolved OBS handles whose final state is read live: the
+    // outgoing leg (as before) and the incoming leg (#731 — a
+    // declined devel filing is an incoming resolve, and its
+    // outcome is otherwise never read). Each entry carries its
+    // leg, so the log line names it.
+    // Each entry carries its baseline handle: a final-state
+    // read that fails — or reports the request still open —
+    // retains the handle, so the next cycle retries it instead
+    // of resolving it away for good (#766).
+    let mut resolve_final: Vec<(String, u64, &'static str, String)> = Vec::new();
     for (leg, current, previous) in [
         ("outgoing", &outgoing, &old.outgoing),
         ("incoming", &incoming, &old.incoming),
@@ -5270,7 +5408,13 @@ fn run_delta_watch(
         for handle in previous.keys() {
             // A failed, identity-unknown or deferred instance
             // keeps its old entries: its keys skip the diff,
-            // never read as RESOLVE.
+            // never read as RESOLVE — except an explicitly
+            // tracked filing (#766, plusky CR 6386493844): a
+            // filing recorded while its instance was deferred
+            // is known, not a pre-baseline unknown, so its
+            // absence from a healthy listing resolves it
+            // through the final-state read below instead of
+            // dropping it with the deferral unread.
             let unknown = match leg {
                 "prs" => {
                     prs_key_unknown(handle, refresh_failed_gitea, &prs_identity_unknown)
@@ -5278,7 +5422,8 @@ fn run_delta_watch(
                 }
                 _ => {
                     obs_key_unknown(handle, refresh_failed_obs)
-                        || key_deferred(handle, &old.deferred_obs)
+                        || (key_deferred(handle, &old.deferred_obs)
+                            && !baseline_tracked_filing(queue, handle))
                 }
             };
             if unknown {
@@ -5295,26 +5440,33 @@ fn run_delta_watch(
                 // A resolved maintenance item aggregates into the
                 // counted line (the skill protocol's INCOMING
                 // MAINTENANCE closed line), never a per-item
-                // RESOLVE that reads like a review to-do.
+                // RESOLVE that reads like a review to-do — but
+                // its outcome is still read below: a maintenance
+                // filing of ours that was declined must record
+                // the decline like any other incoming resolve
+                // (#766); the read itself stays silent, the
+                // aggregated line is the only log line.
                 if leg == "incoming" && baseline_maintenance(&maintenance, handle) {
-                    maintenance_resolved.push(strip_newlines(baseline_display(handle)));
-                    continue;
+                    maintenance_resolved
+                        .push((handle.clone(), strip_newlines(baseline_display(handle))));
+                } else {
+                    eprintln!(
+                        "delta watch: RESOLVE {leg} {}",
+                        strip_newlines(baseline_display(handle))
+                    );
                 }
-                eprintln!(
-                    "delta watch: RESOLVE {leg} {}",
-                    strip_newlines(baseline_display(handle))
-                );
-                if leg == "outgoing" {
+                if leg == "outgoing" || leg == "incoming" {
                     // The instance rides in the key: a pre-fix
                     // baseline entry has no separator and yields
                     // no final-state read (its plain RESOLVE line
-                    // above still prints).
+                    // above still prints; a maintenance resolve
+                    // prints only the aggregated line).
                     if let Some((instance, rest)) = handle.split_once("::") {
                         if let Some(id) = rest
                             .strip_prefix("obs:")
                             .and_then(|rest| rest.parse::<u64>().ok())
                         {
-                            resolve_outgoing.push((instance.to_string(), id));
+                            resolve_final.push((instance.to_string(), id, leg, handle.clone()));
                         }
                     }
                 }
@@ -5323,13 +5475,6 @@ fn run_delta_watch(
     }
     if maintenance_changed > 0 {
         eprintln!("delta watch: incoming maintenance: {maintenance_changed} new/changed item(s)");
-    }
-    if !maintenance_resolved.is_empty() {
-        eprintln!(
-            "delta watch: incoming maintenance: {} closed ({})",
-            maintenance_resolved.len(),
-            maintenance_resolved.join(", ")
-        );
     }
     // Outgoing RESOLVE lines carry the final state, read live: an
     // accepted request names its acceptor, a declined one its
@@ -5340,12 +5485,22 @@ fn run_delta_watch(
     // would report the wrong request's outcome. An instance with
     // no OBS client this run gets no final-state read — its plain
     // RESOLVE line above already printed.
-    if !resolve_outgoing.is_empty() {
-        let mut by_instance: Vec<(String, Vec<u64>)> = Vec::new();
-        for (instance, id) in &resolve_outgoing {
+    // Final-state reads whose outcome is still unknown this run,
+    // as (leg, handle): a failed fetch, no client, or a detail
+    // that still reports an open state. Their handles are
+    // retained and their filings deferred until resolved (#766).
+    let mut failed_final: Vec<(&'static str, String)> = Vec::new();
+    if !resolve_final.is_empty() {
+        // One pending final-state read: the request id, its leg,
+        // and its baseline handle — the handle rides along so a
+        // failed read retains the exact key, never a
+        // reconstruction (#766).
+        type PendingFinalRead = (u64, &'static str, String);
+        let mut by_instance: Vec<(String, Vec<PendingFinalRead>)> = Vec::new();
+        for (instance, id, leg, handle) in &resolve_final {
             match by_instance.iter_mut().find(|(alias, _)| alias == instance) {
-                Some((_, ids)) => ids.push(*id),
-                None => by_instance.push((instance.clone(), vec![*id])),
+                Some((_, ids)) => ids.push((*id, leg, handle.clone())),
+                None => by_instance.push((instance.clone(), vec![(*id, leg, handle.clone())])),
             }
         }
         for (instance, ids) in by_instance {
@@ -5354,16 +5509,117 @@ fn run_delta_watch(
                     "delta watch: no OBS client for instance {}; final states unread",
                     strip_newlines(&instance)
                 );
+                // No client is a failed read, not a resolve: the
+                // outcomes are unknown, so the handles are retained
+                // and their filings deferred like a failed fetch
+                // (#766) — dropping them would lose the
+                // disappearance the same way.
+                for (_, leg, handle) in &ids {
+                    failed_final.push((leg, handle.clone()));
+                }
                 continue;
             };
             let client = PullRequestClient::new(Some(client_obs), None);
-            for (id, state) in fetch_final_states(&client, &ids) {
-                eprintln!(
-                    "delta watch: RESOLVE outgoing obs:{id}: {}",
-                    strip_newlines(&state)
-                );
+            let only_ids: Vec<u64> = ids.iter().map(|(id, _, _)| *id).collect();
+            // The fetch preserves input order, so zipping pairs
+            // each result with its leg and handle.
+            for ((id, leg, handle), (_, result)) in
+                ids.iter().zip(fetch_final_requests(&client, &only_ids))
+            {
+                // A maintenance resolve reads silently: its
+                // closure is already in the aggregated line,
+                // never a per-item RESOLVE — but a decline is
+                // still recorded below (#766).
+                let silent = *leg == "incoming" && baseline_maintenance(&maintenance, handle);
+                match result {
+                    Ok(request) => {
+                        // A still-open detail is not a resolution:
+                        // the request left the open listing, but the
+                        // listing omitted it — it is still awaiting
+                        // a decision. Treat it like a failed read:
+                        // retain the handle and defer the matching
+                        // filing until a terminal state is read
+                        // (#766). Resolving it away here would lose
+                        // the outcome if the request is declined
+                        // before the next listing, leaving nothing
+                        // to poll. `is_open` is the library's own
+                        // spelling, so a new open state lands here
+                        // with the enum instead of a copied match.
+                        if request.state.name.is_open() {
+                            if !silent {
+                                eprintln!(
+                                    "delta watch: RESOLVE {leg} obs:{id}: still open \
+                                     ({}); outcome unread, handle retained",
+                                    strip_newlines(request.state.name.as_str())
+                                );
+                            }
+                            failed_final.push((leg, handle.clone()));
+                        } else {
+                            if !silent {
+                                let rendered = render_final_state(&request);
+                                eprintln!(
+                                    "delta watch: RESOLVE {leg} obs:{id}: {}",
+                                    strip_newlines(&rendered)
+                                );
+                            }
+                            if *leg == "incoming" {
+                                // An unrecorded decline retains its
+                                // handle: the outcome is unresolved
+                                // until the decline is recorded, so
+                                // a later run retries it instead of
+                                // resolving it away for good (#766).
+                                if !record_declined_devel_filing(
+                                    queue,
+                                    &request,
+                                    &instance,
+                                    identities
+                                        .get(&instance)
+                                        .and_then(|(obs, _)| obs.as_deref()),
+                                    dry_run,
+                                ) {
+                                    failed_final.push((leg, handle.clone()));
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        if !silent {
+                            eprintln!(
+                                "delta watch: RESOLVE {leg} obs:{id}: final state unknown: {}",
+                                strip_newlines(&error.to_string())
+                            );
+                        }
+                        // The outcome is unknown, not resolved:
+                        // retain the handle and defer the matching
+                        // filing until a later run reads it (#766).
+                        failed_final.push((leg, handle.clone()));
+                    }
+                }
             }
         }
+    }
+    // The maintenance aggregate prints after the final-state
+    // reads, not with the diff: a maintenance handle whose read
+    // failed — or whose detail is still open — is retained and
+    // its filing deferred, so counting it closed would
+    // contradict the persisted state (#766). Only handles whose
+    // outcome was actually read are listed; if none resolved,
+    // no line prints at all.
+    let maintenance_closed: Vec<&str> = maintenance_resolved
+        .iter()
+        .filter(|(handle, _)| {
+            !failed_final
+                .iter()
+                .any(|(leg, failed)| *leg == "incoming" && failed == handle)
+        })
+        .map(|(_, display)| display.as_str())
+        .collect();
+    if !maintenance_closed.is_empty() {
+        eprintln!(
+            "delta watch: incoming maintenance: {} closed ({})",
+            maintenance_closed.len(),
+            maintenance_closed.join(", ")
+        );
     }
     // The baseline save merges per instance: a failed or
     // identity-unknown Gitea instance keeps its old pull-request
@@ -5402,6 +5658,73 @@ fn run_delta_watch(
             new_prs.insert(old_key.to_string(), state.clone());
         }
     }
+    // A final-state read whose outcome is still unknown leaves
+    // its handle in the baseline: the request left the open
+    // list, but its outcome is unknown — it may have been
+    // declined, or it may still be open behind a listing gap.
+    // Dropping the handle would lose the disappearance, so the
+    // next cycle would have nothing to retry and the same
+    // version could file blind (#766).
+    for (leg, handle) in &failed_final {
+        match *leg {
+            "outgoing" => {
+                if let Some(state) = old.outgoing.get(handle) {
+                    new_outgoing.insert(handle.clone(), state.clone());
+                }
+            }
+            _ => {
+                if let Some(state) = old.incoming.get(handle) {
+                    new_incoming.insert(handle.clone(), state.clone());
+                }
+            }
+        }
+    }
+    // The unresolved set carries forward every old handle still
+    // present in the new baseline (a listing failure or skipped
+    // key keeps the outcome unknown too), plus this run's failed
+    // reads, plus tracked filings retained on a failed arm (their
+    // handles never reached the diff, so neither the
+    // carry-forward nor the failed reads see them). A handle
+    // drops out only when its outcome is read: the read removes
+    // it from the baseline maps, so it leaves the set with it.
+    let mut new_unresolved_obs: std::collections::BTreeSet<String> = old
+        .unresolved_obs
+        .iter()
+        .filter(|handle| new_outgoing.contains_key(*handle) || new_incoming.contains_key(*handle))
+        .cloned()
+        .collect();
+    for (_, handle) in &failed_final {
+        new_unresolved_obs.insert(handle.clone());
+    }
+    // A tracked filing on a failed arm is unresolved too (#766,
+    // plusky CR 6390591889): the diff skipped its handle and the
+    // save retained it, but it reached neither `failed_final`
+    // nor the carry-forward above, so the dispatcher and the
+    // submitter would see a known outcome and re-file the same
+    // version blind. Mark it unresolved until a healthy read
+    // establishes its state: the next healthy cycle reads its
+    // outcome — a terminal read resolves it away with the
+    // handle, a still-open detail keeps it through
+    // `failed_final`. Only explicitly tracked filings: an
+    // untracked handle names no filing the gates consult. A
+    // record skipped for lack of a binding counts as unknown
+    // here too: its open status is stale — no listing was read
+    // on the failed arm — and the binding refills on a healthy
+    // cycle, so the handle resolves through the normal read
+    // then instead of stranding the filing. The fresh maps hold
+    // nothing for a failed instance, so every handle in the new
+    // baseline on that arm was retained at the save.
+    let failed_arm_tracked: Vec<String> = new_outgoing
+        .keys()
+        .chain(new_incoming.keys())
+        .filter(|handle| {
+            obs_key_unknown(handle, refresh_failed_obs) && baseline_tracked_filing(queue, handle)
+        })
+        .cloned()
+        .collect();
+    for handle in failed_arm_tracked {
+        new_unresolved_obs.insert(handle);
+    }
     // The new deferred sets are the old ones minus the instances
     // whose leg read this run (OBS: not in `refresh_failed_obs`;
     // prs: not failed and identity resolved — a healthy run adopts
@@ -5430,6 +5753,7 @@ fn run_delta_watch(
             prs: new_prs,
             deferred_obs: new_deferred_obs,
             deferred_prs: new_deferred_prs,
+            unresolved_obs: new_unresolved_obs,
             updated_at: now_iso(),
         },
         dry_run,
@@ -6890,6 +7214,2604 @@ mod delta_watch_tests {
             http_other.authed_gets(),
             vec!["https://api.example.org/request/42?withhistory=1".to_string()]
         );
+    }
+
+    /// Set up a queue whose foo entry was filed as SR 1400001
+    /// and refreshed to pending (the live poll order), with an
+    /// incoming baseline handle for that SR, and a fake OBS
+    /// instance serving `xml` for the request read. Runs the
+    /// delta watch and returns the queue, its path, and the fake
+    /// client for assertions.
+    fn incoming_decline_queue(xml: &str) -> (Queue, String, &'static FakeHttpClient) {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let mut incoming = BTreeMap::new();
+        incoming.insert("api::obs:1400001".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming,
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let creds = Credentials::Basic {
+            username: "freshcrab".to_string(),
+            password: "test".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        (queue, path, http)
+    }
+
+    /// A decline on another OBS instance must not touch the
+    /// entry filed here: the same numeric SR id on two
+    /// instances is two filings (#766).
+    #[test]
+    fn delta_watch_ignores_decline_from_another_instance() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // Filed on the "api" instance as SR 1400001, then
+        // refreshed to pending (the live poll order).
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The baseline holds the same number as an incoming
+        // resolve on the "other" instance only.
+        let mut incoming = BTreeMap::new();
+        incoming.insert("other::obs:1400001".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming,
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http_other: &'static FakeHttpClient = Box::leak(Box::new(
+            FakeHttpClient::new()
+                .with("https://api.example.org/request/1400001?withhistory=1", xml),
+        ));
+        let creds = Credentials::Basic {
+            username: "freshcrab".to_string(),
+            password: "secret".to_string(),
+        };
+        let obs_other = geectl::obs::ObsClient::with_base_and_credentials(
+            http_other,
+            "https://api.example.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "other".to_string(),
+            ("https://api.example.org".to_string(), obs_other),
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("other".to_string(), (Some("freshcrab".to_string()), None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // The decline was read on "other" — and correctly
+        // attributed to no entry filed there.
+        assert_eq!(
+            http_other.authed_gets(),
+            vec!["https://api.example.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Both instances resolving the same numeric id in one
+    /// run: the decline on the filing instance records and
+    /// escalates; the same id on the other instance is a
+    /// different filing and touches nothing (#766, F9).
+    #[test]
+    fn delta_watch_resolves_same_id_on_both_instances_in_one_run() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let mut incoming = BTreeMap::new();
+        incoming.insert("api::obs:1400001".to_string(), "open".to_string());
+        incoming.insert("other::obs:1400001".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming,
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http_api: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let http_other: &'static FakeHttpClient = Box::leak(Box::new(
+            FakeHttpClient::new()
+                .with("https://api.example.org/request/1400001?withhistory=1", xml),
+        ));
+        let creds = Credentials::Basic {
+            username: "freshcrab".to_string(),
+            password: "secret".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http_api,
+            "https://api.opensuse.org",
+            creds.clone(),
+        )
+        .unwrap();
+        let obs_other = geectl::obs::ObsClient::with_base_and_credentials(
+            http_other,
+            "https://api.example.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        instance_obs.insert(
+            "other".to_string(),
+            ("https://api.example.org".to_string(), obs_other),
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        identities.insert("other".to_string(), (Some("freshcrab".to_string()), None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // Both declines were observed, but only the filing
+        // instance's records: the entry escalates once.
+        assert_eq!(
+            http_api.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        assert_eq!(
+            http_other.authed_gets(),
+            vec!["https://api.example.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.declined_filing.as_ref().unwrap().sr_id, "1400001");
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delta_watch_records_declined_own_devel_filing() {
+        // The acceptance flow end to end: a filed devel SR is
+        // declined, the delta watch reads the incoming resolve's
+        // final state, and the pending entry is escalated with
+        // the decline recorded — so the dispatcher does not
+        // re-file the same version this cycle, and the next poll
+        // parks it on the escalation.
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let (queue, path, http) = incoming_decline_queue(xml);
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(declined.comment, "please fix the spec");
+        assert_eq!(declined.upstream_version, "2.0");
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A fast decline still bypasses the final-state read (#766,
+    /// plusky CR2): the filing lands after the delta watch took
+    /// the baseline, and the SR is declined before the next poll,
+    /// so it never appears in any open listing. The filing itself
+    /// tracks the handle in the baseline, so the next poll reads
+    /// the final state and escalates once — and a second poll reads
+    /// nothing more.
+    #[test]
+    fn delta_watch_escalates_fast_decline_without_open_listing() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The baseline is established before the filing lands:
+        // the live cycle's delta watch runs before the submitter.
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The filing tracked its own handle, though no review
+        // record for the SR exists (it never appeared open).
+        assert!(queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400001"));
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let creds = Credentials::Basic {
+            username: "freshcrab".to_string(),
+            password: "secret".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // The next poll read the final state exactly once and
+        // escalated the entry on the decline.
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(declined.comment, "please fix the spec");
+        assert_eq!(declined.upstream_version, "2.0");
+        // A second poll reads nothing more: the decline was
+        // recorded once and the handle resolved away.
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A declined tracked SR with no resolved acting login (#766,
+    /// plusky CR 2026-12-17T09:17:55Z): OBS bearer yields no login
+    /// in `review_queue::acting_login`, so the creator check cannot
+    /// run — but the queue's own filing evidence attributes the
+    /// decline, and it is recorded on the first poll. A later poll
+    /// with the identity recovered reads nothing more and records
+    /// nothing twice.
+    #[test]
+    fn delta_watch_records_declined_tracked_filing_without_identity_and_recovers() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The baseline is established before the filing lands:
+        // the live cycle's delta watch runs before the submitter.
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The filing tracked its own handle, though no review
+        // record for the SR exists (it never appeared open).
+        assert!(queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400001"));
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        // Bearer credentials, like the production instance: they
+        // yield no acting login, so the identities map carries
+        // none for this instance.
+        let creds = Credentials::Bearer {
+            token: "test-token".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (None, None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // The decline was recorded on the filed evidence despite
+        // the missing login, and the entry escalated once.
+        assert_eq!(
+            http.gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(declined.comment, "please fix the spec");
+        assert_eq!(declined.upstream_version, "2.0");
+        assert!(!queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400001"));
+        // Identity recovered on a later poll (Basic credentials
+        // now resolve a login): the handle already resolved, so
+        // the second poll reads nothing more and the decline
+        // stays recorded exactly once.
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http.gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(
+            entry
+                .events
+                .iter()
+                .filter(|event| event.event == "escalated")
+                .count(),
+            1
+        );
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A foreign decline with no resolved acting login records
+    /// nothing (#766, plusky CR 2026-12-17T09:17:55Z): without a
+    /// login the creator check cannot run, and with no filed
+    /// evidence the decline is not ours to park — the handle
+    /// resolves away instead of accumulating as an unresolved
+    /// foreign decline.
+    #[test]
+    fn delta_watch_ignores_foreign_decline_without_identity() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // Filed on the "api" instance as SR 1400001, then
+        // refreshed to pending (the live poll order).
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The baseline holds a different SR on the same instance
+        // only — a foreign decline of it, with no filed evidence.
+        let mut incoming = BTreeMap::new();
+        incoming.insert("api::obs:1400002".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming,
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let xml = "<request id=\"1400002\" creator=\"mallory\"><action type=\"submit\"><source package=\"foo\" project=\"home:mallory\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>not yours</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400002?withhistory=1",
+            xml,
+        )));
+        let creds = Credentials::Bearer {
+            token: "test-token".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (None, None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // The foreign decline was read once and recorded nowhere.
+        assert_eq!(
+            http.gets(),
+            vec!["https://api.opensuse.org/request/1400002?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        // A second poll reads nothing more: the handle resolved
+        // away instead of accumulating as unresolved.
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http.gets(),
+            vec!["https://api.opensuse.org/request/1400002?withhistory=1".to_string()]
+        );
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A declined tracked SR whose entry is in progress (#766,
+    /// OCR on 4b17b05): `record_declined_filing` matches only
+    /// done/pending/blocked entries, so the decline is unrecordable
+    /// while a worker holds the entry — but the handle must not
+    /// resolve away, or the worker's completion re-files the same
+    /// version blind. The handle is retained (and the filing
+    /// deferred) until the entry settles, and the next poll records
+    /// the decline once.
+    #[test]
+    fn delta_watch_retains_declined_tracked_filing_while_entry_in_progress() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The baseline is established before the filing lands:
+        // the live cycle's delta watch runs before the submitter.
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The filing tracked its own handle, though no review
+        // record for the SR exists (it never appeared open).
+        assert!(queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400001"));
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The entry is dispatched to a worker before the decline
+        // is observed: the SR is declined mid-run.
+        queue
+            .transition_to_working_for(
+                "foo",
+                "",
+                "worker",
+                None,
+                crate::queue::now_unix(),
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(queue.find("foo").unwrap().status, "in_progress");
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        // Bearer credentials: the identities map below carries the
+        // acting login explicitly, so the client auth is irrelevant
+        // here; the fake records Bearer reads as plain GETs.
+        let creds = Credentials::Bearer {
+            token: "test-token".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // One final-state read, but nothing recorded: the entry is
+        // busy. The handle is retained and the filing deferred,
+        // so the worker's completion cannot re-file it blind.
+        assert_eq!(
+            http.gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.declined_filing, None);
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.filing_unresolved("api", "1400001"));
+        // The worker finishes and the entry settles to pending:
+        // the next poll re-reads the decline and records it once.
+        queue
+            .set_status_for("foo", "", "pending", &dry_run)
+            .unwrap();
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http.gets(),
+            vec![
+                "https://api.opensuse.org/request/1400001?withhistory=1".to_string(),
+                "https://api.opensuse.org/request/1400001?withhistory=1".to_string(),
+            ]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(
+            entry
+                .events
+                .iter()
+                .filter(|event| event.event == "escalated")
+                .count(),
+            1
+        );
+        assert!(!queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400001"));
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A declined tracked SR whose entry is already escalated
+    /// (#766, OCR on d2be2d2): the entry has settled terminally,
+    /// so the decline can never record — retaining its handle
+    /// would re-read it once per poll forever. The handle resolves
+    /// away instead: the entry is parked, the human owns it, and
+    /// an unpark deliberately overrides the decline.
+    #[test]
+    fn delta_watch_resolves_declined_tracked_filing_for_escalated_entry() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The baseline is established before the filing lands:
+        // the live cycle's delta watch runs before the submitter.
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The filing tracked its own handle, though no review
+        // record for the SR exists (it never appeared open).
+        assert!(queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400001"));
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The entry escalates for another reason before the
+        // decline is observed; the filed evidence survives it.
+        queue
+            .escalate_for("foo", "", "blocked: needs a human", &dry_run)
+            .unwrap();
+        assert_eq!(queue.find("foo").unwrap().status, "escalated");
+        assert!(queue
+            .find("foo")
+            .unwrap()
+            .filed_filing
+            .as_ref()
+            .is_some_and(|f| f.sr_id == "1400001"));
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        // Bearer credentials: the identities map below carries the
+        // acting login explicitly; the fake records Bearer reads
+        // as plain GETs.
+        let creds = Credentials::Bearer {
+            token: "test-token".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // One final-state read; the decline records nowhere and
+        // the handle resolves away — no wasted re-read per poll.
+        assert_eq!(
+            http.gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert_eq!(entry.declined_filing, None);
+        assert!(!queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400001"));
+        assert!(!queue
+            .submission_baseline()
+            .unwrap()
+            .filing_unresolved("api", "1400001"));
+        // A second poll reads nothing more.
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http.gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A filing recorded while its instance is in deferred_obs
+    /// is skipped on the first healthy poll (#766, plusky CR
+    /// 6386493844): the baseline rebuild drops it and clears the
+    /// deferral without a detail read, so the decline is never
+    /// recorded and the same version files again. An explicitly
+    /// tracked filing is not an unknown pre-baseline request:
+    /// its absence from the healthy listing resolves it through
+    /// the final-state read, escalating once.
+    #[test]
+    fn delta_watch_deferred_tracked_filing_resolves_decline_on_first_healthy_poll() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The first refresh fails: the baseline is established
+        // with the OBS leg deferred for "api".
+        let mut failed_obs = std::collections::HashSet::new();
+        failed_obs.insert("api".to_string());
+        run_delta_watch(
+            &mut queue,
+            &InstanceIdentities::new(),
+            &failed_obs,
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().expect("baseline established");
+        assert!(baseline.deferred_obs.contains("api"));
+        // File while deferred: the filing tracks its own handle.
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        assert!(queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400001"));
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The SR was declined before the next poll: the healthy
+        // listing is empty, so only the detail read can see it.
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let creds = Credentials::Basic {
+            username: "freshcrab".to_string(),
+            password: "test".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // The healthy poll read the final state exactly once and
+        // escalated the entry on the decline; the deferral cleared
+        // with the read, not without it.
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let baseline = queue.submission_baseline().expect("baseline established");
+        assert!(baseline.deferred_obs.is_empty());
+        assert!(!baseline.incoming.contains_key("api::obs:1400001"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(declined.comment, "please fix the spec");
+        assert_eq!(declined.upstream_version, "2.0");
+        // A second poll reads nothing more: the decline was
+        // recorded once and the handle resolved away.
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The other half of the distinction (#766, plusky CR
+    /// 6386493844): an unknown pre-baseline request for a
+    /// deferred instance earns no final-state read on the first
+    /// healthy poll — it drops silently, as before — while the
+    /// explicitly tracked filing beside it resolves.
+    #[test]
+    fn delta_watch_deferred_unknown_request_drops_silently_while_tracked_filing_resolves() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The baseline holds a tracked handle and an unknown one
+        // for the deferred instance; the unknown one names no
+        // filing of ours.
+        let mut incoming = BTreeMap::new();
+        incoming.insert("api::obs:1400001".to_string(), "open".to_string());
+        incoming.insert("api::obs:1400009".to_string(), "open".to_string());
+        let mut deferred_obs = std::collections::BTreeSet::new();
+        deferred_obs.insert("api".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming,
+                prs: BTreeMap::new(),
+                deferred_obs,
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The poll refreshes the done entry to pending before the
+        // delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let creds = Credentials::Basic {
+            username: "freshcrab".to_string(),
+            password: "test".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // Only the tracked SR was read; the unknown handle
+        // dropped silently with no read.
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let baseline = queue.submission_baseline().expect("baseline established");
+        assert!(baseline.deferred_obs.is_empty());
+        assert!(!baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(!baseline.incoming.contains_key("api::obs:1400009"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The tracked handle must not fabricate a resolve while the
+    /// SR is still open: the next poll's open listing upserts the
+    /// record, the states match, and no final-state read happens
+    /// (#766, plusky CR2).
+    #[test]
+    fn delta_watch_does_not_read_final_state_for_still_open_filed_sr() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The intervening open listing: the SR is still open, so
+        // discovery upserts its record.
+        queue.reviews_mut().push(ReviewRecord::new(
+            "obs:1400001",
+            "api",
+            "obs",
+            "foo 2.0",
+            "freshcrab",
+            Some(ReviewBinding {
+                source_repository: "home:freshcrab/foo".to_string(),
+                target_repository: "devel:foo/foo".to_string(),
+                ..Default::default()
+            }),
+        ));
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new()));
+        let creds = Credentials::Basic {
+            username: "freshcrab".to_string(),
+            password: "secret".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        let identities = InstanceIdentities::new();
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // No final-state read: the SR is still open, so there is
+        // nothing to resolve — and the handle stays tracked.
+        assert_eq!(http.authed_gets(), Vec::<String>::new());
+        assert!(queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400001"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert_eq!(entry.declined_filing, None);
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A slow-declined maintenance SR still gets its final-state
+    /// read (#766, re-OCR): it was listed open, so the baseline
+    /// adopted it, and the record went terminal with its binding
+    /// kept — but the aggregate branch used to `continue` before
+    /// the read, so the decline was never recorded and the entry
+    /// re-filed the same version blind. The read is silent (the
+    /// aggregated line is the only log line); the decline records
+    /// and the entry escalates like any other incoming resolve.
+    #[test]
+    fn delta_watch_reads_final_state_for_slow_declined_maintenance_sr() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // Listed open, then declined: the record went terminal
+        // with its maintenance binding kept.
+        queue.reviews_mut().push(ReviewRecord::new(
+            "obs:1400001",
+            "api",
+            "obs",
+            "foo 2.0",
+            "freshcrab",
+            Some(ReviewBinding {
+                source_repository: "home:freshcrab/foo".to_string(),
+                target_repository: "openSUSE:Maintenance:1234/foo".to_string(),
+                ..Default::default()
+            }),
+        ));
+        queue.reviews_mut()[0].status = "terminal".to_string();
+        let mut incoming = BTreeMap::new();
+        incoming.insert("api::obs:1400001".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming,
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"openSUSE:Maintenance:1234\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let creds = Credentials::Basic {
+            username: "freshcrab".to_string(),
+            password: "secret".to_string(),
+        };
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            creds,
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // The final state was read despite the aggregation, and
+        // the decline recorded and escalated the entry.
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(declined.comment, "please fix the spec");
+        assert_eq!(declined.upstream_version, "2.0");
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A transient OBS read failure must not lose the decline:
+    /// the unresolved incoming handle is retained and retried,
+    /// and the matching filing is deferred until the retry
+    /// resolves it — then the decline escalates exactly once
+    /// and the version is never re-filed (#766).
+    #[test]
+    fn delta_watch_retries_failed_final_state_read_then_escalates_once() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let mut incoming = std::collections::BTreeMap::new();
+        incoming.insert("api::obs:1400001".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: std::collections::BTreeMap::new(),
+                incoming,
+                prs: std::collections::BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        // Run 1: the listing drops the SR but the detail read
+        // fails (transient 500) — the decline is not lost.
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with_status(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            500,
+            "",
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "<redacted>".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.contains("api::obs:1400001"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        assert_eq!(entry.sr_id, None);
+        assert_eq!(entry.pending_filing, None);
+        // Run 2: the retry reads the decline — exactly one
+        // escalation, and the handle resolves away.
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "<redacted>".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(entry.sr_id, None);
+        assert_eq!(entry.pending_filing, None);
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(!baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.is_empty());
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A still-open detail is not a resolution (#766, plusky
+    /// CR3): the listing omits the SR while its detail reports
+    /// Review, so the handle is retained and the filing
+    /// deferred; the next poll reads the decline and escalates
+    /// exactly once.
+    #[test]
+    fn delta_watch_retries_still_open_final_state_read_then_escalates_once() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let mut incoming = std::collections::BTreeMap::new();
+        incoming.insert("api::obs:1400001".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: std::collections::BTreeMap::new(),
+                incoming,
+                prs: std::collections::BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        // Run 1: the listing drops the SR but the detail reports
+        // Review — the SR is still awaiting a decision, so the
+        // disappearance is a listing gap, not a resolution.
+        let xml_review = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"review\" when=\"2010-12-27T01:36:29\" who=\"carol\" /></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml_review,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        // The read happened exactly once — and the Review detail
+        // retained the handle instead of resolving it away.
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.contains("api::obs:1400001"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        assert_eq!(entry.sr_id, None);
+        assert_eq!(entry.pending_filing, None);
+        // Run 2: the retry reads the decline — exactly one
+        // escalation, and the handle resolves away.
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(entry.sr_id, None);
+        assert_eq!(entry.pending_filing, None);
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(!baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.is_empty());
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A failed OBS refresh for the filing's instance leaves a
+    /// tracked filing unresolved (#766, plusky CR 6390591889):
+    /// the diff skips the handle and the save retains it, but
+    /// neither the carry-forward nor the failed reads see it —
+    /// with an empty unresolved set the dispatcher and the
+    /// submitter would re-file the same version blind. The
+    /// failed arm marks the tracked handle unresolved, so the
+    /// pending filing submits nothing; the next healthy poll
+    /// reads the decline and escalates exactly once.
+    #[test]
+    fn delta_watch_failed_obs_refresh_marks_tracked_filing_unresolved_then_escalates_once() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // The baseline the filing tracked: the incoming handle is
+        // present, the unresolved set empty — the exact gap.
+        let mut incoming = std::collections::BTreeMap::new();
+        incoming.insert("api::obs:1400001".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: std::collections::BTreeMap::new(),
+                incoming,
+                prs: std::collections::BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.is_empty());
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        // Run 1: the OBS refresh fails for the filing's instance.
+        // No final-state read can run; the handle is retained,
+        // and the failed arm marks it unresolved — the pending
+        // filing submits nothing (the dispatcher and submitter
+        // both defer on `filing_unresolved`; see
+        // `dispatch_skips_entry_with_unresolved_prior_filing`).
+        let mut failed_obs = std::collections::HashSet::new();
+        failed_obs.insert("api".to_string());
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &failed_obs,
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.contains("api::obs:1400001"));
+        assert!(baseline.filing_unresolved("api", "1400001"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        assert_eq!(entry.sr_id, None);
+        assert_eq!(entry.pending_filing, None);
+        // Run 2: the healthy retry reads the decline — exactly
+        // one escalation, and the handle resolves away.
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Bearer {
+                token: "tok".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(entry.sr_id, None);
+        assert_eq!(entry.pending_filing, None);
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(!baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.is_empty());
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A binding-less tracked filing is unresolved on a failed
+    /// arm too (#766, plusky CR 6390591889, OCR on 215d650):
+    /// the record never gained a binding — discover skips the
+    /// item when its target read fails instead of upserting
+    /// binding-less over a bound one — so its open status is
+    /// stale, not a healthy listing's. The failed refresh must
+    /// mark it unresolved like any other tracked handle; the
+    /// next healthy poll refills the binding and reads the
+    /// decline, escalating exactly once.
+    #[test]
+    fn delta_watch_failed_obs_refresh_marks_binding_less_tracked_filing_unresolved() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let mut incoming = std::collections::BTreeMap::new();
+        incoming.insert("api::obs:1400001".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: std::collections::BTreeMap::new(),
+                incoming,
+                prs: std::collections::BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        // The filing's review record never gained a binding: its
+        // target read failed, so discover skipped the item and
+        // the record sits stale-open in the store.
+        queue.reviews_mut().push(ReviewRecord::new(
+            "obs:1400001",
+            "api",
+            "obs",
+            "update foo",
+            "freshcrab",
+            None,
+        ));
+        queue.reviews_mut().last_mut().unwrap().status = "open".to_string();
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        // Run 1: the OBS refresh fails for the filing's instance.
+        // The binding-less record is skipped, the handle is
+        // retained, and the failed arm marks it unresolved.
+        let mut failed_obs = std::collections::HashSet::new();
+        failed_obs.insert("api".to_string());
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &failed_obs,
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.contains("api::obs:1400001"));
+        assert!(baseline.filing_unresolved("api", "1400001"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        // Run 2: the healthy retry — the declined SR left the
+        // open listing, so its record is gone and the final-state
+        // read records the decline exactly once.
+        queue.reviews_mut().clear();
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Bearer {
+                token: "tok".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(!baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.is_empty());
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A filing made while its instance is deferred is tracked
+    /// from filing time (#766, plusky CR 6390591889, OCR on
+    /// d95d652): the baseline is established with the instance
+    /// deferred, the same cycle's dispatch files the SR, and
+    /// `mark_filed_for` records the handle — so a second failed
+    /// refresh still marks it unresolved, and the next healthy
+    /// poll reads the decline and escalates once. A tracked
+    /// filing on a deferred instance is not an untracked one.
+    #[test]
+    fn delta_watch_deferred_filing_marks_unresolved_on_second_failed_refresh_then_escalates_once() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // Run 0: the first refresh fails — the baseline is
+        // established with the OBS leg deferred for "api".
+        let mut failed_obs = std::collections::HashSet::new();
+        failed_obs.insert("api".to_string());
+        run_delta_watch(
+            &mut queue,
+            &InstanceIdentities::new(),
+            &failed_obs,
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.deferred_obs.contains("api"));
+        assert!(baseline.unresolved_obs.is_empty());
+        // File while deferred: the filing tracks its own handle.
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        assert!(queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400001"));
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        // Run 1: the refresh fails again — the handle is retained
+        // and the failed arm marks it unresolved.
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &failed_obs,
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.contains("api::obs:1400001"));
+        assert!(baseline.filing_unresolved("api", "1400001"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        assert_eq!(entry.sr_id, None);
+        assert_eq!(entry.pending_filing, None);
+        // Run 2: the healthy retry reads the decline — exactly
+        // one escalation, and the handle resolves away.
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Bearer {
+                token: "tok".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(entry.sr_id, None);
+        assert_eq!(entry.pending_filing, None);
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(!baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.is_empty());
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The still-open retention covers the outgoing leg too
+    /// (#766, OCR on the CR3 fix): a forward to Factory whose
+    /// detail reports Review keeps its handle and defers the
+    /// filing; the next poll reads the decline and the handle
+    /// resolves away without recording a devel decline.
+    #[test]
+    fn delta_watch_retains_still_open_outgoing_final_state_read() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let mut outgoing = std::collections::BTreeMap::new();
+        outgoing.insert("api::obs:1400001".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing,
+                incoming: std::collections::BTreeMap::new(),
+                prs: std::collections::BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        // Run 1: the listing drops the SR but the detail reports
+        // Review — still awaiting a decision, so the handle is
+        // retained like the incoming leg.
+        let xml_review = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"openSUSE:Factory\" /></action><state name=\"review\" when=\"2010-12-27T01:36:29\" who=\"carol\" /></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml_review,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.outgoing.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.contains("api::obs:1400001"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        // Run 2: the retry reads the decline — the handle
+        // resolves away; an outgoing decline records nothing
+        // on the entry (no devel filing to park).
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"openSUSE:Factory\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(!baseline.outgoing.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.is_empty());
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A maintenance SR whose detail is still open is retained
+    /// like any other incoming resolve (#766, OCR on the CR3
+    /// fix): the listing omits it while its detail reports
+    /// Review, so the handle stays tracked and the filing
+    /// deferred; the next poll reads the decline and escalates
+    /// exactly once. The aggregate "closed" line must not count
+    /// it before the outcome is read — that is log-only and is
+    /// verified by inspecting the run output, not asserted here.
+    #[test]
+    fn delta_watch_retains_still_open_maintenance_final_state_read() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        // Listed open, then terminal: the record went terminal
+        // with its maintenance binding kept, so the listing
+        // omits the SR while the baseline still holds it.
+        queue.reviews_mut().push(ReviewRecord::new(
+            "obs:1400001",
+            "api",
+            "obs",
+            "foo 2.0",
+            "freshcrab",
+            Some(ReviewBinding {
+                source_repository: "home:freshcrab/foo".to_string(),
+                target_repository: "openSUSE:Maintenance:1234/foo".to_string(),
+                ..Default::default()
+            }),
+        ));
+        queue.reviews_mut()[0].status = "terminal".to_string();
+        let mut incoming = std::collections::BTreeMap::new();
+        incoming.insert("api::obs:1400001".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: std::collections::BTreeMap::new(),
+                incoming,
+                prs: std::collections::BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        // Run 1: the listing drops the SR but the detail reports
+        // Review — the maintenance handle is retained, not
+        // counted closed.
+        let xml_review = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"openSUSE:Maintenance:1234\" /></action><state name=\"review\" when=\"2010-12-27T01:36:29\" who=\"carol\" /></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml_review,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.contains("api::obs:1400001"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        // Run 2: the retry reads the decline — exactly one
+        // escalation, and the handle resolves away.
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"openSUSE:Maintenance:1234\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "test".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        assert_eq!(
+            http.authed_gets(),
+            vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(!baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.is_empty());
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// No OBS client for the instance is a failed read, not a
+    /// resolve: the handle is retained and retried, and the
+    /// decline escalates exactly once when the client returns
+    /// (#766).
+    #[test]
+    fn delta_watch_retries_final_state_read_without_client_then_escalates_once() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let mut incoming = std::collections::BTreeMap::new();
+        incoming.insert("api::obs:1400001".to_string(), "open".to_string());
+        queue.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: std::collections::BTreeMap::new(),
+                incoming,
+                prs: std::collections::BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &dry_run,
+        );
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        // Run 1: no OBS client for the instance — the read never
+        // happens, but the disappearance is not resolved away.
+        let instance_obs: std::collections::HashMap<String, (String, geectl::obs::ObsClient<'_>)> =
+            std::collections::HashMap::new();
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.contains("api::obs:1400001"));
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        assert_eq!(entry.sr_id, None);
+        assert_eq!(entry.pending_filing, None);
+        // Run 2: the client returns and the retry reads the
+        // decline — exactly one escalation, and the handle
+        // resolves away.
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Basic {
+                username: "freshcrab".to_string(),
+                password: "<redacted>".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(entry.sr_id, None);
+        assert_eq!(entry.pending_filing, None);
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(!baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.is_empty());
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delta_watch_ignores_foreign_decline() {
+        // A foreign decline creates nothing: the request was
+        // filed by someone else, so the entry stays pending with
+        // no decline recorded.
+        let xml = "<request id=\"1400001\" creator=\"mallory\"><action type=\"submit\"><source package=\"foo\" project=\"home:mallory\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let (queue, path, _http) = incoming_decline_queue(xml);
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delta_watch_ignores_accepted_incoming_resolve() {
+        // An accepted devel SR is not a decline: nothing is
+        // recorded and the entry stays pending.
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"accepted\" when=\"2010-12-27T01:36:29\" who=\"bob\" /></request>";
+        let (queue, path, _http) = incoming_decline_queue(xml);
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn delta_watch_ignores_declined_forward() {
+        // A declined forward (Factory target) is not a devel
+        // filing: the forward path owns its MINE-DECLINED
+        // handling, so nothing is recorded on the queue entry.
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"devel:foo\" /><target package=\"foo\" project=\"openSUSE:Factory\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let (queue, path, _http) = incoming_decline_queue(xml);
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// One bad Gitea instance keeps only its own pull-request

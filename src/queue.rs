@@ -31,7 +31,7 @@ use crate::discovery::{LegOutcome, UnknownItem};
 use crate::dry_run::DryRun;
 use crate::gates::{record_gate_run, GateRecord, GateRun};
 use crate::ident::{forge_of_backend, package_of_target};
-use crate::notify::{EscalationMarker, Notifier, NotifyEvent};
+use crate::notify::{strip_newlines, EscalationMarker, Notifier, NotifyEvent};
 use crate::review_queue::{
     cap_reached, compact_review_records, repair_review_records, ReviewRecord,
     TERMINAL_RETENTION_DAYS,
@@ -780,7 +780,33 @@ pub struct SubmissionBaseline {
     pub deferred_obs: BTreeSet<String>,
     #[serde(default)]
     pub deferred_prs: BTreeSet<String>,
+    /// OBS handles (`<instance>::obs:<id>`) whose final-state
+    /// read failed — or whose detail still reports an open
+    /// state — after the request left the open list: the
+    /// outcome is still unknown — the request may have been
+    /// declined. The delta watch retains the handle and retries
+    /// the read next cycle instead of resolving it away, and the
+    /// dispatcher and submitter defer the matching filing until
+    /// it resolves (#766). Queue files without this field load
+    /// with an empty set: no outcome was being tracked.
+    #[serde(default)]
+    pub unresolved_obs: BTreeSet<String>,
     pub updated_at: String,
+}
+
+impl SubmissionBaseline {
+    /// The baseline handle for an OBS request on an instance.
+    pub fn obs_handle(instance: &str, sr_id: &str) -> String {
+        format!("{instance}::obs:{sr_id}")
+    }
+
+    /// Whether a filing's outcome is still unknown: its handle
+    /// is in the unresolved set, so the filing must not be
+    /// re-filed until the delta watch resolves it (#766).
+    pub fn filing_unresolved(&self, instance: &str, sr_id: &str) -> bool {
+        self.unresolved_obs
+            .contains(&Self::obs_handle(instance, sr_id))
+    }
 }
 
 /// One pool-stamp record: the daemon core's proof that a pool tree
@@ -1432,6 +1458,68 @@ pub struct ExternalEvent {
     pub upstream_version: Option<String>,
 }
 
+/// A declined devel filing recorded on the entry (#731): the
+/// request that was declined, who declined it, what they said,
+/// and the upstream version it was filed for. The comment is
+/// untrusted input (a human reviewer's text): it is stored
+/// verbatim and sanitized only at display. The version pins the
+/// decline to the filed update: a newer upstream version
+/// refreshes normally and clears this record.
+/// The filing evidence retained through refresh (#766): the
+/// (OBS instance, request id, work item, filed version) the
+/// delta watch matches a later decline against. Set by
+/// `mark_filed_for` from the filing itself; the refresh that
+/// clears `sr_id` never touches it, so a decline observed after
+/// a refresh — or after a rename, or on an instance sharing the
+/// numeric id — still matches what was filed, never the entry's
+/// current state. Replaced by the next filing; queue files
+/// written before this field existed load with `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiledFiling {
+    /// The OBS instance alias the SR was filed on (the run's
+    /// filing alias, the same namespace the delta watch
+    /// resolves final states in).
+    pub instance: String,
+    /// The OBS submit-request id, as filed (e.g. "1401757").
+    pub sr_id: String,
+    /// The package name as filed — the SR source package (the
+    /// devel name when renamed, else the work item's name); a
+    /// later rename does not rewrite it.
+    pub package: String,
+    /// The upstream version the filing was for.
+    pub upstream_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeclinedFiling {
+    /// The OBS request id, as filed (e.g. "1401757").
+    pub sr_id: String,
+    /// Who declined the request.
+    pub decliner: String,
+    /// The decline comment, verbatim (untrusted input).
+    pub comment: String,
+    /// The upstream version the declined filing was for.
+    pub upstream_version: String,
+}
+
+impl DeclinedFiling {
+    /// The one-line escalation reason naming the decline: the
+    /// request, the decliner, and the first line of the comment.
+    /// The comment is untrusted input, so it is sanitized to one
+    /// line and truncated — it never reaches a log or a status
+    /// view raw.
+    pub fn escalation_reason(&self) -> String {
+        let comment: String = strip_newlines(&self.comment).chars().take(200).collect();
+        let sr_id = strip_newlines(&self.sr_id);
+        let decliner = strip_newlines(&self.decliner);
+        if comment.is_empty() {
+            format!("devel SR {sr_id} declined by {decliner}")
+        } else {
+            format!("devel SR {sr_id} declined by {decliner}: {comment}")
+        }
+    }
+}
+
 /// One queued update.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QueueEntry {
@@ -1510,6 +1598,24 @@ pub struct QueueEntry {
     /// this field.
     #[serde(default)]
     pub filed_at: Option<String>,
+    /// The filing evidence for the last filing (#766): the
+    /// (instance, request id, work item, filed version) the
+    /// delta watch matches a later decline against. Set by
+    /// `mark_filed_for` alongside `sr_id`; the refresh that
+    /// clears `sr_id` never touches it. Queue files without a
+    /// `filed_filing` field load with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filed_filing: Option<FiledFiling>,
+    /// The declined devel filing for this entry, if its last
+    /// filing was declined (#731): the request, decliner,
+    /// comment, and the version it was filed for. Set by
+    /// `Queue::record_declined_filing` when the delta watch
+    /// observes the decline; a refresh for the same version
+    /// escalates instead of re-filing, a newer version
+    /// refreshes normally and clears it. Queue files without
+    /// this field load with `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub declined_filing: Option<DeclinedFiling>,
     /// CVE ids this entry fixes (security entries). Empty for routine
     /// bumps. Stored as strings; the worker parses them with
     /// `CveId::parse`. Queue files without a `cves` field load with an empty list.
@@ -1883,6 +1989,8 @@ impl QueueEntry {
             wait: None,
             sr_id: None,
             filed_at: None,
+            filed_filing: None,
+            declined_filing: None,
             cves: Vec::new(),
             escalation_reason: None,
             escalated_at: None,
@@ -4429,28 +4537,51 @@ impl Queue {
         // refreshes an escalated Hotfix entry the same way: the
         // dead fix work is replaced by the new grade's, since no
         // handoff decision unparks the old one.
-        if let Some(existing) = self
-            .entries
-            .iter()
-            .find(|e| e.matches_work_item(&entry.package, &entry.instance))
-        {
-            // Same update by rpmvercmp, not by spelling: "1.01" vs
-            // "1.1" stays parked instead of re-escalating.
-            // `compare_evr` (not raw `rpmvercmp`) because it is the
-            // comparator `is_newer` uses below: raw `rpmvercmp`
-            // folds the epoch into the version segments, so it can
-            // call epoch-bearing versions Equal where `compare_evr`
-            // reads them newer.
-            // Except a Hotfix entry refreshing an escalated
-            // Hotfix entry: the dead fix work is replaced by
-            // the new grade's — no handoff decision unparks
-            // the old one, so the same-version skip would park
-            // the package forever.
-            if existing.status == "escalated"
-                && compare_evr(&existing.upstream_version, &entry.upstream_version)
-                    == Ordering::Equal
-                && !(existing.kind == UpdateKind::Hotfix && entry.kind == UpdateKind::Hotfix)
-            {
+        // The scan covers every entry for the work item, not just
+        // the first: `matches_work_item` wildcards on an empty
+        // instance, so a non-escalated entry in front must not
+        // shadow an escalated one behind it (#766, plusky CR
+        // 6386493844) — otherwise a wildcard refresh refreshes the
+        // front entry and re-files the same version the sibling
+        // was escalated for.
+        // Same update by rpmvercmp, not by spelling: "1.01" vs
+        // "1.1" stays parked instead of re-escalating.
+        // `compare_evr` (not raw `rpmvercmp`) because it is the
+        // comparator `is_newer` uses below: raw `rpmvercmp`
+        // folds the epoch into the version segments, so it can
+        // call epoch-bearing versions Equal where `compare_evr`
+        // reads them newer.
+        // Except a Hotfix entry refreshing an escalated
+        // Hotfix entry: the dead fix work is replaced by
+        // the new grade's — no handoff decision unparks
+        // the old one, so the same-version skip would park
+        // the package forever.
+        let parked = self.entries.iter().find(|e| {
+            e.matches_work_item(&entry.package, &entry.instance)
+                && e.status == "escalated"
+                && compare_evr(&e.upstream_version, &entry.upstream_version) == Ordering::Equal
+                && !(e.kind == UpdateKind::Hotfix && entry.kind == UpdateKind::Hotfix)
+        });
+        // A declined sibling recorded after the escalation still
+        // needs the gate below: returning here would leave it done
+        // with a decline record and no escalation, notification,
+        // or journal event (#766, OCR on d2be2d2). The park holds
+        // for the version — the gate escalates the sibling and
+        // returns — but the check must not shadow it. The filter
+        // mirrors the gate's: same version, not the Hotfix
+        // carve-out, not already escalated.
+        let declined_pending = parked.is_some()
+            && self.entries.iter().any(|e| {
+                e.matches_work_item(&entry.package, &entry.instance)
+                    && e.status != "escalated"
+                    && e.declined_filing.as_ref().is_some_and(|declined| {
+                        !(e.kind == UpdateKind::Hotfix && entry.kind == UpdateKind::Hotfix)
+                            && compare_evr(&declined.upstream_version, &entry.upstream_version)
+                                == Ordering::Equal
+                    })
+            });
+        if let Some(existing) = parked {
+            if !declined_pending {
                 let reason = existing
                     .escalation_reason
                     .clone()
@@ -4518,6 +4649,140 @@ impl Queue {
             UpdateKind::Hotfix => " (hotfix)",
             UpdateKind::Routine => "",
         };
+        // A declined filing parks the same version (#731): the
+        // entry's last filing was declined, so refreshing it to
+        // pending would re-file the same update blind. Escalate
+        // instead — the human owns the decline now — and skip the
+        // refresh. A newer upstream version is a new update and
+        // refreshes normally below, clearing the decline record
+        // with the escalation. (An already-escalated entry can
+        // still reach here when its current version moved past
+        // the declined one — the park above compares the current
+        // version, this gate the declined filing's — and the loop
+        // below skips it without mutation.)
+        // The escalation is inline, not via `escalate_for`: a
+        // done entry cannot escalate through it by design, and
+        // this is the designed transition for a declined done
+        // entry. It notifies and journals like `escalate_for`
+        // (same event, dedup marker, and journal entry) — a
+        // decline observed while the entry is still done must
+        // not escalate silently (#766). The gate scans every
+        // entry for the work item, not just the first:
+        // `matches_work_item` wildcards on an empty instance,
+        // so a non-declined entry in front must not shadow a
+        // declined one behind it.
+        // Except a Hotfix entry refreshing a declined Hotfix
+        // entry: mirror the escalated park carve-out above. No
+        // handoff decision unparks a Hotfix entry, so the gate
+        // would park the fix work forever; the refresh below
+        // replaces the dead fix work, and the filing clears the
+        // record.
+        // Every declined match escalates, not just the first
+        // (#766, OCR on f181cbe): with two done siblings carrying
+        // same-version declines, escalating only the first leaves
+        // the second done with a decline record and no
+        // notification or journal event — and the next refresh
+        // parks on the first sibling before the gate runs, so the
+        // second is never escalated. The positions are collected
+        // up front: escalating mutates entries in place, so the
+        // indices stay valid across the loop.
+        let declined_positions: Vec<usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.matches_work_item(&entry.package, &entry.instance)
+                    && e.declined_filing.as_ref().is_some_and(|declined| {
+                        !(e.kind == UpdateKind::Hotfix && entry.kind == UpdateKind::Hotfix)
+                            && compare_evr(&declined.upstream_version, &entry.upstream_version)
+                                == Ordering::Equal
+                    })
+            })
+            .map(|(at, _)| at)
+            .collect();
+        for at in &declined_positions {
+            let at = *at;
+            // Already parked: this entry's same-version decline
+            // already escalated it, so a repeated refresh skips it
+            // without mutation — no reset escalated_at, no second
+            // journal event, no re-notification (#766, plusky CR
+            // 6386493844). The gate recognises its own earlier
+            // escalation itself: the park check above compares the
+            // entry's current version, while this gate compares
+            // the declined filing's, so the two can disagree
+            // when the entry's version moved after the filing.
+            if self.entries[at].status == "escalated" {
+                continue;
+            }
+            if let Some(declined) = self.entries[at].declined_filing.clone() {
+                {
+                    let reason = declined.escalation_reason();
+                    if !dry_run.allow(&format!("escalate {}: {reason}", entry.package)) {
+                        // Dry-run: the entry is unchanged, but the
+                        // notification the escalation would have
+                        // sent is still previewed, like
+                        // `escalate_with_handoff_for`. Preview every
+                        // match: the live path escalates them all.
+                        let event = NotifyEvent::blocked_package(&self.entries[at], &reason);
+                        self.notifier.notify(&event);
+                        continue;
+                    }
+                    let from = Self::board_phase(&self.entries[at]);
+                    let existing = &mut self.entries[at];
+                    existing.status = "escalated".to_string();
+                    existing.pending_filing = None;
+                    existing.testing = false;
+                    existing.escalation_reason = Some(reason.clone());
+                    existing.escalated_at = Some(now_iso());
+                    existing.lock = None;
+                    existing.action_intent = None;
+                    existing.updated_at = now_iso();
+                    // Notify and journal, mirroring
+                    // `escalate_with_handoff_for`: one notification
+                    // per decision (dedup marker), and the journal
+                    // records the escalation either way.
+                    let event = NotifyEvent::blocked_package(existing, &reason);
+                    let marker = event.escalation_marker();
+                    let already_notified = existing.escalation_notified.as_ref() == marker.as_ref();
+                    let worker = existing
+                        .handoff
+                        .as_ref()
+                        .map(|handoff| handoff.worker.clone())
+                        .unwrap_or_default();
+                    let ask = existing
+                        .handoff
+                        .as_ref()
+                        .map(|handoff| handoff.unknown.clone());
+                    let options = existing
+                        .handoff
+                        .as_ref()
+                        .map(|handoff| handoff.options.clone())
+                        .unwrap_or_default();
+                    if !already_notified && self.notifier.notify(&event) {
+                        existing.escalation_pending = marker;
+                    }
+                    // The journal names the sibling actually
+                    // escalated: the incoming refresh entry's
+                    // instance is the wildcard that matched it,
+                    // not the sibling's own instance (#766).
+                    let mut journal = QueueEvent::now(
+                        &existing.package,
+                        &existing.instance,
+                        from,
+                        "waiting-user",
+                        "escalated",
+                        &worker,
+                    );
+                    journal.blocker = Some(reason);
+                    journal.ask = ask;
+                    journal.options = options;
+                    self.push_event(at, journal);
+                }
+            }
+        }
+        if !declined_positions.is_empty() {
+            return Ok(None);
+        }
         // One entry per work item: when an entry already exists (done,
         // blocked, or escalated — not in flight, or `in_flight_for`
         // above would have skipped), refresh it in place instead of
@@ -4569,6 +4834,10 @@ impl Queue {
             existing.cves = entry.cves.clone();
             existing.escalation_reason = None;
             existing.escalated_at = None;
+            // A refresh is a new update: the decline was for the
+            // old version's filing, so it clears with the
+            // escalation — a newer version files normally (#731).
+            existing.declined_filing = None;
             // A refresh is a new update: the handoff record and the
             // decision answering it belong to the old version's
             // unknown, not the new one.
@@ -4955,7 +5224,7 @@ impl Queue {
         sr_id: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
-        self.mark_filed_for(package, "", sr_id, dry_run)
+        self.mark_filed_for(package, "", sr_id, "", package, dry_run)
     }
 
     /// Mark the entry for the (package, instance) pair filed with
@@ -4963,12 +5232,27 @@ impl Queue {
     /// pending filing clear. Matches strictly (see
     /// `QueueEntry::matches_identity`), so the submitter marks the
     /// entry whose filing landed, never another instance's entry
-    /// for the same package.
+    /// for the same package. Records the filing evidence
+    /// (`FiledFiling`) from the filing itself, with the OBS
+    /// instance alias the submitter passes as `obs_instance` and
+    /// the package name as filed (`filed_package`: the SR source
+    /// package — the devel name when renamed, else the entry's
+    /// package) — the delta watch matches a later decline against
+    /// that evidence, never against the entry's current state.
+    /// The filing's handle is also recorded in the submission
+    /// baseline's incoming map (#766): the delta watch takes the
+    /// baseline before the submitter files in the cycle, so
+    /// without this a fast decline — declined before the next
+    /// poll — never appears open and is never observed. Only a
+    /// numeric OBS id on a named instance records a handle; a
+    /// Gitea PR id or an unresolvable alias records none.
     pub fn mark_filed_for(
         &mut self,
         package: &str,
         instance: &str,
         sr_id: &str,
+        obs_instance: &str,
+        filed_package: &str,
         dry_run: &DryRun,
     ) -> Result<(), QueueError> {
         if !dry_run.allow(&format!("record filed SR {sr_id} for {package}")) {
@@ -4981,6 +5265,17 @@ impl Queue {
             .ok_or_else(|| Self::no_entry_error(package, instance))?;
         entry.sr_id = Some(sr_id.to_string());
         entry.filed_at = Some(now_iso());
+        // The filing evidence (#766): the (instance, request
+        // id, work item, filed version) the delta watch matches
+        // a later decline against. It survives the refresh that
+        // clears `sr_id`, so a decline observed after a refresh
+        // still matches what was filed.
+        entry.filed_filing = Some(FiledFiling {
+            instance: obs_instance.to_string(),
+            sr_id: sr_id.to_string(),
+            package: filed_package.to_string(),
+            upstream_version: entry.upstream_version.clone(),
+        });
         entry.status = "done".to_string();
         entry.lock = None;
         // The action reconciled: the SR landed, so the intent
@@ -4989,8 +5284,184 @@ impl Queue {
         entry.action_intent = None;
         entry.pending_filing = None;
         entry.testing = false;
+        // The SR landed, so the old decline no longer applies:
+        // without the clear the next poll parks the freshly-filed
+        // entry citing the old decline (#731).
+        entry.declined_filing = None;
         entry.updated_at = now_iso();
+        // Track the filing in the submission baseline (#766,
+        // plusky CR2): the delta watch takes the baseline before
+        // the submitter files in the cycle, so a filing lands
+        // after the baseline was taken — and if the SR is
+        // declined before the next poll it never appears in any
+        // open listing, so the baseline never adopts it, no
+        // final-state read is ever scheduled, the decline is
+        // never recorded, and the same version files again.
+        // Recording the handle here (incoming leg: a direct
+        // filing targets a devel project, never Factory) makes
+        // the next poll resolve it: still open, the discovery
+        // upserts the record and the states match ("open");
+        // declined, the delta watch reads the final state and
+        // records the decline once; a failed read retains the
+        // handle and defers the filing like any other failed
+        // final-state read. Only a numeric OBS id on a named
+        // instance: a Gitea PR id carries no OBS handle (and the
+        // prs leg reads no final state), and an unresolvable
+        // alias ("") names no instance the delta watch observes.
+        // No baseline yet means the delta watch has not
+        // established one — it runs before the submitter, so
+        // this fires only outside a normal cycle; the filing
+        // stays untracked and the open listing may still adopt
+        // it.
+        if !obs_instance.is_empty() && sr_id.parse::<u64>().is_ok() {
+            match self.submission_baseline.as_mut() {
+                Some(baseline) => {
+                    baseline.incoming.insert(
+                        SubmissionBaseline::obs_handle(obs_instance, sr_id),
+                        "open".to_string(),
+                    );
+                }
+                None => {
+                    eprintln!(
+                        "delta watch: no submission baseline yet; filed SR {sr_id} untracked until the next poll adopts it"
+                    );
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// Record a declined devel filing on the entry (#731, #766): the
+    /// request that was declined, who declined it, and what they
+    /// said. `package` is the SR source package — the name the
+    /// filing went out under (the devel name when renamed, else
+    /// the entry's package). The delta watch calls this when it
+    /// observes the decline of an own filing; a foreign decline
+    /// (no matching entry) records nothing. Returns true when the
+    /// decline was recorded (or was already recorded for the same
+    /// request), false when no done, pending, or blocked entry
+    /// matches the filing — including a second observation after
+    /// the entry escalated, whose decline stays recorded. In dry-run it
+    /// returns true without recording anything (the would-do is
+    /// only logged). The entry is matched on the filing evidence
+    /// `mark_filed_for` retained — (OBS instance, request id,
+    /// filed package, filed version) — never guessed from the
+    /// entry's current state: the refresh clears the SR id before
+    /// the delta watch runs in the same cycle, and a newer version
+    /// may already have refreshed the entry. There is no fallback
+    /// match: entries filed before the evidence existed carry no
+    /// evidence, so their declines are not matched — the
+    /// dispatcher re-files once, the new filing carries evidence,
+    /// and a renewed decline matches. That one redundant re-file
+    /// is the upgrade-window cost of never guessing (and of never
+    /// letting equal numeric ids on another instance cross-match).
+    /// The recorded version is the filed one, so a late decline of
+    /// v1 never parks a v2 entry. A pending entry escalates at
+    /// once, but only when its current version is the filed
+    /// one — the dispatcher runs after the delta watch in the
+    /// cycle, so a merely-recorded decline would still re-file
+    /// this cycle, while a newer version files normally. The
+    /// escalation names the entry's own (package, instance)
+    /// identity, never the SR source package — the filed name may
+    /// be the renamed devel name, which names no entry. A done
+    /// or blocked entry is recorded only (a done entry cannot
+    /// escalate through `escalate_for`, and the immediate
+    /// escalation here is for pending entries); the refresh gate
+    /// in `Queue::add` escalates it on the next refresh attempt
+    /// for the same version.
+    /// Whether any entry carries filed evidence for this (instance,
+    /// request id, filed package) on an entry that is in progress —
+    /// the decline of a tracked filing whose entry cannot record it
+    /// right now, so the delta watch retains its handle instead of
+    /// resolving it away. Mirrors `record_declined_filing`'s
+    /// evidence match plus the one status that settles into a
+    /// recordable state: an escalated entry has settled terminally
+    /// (its decline is moot — the human owns the entry, and an
+    /// unpark deliberately overrides the decline), so retaining its
+    /// handle would re-read a decline that can never record, one
+    /// wasted OBS read per poll forever (#766, OCR on d2be2d2).
+    pub fn has_filed_filing_in_progress(&self, instance: &str, sr_id: &str, package: &str) -> bool {
+        self.entries.iter().any(|e| {
+            e.status == "in_progress"
+                && e.filed_filing.as_ref().is_some_and(|f| {
+                    f.sr_id == sr_id && f.instance == instance && f.package == package
+                })
+        })
+    }
+
+    pub fn record_declined_filing(
+        &mut self,
+        package: &str,
+        instance: &str,
+        sr_id: &str,
+        decliner: &str,
+        comment: &str,
+        dry_run: &DryRun,
+    ) -> Result<bool, QueueError> {
+        // The filed evidence only: (instance, request id, filed
+        // package) as filed — the refresh cleared the SR id, and
+        // the package may since have been renamed, so neither
+        // the entry's current SR id nor its current package
+        // names the filing. No fallback match: guessing the
+        // entry from the package alone is what parked v2 on a v1
+        // decline (#766), and an SR-id match would let equal
+        // numeric ids on another instance cross-match.
+        let at = self.entries.iter().position(|e| {
+            (e.status == "done" || e.status == "pending" || e.status == "blocked")
+                && e.filed_filing.as_ref().is_some_and(|f| {
+                    f.sr_id == sr_id && f.instance == instance && f.package == package
+                })
+        });
+        let Some(at) = at else {
+            return Ok(false);
+        };
+        // Idempotent: the same request's decline is recorded
+        // once; a second observation (another cycle's delta
+        // watch) is a no-op, never a second escalation.
+        if self.entries[at]
+            .declined_filing
+            .as_ref()
+            .is_some_and(|d| d.sr_id == sr_id)
+        {
+            return Ok(true);
+        }
+        // The filed version, not the entry's current one: the
+        // entry may already have refreshed to a newer version.
+        let filed_version = self.entries[at]
+            .filed_filing
+            .as_ref()
+            .map(|f| f.upstream_version.clone())
+            .unwrap_or_else(|| self.entries[at].upstream_version.clone());
+        let declined = DeclinedFiling {
+            sr_id: sr_id.to_string(),
+            decliner: decliner.to_string(),
+            comment: comment.to_string(),
+            upstream_version: filed_version.clone(),
+        };
+        let reason = declined.escalation_reason();
+        if !dry_run.allow(&format!(
+            "record declined filing obs:{sr_id} for {package}: {reason}"
+        )) {
+            return Ok(true);
+        }
+        // A pending entry escalates at once (see the doc
+        // comment), but only for the filed version:
+        // `escalate_for` carries the notification and the
+        // journal with it. A done entry is recorded only, and a
+        // newer version is never parked by an old decline.
+        if self.entries[at].status == "pending"
+            && compare_evr(&filed_version, &self.entries[at].upstream_version) == Ordering::Equal
+        {
+            // The entry's own identity: the SR source package may
+            // be the renamed devel name, which names no entry.
+            let entry_package = self.entries[at].package.clone();
+            let entry_instance = self.entries[at].instance.clone();
+            self.escalate_for(&entry_package, &entry_instance, &reason, dry_run)?;
+        }
+        let entry = &mut self.entries[at];
+        entry.declined_filing = Some(declined);
+        entry.updated_at = now_iso();
+        Ok(true)
     }
 
     /// Record the filing the worker handed to the submitter queue
@@ -5902,6 +6373,11 @@ impl Queue {
             // again.
             entry.escalation_notified = None;
             entry.escalation_pending = None;
+            // The human decision overrides the decline too: the
+            // decline record clears with the escalation, or the
+            // next poll refresh gate re-escalates the entry and
+            // undoes the decision before any work happens (#731).
+            entry.declined_filing = None;
             let to = Self::board_phase(&self.entries[at]);
             let mut journal =
                 QueueEvent::now(package, &instance, from, to, "resolved", &decided_by);
@@ -6544,22 +7020,25 @@ impl Queue {
                         "cannot create {package}: the same work item is already in flight"
                     )));
                 }
-                if let Some(existing) = self
-                    .entries
-                    .iter()
-                    .find(|e| e.matches_work_item(package, instance))
-                {
+                // The scan covers every entry for the work item,
+                // not just the first: `matches_work_item` wildcards
+                // on an empty instance, so a non-escalated entry in
+                // front must not shadow an escalated one behind it
+                // (#766, OCR on f181cbe) — otherwise the dry run
+                // reports a would-create while the live path
+                // refuses through `add`.
+                let upstream = event.upstream_version.as_deref().unwrap_or_default();
+                if self.entries.iter().any(|e| {
+                    e.matches_work_item(package, instance)
+                        && e.status == "escalated"
+                        && compare_evr(&e.upstream_version, upstream) == Ordering::Equal
+                }) {
                     // No Hotfix exception, unlike `add`: event
                     // creation is always Routine, so a Hotfix
                     // refresh can never arrive here.
-                    let upstream = event.upstream_version.as_deref().unwrap_or_default();
-                    if existing.status == "escalated"
-                        && compare_evr(&existing.upstream_version, upstream) == Ordering::Equal
-                    {
-                        return Err(QueueError(format!(
-                            "cannot create {package}: the same work item is already in flight"
-                        )));
-                    }
+                    return Err(QueueError(format!(
+                        "cannot create {package}: the same work item is already in flight"
+                    )));
                 }
             }
             _ => {}
@@ -12241,7 +12720,8 @@ mod tests {
         let fingerprint = q.reviews()[0]
             .testing_review_fingerprint()
             .expect("held with a snapshot");
-        q.mark_filed_for("foo", "", "1", &live()).unwrap();
+        q.mark_filed_for("foo", "", "1", "", "foo", &live())
+            .unwrap();
         assert_eq!(q.find("foo").unwrap().status, "done");
         q.record_handoff_decision(
             "foo",
@@ -12410,7 +12890,8 @@ mod tests {
             .unwrap();
         // Done: the filing landed, the handoff is retained, the
         // decision must not land.
-        q.mark_filed_for("foo", "", "1", &live()).unwrap();
+        q.mark_filed_for("foo", "", "1", "", "foo", &live())
+            .unwrap();
         assert_eq!(q.find("foo").unwrap().status, "done");
         let err = q
             .record_handoff_decision(
@@ -14467,6 +14948,1538 @@ mod tests {
         assert_eq!(refreshed.escalated_at, None);
         drop(q);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declined_filing_recorded_on_done_entry_by_sr_id() {
+        // Filed -> declined: the decline is recorded on the done
+        // entry (matched by its filed SR id) and the entry stays
+        // done — the refresh gate escalates it on the next
+        // refresh attempt for the same version.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(declined.comment, "please fix the spec");
+        assert_eq!(declined.upstream_version, "2.0");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declined_filing_escalates_pending_entry() {
+        // The live flow: the poll refreshes the done entry to
+        // pending (clearing the SR id) before the delta watch
+        // observes the decline, so the decline is matched by
+        // package and the pending entry escalates at once — the
+        // dispatcher runs after the delta watch in the cycle.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.status, "pending");
+        assert_eq!(refreshed.sr_id, None);
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry
+            .escalation_reason
+            .as_ref()
+            .unwrap()
+            .contains("devel SR 1400001 declined by carol"));
+        assert!(entry.declined_filing.is_some());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declined_filing_for_unknown_package_records_nothing() {
+        // A foreign decline creates nothing: no entry matches
+        // the filing, so nothing is recorded and nothing
+        // escalates.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert!(!q
+            .record_declined_filing("foo", "", "1400001", "carol", "nope", &live())
+            .unwrap());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declined_filing_is_idempotent_for_the_same_request() {
+        // A second observation of the same decline (another
+        // cycle's delta watch) records nothing twice. Pinned on
+        // `updated_at` under a controlled clock: the first call
+        // stamps the record at T; the second call must leave the
+        // stamp at T. Without the guard the second call rewrites
+        // the record and re-stamps it at T+100. A done entry is
+        // the case the guard guards — a pending entry escalates
+        // on the first call, so the second call finds no
+        // done/pending entry at all.
+        use crate::observer::PinnedToday;
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        let clock = PinnedToday::pin_at_instant(1_700_000_000);
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let stamped = q.find("foo").unwrap().updated_at.clone();
+        assert_eq!(stamped, "1700000000");
+        drop(clock);
+        let _clock = PinnedToday::pin_at_instant(1_700_000_100);
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert!(entry.declined_filing.is_some());
+        assert_eq!(entry.updated_at, stamped);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_refresh_parks_declined_same_version() {
+        // The acceptance case: filed -> declined -> next poll
+        // does not re-file the same version blind. The refresh
+        // escalates the entry instead of returning it pending.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let skipped = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(skipped.is_none());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry
+            .escalation_reason
+            .as_ref()
+            .unwrap()
+            .contains("devel SR 1400001 declined by carol"));
+        assert!(entry.declined_filing.is_some());
+        // A further poll for the same version stays parked on
+        // the escalation, like any escalated entry.
+        let skipped = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(skipped.is_none());
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn unpark_clears_decline_record() {
+        // Arm A of the OCR NO-GO: a human unpark must
+        // clear the decline record, or the next poll refresh gate
+        // re-escalates the entry and undoes the decision before
+        // any work happens.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let skipped = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(skipped.is_none());
+        assert_eq!(q.find("foo").unwrap().status, "escalated");
+        assert!(q
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new(
+                    "decline-review",
+                    "re-file: the decline was for a stale spec",
+                    "tom",
+                    None,
+                    None,
+                ),
+                &live(),
+            )
+            .unwrap());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.declined_filing, None);
+        // No refresh assertion here: a pending entry is in-flight,
+        // so `add` returns None for it by design — the refresh that
+        // would re-escalate a stale record is the done-entry path,
+        // covered by mark_filed_clears_decline_record. The unpark's
+        // observable is the cleared record itself.
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mark_filed_clears_decline_record() {
+        // Arm B of the OCR NO-GO: filing must clear
+        // the decline record, or the next poll parks the
+        // freshly-filed entry citing the old decline — including
+        // when the new SR is accepted.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        assert!(q.find("foo").unwrap().declined_filing.is_some());
+        q.mark_filed_for("foo", "", "1400002", "", "foo", &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert_eq!(entry.sr_id.as_deref(), Some("1400002"));
+        assert_eq!(entry.declined_filing, None);
+        // A further poll for the same version refreshes instead
+        // of parking the freshly-filed entry.
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_some());
+        assert_eq!(refreshed.unwrap().status, "pending");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_refresh_hotfix_declined_entry_refreshes() {
+        // The Hotfix carve-out of the OCR NO-GO: a
+        // declined Hotfix entry re-enqueue refreshes instead of
+        // re-escalating — no handoff decision unparks a Hotfix
+        // entry, so the gate would park the fix work forever.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Hotfix,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        assert!(q.find("foo").unwrap().declined_filing.is_some());
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Hotfix,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_some());
+        assert_eq!(refreshed.unwrap().status, "pending");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_refresh_clears_decline_for_newer_version() {
+        // A newer upstream version still refreshes normally: the
+        // decline was for the old version's filing, so it clears
+        // with the escalation and the entry goes pending.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "2.0",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.status, "pending");
+        assert_eq!(refreshed.declined_filing, None);
+        assert_eq!(refreshed.escalation_reason, None);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declined_filing_loads_from_queue_files_without_the_field() {
+        // Backward compatibility: a queue file written before
+        // this field existed loads with no decline recorded.
+        let entry: QueueEntry = serde_json::from_value(serde_json::json!({
+            "package": "foo",
+            "factory_version": "1.9",
+            "upstream_version": "2.0",
+            "status": "done",
+            "created_at": "2026-12-16T00:00:00Z",
+            "updated_at": "2026-12-16T00:00:00Z",
+        }))
+        .unwrap();
+        assert_eq!(entry.declined_filing, None);
+        // And a decline round-trips through the store shape.
+        let mut entry = entry;
+        entry.declined_filing = Some(DeclinedFiling {
+            sr_id: "1400001".to_string(),
+            decliner: "carol".to_string(),
+            comment: "please fix the spec".to_string(),
+            upstream_version: "2.0".to_string(),
+        });
+        let back: QueueEntry =
+            serde_json::from_value(serde_json::to_value(&entry).unwrap()).unwrap();
+        assert_eq!(back.declined_filing, entry.declined_filing);
+        // A dry run records nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        assert!(q
+            .record_declined_filing("foo", "", "1400001", "carol", "please fix the spec", &dry())
+            .unwrap());
+        assert_eq!(q.find("foo").unwrap().declined_filing, None);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declined_filing_matches_filed_source_package_after_rename() {
+        // #766 (OCR F1): the SR went out under the renamed devel
+        // name, so the decline arrives under that name — the
+        // evidence carries the filed source package, not the
+        // entry's Factory name. A decline under the Factory name
+        // matches nothing.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed_for("foo", "", "1400001", "api", "foo-renamed", &live())
+            .unwrap();
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.status, "pending");
+        assert_eq!(refreshed.sr_id, None);
+        assert!(!q
+            .record_declined_filing(
+                "foo",
+                "api",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        assert!(q
+            .record_declined_filing(
+                "foo-renamed",
+                "api",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.upstream_version, "2.0");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declined_filing_colliding_ids_across_instances_match_only_their_instance() {
+        // #766: the same numeric SR id on two OBS instances is
+        // two filings — a decline on one must not touch the
+        // other's entry.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        for instance in ["a", "b"] {
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            );
+            entry.instance = instance.to_string();
+            q.add(entry, DedupChecks::none(), &live()).unwrap();
+            q.mark_filed_for("foo", instance, "1400001", instance, "foo", &live())
+                .unwrap();
+        }
+        // The "b" entry refreshes to pending (clearing the SR
+        // id); the "a" entry stays done on the same number.
+        let mut refreshed = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        refreshed.instance = "b".to_string();
+        let refreshed = q
+            .add(refreshed, DedupChecks::none(), &live())
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.status, "pending");
+        assert_eq!(refreshed.sr_id, None);
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "b",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let filed_a = q.entries().iter().find(|e| e.instance == "a").unwrap();
+        assert_eq!(filed_a.status, "done");
+        assert_eq!(filed_a.declined_filing, None);
+        let filed_b = q.entries().iter().find(|e| e.instance == "b").unwrap();
+        assert_eq!(filed_b.status, "escalated");
+        assert_eq!(filed_b.declined_filing.as_ref().unwrap().sr_id, "1400001");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declined_filing_ignores_pre_evidence_entry_without_filed_evidence() {
+        // #766 (OCR F2): there is no fallback match. An entry
+        // filed before the evidence existed carries no evidence,
+        // so its decline is not matched — the dispatcher re-files
+        // once, the new filing carries evidence, and a renewed
+        // decline matches. Never guessing also closes the
+        // cross-instance collision the legacy SR-id match kept.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.status = "done".to_string();
+        entry.sr_id = Some("1400001".to_string());
+        entry.filed_filing = None;
+        q.add(entry, DedupChecks::none(), &live()).unwrap();
+        assert!(!q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert_eq!(entry.declined_filing, None);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn filed_filing_survives_refresh_and_loads_from_queue_files_without_the_field() {
+        // Backward compatibility: a queue file written before
+        // this field existed loads with no evidence recorded —
+        // and evidence round-trips through the store shape.
+        let entry: QueueEntry = serde_json::from_value(serde_json::json!({
+            "package": "foo",
+            "factory_version": "1.9",
+            "upstream_version": "2.0",
+            "status": "done",
+            "created_at": "2026-12-16T00:00:00Z",
+            "updated_at": "2026-12-16T00:00:00Z",
+        }))
+        .unwrap();
+        assert_eq!(entry.filed_filing, None);
+        let mut entry = entry;
+        entry.filed_filing = Some(FiledFiling {
+            instance: "api".to_string(),
+            sr_id: "1400001".to_string(),
+            package: "foo".to_string(),
+            upstream_version: "2.0".to_string(),
+        });
+        let back: QueueEntry =
+            serde_json::from_value(serde_json::to_value(&entry).unwrap()).unwrap();
+        assert_eq!(back.filed_filing, entry.filed_filing);
+        // And a refresh keeps the evidence while clearing the SR id.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.sr_id, None);
+        assert_eq!(refreshed.filed_filing.as_ref().unwrap().sr_id, "1400001");
+        assert_eq!(
+            refreshed.filed_filing.as_ref().unwrap().upstream_version,
+            "2.0"
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn mark_filed_for_tracks_filed_sr_in_submission_baseline() {
+        // #766 (plusky CR2): a filing lands after the delta watch
+        // took the baseline, so the filing itself must track the
+        // handle — otherwise a decline before the next poll is
+        // never observed and the same version files again.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.set_submission_baseline(
+            SubmissionBaseline {
+                outgoing: BTreeMap::new(),
+                incoming: BTreeMap::new(),
+                prs: BTreeMap::new(),
+                updated_at: "2026-12-02T00:00:00Z".to_string(),
+                ..Default::default()
+            },
+            &live(),
+        );
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed_for("foo", "", "1400001", "api", "foo", &live())
+            .unwrap();
+        // The filed SR is tracked as an open incoming handle.
+        assert_eq!(
+            q.submission_baseline()
+                .unwrap()
+                .incoming
+                .get("api::obs:1400001")
+                .map(String::as_str),
+            Some("open")
+        );
+        // A Gitea PR id carries no OBS handle: the prs leg reads
+        // no final state, so tracking it as an OBS handle would
+        // only fabricate a resolve.
+        q.add(
+            QueueEntry::new(
+                "bar",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed_for("bar", "", "gitea:owner/repo#12", "api", "bar", &live())
+            .unwrap();
+        // An unresolvable filing alias names no instance the
+        // delta watch observes.
+        q.add(
+            QueueEntry::new(
+                "baz",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed_for("baz", "", "1400002", "", "baz", &live())
+            .unwrap();
+        assert_eq!(q.submission_baseline().unwrap().incoming.len(), 1);
+        // No baseline yet: the filing records (the evidence is
+        // there) but tracks no handle — and never panics.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        assert_eq!(q.submission_baseline(), None);
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed_for("foo", "", "1400001", "api", "foo", &live())
+            .unwrap();
+        assert_eq!(q.submission_baseline(), None);
+        assert!(q
+            .find("foo")
+            .unwrap()
+            .filed_filing
+            .as_ref()
+            .is_some_and(|f| f.sr_id == "1400001"));
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declined_filing_late_v1_decline_after_v2_arrives_does_not_park_v2() {
+        // #766: the decline of v1 observed after v2 refreshed the
+        // entry must not park v2 — the decline is recorded for
+        // the filed version, and the pending v2 entry stays
+        // pending and files normally.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "2.0",
+                    "2.1",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(refreshed.status, "pending");
+        assert_eq!(refreshed.sr_id, None);
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert_eq!(entry.escalation_reason, None);
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.upstream_version, "2.0");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_refresh_parks_declined_done_entry_notifies_and_journals() {
+        // #766 (OCR F2): the done-entry park in the refresh gate
+        // notifies and journals like `escalate_for` — a decline
+        // observed while the entry is still done must not
+        // escalate silently.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.set_notifier(Notifier::with_urls(
+            Some("https://discord.example/hook".to_string()),
+            Some("https://slack.example/hook".to_string()),
+            Arc::new(
+                FakeHttpClient::new()
+                    .with_post("https://discord.example/hook", "")
+                    .with_post("https://slack.example/hook", ""),
+            ),
+        ));
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        // Still done: recorded only, no notification yet.
+        assert_eq!(q.find("foo").unwrap().status, "done");
+        assert!(q.find("foo").unwrap().escalation_pending.is_none());
+        // The poll refreshes the done entry for the same version:
+        // the gate escalates, notifies, and journals.
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.escalation_pending.is_some());
+        let journal = entry.events.last().unwrap();
+        assert_eq!(journal.event, "escalated");
+        assert_eq!(journal.to, "waiting-user");
+        assert!(journal
+            .blocker
+            .as_ref()
+            .unwrap()
+            .contains("devel SR 1400001 declined by carol"));
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declined_filing_records_on_blocked_entry_without_escalating() {
+        // #766 (OCR F3): a filed entry can reach "blocked" (a
+        // board event moves it there); its decline is recorded,
+        // not dropped — the entry stays blocked until a refresh
+        // for the same version escalates it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.mark_filed("foo", "1400001", &live()).unwrap();
+        q.set_status("foo", "blocked", &live()).unwrap();
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "blocked");
+        assert_eq!(entry.declined_filing.as_ref().unwrap().sr_id, "1400001");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_refresh_parks_declined_entry_shadowed_by_another_instance() {
+        // #766 (OCR F3): the refresh gate scans every entry for
+        // the work item — a non-declined entry in front must not
+        // shadow a declined one behind it, since
+        // `matches_work_item` wildcards on an empty instance.
+        // Both entries are filed (done): a pending front entry
+        // would skip the refresh in `in_flight_for` before the
+        // gate is ever reached.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut first = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        first.instance = "a".to_string();
+        q.add(first, DedupChecks::none(), &live()).unwrap();
+        let mut second = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        second.instance = "b".to_string();
+        q.add(second, DedupChecks::none(), &live()).unwrap();
+        // The front entry must be done, not pending: `in_flight_for`
+        // skips the refresh before the gate when a matching entry
+        // is pending or in progress, so the shadow only bites
+        // between two filed entries.
+        q.mark_filed_for("foo", "a", "1400002", "api", "foo", &live())
+            .unwrap();
+        q.mark_filed_for("foo", "b", "1400001", "api", "foo", &live())
+            .unwrap();
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "api",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        // A poll refresh (no instance stamp) matches both entries;
+        // the gate must park the declined one behind, not stop at
+        // the non-declined one in front.
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none());
+        let first = q.entries().iter().find(|e| e.instance == "a").unwrap();
+        assert_eq!(first.status, "done");
+        let second = q.entries().iter().find(|e| e.instance == "b").unwrap();
+        assert_eq!(second.status, "escalated");
+        assert_eq!(second.declined_filing.as_ref().unwrap().sr_id, "1400001");
+        // The escalated sibling's journal carries its own
+        // instance, not the incoming wildcard's (#766): the
+        // refresh entry has no instance stamp, so an event built
+        // from it would journal the escalation under "".
+        assert!(second
+            .events
+            .iter()
+            .filter(|event| event.event == "escalated")
+            .all(|event| event.instance == "b"));
+        // A second poll refresh for the same version must not
+        // re-escalate the already-parked sibling: the widened
+        // park check sees it behind the front entry, and the
+        // declined gate returns without mutation for an already
+        // parked match — no reset escalated_at, no second journal
+        // event (#766, plusky CR 6386493844). The journal length
+        // is the discriminating check: escalated_at has second
+        // precision, so a same-second re-escalation would read
+        // equal anyway.
+        let escalated_at = second.escalated_at.clone();
+        let journal_len = second.events.len();
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none());
+        let first = q.entries().iter().find(|e| e.instance == "a").unwrap();
+        assert_eq!(first.status, "done");
+        let second = q.entries().iter().find(|e| e.instance == "b").unwrap();
+        assert_eq!(second.status, "escalated");
+        assert_eq!(second.escalated_at, escalated_at);
+        assert_eq!(second.events.len(), journal_len);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_refresh_parks_shadowed_escalated_sibling() {
+        // #766 (plusky CR 6386493844): the escalated park scans
+        // every entry for the work item, not just the first — a
+        // non-declined entry in front must not shadow an escalated
+        // one behind it, since `matches_work_item` wildcards on an
+        // empty instance. Otherwise a wildcard refresh refreshes
+        // the done front entry and re-files the same version the
+        // sibling was escalated for. The sibling escalates for a
+        // non-decline reason (blocked package), so no declined
+        // filing exists and only the park check can see it.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut first = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        first.instance = "a".to_string();
+        q.add(first, DedupChecks::none(), &live()).unwrap();
+        let mut second = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        second.instance = "b".to_string();
+        q.add(second, DedupChecks::none(), &live()).unwrap();
+        q.mark_filed_for("foo", "a", "1400002", "api", "foo", &live())
+            .unwrap();
+        q.escalate_for("foo", "b", "blocked: needs a human", &live())
+            .unwrap();
+        // A poll refresh (no instance stamp) matches both entries;
+        // the park must see the escalated one behind, not stop at
+        // the done one in front.
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none());
+        let first = q.entries().iter().find(|e| e.instance == "a").unwrap();
+        assert_eq!(first.status, "done");
+        let second = q.entries().iter().find(|e| e.instance == "b").unwrap();
+        assert_eq!(second.status, "escalated");
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_refresh_escalates_every_declined_sibling() {
+        // #766 (OCR on f181cbe): the declined gate escalated only
+        // the first declined match, then returned — with two done
+        // siblings carrying same-version declines, the second was
+        // never escalated: the next refresh parks on the first
+        // sibling before the gate runs, so the second stays done
+        // with a decline record and no notification or journal
+        // event. One refresh escalates every declined match.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut first = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        first.instance = "a".to_string();
+        q.add(first, DedupChecks::none(), &live()).unwrap();
+        let mut second = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        second.instance = "b".to_string();
+        q.add(second, DedupChecks::none(), &live()).unwrap();
+        q.mark_filed_for("foo", "a", "1400002", "api", "foo", &live())
+            .unwrap();
+        q.mark_filed_for("foo", "b", "1400001", "api", "foo", &live())
+            .unwrap();
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "api",
+                "1400002",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "api",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        // A poll refresh (no instance stamp) matches both entries;
+        // the gate must escalate both declined siblings.
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none());
+        let first = q.entries().iter().find(|e| e.instance == "a").unwrap();
+        assert_eq!(first.status, "escalated");
+        assert_eq!(first.declined_filing.as_ref().unwrap().sr_id, "1400002");
+        assert_eq!(
+            first
+                .events
+                .iter()
+                .filter(|event| event.event == "escalated")
+                .count(),
+            1
+        );
+        // Each sibling's journal carries its own instance, not
+        // the incoming wildcard's (#766): the refresh entry has
+        // no instance stamp, so an event built from it would
+        // journal both escalations under "".
+        assert!(first
+            .events
+            .iter()
+            .filter(|event| event.event == "escalated")
+            .all(|event| event.instance == "a"));
+        let second = q.entries().iter().find(|e| e.instance == "b").unwrap();
+        assert_eq!(second.status, "escalated");
+        assert_eq!(second.declined_filing.as_ref().unwrap().sr_id, "1400001");
+        assert_eq!(
+            second
+                .events
+                .iter()
+                .filter(|event| event.event == "escalated")
+                .count(),
+            1
+        );
+        assert!(second
+            .events
+            .iter()
+            .filter(|event| event.event == "escalated")
+            .all(|event| event.instance == "b"));
+        // A second refresh mutates neither: the park holds.
+        let first_journal = first.events.len();
+        let second_journal = second.events.len();
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none());
+        let first = q.entries().iter().find(|e| e.instance == "a").unwrap();
+        assert_eq!(first.status, "escalated");
+        assert_eq!(first.events.len(), first_journal);
+        let second = q.entries().iter().find(|e| e.instance == "b").unwrap();
+        assert_eq!(second.status, "escalated");
+        assert_eq!(second.events.len(), second_journal);
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn add_refresh_escalates_declined_sibling_after_other_sibling_escalated() {
+        // #766 (OCR on d2be2d2): staggered timing — sibling A
+        // escalates first, and sibling B's decline is recorded
+        // after that. The escalated park check must not shadow the
+        // declined gate: a wildcard refresh still escalates B,
+        // with B's own instance in its journal.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut first = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        first.instance = "a".to_string();
+        q.add(first, DedupChecks::none(), &live()).unwrap();
+        let mut second = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        second.instance = "b".to_string();
+        q.add(second, DedupChecks::none(), &live()).unwrap();
+        q.mark_filed_for("foo", "a", "1400002", "api", "foo", &live())
+            .unwrap();
+        q.mark_filed_for("foo", "b", "1400001", "api", "foo", &live())
+            .unwrap();
+        // Sibling A escalates through the declined gate on the
+        // first refresh.
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "api",
+                "1400002",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none());
+        let first = q.entries().iter().find(|e| e.instance == "a").unwrap();
+        assert_eq!(first.status, "escalated");
+        let second = q.entries().iter().find(|e| e.instance == "b").unwrap();
+        assert_eq!(second.status, "done");
+        // Sibling B's decline is recorded only now, after A
+        // escalated — the staggered case.
+        assert!(q
+            .record_declined_filing(
+                "foo",
+                "api",
+                "1400001",
+                "carol",
+                "please fix the spec",
+                &live()
+            )
+            .unwrap());
+        // A wildcard refresh must still escalate B: the park
+        // check sees escalated A, but B's decline needs the gate.
+        let refreshed = q
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &Target::Factory,
+                    UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &live(),
+            )
+            .unwrap();
+        assert!(refreshed.is_none());
+        let first = q.entries().iter().find(|e| e.instance == "a").unwrap();
+        assert_eq!(first.status, "escalated");
+        let second = q.entries().iter().find(|e| e.instance == "b").unwrap();
+        assert_eq!(second.status, "escalated");
+        assert_eq!(second.declined_filing.as_ref().unwrap().sr_id, "1400001");
+        assert_eq!(
+            second
+                .events
+                .iter()
+                .filter(|event| event.event == "escalated")
+                .count(),
+            1
+        );
+        assert!(second
+            .events
+            .iter()
+            .filter(|event| event.event == "escalated")
+            .all(|event| event.instance == "b"));
+        drop(q);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn declined_escalation_reason_is_one_line_and_bounded() {
+        // The decline comment is untrusted input: the reason
+        // never carries a newline or an unbounded comment.
+        let declined = DeclinedFiling {
+            sr_id: "1400001".to_string(),
+            decliner: "carol".to_string(),
+            comment: "please fix the spec
+second line
+third"
+                .to_string(),
+            upstream_version: "2.0".to_string(),
+        };
+        let reason = declined.escalation_reason();
+        assert!(!reason.contains('\n'));
+        assert!(!reason.contains('\r'));
+        assert!(reason.contains("devel SR 1400001 declined by carol"));
+        let long = DeclinedFiling {
+            sr_id: "1400001".to_string(),
+            decliner: "carol".to_string(),
+            comment: "x".repeat(500),
+            upstream_version: "2.0".to_string(),
+        };
+        assert!(long.escalation_reason().len() < 300);
+        let empty = DeclinedFiling {
+            sr_id: "1400001".to_string(),
+            decliner: "carol".to_string(),
+            comment: String::new(),
+            upstream_version: "2.0".to_string(),
+        };
+        assert_eq!(
+            empty.escalation_reason(),
+            "devel SR 1400001 declined by carol"
+        );
     }
 
     #[test]
@@ -17763,7 +19776,8 @@ mod tests {
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
         q.record_action_intent("foo", "file SR for foo", &live())
             .unwrap();
-        q.mark_filed_for("foo", "", "1400001", &live()).unwrap();
+        q.mark_filed_for("foo", "", "1400001", "", "foo", &live())
+            .unwrap();
         let entry = q.find("foo").unwrap();
         assert_eq!(entry.status, "done");
         assert_eq!(entry.sr_id.as_deref(), Some("1400001"));
@@ -17816,7 +19830,8 @@ mod tests {
         );
         drop(q);
         let mut q = Queue::open(&path).unwrap();
-        q.mark_filed_for("foo", "", "1400001", &live()).unwrap();
+        q.mark_filed_for("foo", "", "1400001", "", "foo", &live())
+            .unwrap();
         assert!(q.find("foo").unwrap().action_intent.is_none());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
