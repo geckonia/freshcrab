@@ -2072,7 +2072,7 @@ mod tests {
     }
 
     fn tmpdir() -> tempfile::TempDir {
-        tempfile::tempdir().unwrap()
+        crate::test_support::test_tempdir().unwrap()
     }
 
     #[test]

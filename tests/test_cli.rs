@@ -13,8 +13,8 @@ use std::process::{Command, Stdio};
 fn empty_home() -> &'static std::path::Path {
     static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     HOME.get_or_init(|| {
-        let dir =
-            std::env::temp_dir().join(format!("freshcrab-test-cli-home-{}.d", std::process::id()));
+        let dir = freshcrab::test_support::test_tmp_root()
+            .join(format!("freshcrab-test-cli-home-{}.d", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
     })
@@ -82,7 +82,7 @@ fn bare_packages_fails_on_stderr_with_exit_two_and_empty_stdout() {
 fn packages_dot_segment_refused_with_exit_one() {
     // `--packages .` is refused at use, before the collectors run:
     // a dot segment would request Repology `/project/.`.
-    let config_path = std::env::temp_dir().join(format!(
+    let config_path = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-packages-{}.yaml",
         std::process::id()
     ));
@@ -483,7 +483,7 @@ fn hygiene_config_missing_value_is_an_error() {
 fn prioritize_missing_config_is_refused_and_creates_nothing() {
     // `prioritize` requires an existing config.yaml: a missing
     // file is an error, never an auto-created one.
-    let config_path = std::env::temp_dir().join(format!(
+    let config_path = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-prioritize-missing-{}.yaml",
         std::process::id()
     ));
@@ -513,7 +513,7 @@ fn prioritize_missing_config_is_refused_and_creates_nothing() {
 fn prioritize_existing_config_stores_the_override() {
     // Positive control for the missing-config refusal: with an
     // existing config, the override is stored and printed.
-    let config_path = std::env::temp_dir().join(format!(
+    let config_path = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-prioritize-present-{}.yaml",
         std::process::id()
     ));
@@ -630,7 +630,7 @@ fn status_ignores_missing_config() {
     // The run is cwd-based: no --config is passed, so the
     // missing file is the default config.yaml in an empty
     // directory.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-status-missing-{}.d",
         std::process::id()
     ));
@@ -680,7 +680,7 @@ fn status_with_config(
     args: &[&str],
     config_path: &std::path::Path,
 ) -> std::process::Output {
-    let queue_path = std::env::temp_dir().join(format!(
+    let queue_path = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-status-caps-queue-{tag}-{}.json",
         std::process::id()
     ));
@@ -699,7 +699,7 @@ fn status_with_config(
 }
 
 fn status_caps_config(tag: &str) -> std::path::PathBuf {
-    let config_path = std::env::temp_dir().join(format!(
+    let config_path = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-status-caps-{tag}-{}.yaml",
         std::process::id()
     ));
@@ -752,7 +752,7 @@ fn status_own_config_wins_over_top_level() {
     // hygiene and daemon: the caps shown are the subcommand
     // config's, not the top-level config's.
     let config_path = status_caps_config("wins");
-    let top_path = std::env::temp_dir().join(format!(
+    let top_path = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-status-caps-top-wins-{}.yaml",
         std::process::id()
     ));
@@ -842,7 +842,7 @@ fn status_ignores_kill_switch() {
     // not block the read-only view. The run is cwd-based: no
     // --config is passed, so the paused config is the default
     // config.yaml in the run directory.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-status-kill-switch-{}.d",
         std::process::id()
     ));
@@ -901,7 +901,7 @@ fn status_ignores_unimplemented_leap_target() {
     // with exit 1.) The run is cwd-based: no --config is passed,
     // so the Leap config is the default config.yaml in the run
     // directory.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-status-leap-{}.d",
         std::process::id()
     ));
@@ -996,7 +996,7 @@ fn review_decide_ignores_invalid_packages() {
     // file), so the decision itself fails opening the queue —
     // what matters is that the failure is the queue open, never
     // the --packages validation.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-review-decide-packages-{}.d",
         std::process::id()
     ));
@@ -1029,7 +1029,7 @@ fn paused_pipeline_ignores_invalid_packages() {
     // The kill switch pauses the pipeline before --packages is
     // ever read: an invalid entry must not block the paused
     // envelope exit.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-paused-packages-{}.d",
         std::process::id()
     ));
@@ -1086,7 +1086,7 @@ fn heartbeat_fixture(name: &str, entries: &str, reviews: &str) -> std::path::Pat
     // One directory per test: the tests run in parallel in one
     // process, so a shared directory would race on the same
     // queue.json and its lock file.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-heartbeat-{name}-{}.d",
         std::process::id()
     ));
@@ -1584,7 +1584,7 @@ fn clear_backoff_clears_a_corrupt_wait_through_the_cli() {
     use freshcrab::dry_run::DryRun;
     use freshcrab::queue::{DedupChecks, PendingFiling, Queue, QueueEntry, UpdateKind};
     use freshcrab::target::Target;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-clear-backoff-{}.d",
         std::process::id()
     ));
@@ -1831,7 +1831,7 @@ fn testing_with_review_decide_is_rejected() {
     // files nothing, so testing mode changes nothing. The run is
     // cwd-based (a minimal config, no queue file): the refusal
     // happens in the review-decide arm, before the queue opens.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-review-decide-testing-{}.d",
         std::process::id()
     ));
@@ -1858,7 +1858,7 @@ fn testing_with_review_decide_is_rejected() {
 fn no_testing_with_review_decide_is_rejected() {
     // `--no-testing` is refused the same way: the decision takes
     // no testing mode at all, so neither direction may pass silently.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-review-decide-no-testing-{}.d",
         std::process::id()
     ));
@@ -1893,7 +1893,7 @@ fn testing_under_dry_run_warns() {
     // every filing and holds nothing, so the testing hold never
     // engages. The run is cwd-based (a paused config): the warning
     // prints at startup, before the kill-switch exit.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-testing-dry-run-{}.d",
         std::process::id()
     ));
@@ -1919,7 +1919,7 @@ fn testing_under_dry_run_warns() {
 fn testing_under_live_does_not_warn() {
     // `--live --testing` is a real testing run: the hold engages,
     // so no warning. Same paused config as the dry-run case.
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-testing-live-{}.d",
         std::process::id()
     ));
@@ -2029,7 +2029,7 @@ fn held_foo_store(
     use freshcrab::target::Target;
     use freshcrab::worker::OcrVerdict;
     use std::collections::BTreeMap;
-    let dir = std::env::temp_dir().join(format!(
+    let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-held-{tag}-{}.d",
         std::process::id()
     ));

@@ -1220,8 +1220,8 @@ mod tests {
         static FIXTURE_COUNTER: std::sync::atomic::AtomicUsize =
             std::sync::atomic::AtomicUsize::new(0);
         let n = FIXTURE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let dir =
-            std::env::temp_dir().join(format!("freshcrab-gate-{name}-{}-{n}", std::process::id()));
+        let dir = crate::test_support::test_tmp_root()
+            .join(format!("freshcrab-gate-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("fixture dir");
         dir
@@ -1506,8 +1506,8 @@ mod tests {
 
     #[test]
     fn validate_changelog_is_unknown_for_an_unreadable_directory() {
-        let missing =
-            std::env::temp_dir().join(format!("freshcrab-gate-missing-{}", std::process::id()));
+        let missing = crate::test_support::test_tmp_root()
+            .join(format!("freshcrab-gate-missing-{}", std::process::id()));
         // The test proves the unreadable case only when the
         // directory is actually absent: a leftover from an
         // earlier run would make from_dir succeed.
@@ -1615,7 +1615,7 @@ mod tests {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let path = format!(
             "{}/freshcrab-gate-test-queue-{}-{n}.json",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         Queue::open(&path).expect("test queue")

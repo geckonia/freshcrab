@@ -414,7 +414,7 @@ mod tests {
 
     #[test]
     fn prune_removes_stale_man_pages_and_keeps_the_rest() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = freshcrab::test_support::test_tempdir().unwrap();
         let man_dir = tmp.path().join("man");
         fs::create_dir_all(&man_dir).unwrap();
         write_file(&man_dir, "freshcrab.1");
@@ -431,7 +431,7 @@ mod tests {
 
     #[test]
     fn prune_keeps_man_pages_outside_the_freshcrab_namespace() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = freshcrab::test_support::test_tempdir().unwrap();
         let man_dir = tmp.path().join("man");
         fs::create_dir_all(&man_dir).unwrap();
         write_file(&man_dir, "freshcrab.1");
@@ -447,7 +447,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn run_rejects_a_symlinked_man_dir() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = freshcrab::test_support::test_tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         let target = tmp.path().join("elsewhere");
         fs::create_dir_all(&target).unwrap();
@@ -460,7 +460,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn run_rejects_a_symlinked_completions_dir() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = freshcrab::test_support::test_tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         let target = tmp.path().join("elsewhere");
         fs::create_dir_all(&target).unwrap();
@@ -475,7 +475,7 @@ mod tests {
 
     #[test]
     fn render_man_tree_rejects_a_title_collision_with_a_hard_error() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = freshcrab::test_support::test_tempdir().unwrap();
         let man_dir = tmp.path().join("man");
         fs::create_dir_all(&man_dir).unwrap();
         // `a-b` and `a` -> `b` both render to `freshcrab-a-b.1`.
@@ -499,7 +499,7 @@ mod tests {
 
     #[test]
     fn render_man_writes_a_page_named_after_the_title() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = freshcrab::test_support::test_tempdir().unwrap();
         let man_dir = tmp.path().join("man");
         fs::create_dir_all(&man_dir).unwrap();
         render_man(&man_dir, cli_command(), "freshcrab").unwrap();
@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn prune_removes_stale_completions_and_keeps_other_files() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = freshcrab::test_support::test_tempdir().unwrap();
         let completions_dir = tmp.path().join("completions");
         fs::create_dir_all(&completions_dir).unwrap();
         write_file(&completions_dir, "freshcrab.bash");
@@ -597,7 +597,7 @@ mod tests {
 
     #[test]
     fn run_writes_a_page_per_command_and_three_completions_and_prunes_orphans_on_a_second_run() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = freshcrab::test_support::test_tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         run(root.clone()).unwrap();
         // The walk recurses into the automatic `help` subcommand, so
@@ -760,7 +760,7 @@ mod tests {
 
     #[test]
     fn run_writes_a_zsh_completion_with_one_spec_per_review_decide_value() {
-        let tmp = tempfile::tempdir().unwrap();
+        let tmp = freshcrab::test_support::test_tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         run(root.clone()).unwrap();
         let zsh = fs::read_to_string(root.join("completions").join("freshcrab.zsh")).unwrap();

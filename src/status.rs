@@ -2644,7 +2644,7 @@ mod tests {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         format!(
             "{}/freshcrab-status-test-queue-{}-{n}.json",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         )
     }
@@ -2659,7 +2659,7 @@ mod tests {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         format!(
             "{}/freshcrab-status-test-config-{}-{n}.yaml",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         )
     }
@@ -4873,7 +4873,7 @@ mod tests {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = format!(
             "{}/freshcrab-status-test-budget-{}-{n}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         std::fs::create_dir_all(&dir).unwrap();

@@ -7922,7 +7922,7 @@ pub(crate) fn unique_tmp_path(prefix: &str) -> String {
         .as_nanos();
     format!(
         "{}/freshcrab-test-{prefix}-{}-{:?}-{n}-{nanos}.json",
-        std::env::temp_dir().display(),
+        crate::test_support::test_tmp_root().display(),
         std::process::id(),
         std::thread::current().id()
     )
@@ -8585,7 +8585,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn queue_readers_distinguish_missing_files_from_lookup_errors() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let parent = dir.path().join("store");
         let path = parent.join("queue.json");
         let path = path.to_str().unwrap();
@@ -14601,7 +14601,7 @@ mod tests {
         // handover away from under it.
         let handover_path = format!(
             "{}/freshcrab-handover-finished-muse-{}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         std::fs::write(
@@ -16428,7 +16428,7 @@ mod tests {
 
     #[test]
     fn merge_disk_changes_wildcard_uses_first_disk_instance() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let path = path.to_str().unwrap();
         let mut daemon = Queue::open(path).unwrap();
@@ -17272,7 +17272,7 @@ mod tests {
         // the entry in_progress with its stale lock forever. The
         // malformed file stays for the human; the escalated entry
         // keeps no live spawn.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let handover_path = dir.path().join("run-1.json");
         std::fs::write(&handover_path, "{not json").unwrap();
         let path = tmp_path();
@@ -17316,7 +17316,7 @@ mod tests {
         // in_progress with its stale lock and spawn for the next
         // cycle instead of escalating.
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let handover_path = dir.path().join("run-1.json");
         std::fs::write(&handover_path, "{}").unwrap();
         std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -19291,7 +19291,7 @@ mod tests {
         // parked for collect.
         let handover_path = format!(
             "{}/freshcrab-handover-finished-claim-{}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         std::fs::write(
@@ -19429,7 +19429,7 @@ mod tests {
         q.entries[0].lock = Some(ItemLock::new("worker-1", now - 7200));
         let handover_path = format!(
             "{}/freshcrab-handover-finished-claim-dry-{}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         std::fs::write(
@@ -19538,7 +19538,7 @@ mod tests {
         q.entries[0].lock = Some(ItemLock::new("worker-1", now - 7200));
         let handover_path = format!(
             "{}/freshcrab-handover-finished-event-dry-{}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         std::fs::write(
@@ -19611,7 +19611,7 @@ mod tests {
         // A stale lock with a malformed handover file refuses the
         // dry-run claim like the live path (permanently
         // unreadable), and the file stays untouched.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let handover_path = dir.path().join("run-1.json");
         std::fs::write(&handover_path, "{not json").unwrap();
         let path = tmp_path();
@@ -19646,7 +19646,7 @@ mod tests {
         // dry-run claim refuses for the next cycle instead of
         // reporting a would-do, and the spawn stays put.
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let handover_path = dir.path().join("run-1.json");
         std::fs::write(&handover_path, "{}").unwrap();
         std::fs::set_permissions(&handover_path, std::fs::Permissions::from_mode(0o000)).unwrap();

@@ -93,6 +93,40 @@ pub(crate) fn token_map(host: &str, token: &str) -> HostTokens {
     HostTokens::from([(host.to_string(), Some(token.to_string()))])
 }
 
+/// Root dir for test artifacts: under the crate `target/` dir, so test
+/// queue/lock files live with the worktree (home, not /tmp) and die
+/// when the worktree is removed. Names are unique per call site and
+/// process: the shared path helpers embed the pid, a counter, the
+/// clock, and the thread id, and the tempdir helper gets a fresh
+/// random name from tempfile, so parallel test binaries sharing this
+/// root cannot collide. Falls back to the system temp dir when the
+/// worktree target dir cannot be created, so a read-only checkout
+/// still runs; panics when neither dir can be created.
+pub fn test_tmp_root() -> std::path::PathBuf {
+    static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    ROOT.get_or_init(|| {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        if std::fs::create_dir_all(&root).is_ok() {
+            return root;
+        }
+        let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
+        std::fs::create_dir_all(&fallback).expect("test temp root cannot be created");
+        fallback
+    })
+    .clone()
+}
+
+/// A self-cleaning temp dir for tests, rooted at `test_tmp_root()`:
+/// the `tempfile::TempDir` family defaults to the system temp dir, so
+/// tests use this instead of `TempDir::new()` / `tempfile::tempdir()`.
+/// The dir is removed on drop; anything surviving a kill lives under
+/// target/test-tmp with the worktree.
+pub fn test_tempdir() -> std::io::Result<tempfile::TempDir> {
+    tempfile::TempDir::new_in(test_tmp_root())
+}
+
 /// A queue store in `dir`, for tests.
 pub fn tmp_queue(dir: &Path) -> Queue {
     let path = dir.join("queue.json");
@@ -110,7 +144,7 @@ pub fn tmp_path(suffix: &str) -> String {
         .as_nanos();
     format!(
         "{}/freshcrab-test-review-{}-{:?}-{}-{n}-{nanos}.json",
-        std::env::temp_dir().display(),
+        test_tmp_root().display(),
         std::process::id(),
         std::thread::current().id(),
         suffix
@@ -1948,6 +1982,100 @@ mod tests {
     #[test]
     fn tmp_paths_are_unique() {
         assert_ne!(tmp_path("a"), tmp_path("a"));
+    }
+
+    #[test]
+    fn test_tmp_root_lives_under_the_worktree_target_dir() {
+        let root = super::test_tmp_root();
+        let worktree = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("test-tmp");
+        let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
+        assert!(
+            root == worktree || root == fallback,
+            "test temp root is neither the worktree target dir nor the fallback: {}",
+            root.display()
+        );
+        assert!(root.is_dir(), "test temp root was not created");
+    }
+
+    /// No test writes artifacts to the system temp dir directly: every
+    /// temp path goes through `test_tmp_root()` (files) or
+    /// `test_tempdir()` (self-cleaning dirs), so the files live under
+    /// target/test-tmp with the worktree. The sanctioned direct uses
+    /// are matched by line shape below (the fallback line, the
+    /// helper's own construction, and the production checkout scratch
+    /// dir), so a new direct use anywhere else still fails the scan.
+    #[test]
+    fn no_unsanctioned_system_temp_dir_use() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let forbidden = [
+            "::temp_dir",
+            "TempDir::new",
+            "::tempdir",
+            "tempfile::Builder",
+            "NamedTempFile",
+            " tempdir()",
+            " temp_dir()",
+        ];
+        let mut files = vec![];
+        collect_rs_files(&root.join("src"), &mut files);
+        collect_rs_files(&root.join("tests"), &mut files);
+        let mut offenders: Vec<String> = vec![];
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for (n, line) in text.lines().enumerate() {
+                // Comment lines cannot write files; anything else is
+                // checked whole, so a `//` inside a string literal
+                // cannot hide a call after it on the same line.
+                if line.trim_start().starts_with("//") {
+                    continue;
+                }
+                let trimmed = line.trim();
+                // Sanctioned direct uses, matched by line shape so
+                // the matchers themselves spell no forbidden token:
+                // the fallback line in `test_tmp_root()` (and the
+                // pinning test's identical line), the helper's own
+                // construction, and the production checkout scratch
+                // dir in `follow_up_write_obs` (a runtime dir,
+                // auto-deleted on drop).
+                let sanctioned = (file.ends_with("test_support.rs")
+                    && trimmed.starts_with("let fallback = ")
+                    && trimmed.contains("freshcrab-test-tmp"))
+                    || (file.ends_with("test_support.rs")
+                        && trimmed.contains("new_in(test_tmp_root())"))
+                    || (file.ends_with("review_queue.rs")
+                        && trimmed.starts_with("let dir = ")
+                        && trimmed.contains(".map_err(|e| {"));
+                if sanctioned {
+                    continue;
+                }
+                // A bare string literal spelling a forbidden pattern
+                // out is this test's own pattern list, not a use.
+                if forbidden.iter().any(|pat| trimmed == format!("\"{pat}\",")) {
+                    continue;
+                }
+                if forbidden.iter().any(|pat| line.contains(pat)) {
+                    offenders.push(format!("{}:{}: {line}", file.display(), n + 1));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "direct system temp dir use (route through test_tmp_root/test_tempdir):\n{}",
+            offenders.join("\n")
+        );
+    }
+
+    fn collect_rs_files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rs_files(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
     }
 
     #[test]

@@ -337,7 +337,7 @@ fn validator_live_proof() {
     // is asked of the acting identity, so the authority gate is
     // the only gate left that can stop the record before planning.
     // The queue store holds only the seeded records.
-    let path = env::temp_dir().join(format!(
+    let path = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-validator-live-proof-{}-{}.json",
         std::process::id(),
         now_unix()

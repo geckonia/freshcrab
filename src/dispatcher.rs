@@ -2519,7 +2519,6 @@ mod tests {
     use geectl::error::{ErrorKind, GeectlError};
     use geectl::gitea::PoolResolution;
     use geectl::pull_request::{PullRequestRef, Submitted};
-    use std::env;
     use std::fs;
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2534,7 +2533,7 @@ mod tests {
             .as_nanos();
         format!(
             "{}/freshcrab-test-dispatch-{}-{:?}-{n}-{nanos}.json",
-            env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id(),
             std::thread::current().id()
         )
@@ -7369,7 +7368,7 @@ mod tests {
     }
 
     fn observer_dir() -> tempfile::TempDir {
-        tempfile::tempdir().unwrap()
+        crate::test_support::test_tempdir().unwrap()
     }
 
     /// Queue two routine entries in `dir`'s queue file, for the
@@ -8371,7 +8370,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = format!(
             "{}/freshcrab-dispatch-save-fail-{}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         // A crashed earlier run may have left the dir read-only:
@@ -8440,12 +8439,12 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = format!(
             "{}/freshcrab-dispatch-spawn-fail-{}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         let handover_path = format!(
             "{}/freshcrab-handover-run-1-{}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         if std::path::Path::new(&dir).exists() {
@@ -8518,7 +8517,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = format!(
             "{}/freshcrab-dispatch-spawn-fail-opencode-{}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         if std::path::Path::new(&dir).exists() {
@@ -8582,7 +8581,7 @@ mod tests {
         let path = tmp_path();
         let handover_path = format!(
             "{}/freshcrab-handover-run-2-{}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         fs::write(&handover_path, "{}").unwrap();

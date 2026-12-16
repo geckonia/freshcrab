@@ -2320,12 +2320,12 @@ mod tests {
         // removal swallows NotFound.
         let dry_path = format!(
             "{}/freshcrab-handover-orphan-dry-{}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         let live_path = format!(
             "{}/freshcrab-handover-orphan-live-{}",
-            std::env::temp_dir().display(),
+            crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
         std::fs::write(&dry_path, "{}").unwrap();
@@ -2857,7 +2857,7 @@ mod tests {
 
     #[test]
     fn execute_writes_a_valid_handover_and_parks() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let executor = HandoverExecutor::new(
             dir.path().to_path_buf(),
             Some(muse_agent()),
@@ -2916,7 +2916,7 @@ mod tests {
 
     #[test]
     fn execute_writes_an_external_handover_with_the_configured_grader() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let executor = HandoverExecutor::new(
             dir.path().to_path_buf(),
             Some(external_agent()),
@@ -2965,7 +2965,7 @@ mod tests {
         // defaults (`config.yaml` / `queue.json`); the watcher
         // container's cwd is not the daemon's, so the written
         // file and brief must carry absolute paths.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let executor = HandoverExecutor::new(
             dir.path().to_path_buf(),
             Some(external_agent()),
@@ -3003,7 +3003,7 @@ mod tests {
         // check below would not catch it — and the handover
         // file must never carry the daemon's cwd as its config
         // or queue path.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let plan = factory_plan();
         let gateway = FakeObsGateway::new();
         let dry = DryRun::new(false);
@@ -3035,7 +3035,7 @@ mod tests {
     fn execute_external_without_a_grader_prefix_refuses() {
         // The executor fails closed when the agent section
         // carries no grader prefix: no handover file, no spawn.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let mut agent = external_agent();
         agent.grader_prefix = None;
         let executor = HandoverExecutor::new(
@@ -3138,7 +3138,7 @@ mod tests {
         // The handover file and its brief name the resolved alias
         // for an unlabeled entry, not the empty label: the worker
         // files through the filing alias, so the file must say so.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let executor = HandoverExecutor::new(
             dir.path().to_path_buf(),
             Some(muse_agent()),
@@ -3182,7 +3182,7 @@ mod tests {
         // lock then went stale and the worker was told to stop.
         // Heartbeat the unlabeled entry using the handover's own
         // heartbeat identity: it must land on the entry.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let executor = HandoverExecutor::new(
             dir.path().to_path_buf(),
             Some(muse_agent()),
@@ -3259,7 +3259,7 @@ mod tests {
     fn handover_read_from_round_trips_the_written_file() {
         // The collect path reads the handover the daemon wrote:
         // the read must return the same run id and state.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let executor = HandoverExecutor::new(
             dir.path().to_path_buf(),
             Some(muse_agent()),
@@ -3289,7 +3289,7 @@ mod tests {
 
     #[test]
     fn handover_read_from_refuses_a_missing_or_malformed_file() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let missing = dir.path().join("handover").join("nope.json");
         let err = HandoverFile::read_from(&missing).unwrap_err();
         assert!(
@@ -3331,7 +3331,7 @@ mod tests {
 
     #[test]
     fn execute_dry_run_plans_and_writes_nothing() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let executor = HandoverExecutor::new(
             dir.path().to_path_buf(),
             Some(muse_agent()),
@@ -3351,7 +3351,7 @@ mod tests {
 
     #[test]
     fn execute_live_without_backend_refuses() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let executor = HandoverExecutor::new(
             dir.path().to_path_buf(),
             None,
@@ -3374,7 +3374,7 @@ mod tests {
         // A report failure fails the execution: the lock may have
         // been reclaimed mid-run, and no handover file must
         // outlive an entry the daemon no longer believes is held.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let executor = HandoverExecutor::new(
             dir.path().to_path_buf(),
             Some(muse_agent()),
@@ -3430,7 +3430,7 @@ mod tests {
         // completed and failed park, a revocable file reports
         // none, a gone file reports gone, a malformed file errors
         // permanent — and the file bytes never change.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         assert_eq!(
             inspect_handover_for_revoke(&completed).unwrap(),
@@ -3458,7 +3458,7 @@ mod tests {
 
     #[test]
     fn revoke_writes_revoked_into_claimed_file() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let claimed = dir.path().join("run-1.claimed.json");
         // The watcher claims by rename, not copy: after the
@@ -3474,7 +3474,7 @@ mod tests {
 
     #[test]
     fn revoke_removes_unclaimed_file() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Removed);
@@ -3483,7 +3483,7 @@ mod tests {
 
     #[test]
     fn revoke_on_gone_file_is_gone() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let outcome =
             revoke_handover_file(&dir.path().join("run-1.json"), "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Gone);
@@ -3491,7 +3491,7 @@ mod tests {
 
     #[test]
     fn revoke_errors_on_malformed_file() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("run-1.json");
         std::fs::write(&path, "{not json").unwrap();
         let err = revoke_handover_file(&path, "reclaimed stale lock").unwrap_err();
@@ -3517,7 +3517,7 @@ mod tests {
         // the pre-fix code and passes on the fix. A directory
         // at the claimed path would not discriminate: the old
         // code errored on it too.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         std::os::unix::fs::symlink("run-1.claimed.json", dir.path().join("run-1.claimed.json"))
             .unwrap();
@@ -3536,7 +3536,7 @@ mod tests {
         // pre-check never sees the file itself: the no-follow
         // open fails ELOOP, and the same file must read as
         // permanent there as it does under the pre-check.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         std::os::unix::fs::symlink("b", dir.path().join("a")).unwrap();
         std::os::unix::fs::symlink("a", dir.path().join("b")).unwrap();
         let recorded = dir.path().join("a").join("run-1.json");
@@ -3550,7 +3550,7 @@ mod tests {
         // A recorded-path file past `requested` was claimed and
         // written back, or the watcher left it: a worker may
         // exist, so it is revoked, never removed.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", "working");
         let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Revoked);
@@ -3566,7 +3566,7 @@ mod tests {
         // failed/revoked transition landing between collect's
         // read and this write must not be clobbered to
         // collected — the terminal state stands for the watcher.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         assert_eq!(
             mark_handover_collected(&completed).unwrap(),
@@ -3596,7 +3596,7 @@ mod tests {
         // failed transition landing after the read refuses
         // instead of being clobbered to collected — the file
         // keeps the terminal state for the watcher.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         let text = std::fs::read_to_string(&completed).unwrap();
         let mtime = std::fs::metadata(&completed)
@@ -3617,7 +3617,7 @@ mod tests {
         // The mark reads through the bounded reader: a handover
         // file over the cap errors instead of reading unbounded.
         use crate::live_executor::MAX_COMPLETION_FILE_BYTES;
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("run-1.json");
         std::fs::write(&path, " ".repeat((MAX_COMPLETION_FILE_BYTES + 1) as usize)).unwrap();
         let err = mark_handover_collected(&path).unwrap_err();
@@ -3631,7 +3631,7 @@ mod tests {
         // NotFound to Gone instead of erroring, like `read_live`
         // does — the collect already routed, so a vanished file
         // must not fail the bookkeeping.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("run-1.json");
         assert_eq!(
             mark_handover_collected(&path).unwrap(),
@@ -3644,7 +3644,7 @@ mod tests {
         // A run that finished between reclaim's filter and the
         // revoke write stays parked for collect: revoking it
         // would drop the run collect is about to finish.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Completed);
@@ -3657,7 +3657,7 @@ mod tests {
     fn revoke_leaves_completed_claimed_file_parked() {
         // The same guard on the claimed variant: the watcher
         // claimed the run, it finished, reclaim's filter raced it.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let claimed = dir.path().join("run-1.claimed.json");
         std::fs::rename(&recorded, &claimed).unwrap();
@@ -3677,7 +3677,7 @@ mod tests {
         // the watcher marks `completed` only once the verdict
         // sidecar lands too, so a run awaiting its delegate
         // still shows a completion file with a pre-completed state.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         std::fs::write(
             dir.path()
@@ -3706,7 +3706,7 @@ mod tests {
         // bytes would rewrite history it already acted on. The
         // file is `working` at its recorded path so the
         // attempt takes the write path, not the removal path.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", "working");
         let fresh = match recheck_revoke_target(&recorded).unwrap() {
             RecheckedRevoke::Proceed(fresh) => fresh,
@@ -3739,7 +3739,7 @@ mod tests {
         // the outcome reports completed, so reclaim preserves the
         // spawn for one cycle and the next cycle requeues the
         // entry once the revoke reads the handover as gone.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let fresh = match recheck_revoke_target(&recorded).unwrap() {
             RecheckedRevoke::Proceed(fresh) => fresh,
@@ -3765,7 +3765,7 @@ mod tests {
     fn revoke_parks_a_failed_file() {
         // A watcher terminal stop is collect's crash path, not a
         // revoke: revoking it would drop the failure report.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_FAILED);
         let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Failed);
@@ -3778,7 +3778,7 @@ mod tests {
     fn recheck_parks_a_failed_file() {
         // The re-check parks a failure landing after the first
         // read, with the failed outcome reclaim reports.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_FAILED);
         assert!(matches!(
             recheck_revoke_target(&recorded).unwrap(),
@@ -3792,7 +3792,7 @@ mod tests {
         // other parse failure: the file will not un-malform
         // itself, so the revoke escalates instead of retrying
         // a file that fails the same way every cycle.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = dir.path().join("run-1.json");
         std::fs::write(&recorded, "{not json").unwrap();
         let err = recheck_after_revoke(&recorded).unwrap_err();
@@ -3808,7 +3808,7 @@ mod tests {
         // restore reports the failed link instead of claiming
         // the path is taken again — and the moved-aside copy
         // stays for triage.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let trash = dir.path().join("run-1.revoke-trash-1-1");
         std::fs::write(&trash, "{}").unwrap();
         let live = dir.path().join("x".repeat(300));
@@ -3824,7 +3824,7 @@ mod tests {
         // The watcher writes `completed` after the revoke write
         // lands: the watcher's write stands, the outcome reports
         // completed, and the bytes are never restored.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", "working");
         let mut revoked = read_handover_file(&recorded);
         revoked.state = HANDOVER_STATE_REVOKED.to_string();
@@ -3849,7 +3849,7 @@ mod tests {
         // The completion file appears after the revoke write: the
         // outcome reports completed, but the `revoked` bytes stay
         // as published for the watcher to attest.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", "working");
         let mut revoked = read_handover_file(&recorded);
         revoked.state = HANDOVER_STATE_REVOKED.to_string();
@@ -3877,7 +3877,7 @@ mod tests {
     fn recheck_after_revoke_reports_revoked_when_nothing_changed() {
         // The clean revoke: the write stands, no completion
         // evidence appeared since, so the outcome is revoked.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", "working");
         let mut revoked = read_handover_file(&recorded);
         revoked.state = HANDOVER_STATE_REVOKED.to_string();
@@ -3896,7 +3896,7 @@ mod tests {
         // non-terminal state after the write: the outcome is a
         // change, so the caller re-checks instead of reporting
         // a revoke it no longer owns.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", "working");
         let mut revoked = read_handover_file(&recorded);
         revoked.state = HANDOVER_STATE_REVOKED.to_string();
@@ -3914,7 +3914,7 @@ mod tests {
     fn restore_removed_handover_links_the_file_back() {
         // The restore is a hard link, not a rename: the file
         // returns to its recorded path and the trash name is gone.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let live = dir.path().join("run-1.json");
         let trash = dir.path().join("run-1.revoke-trash-1-1");
         std::fs::write(&trash, "{}\n").unwrap();
@@ -3931,7 +3931,7 @@ mod tests {
         // A file created at the recorded path since the move
         // stands: the link fails, the trash is left for triage,
         // and the existing file is never clobbered.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let live = dir.path().join("run-1.json");
         let trash = dir.path().join("run-1.revoke-trash-1-1");
         std::fs::write(&trash, "{}\n").unwrap();
@@ -3951,7 +3951,7 @@ mod tests {
         // removal must read as a change: the replaced file is
         // never deleted, and the attempt reports Changed so the
         // caller re-checks it.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let fresh = match recheck_revoke_target(&recorded).unwrap() {
             RecheckedRevoke::Proceed(fresh) => fresh,
@@ -3971,7 +3971,7 @@ mod tests {
     fn revoke_removal_leaves_no_trash_behind() {
         // The validated removal moves the file aside and unlinks
         // it: no moved-aside copy may survive a clean removal.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Removed);
@@ -4011,7 +4011,7 @@ mod tests {
         // sibling goes only because the trash still holds the
         // `requested` bytes the revoke validated: a moved-aside
         // replacement is triage, not litter.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let old = revoke_trash_nanos_old();
         let gone = write_handover_file(
             dir.path(),
@@ -4032,7 +4032,7 @@ mod tests {
         // A moved-aside file whose live sibling holds different
         // bytes is the only copy of the pre-replacement file:
         // triage evidence, never swept whatever its age.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let old = revoke_trash_nanos_old();
         let trash = dir.path().join(format!("run-1.json.revoke-trash-1-{old}"));
         std::fs::write(&trash, "moved-aside bytes").unwrap();
@@ -4051,7 +4051,7 @@ mod tests {
         // the only copy. A trash file holding anything but the
         // validated `requested` bytes stays for triage, as does
         // one whose bytes do not parse as a handover at all.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let old = revoke_trash_nanos_old();
         let replaced = write_handover_file(
             dir.path(),
@@ -4070,7 +4070,7 @@ mod tests {
         // A young trash file may still be mid-flight in a
         // revoke running beside this one: the sweep leaves it
         // until it ages out.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let now = revoke_trash_nanos_now();
         let trash = dir.path().join(format!("run-1.json.revoke-trash-1-{now}"));
         std::fs::write(&trash, "just moved aside").unwrap();
@@ -4082,7 +4082,7 @@ mod tests {
     fn sweep_revoke_trash_ignores_other_names() {
         // Live files, plain files, and malformed trash names
         // are never touched by the sweep.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let old = revoke_trash_nanos_old();
         let live = dir.path().join("run-1.json");
         std::fs::write(&live, "live").unwrap();
@@ -4107,7 +4107,7 @@ mod tests {
         // being revoked: a stale trash file left by an earlier
         // cycle is gone after an unrelated revoke in the same
         // directory.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let old = revoke_trash_nanos_old();
         let litter = write_handover_file(
             dir.path(),
@@ -4127,7 +4127,7 @@ mod tests {
         // permissions), so it is transient: the entry stays for
         // the next cycle instead of escalating for triage.
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         std::fs::set_permissions(&recorded, std::fs::Permissions::from_mode(0o000)).unwrap();
         let err = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap_err();
@@ -4141,7 +4141,7 @@ mod tests {
         // The re-check reads the file as it stands at write
         // time: a run that finished after the first read parks
         // instead of being revoked.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         assert!(matches!(
             recheck_revoke_target(&recorded).unwrap(),
@@ -4151,7 +4151,7 @@ mod tests {
 
     #[test]
     fn recheck_parks_a_run_with_a_completion_file() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         std::fs::write(
             dir.path()
@@ -4169,7 +4169,7 @@ mod tests {
 
     #[test]
     fn recheck_reports_a_vanished_file_as_gone() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("run-1.json");
         assert!(matches!(
             recheck_revoke_target(&path).unwrap(),
@@ -4179,7 +4179,7 @@ mod tests {
 
     #[test]
     fn recheck_returns_the_fresh_file_for_a_live_run() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         match recheck_revoke_target(&recorded).unwrap() {
             RecheckedRevoke::Proceed(fresh) => {
@@ -4197,7 +4197,7 @@ mod tests {
         // handover file over the cap errors instead of reading
         // unbounded.
         use crate::live_executor::MAX_COMPLETION_FILE_BYTES;
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("run-1.json");
         std::fs::write(&path, " ".repeat((MAX_COMPLETION_FILE_BYTES + 1) as usize)).unwrap();
         let err = revoke_handover_file(&path, "reclaimed stale lock").unwrap_err();
@@ -4211,7 +4211,7 @@ mod tests {
         // A directory at the completion path is not a
         // completion file: the run has not finished, so revoke
         // proceeds instead of parking it.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         std::fs::create_dir(
             dir.path()
@@ -4232,7 +4232,7 @@ mod tests {
         // A symlink at the completion path proves nothing: the
         // metadata is not followed, so a link to a real file
         // still reads as absent and revoke proceeds.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let target = dir
             .path()
@@ -4262,7 +4262,7 @@ mod tests {
         // inside it: `work/evil -> /etc` with
         // `work/evil/passwd` must read as absent, while the
         // same path through a real directory reads as present.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let run_dir = dir.path().join("work").join("run-1");
         let target = run_dir.join("evil-target");
@@ -4290,7 +4290,7 @@ mod tests {
         // must never block the open: the final open carries
         // `O_NONBLOCK`, so a worker-planted FIFO stalls
         // nothing. Without it this test hangs on the open.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let fifo = dir
             .path()
@@ -4310,7 +4310,7 @@ mod tests {
         // A directory at the claimed path is corruption, not an
         // absent run: the mark surfaces it instead of routing
         // around it to the recorded path.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         std::fs::create_dir(dir.path().join("run-1.claimed.json")).unwrap();
         let err = mark_handover_collected(&recorded).unwrap_err();
@@ -4323,7 +4323,7 @@ mod tests {
 
     #[test]
     fn completion_present_reads_completion_file() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         assert!(!handover_completion_present(&recorded));
         std::fs::write(
@@ -4342,7 +4342,7 @@ mod tests {
         // The watcher marks `completed` only when the completion
         // is present, so the state alone proves the run finished
         // even if the completion file moved.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         assert!(handover_completion_present(&recorded));
     }
@@ -4352,7 +4352,7 @@ mod tests {
         // The watcher claims by rename: after any claim the
         // recorded path is gone, so the check must resolve the
         // claimed variant (Low 1).
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let claimed = dir.path().join("run-1.claimed.json");
         std::fs::rename(&recorded, &claimed).unwrap();
@@ -4370,7 +4370,7 @@ mod tests {
 
     #[test]
     fn completion_present_is_false_for_gone_or_malformed() {
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         assert!(!handover_completion_present(&dir.path().join("run-1.json")));
         let path = dir.path().join("run-1.json");
         std::fs::write(&path, "{not json").unwrap();
@@ -4383,7 +4383,7 @@ mod tests {
         // the dir itself, which always exists: without the
         // guard the run reads as finished with no completion
         // file at all.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let mut file = read_handover_file(&recorded);
         file.completion_path = String::new();
@@ -4409,9 +4409,9 @@ mod tests {
         // outside the run directory reads as absent, so
         // revoke proceeds instead of parking the run on a
         // file that is not its completion.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
-        let outside_dir = tempfile::TempDir::new().unwrap();
+        let outside_dir = crate::test_support::test_tempdir().unwrap();
         let outside = outside_dir.path().join("completion.json");
         std::fs::write(&outside, "{}").unwrap();
         let mut file = read_handover_file(&recorded);
@@ -4427,7 +4427,7 @@ mod tests {
     fn completion_present_ignores_dotdot_escape() {
         // A relative path escaping the run directory via `..`
         // reads as absent even when the file it names exists.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let handover_dir = dir.path().join("handover");
         let recorded = write_handover_file(&handover_dir, "run-1.json", HANDOVER_STATE_REQUESTED);
         let escape = dir.path().join("escape.json");
@@ -4446,7 +4446,7 @@ mod tests {
         // A relative path staying inside the run directory
         // reads as present, including one that collapses an
         // interior `..` back inside.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         assert!(!handover_completion_present(&recorded));
         std::fs::write(
@@ -4497,7 +4497,7 @@ mod tests {
         // The state alone proves the run finished even when
         // the path is empty: the watcher marks `completed`
         // only after the completion landed.
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         let mut file = read_handover_file(&recorded);
         file.completion_path = String::new();
