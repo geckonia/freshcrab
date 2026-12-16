@@ -106,7 +106,7 @@ use crate::observer::{civil_from_days, BudgetSnapshot, Observer};
 use crate::queue::{
     day_key, day_of_epoch, day_start, now_unix, parse_day, sr_filed_in_range,
     testing_graduation_fingerprint_for, ts_in_range, HandoffDecision, LastCycleDispatch, Queue,
-    QueueEntry, UpdateKind, DAY_SECS,
+    QueueEntry, UpdateCheckRequest, UpdateCheckRequestOutcome, UpdateKind, DAY_SECS,
 };
 use crate::review_queue::{
     action_cap_rows, cap_reached, enumerate_instances, format_cap, format_cap_with,
@@ -118,6 +118,8 @@ use crate::status::{
     held_filings, in_progress_entries, in_progress_records, orphaned_records, parked_records,
     present_instance_names, StatusData,
 };
+use crate::target::Target;
+use geectl::obs_name::valid_obs_name;
 
 /// The largest request the parser accepts (headers + body): 64 KiB.
 /// A dashboard request is a short GET line; anything larger is a
@@ -184,6 +186,10 @@ fn sanitize_for_log(value: &str) -> String {
 pub(crate) struct QueueSnapshot {
     pub(crate) entries: Vec<QueueEntry>,
     pub(crate) reviews: Vec<ReviewRecord>,
+    /// The operator-requested update checks, in request order:
+    /// the dashboard section reads them without re-deriving
+    /// them from the entries.
+    pub(crate) update_checks: Vec<UpdateCheckRequest>,
     pub(crate) last_cycle_dispatch: Option<LastCycleDispatch>,
     /// SRs filed on the budget day, which may precede a decision refresh.
     pub(crate) srs_filed_today: usize,
@@ -216,6 +222,7 @@ impl QueueSnapshot {
         Self {
             entries: queue.entries().to_vec(),
             reviews: queue.reviews().to_vec(),
+            update_checks: queue.update_check_requests().to_vec(),
             last_cycle_dispatch: queue.last_cycle_dispatch().cloned(),
             srs_filed_today: queue.srs_filed_on_day(day_of_epoch(budget_at)),
             reserved_sr_slots: queue.reserved_sr_slots(),
@@ -1259,6 +1266,16 @@ impl Response {
         Self::ok("application/json", Self::pretty_json(value))
     }
 
+    /// One JSON accepted response: the mutation took the request
+    /// for the next cycle (202). The body is the request record,
+    /// pretty-serialized like `json`.
+    fn accepted(value: &impl Serialize) -> Self {
+        let mut response = Self::json(value);
+        response.status = 202;
+        response.reason = "Accepted";
+        response
+    }
+
     /// One error constructor. The error shape follows the path,
     /// like `not_found` and `method_not_allowed`: `/api/*` errors
     /// are JSON, page errors are HTML or text. `json` selects the
@@ -1605,6 +1622,186 @@ fn handle_priority(
         }
     );
     Response::json(&body)
+}
+
+/// Parse the update-check body: `{"instance", "target",
+/// "package"}` with all three present non-empty strings, and
+/// the target a parseable one. Anything else — malformed JSON,
+/// a missing or mistyped field, an unknown target — is a 400,
+/// never a guess. The raw target spelling travels with the
+/// parsed target so the response echoes what was asked for.
+fn parse_update_check_body(body: &[u8]) -> Option<(String, String, Target, String)> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    let instance = required_body_field(object, "instance")?;
+    let target_text = required_body_field(object, "target")?;
+    let package = required_body_field(object, "package")?;
+    let target = Target::parse(&target_text).ok()?;
+    Some((instance, target_text, target, package))
+}
+
+/// The update-check mutation (§2.6): `POST /api/update-check
+/// {instance, target, package}` asks the planner to check one
+/// in-scope Factory package now. Auth (§2.7) runs before the
+/// body is parsed: loopback only, else 403 + log. After auth, a
+/// POST whose `Content-Type` is not `application/json` is
+/// refused with 415, before the body is parsed. The instance
+/// must be a configured instance (the scan's present names, or
+/// `default` when no scan exists yet — it always names the
+/// filing instance), the package a valid OBS name, and the
+/// target a parseable one — anything else is 400 with the reason
+/// on stderr, never in the response. A target the pipeline does
+/// not implement (Leap) is a 202 `blocked` response, not a
+/// recorded request. A valid request is persisted through the
+/// live queue before responding (202 with the request id and
+/// `queued` / `already pending`); a failed save rolls the
+/// in-memory record back and answers 500. In dry-run the request
+/// validates and reports `would-queue` instead of writing. When
+/// the daemon holds the queue lock for a cycle, the mutation
+/// answers 503, retry after the cycle, instead of blocking on
+/// it. Each request is logged to stderr (instance, target,
+/// package, outcome, remote address).
+fn handle_update_check(
+    request: &HttpRequest,
+    queue: &Mutex<Queue>,
+    config: &Config,
+    dry_run_override: Option<bool>,
+    present: Option<&HashSet<String>>,
+    remote: Option<SocketAddr>,
+) -> Response {
+    let remote_str = remote
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|| "unknown".to_string());
+    if !mutation_authorized(remote) {
+        eprintln!("freshcrab-ui: refused update-check mutation from {remote_str} (not loopback)");
+        return Response::forbidden(true);
+    }
+    if !is_json_content_type(request.content_type.as_deref()) {
+        eprintln!(
+            "freshcrab-ui: refused update-check mutation from {remote_str} (content type is not application/json)"
+        );
+        return Response::unsupported_media_type(true);
+    }
+    let Some((instance, target_text, target, package)) = parse_update_check_body(&request.body)
+    else {
+        return Response::bad_request(true);
+    };
+    // The configured instances come from the scan; before any
+    // good scan only `default` is known, and it always names the
+    // filing instance, so it is the one safe fallback.
+    let instance_known = match present {
+        Some(names) => names.contains(&instance),
+        None => instance == "default",
+    };
+    if !instance_known {
+        eprintln!(
+            "freshcrab-ui: refused update check for {}: unknown instance {}",
+            sanitize_for_log(&package),
+            sanitize_for_log(&instance)
+        );
+        return Response::bad_request(true);
+    }
+    if !valid_obs_name(&package) {
+        eprintln!(
+            "freshcrab-ui: refused update check: invalid package {}",
+            sanitize_for_log(&package)
+        );
+        return Response::bad_request(true);
+    }
+    if !target.is_implemented() {
+        let reason = format!("target {target_text} is not implemented by the pipeline");
+        eprintln!(
+            "freshcrab-ui: update check for {} blocked: {reason}",
+            sanitize_for_log(&package)
+        );
+        return Response::accepted(&serde_json::json!({
+            "instance": instance,
+            "target": target_text,
+            "package": package,
+            "status": "blocked",
+            "reason": reason,
+            "next_cycle_within_secs": config.planner.poll_interval_seconds,
+        }));
+    }
+    // The effective dry-run is the daemon loop's formula
+    // (override-or-config): a dry-run request validates and
+    // reports would-do like the decide mutation instead of
+    // writing.
+    let dry_run = DryRun::new(effective_dry_run(dry_run_override, config.dry_run));
+    if dry_run.enabled() {
+        eprintln!(
+            "freshcrab-ui: update check for {}: would-queue from {remote_str} (dry-run: not recorded)",
+            sanitize_for_log(&package)
+        );
+        return Response::accepted(&serde_json::json!({
+            "instance": instance,
+            "target": target_text,
+            "package": package,
+            "status": "would-queue",
+            "dry_run": true,
+            "next_cycle_within_secs": config.planner.poll_interval_seconds,
+        }));
+    }
+    // The mutation must never block on a cycle: the daemon holds
+    // the lock for the whole of a cycle, which runs for minutes,
+    // and `serve` is a sequential accept loop — a blocking wait
+    // here would stall the entire dashboard and hang the client.
+    // A held lock is 503, retry after the cycle, matching the
+    // snapshot discipline.
+    let mut locked = match lock_queue_or_503(
+        queue,
+        &format!("update check for {}", sanitize_for_log(&package)),
+    ) {
+        Ok(locked) => locked,
+        Err(response) => return response,
+    };
+    let outcome = locked.request_update_check(&instance, target, &package, now_unix());
+    let (id, status) = match &outcome {
+        UpdateCheckRequestOutcome::Queued { id } => (Some(id.clone()), "queued"),
+        UpdateCheckRequestOutcome::AlreadyPending { id } => (Some(id.clone()), "already pending"),
+        UpdateCheckRequestOutcome::Blocked { reason } => {
+            eprintln!(
+                "freshcrab-ui: update check for {} blocked: {}",
+                sanitize_for_log(&package),
+                sanitize_for_log(reason)
+            );
+            return Response::accepted(&serde_json::json!({
+                "instance": instance,
+                "target": target_text,
+                "package": package,
+                "status": "blocked",
+                "reason": reason,
+                "next_cycle_within_secs": config.planner.poll_interval_seconds,
+            }));
+        }
+    };
+    // Persist queue intent before responding; on a failed save
+    // roll back the in-memory record too, so a request is never
+    // acknowledged without being persisted.
+    if let Err(e) = locked.save(&dry_run) {
+        if let UpdateCheckRequestOutcome::Queued { id } = &outcome {
+            locked.remove_update_check_request(id);
+        }
+        eprintln!(
+            "freshcrab-ui: update-check save failed for {}: {}",
+            sanitize_for_log(&package),
+            sanitize_for_log(&e.to_string())
+        );
+        return Response::internal_error(true);
+    }
+    let id = id.expect("queued or already-pending carries an id");
+    eprintln!(
+        "freshcrab-ui: update check for {}: {status} ({id}) from {remote_str}",
+        sanitize_for_log(&package)
+    );
+    Response::accepted(&serde_json::json!({
+        "instance": instance,
+        "target": target_text,
+        "package": package,
+        "request_id": id,
+        "status": status,
+        "next_cycle_within_secs": config.planner.poll_interval_seconds,
+    }))
 }
 
 /// One required body field: a present non-empty string.
@@ -2077,6 +2274,7 @@ fn route(
             | "/api/priority"
             | "/api/decide"
             | "/api/review-decide"
+            | "/api/update-check"
     ) {
         return Response::not_found_route(json);
     }
@@ -2085,6 +2283,25 @@ fn route(
             return Response::method_not_allowed_post(json);
         }
         return handle_priority(request, snapshot, queue, config, config_path, remote);
+    }
+    if request.path == "/api/update-check" {
+        if request.method != "POST" {
+            return Response::method_not_allowed_post(json);
+        }
+        // The configured instance names come from the scan cache:
+        // only a request before any good scan falls back to
+        // `default` (see `handle_update_check`).
+        let present = scan_cache
+            .current()
+            .map(|scan| present_instance_names(&scan, config));
+        return handle_update_check(
+            request,
+            queue,
+            config,
+            dry_run_override,
+            present.as_ref(),
+            remote,
+        );
     }
     if request.path == "/api/decide" {
         if request.method != "POST" {
@@ -3014,6 +3231,7 @@ fn render_dashboard(
     out.push_str(&render_escalated_section(snapshot));
     out.push_str(&render_in_progress_section(snapshot));
     out.push_str(&render_parked_section(snapshot));
+    out.push_str(&render_update_checks_section(snapshot));
     // The orphaned section reads the present set: on an
     // unreadable config it is partial (hosts known only via
     // config are missing), so the section says unknown instead
@@ -3251,6 +3469,51 @@ fn render_parked_section(snapshot: &QueueSnapshot) -> String {
             escape_html(&item_href_reviewer(record)),
             escape_html(&record.location()),
             escape_html(&state),
+        ));
+    }
+    out.push_str("</ul>\n");
+    out
+}
+
+/// The update-checks section: the operator-requested immediate
+/// checks in request order, with the outcome each recorded
+/// (`queued`, `no update`, `already in flight`, `deferred`) or
+/// the bounded failure reason. A request is recorded by `POST
+/// /api/update-check` (loopback only, JSON — see the runbook);
+/// the dashboard shows requests, it does not submit them: there
+/// is no JavaScript in the UI, and a plain form post could never
+/// carry the JSON body the mutation requires.
+fn render_update_checks_section(snapshot: &QueueSnapshot) -> String {
+    let mut out = format!(
+        "<h2>Update checks (store-read): {}</h2>\n",
+        snapshot.update_checks.len()
+    );
+    if snapshot.update_checks.is_empty() {
+        out.push_str("<p>none requested</p>\n");
+        return out;
+    }
+    out.push_str("<ul>\n");
+    for request in &snapshot.update_checks {
+        let target = match &request.target {
+            Target::Factory => "factory".to_string(),
+            Target::Leap { version } => format!("leap-{version}"),
+        };
+        let state = match request.status.as_str() {
+            "consumed" => request.outcome.as_deref().unwrap_or("consumed").to_string(),
+            "failed" => format!(
+                "failed: {}",
+                request.reason.as_deref().unwrap_or("no reason recorded")
+            ),
+            _ => "pending".to_string(),
+        };
+        out.push_str(&format!(
+            "<li>{} {}:{}/{} &mdash; {} &mdash; requested {}</li>\n",
+            escape_html(&request.id),
+            escape_html(&request.instance),
+            escape_html(&target),
+            escape_html(&request.package),
+            escape_html(&state),
+            escape_html(&format_cycle_time(&request.requested_at.to_string())),
         ));
     }
     out.push_str("</ul>\n");
@@ -4694,6 +4957,7 @@ mod tests {
         QueueSnapshot {
             entries: vec![alpha, beta, gamma, delta, epsilon, zeta, nine],
             reviews: vec![one, two, three, four, five, six, seven, eight],
+            update_checks: vec![],
             last_cycle_dispatch: Some(LastCycleDispatch {
                 at: "1700000000".to_string(),
                 by_forge: BTreeMap::from([(
@@ -5469,6 +5733,7 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![one, two],
             reviews: vec![],
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -5516,6 +5781,7 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![entry],
             reviews: vec![],
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -6211,6 +6477,232 @@ mod tests {
         let entry = reread.find("esc-pkg").unwrap();
         assert_eq!(entry.status, "pending");
         assert!(entry.handoff_decision.is_some());
+    }
+
+    fn post_update_check(body: &str) -> HttpRequest {
+        post_decide("/api/update-check", body)
+    }
+
+    fn update_check_body(instance: &str, target: &str, package: &str) -> String {
+        serde_json::json!({
+            "instance": instance,
+            "target": target,
+            "package": package,
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn update_check_queues_and_persists() {
+        let (queue, _dir, path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_update_check(&update_check_body("default", "factory", "foo")),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 202);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["status"], "queued");
+        assert_eq!(body["package"], "foo");
+        let id = body["request_id"].as_str().unwrap().to_string();
+        assert!(!id.is_empty());
+        // Persisted: a fresh read of the store file sees the
+        // pending request with the same id.
+        let reread = Queue::open_read(path.to_str().unwrap()).unwrap();
+        assert_eq!(reread.pending_update_checks().len(), 1);
+        assert_eq!(reread.pending_update_checks()[0].id, id);
+        assert_eq!(reread.pending_update_checks()[0].package, "foo");
+    }
+
+    #[test]
+    fn update_check_duplicate_returns_same_id() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let first = route_decide_test(
+            &post_update_check(&update_check_body("default", "factory", "foo")),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(first.status, 202);
+        let first_body: serde_json::Value = serde_json::from_str(&first.body).unwrap();
+        assert_eq!(first_body["status"], "queued");
+        let second = route_decide_test(
+            &post_update_check(&update_check_body("default", "factory", "foo")),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(second.status, 202);
+        let second_body: serde_json::Value = serde_json::from_str(&second.body).unwrap();
+        assert_eq!(second_body["status"], "already pending");
+        assert_eq!(second_body["request_id"], first_body["request_id"]);
+        let locked = lock_queue(&queue);
+        assert_eq!(locked.pending_update_checks().len(), 1);
+    }
+
+    #[test]
+    fn update_check_non_loopback_is_403() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_update_check(&update_check_body("default", "factory", "foo")),
+            &queue,
+            &live_config(),
+            None,
+            Some(remote_addr()),
+        );
+        assert_eq!(response.status, 403);
+        let locked = lock_queue(&queue);
+        assert!(locked.pending_update_checks().is_empty());
+    }
+
+    #[test]
+    fn update_check_wrong_content_type_is_415() {
+        // The 415 CSRF defence: a form-urlencoded POST never
+        // reaches the body parser.
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_decide_content_type(
+                "/api/update-check",
+                &update_check_body("default", "factory", "foo"),
+                Some("application/x-www-form-urlencoded"),
+            ),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 415);
+        let locked = lock_queue(&queue);
+        assert!(locked.pending_update_checks().is_empty());
+    }
+
+    #[test]
+    fn update_check_malformed_bodies_are_400() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let cases = [
+            // Missing package.
+            r#"{"instance":"default","target":"factory"}"#,
+            // Unknown instance.
+            r#"{"instance":"nope","target":"factory","package":"foo"}"#,
+            // Invalid OBS package name.
+            r#"{"instance":"default","target":"factory","package":"bad name!"}"#,
+            // Unparsable target.
+            r#"{"instance":"default","target":"bogus","package":"foo"}"#,
+        ];
+        for body in cases {
+            let response = route_decide_test(
+                &post_update_check(body),
+                &queue,
+                &live_config(),
+                None,
+                Some(loopback_addr()),
+            );
+            assert_eq!(response.status, 400, "body was: {body}");
+        }
+        let locked = lock_queue(&queue);
+        assert!(locked.pending_update_checks().is_empty());
+    }
+
+    #[test]
+    fn update_check_leap_target_is_blocked_not_recorded() {
+        // A target the pipeline does not implement is a 202
+        // `blocked` answer, not a recorded request.
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_update_check(&update_check_body("default", "leap-16.0", "foo")),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 202);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["status"], "blocked");
+        assert!(
+            body["reason"].as_str().unwrap().contains("not implemented"),
+            "reason was: {}",
+            body["reason"]
+        );
+        let locked = lock_queue(&queue);
+        assert!(locked.pending_update_checks().is_empty());
+    }
+
+    #[test]
+    fn update_check_dry_run_would_queue() {
+        let (queue, _dir, _path) = decide_test_queue();
+        let response = route_decide_test(
+            &post_update_check(&update_check_body("default", "factory", "foo")),
+            &queue,
+            &live_config(),
+            Some(true),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 202);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["status"], "would-queue");
+        assert_eq!(body["dry_run"], true);
+        let locked = lock_queue(&queue);
+        assert!(locked.pending_update_checks().is_empty());
+    }
+
+    #[test]
+    fn update_check_blocked_when_cap_reached() {
+        // A full pending set refuses the next request without
+        // recording it.
+        let (queue, _dir, _path) = decide_test_queue();
+        {
+            let mut locked = lock_queue(&queue);
+            for i in 0..crate::queue::MAX_PENDING_UPDATE_CHECKS {
+                locked.request_update_check(
+                    "default",
+                    crate::target::Target::Factory,
+                    &format!("pkg{i}"),
+                    1_000,
+                );
+            }
+        }
+        let response = route_decide_test(
+            &post_update_check(&update_check_body("default", "factory", "extra")),
+            &queue,
+            &live_config(),
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 202);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["status"], "blocked");
+        let locked = lock_queue(&queue);
+        assert_eq!(
+            locked.pending_update_checks().len(),
+            crate::queue::MAX_PENDING_UPDATE_CHECKS
+        );
+    }
+
+    #[test]
+    fn update_check_section_renders_requests() {
+        let (queue, _dir, _path) = decide_test_queue();
+        {
+            let locked = lock_queue(&queue);
+            let snapshot = QueueSnapshot::from_queue_at(&locked, 1_700_000_000);
+            let section = render_update_checks_section(&snapshot);
+            assert!(section.contains("none requested"), "section was: {section}");
+        }
+        {
+            let mut locked = lock_queue(&queue);
+            locked.request_update_check("default", crate::target::Target::Factory, "foo", 1_000);
+            let snapshot = QueueSnapshot::from_queue_at(&locked, 1_700_000_000);
+            let section = render_update_checks_section(&snapshot);
+            assert!(section.contains("foo"), "section was: {section}");
+            assert!(section.contains("pending"), "section was: {section}");
+            assert!(
+                section.contains(&locked.pending_update_checks()[0].id),
+                "section was: {section}"
+            );
+        }
     }
 
     #[test]
@@ -9208,6 +9700,7 @@ mod tests {
         QueueSnapshot {
             entries: vec![e1, e2],
             reviews: vec![a, b, c, old],
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9248,6 +9741,7 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![],
             reviews: vec![record],
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9462,6 +9956,7 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![],
             reviews: vec![never_filed, hotfix, filed],
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9507,6 +10002,7 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![],
             reviews: vec![bare, decided],
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9601,6 +10097,7 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![with_id, no_id, gitea],
             reviews: vec![forward, forward_only],
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9625,6 +10122,7 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![entry],
             reviews: vec![record],
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,
@@ -9770,6 +10268,7 @@ mod tests {
         let snapshot = QueueSnapshot {
             entries: vec![],
             reviews: vec![],
+            update_checks: vec![],
             last_cycle_dispatch: None,
             srs_filed_today: 0,
             reserved_sr_slots: 0,

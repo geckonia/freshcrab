@@ -92,6 +92,39 @@ override and the human decisions (`POST /api/decide` and `POST
 CLI), both loopback-only. In dry-run the decisions validate and
 report would-do instead of writing.
 
+An operator can also ask the planner for an immediate check of
+one in-scope Factory package without waiting for the normal
+sweep, with a JSON POST (loopback only, `Content-Type:
+application/json`) — the dashboard lists the requests and
+their outcomes, it does not submit them:
+
+```sh
+curl -s -X POST http://127.0.0.1:8080/api/update-check \
+  -H 'Content-Type: application/json' \
+  -d '{"instance": "default", "target": "factory", "package": "tmux"}'
+```
+
+The response is 202 with the persisted request id and a
+status: `queued` (checked at the next cycle), `already
+pending` (the same request is still waiting — repeat clicks
+return the same id), or `blocked` (a pending cap, or a target
+the pipeline does not implement). In dry-run the request
+validates and reports `would-queue` instead of being
+recorded. The request asks the planner to check; it is not
+permission to force a version, dispatch a worker or file a
+submission. Consumption re-evaluates the normal maintained
+scope, exclusions and pins before narrowing, reuses the
+normal poll's entry when the package was already checked in
+the same pass, and then runs through the usual confirmation,
+in-flight dedup, cooldown, budget, concurrency, testing and
+submission gates; the outcome is recorded as `queued`, `no
+update`, `already in flight`, `deferred`, or `failed` with a
+bounded reason. A request for an unmaintained or excluded
+package, or one made while the daemon is paused, stays
+pending or fails with its reason — it never bypasses scope.
+At most 32 requests may be pending and 8 are consumed per
+cycle, so repeated requests never starve the normal poll.
+
 The default config watches only the packages the acting user maintains
 on OBS (direct or through a group), except the exclusions. To watch all
 of Factory instead, set `watch_all_packages: true` — a full run then

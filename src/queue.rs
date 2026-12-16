@@ -2683,6 +2683,10 @@ struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
     /// pass has recorded yet).
     #[serde(default)]
     last_cycle_dispatch: Option<LastCycleDispatch>,
+    /// Operator-requested update checks (see `UpdateCheckRequest`).
+    /// Queue files without the field load with none.
+    #[serde(default)]
+    update_check_requests: Vec<UpdateCheckRequest>,
 }
 
 /// The last pipeline pass's per-forge dispatch counts: what the cycle
@@ -2747,6 +2751,80 @@ pub struct LastCycleDispatch {
 /// file so a run never reads updater state and review state from
 /// different generations; the review queue (`ReviewQueue`) is a view
 /// over the records in this store, not a second file.
+/// One operator-requested immediate update check: the dashboard
+/// asks the planner to check one in-scope Factory package now,
+/// instead of waiting for the normal sweep. A request is not
+/// permission to force a version, dispatch a worker or file a
+/// submission — the planner consumes it through the normal
+/// maintained-scope, cooldown, budget and submission gates (see
+/// `run_pipeline_once`). Persisted with the store (see
+/// `QueueStoreFile`); queue files without the field load with
+/// none. Keyed by (instance, target, package) for dedup, and by
+/// `id` for the disk merge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UpdateCheckRequest {
+    /// Stable id: `uc-<hash>` over instance, target, package and
+    /// request time, so a re-request after a restart names the
+    /// same ask.
+    pub id: String,
+    /// The configured instance the operator asked about.
+    pub instance: String,
+    /// The distribution target (only Factory is consumed: the
+    /// pipeline refuses Leap).
+    pub target: Target,
+    /// The package to check.
+    pub package: String,
+    /// `pending`, `consumed` or `failed`.
+    pub status: String,
+    /// The consumption outcome for a consumed request: `queued`,
+    /// `no update`, `already in flight` or `deferred`. None while
+    /// pending or failed.
+    pub outcome: Option<String>,
+    /// The bounded reason for a failed request. None otherwise.
+    pub reason: Option<String>,
+    /// When the request was recorded, as epoch seconds.
+    pub requested_at: u64,
+    /// When the status last changed, as epoch seconds.
+    pub updated_at: u64,
+}
+
+/// The update-check request statuses.
+pub const UPDATE_CHECK_PENDING: &str = "pending";
+pub const UPDATE_CHECK_CONSUMED: &str = "consumed";
+pub const UPDATE_CHECK_FAILED: &str = "failed";
+
+/// At most this many update-check requests may be pending at
+/// once: a flood of clicks cannot queue unbounded planner work.
+pub const MAX_PENDING_UPDATE_CHECKS: usize = 32;
+
+/// At most this many update-check requests are stored in total:
+/// terminal requests past the cap drop oldest-first, so a
+/// long-lived store never grows on requests alone.
+pub const MAX_UPDATE_CHECK_REQUESTS: usize = 128;
+
+/// At most this many pending update-check requests are consumed
+/// per pipeline pass: repeated requests never starve the normal
+/// poll.
+pub const UPDATE_CHECKS_PER_CYCLE: usize = 8;
+
+/// The stable id for one update-check request: `uc-<hash>` over
+/// the request key and time.
+fn update_check_request_id(instance: &str, target: &Target, package: &str, now: u64) -> String {
+    let key = format!("{}|{}|{}|{now}", instance, target.obs_project(), package);
+    format!("uc-{:016x}", crate::atomic::hash_bytes(key.as_bytes()))
+}
+
+/// The outcome of `Queue::request_update_check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdateCheckRequestOutcome {
+    /// A new request was recorded.
+    Queued { id: String },
+    /// An equivalent request is already pending; the existing id.
+    AlreadyPending { id: String },
+    /// The request was refused without recording; the bounded reason.
+    Blocked { reason: String },
+}
+
 pub struct Queue {
     path: String,
     /// The target file's mtime as loaded: the optimistic-concurrency stamp for
@@ -2821,6 +2899,16 @@ pub struct Queue {
     /// before the first pass has recorded.
     /// Persisted with the store (see `QueueStoreFile`).
     last_cycle_dispatch: Option<LastCycleDispatch>,
+    /// Operator-requested immediate update checks (see
+    /// `UpdateCheckRequest`): one record per request, in request
+    /// order. Persisted with the store (see `QueueStoreFile`).
+    update_check_requests: Vec<UpdateCheckRequest>,
+    /// The requests as loaded (or as last successfully saved):
+    /// the "did the daemon touch this?" oracle for the disk merge
+    /// (see `merge_disk_changes`), keyed by request id.
+    /// Populated by `load` and refreshed after a successful save;
+    /// never touched by a failed save.
+    loaded_update_check_requests: std::collections::HashMap<String, UpdateCheckRequest>,
     /// Daily-SR-cap slots the dispatcher has reserved for handoffs
     /// this run. In-memory only, never persisted (see
     /// `QueueStoreFile`): a restart starts with none reserved, and
@@ -3048,6 +3136,8 @@ impl Queue {
             llm_backend_outage: None,
             llm_outage_packages: std::collections::HashSet::new(),
             last_cycle_dispatch: None,
+            update_check_requests: Vec::new(),
+            loaded_update_check_requests: std::collections::HashMap::new(),
             reserved_sr_slots: 0,
             lock_file,
             notifier: Notifier::disabled(),
@@ -3120,6 +3210,7 @@ impl Queue {
                 llm_backend_outage: None,
                 llm_outage_packages: std::collections::HashSet::new(),
                 last_cycle_dispatch: None,
+                update_check_requests: Vec::new(),
             }
         } else {
             serde_json::from_str(text)
@@ -3171,6 +3262,7 @@ impl Queue {
         self.llm_backend_outage = store.llm_backend_outage;
         self.llm_outage_packages = store.llm_outage_packages;
         self.last_cycle_dispatch = store.last_cycle_dispatch;
+        self.update_check_requests = store.update_check_requests;
         // A (re)load means nothing in memory was taken by this
         // process: every lock in the store came from the file, so
         // a CLI takeover of one is adopted like any other disk
@@ -3199,6 +3291,11 @@ impl Queue {
             .reviews
             .iter()
             .map(|r| ((r.instance.clone(), r.reference.clone()), r.clone()))
+            .collect();
+        self.loaded_update_check_requests = self
+            .update_check_requests
+            .iter()
+            .map(|r| (r.id.clone(), r.clone()))
             .collect();
         // A lock this process took stays taken only while the entry
         // or record still holds a lock: releasing it (or dropping
@@ -3229,8 +3326,9 @@ impl Queue {
     /// so without this a CLI mutation landing mid-cycle returns
     /// Written and is then overwritten with the daemon's stale copy
     /// — a silent loss that erases a queued entry, a claim, and its
-    /// journal. The merge covers entries and review records alike:
-    /// a disk-only entry or record is adopted wholesale; a shared
+    /// journal. The merge covers entries, review records and
+    /// update-check requests alike: a disk-only entry or record is
+    /// adopted wholesale; a shared
     /// one merges field by field, with the load-time snapshot as the
     /// oracle — a field the daemon did not touch since the load
     /// adopts the disk value, a field the daemon touched keeps the
@@ -3391,6 +3489,38 @@ impl Queue {
                 .contains(&(record.instance.clone(), record.reference.clone()));
             if Self::merge_record_fields(record, snapshot, disk_record, daemon_took, now)? {
                 merged = true;
+            }
+        }
+        // Update-check requests merge like entries and records: a
+        // disk-only request is adopted wholesale; a shared one
+        // keeps the in-memory copy when the daemon touched it
+        // since the load (consumed it), and adopts the disk copy
+        // otherwise — a consumed request is never resurrected by
+        // the stale pending copy on disk, and a request another
+        // writer persisted is never lost. Requests are only ever
+        // appended by the UI and transitioned by the daemon, so
+        // the whole-record rule above is the complete merge: no
+        // field-level arms are needed.
+        for disk_request in &disk.update_check_requests {
+            match self
+                .update_check_requests
+                .iter_mut()
+                .find(|r| r.id == disk_request.id)
+            {
+                None => {
+                    self.update_check_requests.push(disk_request.clone());
+                    merged = true;
+                }
+                Some(memory) => {
+                    let touched = self
+                        .loaded_update_check_requests
+                        .get(&disk_request.id)
+                        .is_none_or(|snapshot| snapshot != memory);
+                    if !touched && *memory != *disk_request {
+                        *memory = disk_request.clone();
+                        merged = true;
+                    }
+                }
             }
         }
         if merged {
@@ -3804,6 +3934,7 @@ impl Queue {
             llm_backend_outage: self.llm_backend_outage.clone(),
             llm_outage_packages: self.llm_outage_packages.clone(),
             last_cycle_dispatch: self.last_cycle_dispatch.clone(),
+            update_check_requests: self.update_check_requests.clone(),
         };
         let mut text = serde_json::to_string_pretty(&store)
             .map_err(|e| QueueError(format!("cannot serialize queue: {e}")))?;
@@ -4397,6 +4528,120 @@ impl Queue {
     /// In dry-run, the dedup rules are still evaluated and the decision is
     /// printed (would-enqueue / would-skip + reason), but nothing is
     /// added. Returns None in dry-run (nothing was enqueued).
+    /// The operator-requested update checks, in request order.
+    pub fn update_check_requests(&self) -> &[UpdateCheckRequest] {
+        &self.update_check_requests
+    }
+
+    /// The pending operator-requested update checks, in request
+    /// order. Cloned: the caller mutates the store while working
+    /// through them.
+    pub fn pending_update_checks(&self) -> Vec<UpdateCheckRequest> {
+        self.update_check_requests
+            .iter()
+            .filter(|r| r.status == UPDATE_CHECK_PENDING)
+            .cloned()
+            .collect()
+    }
+
+    /// Record one operator-requested immediate update check: the
+    /// dashboard asks the planner to check one package now. An
+    /// equivalent pending request for the same (instance, target,
+    /// package) returns `AlreadyPending` with the existing id, so
+    /// duplicate clicks never queue the same check twice; a full
+    /// pending list returns `Blocked`. The caller saves after
+    /// recording (see `handle_update_check`): a failed save rolls
+    /// the in-memory record back, so a request is never
+    /// acknowledged without being persisted.
+    pub fn request_update_check(
+        &mut self,
+        instance: &str,
+        target: Target,
+        package: &str,
+        now: u64,
+    ) -> UpdateCheckRequestOutcome {
+        if let Some(existing) = self.update_check_requests.iter().find(|r| {
+            r.status == UPDATE_CHECK_PENDING
+                && r.instance == instance
+                && r.target == target
+                && r.package == package
+        }) {
+            return UpdateCheckRequestOutcome::AlreadyPending {
+                id: existing.id.clone(),
+            };
+        }
+        if self.pending_update_checks().len() >= MAX_PENDING_UPDATE_CHECKS {
+            return UpdateCheckRequestOutcome::Blocked {
+                reason: format!("too many pending update checks (max {MAX_PENDING_UPDATE_CHECKS})"),
+            };
+        }
+        let id = update_check_request_id(instance, &target, package, now);
+        self.update_check_requests.push(UpdateCheckRequest {
+            id: id.clone(),
+            instance: instance.to_string(),
+            target,
+            package: package.to_string(),
+            status: UPDATE_CHECK_PENDING.to_string(),
+            outcome: None,
+            reason: None,
+            requested_at: now,
+            updated_at: now,
+        });
+        // Bounded storage: terminal requests past the cap drop
+        // oldest-first, so a long-lived store never grows on
+        // requests alone. Pending requests are never pruned: the
+        // cap above bounds them, and dropping one would silently
+        // lose an operator's ask.
+        while self.update_check_requests.len() > MAX_UPDATE_CHECK_REQUESTS {
+            let Some(pos) = self
+                .update_check_requests
+                .iter()
+                .position(|r| r.status != UPDATE_CHECK_PENDING)
+            else {
+                break;
+            };
+            self.update_check_requests.remove(pos);
+        }
+        UpdateCheckRequestOutcome::Queued { id }
+    }
+
+    /// Record the consumption outcome of one update-check request:
+    /// `outcome` names the result for a consumed request
+    /// (`queued`, `no update`, `already in flight`, `deferred`),
+    /// `reason` the bounded reason for a failed one. Returns false
+    /// when no request carries the id. The caller saves after
+    /// recording, so the outcome is persisted before the
+    /// consumption is acknowledged (see `run_pipeline_once`).
+    pub fn set_update_check_outcome(
+        &mut self,
+        id: &str,
+        status: &str,
+        outcome: Option<String>,
+        reason: Option<String>,
+        now: u64,
+    ) -> bool {
+        let Some(request) = self.update_check_requests.iter_mut().find(|r| r.id == id) else {
+            return false;
+        };
+        request.status = status.to_string();
+        request.outcome = outcome;
+        request.reason = reason;
+        request.updated_at = now;
+        true
+    }
+
+    /// Drop one update-check request by id. The handler's
+    /// save-failure rollback: a request whose save failed was
+    /// never acknowledged, so it must not linger as pending.
+    /// Returns false when no request carries the id.
+    pub fn remove_update_check_request(&mut self, id: &str) -> bool {
+        let Some(pos) = self.update_check_requests.iter().position(|r| r.id == id) else {
+            return false;
+        };
+        self.update_check_requests.remove(pos);
+        true
+    }
+
     pub fn add(
         &mut self,
         entry: QueueEntry,
@@ -16553,6 +16798,241 @@ mod tests {
         assert_eq!(
             q.find("foo").unwrap().lock.as_ref().unwrap().locked_by,
             "dispatcher"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn update_check_request_dedupes_pending_by_triple() {
+        // Duplicate clicks on the same instance/target/package
+        // return the same stable request id, never a second
+        // pending request; a different package or instance is a
+        // different request.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let first = q.request_update_check("default", Target::Factory, "foo", 1_000);
+        let second = q.request_update_check("default", Target::Factory, "foo", 1_001);
+        let (id, id2) = match (first, second) {
+            (
+                UpdateCheckRequestOutcome::Queued { id },
+                UpdateCheckRequestOutcome::AlreadyPending { id: id2 },
+            ) => (id, id2),
+            (a, b) => panic!("unexpected outcomes: {a:?} / {b:?}"),
+        };
+        assert_eq!(id, id2);
+        assert_eq!(q.pending_update_checks().len(), 1);
+        let other_package = q.request_update_check("default", Target::Factory, "bar", 1_002);
+        assert!(matches!(
+            other_package,
+            UpdateCheckRequestOutcome::Queued { .. }
+        ));
+        let other_instance = q.request_update_check("gitea", Target::Factory, "foo", 1_003);
+        assert!(matches!(
+            other_instance,
+            UpdateCheckRequestOutcome::Queued { .. }
+        ));
+        assert_eq!(q.pending_update_checks().len(), 3);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn update_check_request_pending_cap_blocks() {
+        // At most MAX_PENDING_UPDATE_CHECKS requests may be
+        // pending: the 33rd is refused without recording, and
+        // consuming one frees a slot for the next request.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut ids = Vec::new();
+        for i in 0..MAX_PENDING_UPDATE_CHECKS {
+            let outcome =
+                q.request_update_check("default", Target::Factory, &format!("pkg{i}"), 1_000);
+            match outcome {
+                UpdateCheckRequestOutcome::Queued { id } => ids.push(id),
+                other => panic!("unexpected outcome: {other:?}"),
+            }
+        }
+        assert_eq!(q.pending_update_checks().len(), MAX_PENDING_UPDATE_CHECKS);
+        let blocked = q.request_update_check("default", Target::Factory, "extra", 1_001);
+        assert!(matches!(blocked, UpdateCheckRequestOutcome::Blocked { .. }));
+        assert!(q.set_update_check_outcome(
+            &ids[0],
+            UPDATE_CHECK_CONSUMED,
+            Some("queued".to_string()),
+            None,
+            1_002
+        ));
+        let freed = q.request_update_check("default", Target::Factory, "extra", 1_003);
+        assert!(matches!(freed, UpdateCheckRequestOutcome::Queued { .. }));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn update_check_request_prunes_oldest_terminal_never_pending() {
+        // The stored requests stay bounded: past
+        // MAX_UPDATE_CHECK_REQUESTS the oldest terminal request
+        // is pruned, and a pending request is never pruned to
+        // make room.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let mut first_id = String::new();
+        for i in 0..MAX_UPDATE_CHECK_REQUESTS - 1 {
+            let outcome =
+                q.request_update_check("default", Target::Factory, &format!("pkg{i}"), 1_000);
+            let id = match outcome {
+                UpdateCheckRequestOutcome::Queued { id } => id,
+                other => panic!("unexpected outcome: {other:?}"),
+            };
+            if i == 0 {
+                first_id = id.clone();
+            }
+            assert!(q.set_update_check_outcome(
+                &id,
+                UPDATE_CHECK_CONSUMED,
+                Some("no update".to_string()),
+                None,
+                1_001
+            ));
+        }
+        let pending = q.request_update_check("default", Target::Factory, "pending-pkg", 1_002);
+        let pending_id = match pending {
+            UpdateCheckRequestOutcome::Queued { id } => id,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        assert_eq!(q.update_check_requests().len(), MAX_UPDATE_CHECK_REQUESTS);
+        let extra = q.request_update_check("default", Target::Factory, "extra-pkg", 1_003);
+        assert!(matches!(extra, UpdateCheckRequestOutcome::Queued { .. }));
+        assert_eq!(q.update_check_requests().len(), MAX_UPDATE_CHECK_REQUESTS);
+        assert!(
+            q.update_check_requests().iter().any(|r| r.id == pending_id),
+            "pending request pruned"
+        );
+        assert!(
+            q.update_check_requests().iter().all(|r| r.id != first_id),
+            "oldest terminal request not pruned"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn update_check_request_survives_save_and_reload() {
+        // A restart between request and consumption must not
+        // lose the request: it is persisted with its id and
+        // still pending after reload, and a recorded outcome
+        // survives reload too.
+        let path = tmp_path();
+        let id = {
+            let mut q = Queue::open(&path).unwrap();
+            let outcome = q.request_update_check("default", Target::Factory, "foo", 1_000);
+            let id = match outcome {
+                UpdateCheckRequestOutcome::Queued { id } => id,
+                other => panic!("unexpected outcome: {other:?}"),
+            };
+            q.save(&live()).unwrap();
+            id
+        };
+        let reloaded = Queue::open_read(&path).unwrap();
+        assert_eq!(reloaded.pending_update_checks().len(), 1);
+        assert_eq!(reloaded.pending_update_checks()[0].id, id);
+        drop(reloaded);
+        {
+            let mut q = Queue::open(&path).unwrap();
+            assert!(q.set_update_check_outcome(
+                &id,
+                UPDATE_CHECK_CONSUMED,
+                Some("no update".to_string()),
+                None,
+                1_001
+            ));
+            q.save(&live()).unwrap();
+        }
+        let reloaded = Queue::open_read(&path).unwrap();
+        assert!(reloaded.pending_update_checks().is_empty());
+        let request = &reloaded.update_check_requests()[0];
+        assert_eq!(request.status, UPDATE_CHECK_CONSUMED);
+        assert_eq!(request.outcome.as_deref(), Some("no update"));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn update_check_request_old_file_defaults_to_empty() {
+        // A queue file written before update-check requests
+        // existed carries no field: loading it defaults to an
+        // empty request list instead of failing.
+        let path = tmp_path();
+        fs::write(&path, "[]").unwrap();
+        let q = Queue::open_read(&path).unwrap();
+        assert!(q.update_check_requests().is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_disk_changes_adopts_a_cli_update_check_request() {
+        // The web UI records a request while the daemon holds
+        // the queue: the daemon's next save must adopt the
+        // disk-only request instead of erasing it.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        daemon.save(&live()).unwrap();
+        let mut ui = Queue::open_read(&path).unwrap();
+        let outcome = ui.request_update_check("default", Target::Factory, "foo", 1_000);
+        let id = match outcome {
+            UpdateCheckRequestOutcome::Queued { id } => id,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        assert!(matches!(
+            ui.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(ui);
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        assert_eq!(q.pending_update_checks().len(), 1);
+        assert_eq!(q.pending_update_checks()[0].id, id);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn merge_disk_changes_keeps_consumed_update_check_request() {
+        // A request the daemon recorded as pending and another
+        // process consumed must not resurrect: the daemon's
+        // next save keeps the disk's consumed state.
+        let path = tmp_path();
+        let mut daemon = Queue::open(&path).unwrap();
+        let outcome = daemon.request_update_check("default", Target::Factory, "foo", 1_000);
+        let id = match outcome {
+            UpdateCheckRequestOutcome::Queued { id } => id,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        daemon.save(&live()).unwrap();
+        let mut consumer = Queue::open_read(&path).unwrap();
+        assert!(consumer.set_update_check_outcome(
+            &id,
+            UPDATE_CHECK_CONSUMED,
+            Some("no update".to_string()),
+            None,
+            1_001
+        ));
+        assert!(matches!(
+            consumer.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        drop(consumer);
+        daemon.save(&live()).unwrap();
+        drop(daemon);
+        let q = Queue::open_read(&path).unwrap();
+        assert!(q.pending_update_checks().is_empty());
+        assert_eq!(q.update_check_requests()[0].status, UPDATE_CHECK_CONSUMED);
+        assert_eq!(
+            q.update_check_requests()[0].outcome.as_deref(),
+            Some("no update")
         );
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

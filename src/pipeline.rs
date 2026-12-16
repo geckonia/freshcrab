@@ -54,7 +54,7 @@ use crate::queue::{
     now_iso, now_unix, DedupChecks, HandoffKind, HandoffProgress, HandoffRecord, Queue, QueueEntry,
     QueueError, ReclaimSummary, ReviewerDiscoveryBucketItem, ReviewerDiscoveryInstance,
     ReviewerDiscoveryRecord, SpawnRecord, StoredUnknownItem, SubmissionBaseline, UnknownItemRecord,
-    DAILY_SR_CAP_REASON,
+    DAILY_SR_CAP_REASON, UPDATE_CHECKS_PER_CYCLE, UPDATE_CHECK_CONSUMED, UPDATE_CHECK_FAILED,
 };
 use crate::review_queue::{
     act_accept_trivial, act_follow_up, acting_login, classify_records, discover,
@@ -2302,6 +2302,22 @@ pub fn run_pipeline_once(
         .filter(|e| maintained.as_ref().is_none_or(|m| m.contains(&e.package)))
         .collect();
 
+    // Operator-requested immediate checks ride the same poll:
+    // the pending requests are scope-checked through the normal
+    // maintained scope and checked through the watcher, and their
+    // entries join the add loop below — one path, not two. In
+    // dry-run nothing is consumed: the requests stay pending for
+    // the next live pass.
+    let (entries, request_by_package) = if dry_run.enabled() {
+        (entries, Vec::new())
+    } else {
+        let (requested, pairs) =
+            collect_update_check_entries(queue, watcher, config, maintained.as_ref(), &entries);
+        let mut entries = entries;
+        entries.extend(requested);
+        (entries, pairs)
+    };
+
     // Feed the watcher entries into the queue. In dry-run the queue
     // evaluates the dedup rules and prints the decision for each candidate
     // (would-enqueue / would-skip + reason) and persists nothing; in live
@@ -2353,7 +2369,22 @@ pub fn run_pipeline_once(
                 None
             }
         };
-        if let Err(e) = queue.add(
+        // The update-check outcome for this package, when one was
+        // requested: the in-flight state and the stored version
+        // before the add decide it (see
+        // `update_check_outcome_for_add`).
+        let request_ids: Vec<&str> = request_by_package
+            .iter()
+            .filter(|(pkg, _)| pkg.as_str() == package)
+            .map(|(_, id)| id.as_str())
+            .collect();
+        let was_in_flight = !request_ids.is_empty() && queue.in_flight_for(package, "");
+        let before_version = if request_ids.is_empty() {
+            None
+        } else {
+            queue.find(package).map(|e| e.upstream_version.clone())
+        };
+        let added = match queue.add(
             QueueEntry::new(
                 package,
                 &entry.factory_version,
@@ -2369,11 +2400,35 @@ pub fn run_pipeline_once(
             },
             dry_run,
         ) {
-            // `Queue::add` only propagates auth rejections (every other
-            // check failure is a fail-closed skip inside `add`).
-            return Err(format!(
-                "OBS authentication rejected ({e}); stopping — check {OBS_CREDENTIAL_SOURCES}"
-            ));
+            Ok(added) => added.is_some(),
+            Err(e) => {
+                // `Queue::add` only propagates auth rejections (every other
+                // check failure is a fail-closed skip inside `add`).
+                return Err(format!(
+                    "OBS authentication rejected ({e}); stopping — check {OBS_CREDENTIAL_SOURCES}"
+                ));
+            }
+        };
+        // In dry-run the add is a would-do and the save below
+        // persists nothing, so the request stays pending for the
+        // next live pass instead of recording a consumption that
+        // never landed.
+        if !dry_run.enabled() {
+            for id in request_ids {
+                let outcome = update_check_outcome_for_add(
+                    was_in_flight,
+                    before_version.as_deref(),
+                    &entry.upstream_version,
+                    added,
+                );
+                queue.set_update_check_outcome(
+                    id,
+                    UPDATE_CHECK_CONSUMED,
+                    Some(outcome.to_string()),
+                    None,
+                    now_unix(),
+                );
+            }
         }
     }
     if let Err(e) = queue.save(dry_run) {
@@ -5472,6 +5527,145 @@ fn poll_in_scope<'a>(
         .filter(|&p| config.watched(p))
         .filter(|&p| maintained.is_none_or(|m| m.contains(p)))
         .collect()
+}
+
+/// The outcome a consumed update-check request records, derived
+/// from the `queue.add` call that checked the package, never
+/// guessed: an in-flight package was already being worked, an
+/// add that landed queued the update, an add that skipped an
+/// already-current package found no update, and any other skip
+/// is a dedup-rule deferral (declined, open SR, cooldown, wait).
+fn update_check_outcome_for_add(
+    was_in_flight: bool,
+    before_version: Option<&str>,
+    checked_version: &str,
+    added: bool,
+) -> &'static str {
+    if was_in_flight {
+        "already in flight"
+    } else if added {
+        "queued"
+    } else if before_version.is_some_and(|before| {
+        crate::version::compare_evr(checked_version, before) == std::cmp::Ordering::Equal
+    }) {
+        "no update"
+    } else {
+        "deferred"
+    }
+}
+
+/// Collect the pending update-check requests for this pass:
+/// scope-check each one through the normal maintained scope
+/// (`poll_in_scope`) before narrowing, and check the in-scope
+/// ones through the watcher. Returns the watcher entries plus
+/// the (package, request id) pairs the add loop records outcomes
+/// for. A request that fails scope is marked failed in memory
+/// with a bounded reason (the add-loop save persists it); a
+/// request whose package the watcher finds up to date is marked
+/// consumed with outcome `no update` at once, and one the
+/// watcher cannot check is marked failed. At most
+/// `UPDATE_CHECKS_PER_CYCLE` requests are consumed per pass, so
+/// repeated requests never starve the normal poll. The caller
+/// skips this whole step in dry-run, so nothing is marked and
+/// nothing is checked there.
+fn collect_update_check_entries(
+    queue: &mut Queue,
+    watcher: &Watcher,
+    config: &Config,
+    maintained: Option<&BTreeSet<String>>,
+    entries: &[crate::watcher::QueueEntry],
+) -> (Vec<crate::watcher::QueueEntry>, Vec<(String, String)>) {
+    let now = now_unix();
+    let mut collected = Vec::new();
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut consumed = 0usize;
+    for request in queue.pending_update_checks() {
+        if consumed >= UPDATE_CHECKS_PER_CYCLE {
+            break;
+        }
+        let id = request.id.clone();
+        let package = request.package.clone();
+        // Scope, in the normal order: the target the pipeline
+        // implements, then the configured scope, then the
+        // maintained-only default.
+        let failure: Option<String> = if !request.target.is_implemented() {
+            Some(format!(
+                "target {} is not implemented by the pipeline",
+                request.target.obs_project()
+            ))
+        } else if !config.watched(&package) {
+            Some("excluded by config".to_string())
+        } else if maintained.is_some_and(|m| !m.contains(&package)) {
+            Some("not maintained by the acting user".to_string())
+        } else {
+            None
+        };
+        if let Some(reason) = failure {
+            queue.set_update_check_outcome(&id, UPDATE_CHECK_FAILED, None, Some(reason), now);
+            consumed += 1;
+            continue;
+        }
+        // Reuse the normal poll's entry when it already checked
+        // this package: one watcher read per package per pass,
+        // never two.
+        if let Some(entry) = entries.iter().find(|e| e.package == package) {
+            collected.push(entry.clone());
+            pairs.push((package, id));
+            consumed += 1;
+            continue;
+        }
+        match watcher.check_package(&package) {
+            Ok(check) => match check.entry {
+                Some(entry) => {
+                    collected.push(entry);
+                    pairs.push((package, id));
+                }
+                None if check.confirm_error.is_some() => {
+                    eprintln!(
+                        "update check for {package}: upstream confirm failed: {}",
+                        check.confirm_error.as_deref().unwrap_or("")
+                    );
+                    queue.set_update_check_outcome(
+                        &id,
+                        UPDATE_CHECK_FAILED,
+                        None,
+                        Some("upstream confirm failed".to_string()),
+                        now,
+                    );
+                }
+                None if !check.probed => {
+                    queue.set_update_check_outcome(
+                        &id,
+                        UPDATE_CHECK_FAILED,
+                        None,
+                        Some("no Version in the Factory spec".to_string()),
+                        now,
+                    );
+                }
+                None => {
+                    queue.set_update_check_outcome(
+                        &id,
+                        UPDATE_CHECK_CONSUMED,
+                        Some("no update".to_string()),
+                        None,
+                        now,
+                    );
+                }
+            },
+            Err(e) => {
+                eprintln!("update check for {package}: watcher check failed: {e}");
+                queue.set_update_check_outcome(
+                    &id,
+                    UPDATE_CHECK_FAILED,
+                    None,
+                    Some("watcher check failed".to_string()),
+                    now,
+                );
+            }
+        }
+        consumed += 1;
+    }
+    (collected, pairs)
 }
 
 impl<'h, 'o> PipelineGateSource<'h, 'o> {
@@ -18111,5 +18305,217 @@ mod tests {
             poll_in_scope(&candidates, &config, Some(&BTreeSet::new())),
             Vec::<&str>::new()
         );
+    }
+
+    fn update_check_watcher() -> Watcher<'static> {
+        let http: &'static crate::http::FakeHttpClient =
+            Box::leak(Box::new(crate::http::FakeHttpClient::new()));
+        let obs = Box::leak(Box::new(crate::test_support::test_obs_client(http)));
+        let dry_run: &'static DryRun = Box::leak(Box::new(DryRun::new(false)));
+        Watcher::new(http, crate::factory::FactoryClient::new(obs), None, dry_run)
+    }
+
+    #[test]
+    fn update_check_outcome_in_flight_wins_over_queued() {
+        // An in-flight package was already being worked when the
+        // request was checked: the outcome says so even when the
+        // add landed.
+        assert_eq!(
+            update_check_outcome_for_add(true, None, "2.0", true),
+            "already in flight"
+        );
+        assert_eq!(
+            update_check_outcome_for_add(true, Some("1.0"), "1.0", false),
+            "already in flight"
+        );
+    }
+
+    #[test]
+    fn update_check_outcome_queued_when_add_landed() {
+        assert_eq!(
+            update_check_outcome_for_add(false, Some("1.0"), "2.0", true),
+            "queued"
+        );
+        assert_eq!(
+            update_check_outcome_for_add(false, None, "2.0", true),
+            "queued"
+        );
+    }
+
+    #[test]
+    fn update_check_outcome_no_update_when_version_unchanged() {
+        // The add skipped because the stored version already
+        // equals the checked one: the check found no update.
+        assert_eq!(
+            update_check_outcome_for_add(false, Some("1.0"), "1.0", false),
+            "no update"
+        );
+    }
+
+    #[test]
+    fn update_check_outcome_deferred_when_add_skipped_for_other_reason() {
+        // The add skipped and the version moved (or there was no
+        // stored version): a dedup rule deferred the update, not
+        // a clean "no update".
+        assert_eq!(
+            update_check_outcome_for_add(false, Some("1.0"), "2.0", false),
+            "deferred"
+        );
+        assert_eq!(
+            update_check_outcome_for_add(false, None, "2.0", false),
+            "deferred"
+        );
+    }
+
+    #[test]
+    fn collect_update_check_entries_fails_unimplemented_target() {
+        // A Leap request never reaches the watcher: the pipeline
+        // does not implement that target, so it is marked failed
+        // with a bounded reason.
+        let dir = test_dir("update-check-leap");
+        let mut queue = tmp_queue(&dir);
+        queue.request_update_check("default", Target::parse("leap-16.0").unwrap(), "foo", 1_000);
+        let watcher = update_check_watcher();
+        let (collected, pairs) =
+            collect_update_check_entries(&mut queue, &watcher, &Config::default(), None, &[]);
+        assert!(collected.is_empty());
+        assert!(pairs.is_empty());
+        assert!(queue.pending_update_checks().is_empty());
+        let request = &queue.update_check_requests()[0];
+        assert_eq!(request.status, UPDATE_CHECK_FAILED);
+        assert!(
+            request
+                .reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("not implemented"),
+            "reason was: {:?}",
+            request.reason
+        );
+    }
+
+    #[test]
+    fn collect_update_check_entries_fails_not_maintained() {
+        // A Factory request for a package outside the acting
+        // user's maintained set is failed, never checked.
+        let dir = test_dir("update-check-maintained");
+        let mut queue = tmp_queue(&dir);
+        queue.request_update_check("default", Target::Factory, "foo", 1_000);
+        let watcher = update_check_watcher();
+        let maintained: BTreeSet<String> = BTreeSet::from(["bar".to_string()]);
+        let (collected, pairs) = collect_update_check_entries(
+            &mut queue,
+            &watcher,
+            &Config::default(),
+            Some(&maintained),
+            &[],
+        );
+        assert!(collected.is_empty());
+        assert!(pairs.is_empty());
+        assert!(queue.pending_update_checks().is_empty());
+        let request = &queue.update_check_requests()[0];
+        assert_eq!(request.status, UPDATE_CHECK_FAILED);
+        assert_eq!(
+            request.reason.as_deref(),
+            Some("not maintained by the acting user")
+        );
+    }
+
+    #[test]
+    fn collect_update_check_entries_fails_config_excluded() {
+        // A package outside the configured `packages` scope is
+        // failed before any watcher read.
+        let dir = test_dir("update-check-scope");
+        let mut queue = tmp_queue(&dir);
+        queue.request_update_check("default", Target::Factory, "foo", 1_000);
+        let watcher = update_check_watcher();
+        let config = Config {
+            packages: vec!["bar".to_string()],
+            ..Config::default()
+        };
+        let (collected, pairs) =
+            collect_update_check_entries(&mut queue, &watcher, &config, None, &[]);
+        assert!(collected.is_empty());
+        assert!(pairs.is_empty());
+        assert!(queue.pending_update_checks().is_empty());
+        let request = &queue.update_check_requests()[0];
+        assert_eq!(request.status, UPDATE_CHECK_FAILED);
+        assert_eq!(request.reason.as_deref(), Some("excluded by config"));
+    }
+
+    #[test]
+    fn collect_update_check_entries_reuses_poll_entry() {
+        // The normal poll already checked this package: one
+        // watcher read per package per pass, never two — the
+        // request rides the existing entry and stays pending for
+        // the add loop to record its outcome.
+        let dir = test_dir("update-check-reuse");
+        let mut queue = tmp_queue(&dir);
+        let outcome = queue.request_update_check("default", Target::Factory, "foo", 1_000);
+        let id = match outcome {
+            crate::queue::UpdateCheckRequestOutcome::Queued { id } => id,
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        let watcher = update_check_watcher();
+        let entries = vec![crate::watcher::QueueEntry::new("foo", "1.0", "2.0", "test")];
+        let (collected, pairs) =
+            collect_update_check_entries(&mut queue, &watcher, &Config::default(), None, &entries);
+        assert_eq!(collected.len(), 1);
+        assert_eq!(collected[0].package, "foo");
+        assert_eq!(pairs, vec![("foo".to_string(), id)]);
+        assert_eq!(queue.pending_update_checks().len(), 1);
+    }
+
+    #[test]
+    fn collect_update_check_entries_caps_per_cycle() {
+        // At most UPDATE_CHECKS_PER_CYCLE requests are consumed
+        // per pass, so repeated requests never starve the normal
+        // poll: the ninth stays pending for the next pass.
+        let dir = test_dir("update-check-cap");
+        let mut queue = tmp_queue(&dir);
+        let mut entries = Vec::new();
+        for i in 0..UPDATE_CHECKS_PER_CYCLE + 1 {
+            queue.request_update_check("default", Target::Factory, &format!("pkg{i}"), 1_000);
+            entries.push(crate::watcher::QueueEntry::new(
+                &format!("pkg{i}"),
+                "1.0",
+                "2.0",
+                "test",
+            ));
+        }
+        let watcher = update_check_watcher();
+        let (collected, pairs) =
+            collect_update_check_entries(&mut queue, &watcher, &Config::default(), None, &entries);
+        assert_eq!(collected.len(), UPDATE_CHECKS_PER_CYCLE);
+        assert_eq!(pairs.len(), UPDATE_CHECKS_PER_CYCLE);
+        // The ninth request has no pair: the add loop records
+        // outcomes only for paired requests, so it is not
+        // consumed this pass. (Collected requests stay pending
+        // until the add loop records their outcome; the cap is
+        // enforced by the pair count, not by pending state.)
+        assert!(pairs.iter().all(|(pkg, _)| pkg != "pkg8"));
+        assert_eq!(
+            queue.pending_update_checks().len(),
+            UPDATE_CHECKS_PER_CYCLE + 1
+        );
+    }
+
+    #[test]
+    fn collect_update_check_entries_marks_watcher_error_failed() {
+        // The watcher cannot check the package (no canned HTTP
+        // response): the request is marked failed, never left
+        // pending forever and never retried in the same pass.
+        let dir = test_dir("update-check-watcher-error");
+        let mut queue = tmp_queue(&dir);
+        queue.request_update_check("default", Target::Factory, "foo", 1_000);
+        let watcher = update_check_watcher();
+        let (collected, pairs) =
+            collect_update_check_entries(&mut queue, &watcher, &Config::default(), None, &[]);
+        assert!(collected.is_empty());
+        assert!(pairs.is_empty());
+        assert!(queue.pending_update_checks().is_empty());
+        let request = &queue.update_check_requests()[0];
+        assert_eq!(request.status, UPDATE_CHECK_FAILED);
+        assert_eq!(request.reason.as_deref(), Some("watcher check failed"));
     }
 }
