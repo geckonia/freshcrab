@@ -1099,7 +1099,7 @@ fn git_maintained_packages_for_project(
         packages: packages.to_vec(),
         error,
     };
-    let resolved = match resolve_git_repo_groups(obs, project, packages) {
+    let resolved = match resolve_git_repo_groups(obs, project, packages, &mut caches.devel) {
         Ok(resolved) => resolved,
         Err(error) => return Err(fail(error)),
     };
@@ -1146,7 +1146,10 @@ fn git_maintained_packages_for_project(
 /// in the group's `_maintainership.json` listing `login`.
 /// The file's names are devel names; each matched name is
 /// mapped back to its Factory package through the devel link
-/// before it is reported. Failures are partial to the group:
+/// before it is reported. A name in this group's file maps
+/// only to packages syncing from this repo: another repo's
+/// file decides its own packages, never this one. Failures
+/// are partial to the group:
 /// a foreign host, a failed file read, a failed group
 /// expansion, or an unmappable name fails only the packages
 /// it affects, never the whole project.
@@ -1225,20 +1228,30 @@ fn git_maintained_packages_for_group(
         matched.extend(listed);
     }
     // Groups: only the distinct `@`-groups on entries that can
-    // belong to this project. An entry whose name is a Factory
-    // package mapped to another devel project belongs there —
-    // its own iteration expands it. Any other entry may be a
-    // rename target of one of this group's packages, so its
-    // groups are expanded optimistically; the failure
-    // attribution below sorts out which project they belonged
-    // to. A group the login belongs to contributes its
-    // packages.
+    // belong to this group. An entry whose name reverse-maps
+    // to one of this group's Factory packages belongs here --
+    // its name is a devel name, and only the devel link can say
+    // so: the index lookup below treats the name as a Factory
+    // package, which a rename target can also be. An entry that
+    // maps nowhere here and is a Factory package of another
+    // devel project belongs there -- its own iteration expands
+    // it. Anything else expands optimistically: a name that
+    // belongs to another group of this project still expands
+    // here, but the matched-names loop maps it nowhere in this
+    // group, so it contributes nothing. A link that cannot be
+    // read expands optimistically too: the matched-names loop
+    // records it afterwards. A group the login belongs to
+    // contributes its packages.
     let mut groups: Vec<&str> = Vec::new();
     for (name, info) in file.packages.iter() {
-        let belongs_elsewhere = match obs.devel_packages_lookup(name) {
-            Ok(Some((other_project, _))) => other_project != project,
-            _ => false,
-        };
+        let belongs_elsewhere =
+            match factory_name_for_devel(obs, project, name, &group_packages, &mut caches.devel) {
+                Ok(found) if !found.is_empty() => false,
+                _ => match obs.devel_packages_lookup(name) {
+                    Ok(Some((other_project, _))) => other_project != project,
+                    _ => false,
+                },
+            };
         if !belongs_elsewhere {
             groups.extend(info.groups.iter().map(|group| group.as_str()));
         }
@@ -1287,14 +1300,24 @@ fn git_maintained_packages_for_group(
     // Map each matched devel name back to its Factory package:
     // the file names the devel name, the scope names the
     // Factory name. A name that maps nowhere belongs to another
-    // project (handled by its iteration) or left Factory, so it
-    // contributes nothing here; a name whose mapping cannot be
-    // determined fails the group closed, once.
+    // project, or to another group of this project (handled by
+    // its iteration), or left Factory, so it contributes nothing
+    // here; a name whose mapping cannot be determined fails the
+    // group closed, once; an alias whose link cannot be read is
+    // recorded as its own partial failure, while the aliases
+    // that resolved stay in scope.
     let mut mapping_error: Option<String> = None;
+    // The mapping candidates are this group's packages only:
+    // a devel name listed in this group's file can only bring
+    // in packages syncing from this repo -- a name belonging
+    // to a package of another group of the same project is
+    // resolved by that group's iteration, never here, so one
+    // repo's file cannot put another repo's package in scope.
+    // Every alias within this group still maps: a devel name
+    // can carry several Factory aliases of this repo.
     for devel in matched {
         match factory_name_for_devel(obs, project, &devel, &group_packages, &mut caches.devel) {
-            Ok(Some(factory)) => outcome.packages.push(factory),
-            Ok(None) => {}
+            Ok(factories) => outcome.packages.extend(factories),
             Err(error) => {
                 if mapping_error.is_none() {
                     mapping_error = Some(error);
@@ -1311,9 +1334,9 @@ fn git_maintained_packages_for_group(
 }
 
 /// The Factory packages a failed group expansion affects: the
-/// file's packages under the group, mapped back to this
+/// file's packages under the group, mapped back to the
 /// group's Factory packages. A name that maps nowhere belongs
-/// to another project — its own iteration reports it. A name
+/// to another group — its own iteration reports it. A name
 /// whose mapping cannot be determined fails the whole group
 /// closed: the affected set cannot be enumerated.
 fn affected_factory_packages(
@@ -1333,8 +1356,7 @@ fn affected_factory_packages(
     let mut affected: Vec<String> = Vec::new();
     for devel in listed {
         match factory_name_for_devel(obs, project, &devel, group_packages, devel_cache) {
-            Ok(Some(factory)) => affected.push(factory),
-            Ok(None) => {}
+            Ok(factories) => affected.extend(factories),
             Err(_) => {
                 let mut all = group_packages.to_vec();
                 all.sort();
@@ -1348,29 +1370,77 @@ fn affected_factory_packages(
     affected
 }
 
+/// The devel link of one Factory package, cached per pass:
+/// the (project, package) pair its devel link names, or None
+/// when it has no devel mapping. One Factory package meta read
+/// per pass, shared by the forward and reverse mapping -- the
+/// index maps a Factory package to its devel project only and
+/// cannot carry the devel name, so only the pair carries it.
+fn resolve_devel_link(
+    obs: &ObsClient,
+    factory: &str,
+    cache: &mut DevelNameCache,
+) -> Result<Option<(String, String)>, String> {
+    if let Some(cached) = cache.get(factory) {
+        return cached.clone();
+    }
+    let resolved =
+        match crate::obs_gateway::retry_transient(|| obs.devel_project(FACTORY_PROJECT, factory)) {
+            Ok(Some(record)) => Ok(Some((record.project, record.package))),
+            Ok(None) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        };
+    cache.insert(factory.to_string(), resolved.clone());
+    resolved
+}
+
+/// The devel name of a Factory package in one devel project:
+/// the devel link's package when the link names this project,
+/// else the Factory name itself (the unrenamed case, or no
+/// link at all -- the index grouped the package here, so the
+/// old query is the degraded read). `Err` when the link cannot
+/// be read: the caller remembers the failure and tries the
+/// next package.
+fn devel_name_for_factory(
+    obs: &ObsClient,
+    project: &str,
+    factory: &str,
+    cache: &mut DevelNameCache,
+) -> Result<String, String> {
+    match resolve_devel_link(obs, factory, cache)? {
+        Some((ref other_project, ref other_package)) if other_project == project => {
+            Ok(other_package.clone())
+        }
+        _ => Ok(factory.to_string()),
+    }
+}
+
 /// Map a maintainership-file package name (a devel name) back
-/// to the Factory package it is the devel name of, within one
-/// devel project. The devel link is authoritative for renames:
-/// the index maps a Factory package to its devel project only
+/// to every Factory package it is the devel name of, within
+/// one repo group of one devel project: a devel name can carry
+/// several Factory aliases in that group, and the file naming
+/// it brings all of them into scope. The devel link is
+/// authoritative for renames: the
+/// index maps a Factory package to its devel project only
 /// and cannot carry the devel name, so only the pair carries
 /// it. Resolutions are cached per pass, so a Factory package's
-/// meta is read at most once per pass, and only for names the
-/// file actually lists for the login — the common unrenamed
-/// case costs one read per matched name, never one read per
-/// Factory package.
+/// meta is read at most once per pass; the scan covers the
+/// group's packages, never the whole project.
 ///
-/// `Ok(None)` when no mapped Factory package devel-links to
+/// `Ok(vec![])` when no mapped Factory package devel-links to
 /// this name here; `Err` when a mapping cannot be determined
-/// because a resolution failed — the name may belong to a
+/// because a resolution failed -- the name may belong to a
 /// package whose meta could not be read, so it is unknown,
-/// never absent.
+/// never absent. A match on any candidate wins over failures
+/// on the rest: the name is known to belong here, and the
+/// unreadable candidates are other packages' problem.
 fn factory_name_for_devel(
     obs: &ObsClient,
     project: &str,
     devel: &str,
     mapped: &[String],
     cache: &mut DevelNameCache,
-) -> Result<Option<String>, String> {
+) -> Result<Vec<String>, String> {
     // Candidates: the name itself first when it is one of the
     // mapped Factory packages (the unrenamed case), then the
     // rest in sorted order, so the scan is deterministic.
@@ -1380,27 +1450,14 @@ fn factory_name_for_devel(
         let first = candidates.remove(pos);
         candidates.insert(0, first);
     }
+    let mut found: Vec<String> = Vec::new();
     let mut first_error: Option<String> = None;
     for factory in candidates {
-        let resolved = match cache.get(factory) {
-            Some(cached) => cached.clone(),
-            None => {
-                let resolved = match crate::obs_gateway::retry_transient(|| {
-                    obs.devel_project(FACTORY_PROJECT, factory)
-                }) {
-                    Ok(Some(record)) => Ok(Some((record.project, record.package))),
-                    Ok(None) => Ok(None),
-                    Err(e) => Err(e.to_string()),
-                };
-                cache.insert(factory.clone(), resolved.clone());
-                resolved
-            }
-        };
-        match resolved {
+        match resolve_devel_link(obs, factory, cache) {
             Ok(Some((ref other_project, ref other_package)))
                 if other_project == project && other_package == devel =>
             {
-                return Ok(Some(factory.clone()));
+                found.push(factory.clone());
             }
             Ok(_) => {}
             Err(e) => {
@@ -1410,9 +1467,13 @@ fn factory_name_for_devel(
             }
         }
     }
-    match first_error {
-        Some(error) => Err(error),
-        None => Ok(None),
+    if found.is_empty() {
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(Vec::new()),
+        }
+    } else {
+        Ok(found)
     }
 }
 
@@ -1442,6 +1503,7 @@ fn resolve_git_repo_groups(
     obs: &ObsClient,
     project: &str,
     packages: &[String],
+    devel_cache: &mut DevelNameCache,
 ) -> Result<GitRepoGroups, String> {
     match obs.project_meta(project) {
         Ok(meta) => {
@@ -1467,7 +1529,23 @@ fn resolve_git_repo_groups(
     let mut unresolved_packages: Vec<String> = Vec::new();
     let mut by_repo: BTreeMap<(String, String, String), GitRepoGroup> = BTreeMap::new();
     for package in packages {
-        match obs.package_scmsync(None, project, package) {
+        // The scmsync URL is read under the devel name,
+        // resolved through the cached devel link: a renamed
+        // package syncs from its devel name, never its Factory
+        // name. A link that cannot be read remembers its
+        // failure and tries the next package, like a failed
+        // scmsync read.
+        let devel = match devel_name_for_factory(obs, project, package, devel_cache) {
+            Ok(devel) => devel,
+            Err(e) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+                unresolved_packages.push(package.clone());
+                continue;
+            }
+        };
+        match obs.package_scmsync(None, project, &devel) {
             Ok(Some(url)) => match crate::obs_gateway::scmsync_owner_repo(&url) {
                 Some((owner, repo)) => {
                     let host = crate::obs_gateway::scmsync_host(&url).map(str::to_string);
@@ -2237,6 +2315,14 @@ mod tests {
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title></project>",
             )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar1/_meta",
+                "<package name=\"bar1\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar1\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar2/_meta",
+                "<package name=\"bar2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar2\"/></package>",
+            )
             .with_status(
                 "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
                 500,
@@ -2255,9 +2341,13 @@ mod tests {
             },
         )
         .unwrap();
-        let err =
-            resolve_git_repo_groups(&obs, "devel:bar", &["bar1".to_string(), "bar2".to_string()])
-                .unwrap_err();
+        let err = resolve_git_repo_groups(
+            &obs,
+            "devel:bar",
+            &["bar1".to_string(), "bar2".to_string()],
+            &mut DevelNameCache::new(),
+        )
+        .unwrap_err();
         assert!(
             err.contains("bar1"),
             "first package's error is remembered: {err}"
@@ -2283,6 +2373,14 @@ mod tests {
                 "https://api.opensuse.org/source/devel:bar/_meta",
                 "<project name=\"devel:bar\"><title>devel:bar</title></project>",
             )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar1/_meta",
+                "<package name=\"bar1\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar1\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar2/_meta",
+                "<package name=\"bar2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar2\"/></package>",
+            )
             .with_status(
                 "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
                 500,
@@ -2300,9 +2398,13 @@ mod tests {
             },
         )
         .unwrap();
-        let resolved =
-            resolve_git_repo_groups(&obs, "devel:bar", &["bar1".to_string(), "bar2".to_string()])
-                .unwrap();
+        let resolved = resolve_git_repo_groups(
+            &obs,
+            "devel:bar",
+            &["bar1".to_string(), "bar2".to_string()],
+            &mut DevelNameCache::new(),
+        )
+        .unwrap();
         assert_eq!(resolved.groups.len(), 1);
         assert_eq!(resolved.groups[0].owner, "devel:bar");
         assert_eq!(resolved.groups[0].repo, "bar2");
@@ -2334,6 +2436,14 @@ mod tests {
                 "<project name=\"devel:bar\"><title>devel:bar</title></project>",
             )
             .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar1/_meta",
+                "<package name=\"bar1\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar1\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar2/_meta",
+                "<package name=\"bar2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar2\"/></package>",
+            )
+            .with(
                 "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
                 "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/onlyone\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
             )
@@ -2349,9 +2459,13 @@ mod tests {
             },
         )
         .unwrap();
-        let resolved =
-            resolve_git_repo_groups(&obs, "devel:bar", &["bar1".to_string(), "bar2".to_string()])
-                .unwrap();
+        let resolved = resolve_git_repo_groups(
+            &obs,
+            "devel:bar",
+            &["bar1".to_string(), "bar2".to_string()],
+            &mut DevelNameCache::new(),
+        )
+        .unwrap();
         assert_eq!(resolved.groups.len(), 1);
         assert_eq!(resolved.groups[0].repo, "bar2");
         assert_eq!(resolved.unresolved_packages, vec!["bar1".to_string()]);
@@ -2383,6 +2497,14 @@ mod tests {
                 "<project name=\"devel:bar\"><title>devel:bar</title></project>",
             )
             .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar1/_meta",
+                "<package name=\"bar1\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar1\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar2/_meta",
+                "<package name=\"bar2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar2\"/></package>",
+            )
+            .with(
                 "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
                 "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/onlyone\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
             )
@@ -2398,9 +2520,13 @@ mod tests {
             },
         )
         .unwrap();
-        let err =
-            resolve_git_repo_groups(&obs, "devel:bar", &["bar1".to_string(), "bar2".to_string()])
-                .unwrap_err();
+        let err = resolve_git_repo_groups(
+            &obs,
+            "devel:bar",
+            &["bar1".to_string(), "bar2".to_string()],
+            &mut DevelNameCache::new(),
+        )
+        .unwrap_err();
         assert!(
             err.contains("bar1") && err.contains("unparsable"),
             "first package's unparsable URL is remembered: {err}"
@@ -2426,6 +2552,14 @@ mod tests {
                 "<project name=\"devel:bar\"><title>devel:bar</title></project>",
             )
             .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar1/_meta",
+                "<package name=\"bar1\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar1\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar2/_meta",
+                "<package name=\"bar2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar2\"/></package>",
+            )
+            .with(
                 "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
                 "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/devel:bar/one\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
             )
@@ -2441,9 +2575,13 @@ mod tests {
             },
         )
         .unwrap();
-        let resolved =
-            resolve_git_repo_groups(&obs, "devel:bar", &["bar1".to_string(), "bar2".to_string()])
-                .unwrap();
+        let resolved = resolve_git_repo_groups(
+            &obs,
+            "devel:bar",
+            &["bar1".to_string(), "bar2".to_string()],
+            &mut DevelNameCache::new(),
+        )
+        .unwrap();
         assert_eq!(resolved.groups.len(), 2);
         assert_eq!(resolved.groups[0].repo, "one");
         assert_eq!(resolved.groups[0].packages, vec!["bar1".to_string()]);
@@ -2451,5 +2589,608 @@ mod tests {
         assert_eq!(resolved.groups[1].packages, vec!["bar2".to_string()]);
         assert!(resolved.unresolved_packages.is_empty());
         assert!(resolved.unresolved_error.is_none());
+    }
+
+    /// Two Factory aliases of one renamed devel package resolve
+    /// through the devel name, not the Factory name: `foo` and
+    /// `foo2` both devel-link to `devel:bar/bar`, and scmsync
+    /// lives only on `bar`. Discovery must query
+    /// `devel:bar/bar`, and the reverse mapping must return both
+    /// aliases — not just the first.
+    #[test]
+    fn git_scope_two_aliases_of_a_renamed_devel_package_resolve() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\nfoo2 devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo2/_meta",
+                "<package name=\"foo2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/devel:bar/bar\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/devel:bar/bar/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": ["alice"], "groups": []}}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let scope = lookup_git_maintained_packages(
+            &obs,
+            Some(&gitea),
+            None,
+            &["foo".to_string(), "foo2".to_string()],
+            "alice",
+        );
+        assert!(
+            scope.failures.is_empty(),
+            "failures: {:?}",
+            scope
+                .failures
+                .iter()
+                .map(|failure| failure.error.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(scope.packages, vec!["foo".to_string(), "foo2".to_string()]);
+    }
+
+    /// A rename listed in another repo group's file stays with
+    /// its owning repo: `baz` devel-links to `devel:bar/qux`
+    /// and syncs from repo-b, and the maintainership file of
+    /// repo-a (foo's repo) still lists `qux` for the login --
+    /// but repo-b's own file lists nothing, so the login gains
+    /// nothing: one repo's file cannot put another repo's
+    /// package in scope.
+    #[test]
+    fn git_scope_cross_group_rename_stays_with_owning_repo() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\nbaz devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                "<package name=\"baz\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"qux\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/foo/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/org/repo-a\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/qux/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/org/repo-b\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/org/repo-a/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"qux": {"users": ["alice"], "groups": []}}}"#,
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/org/repo-b/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let scope = lookup_git_maintained_packages(
+            &obs,
+            Some(&gitea),
+            None,
+            &["foo".to_string(), "baz".to_string()],
+            "alice",
+        );
+        assert!(
+            scope.failures.is_empty(),
+            "failures: {:?}",
+            scope
+                .failures
+                .iter()
+                .map(|failure| failure.error.clone())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            scope.packages.is_empty(),
+            "another repo's file must not put baz in scope: {:?}",
+            scope.packages
+        );
+    }
+
+    /// The same rename resolves through the owning repo: `baz`
+    /// devel-links to `devel:bar/qux` and syncs from repo-b,
+    /// and repo-b's own file lists `qux` for the login -- the
+    /// listing in repo-a's file contributes nothing, but the
+    /// owning repo's listing brings `baz` into scope.
+    #[test]
+    fn git_scope_cross_group_rename_resolves_through_owning_repo() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\nbaz devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                "<package name=\"baz\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"qux\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/foo/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/org/repo-a\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/qux/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/org/repo-b\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/org/repo-a/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"qux": {"users": ["alice"], "groups": []}}}"#,
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/org/repo-b/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"qux": {"users": ["alice"], "groups": []}}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let scope = lookup_git_maintained_packages(
+            &obs,
+            Some(&gitea),
+            None,
+            &["foo".to_string(), "baz".to_string()],
+            "alice",
+        );
+        assert!(
+            scope.failures.is_empty(),
+            "failures: {:?}",
+            scope
+                .failures
+                .iter()
+                .map(|failure| failure.error.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(scope.packages, vec!["baz".to_string()]);
+    }
+
+    /// Overlapping names across two files resolve through the
+    /// owning repo only: repo-a's file lists `foo` and `qux`,
+    /// repo-b's file lists `qux`; `foo` syncs from repo-a and
+    /// `baz` (devel `qux`) from repo-b. Both enter scope --
+    /// `foo` through repo-a, `baz` through repo-b -- and the
+    /// `qux` listing in repo-a's file adds nothing on its own.
+    #[test]
+    fn git_scope_overlapping_names_across_two_files() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\nbaz devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                "<package name=\"baz\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"qux\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/foo/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/org/repo-a\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/qux/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/org/repo-b\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/org/repo-a/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"foo": {"users": ["alice"], "groups": []}, "qux": {"users": ["alice"], "groups": []}}}"#,
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/org/repo-b/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"qux": {"users": ["alice"], "groups": []}}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let scope = lookup_git_maintained_packages(
+            &obs,
+            Some(&gitea),
+            None,
+            &["foo".to_string(), "baz".to_string()],
+            "alice",
+        );
+        assert!(
+            scope.failures.is_empty(),
+            "failures: {:?}",
+            scope
+                .failures
+                .iter()
+                .map(|failure| failure.error.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(scope.packages, vec!["baz".to_string(), "foo".to_string()]);
+    }
+
+    /// A failed read of the other repo's file fails only that
+    /// repo's packages: repo-b's file 500s, so `baz` is
+    /// reported partial with only its own packages, while `foo`
+    /// still resolves through repo-a's file.
+    #[test]
+    fn git_scope_failed_other_repo_read_is_group_scoped() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\nbaz devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/baz/_meta",
+                "<package name=\"baz\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"qux\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/foo/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/org/repo-a\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/qux/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://src.opensuse.org/org/repo-b\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/org/repo-a/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"foo": {"users": ["alice"], "groups": []}}}"#,
+            )
+            .with_status(
+                "https://src.opensuse.org/api/v1/repos/org/repo-b/raw/_maintainership.json",
+                500,
+                "boom",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let scope = lookup_git_maintained_packages(
+            &obs,
+            Some(&gitea),
+            None,
+            &["foo".to_string(), "baz".to_string()],
+            "alice",
+        );
+        assert_eq!(scope.packages, vec!["foo".to_string()]);
+        assert_eq!(scope.failures.len(), 1);
+        assert_eq!(scope.failures[0].packages, vec!["baz".to_string()]);
+    }
+
+    /// Two Gitea instances on one host with different ports are
+    /// different endpoints: a group on :8443 must not read its
+    /// maintainership through a :9443 client, and must proceed
+    /// through the :8443 one.
+    #[test]
+    fn git_scope_group_on_another_port_does_not_share_maintainership() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://host.example:8443/api/v1/repos/org/repo/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"foo": {"users": ["alice"], "groups": []}}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let group = GitRepoGroup {
+            host: Some("host.example:8443".to_string()),
+            owner: "org".to_string(),
+            repo: "repo".to_string(),
+            packages: vec!["foo".to_string()],
+        };
+        // Wrong port: the leg must refuse, not read through the other instance.
+        let wrong = GiteaClient::with_base(
+            &http,
+            "https://host.example:9443",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let mut caches = GitPassCaches {
+            group_members: HashMap::new(),
+            files: HashMap::new(),
+            devel: HashMap::new(),
+        };
+        let outcome = git_maintained_packages_for_group(
+            &obs,
+            &wrong,
+            "devel:bar",
+            &group,
+            "alice",
+            &mut caches,
+        );
+        assert!(
+            outcome.packages.is_empty(),
+            "wrong-port client must not read the file: {:?}",
+            outcome.packages
+        );
+        assert_eq!(outcome.partial_failures.len(), 1);
+        assert!(
+            outcome.partial_failures[0].error.contains("does not match"),
+            "failure must name the host mismatch: {}",
+            outcome.partial_failures[0].error
+        );
+        // Right port: the leg proceeds and maps foo.
+        let right = GiteaClient::with_base(
+            &http,
+            "https://host.example:8443",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let mut caches = GitPassCaches {
+            group_members: HashMap::new(),
+            files: HashMap::new(),
+            devel: HashMap::new(),
+        };
+        let outcome = git_maintained_packages_for_group(
+            &obs,
+            &right,
+            "devel:bar",
+            &group,
+            "alice",
+            &mut caches,
+        );
+        assert!(
+            outcome.partial_failures.is_empty(),
+            "failures: {:?}",
+            outcome
+                .partial_failures
+                .iter()
+                .map(|failure| failure.error.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(outcome.packages, vec!["foo".to_string()]);
+    }
+
+    /// The reverse mapping returns every matching Factory alias:
+    /// `foo` and `foo2` both devel-link to `devel:bar/bar`, so a
+    /// file naming `bar` brings both into scope -- not just the
+    /// first.
+    #[test]
+    fn factory_name_for_devel_returns_every_matching_factory_alias() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo2/_meta",
+                "<package name=\"foo2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let mut cache = DevelNameCache::new();
+        let found = factory_name_for_devel(
+            &obs,
+            "devel:bar",
+            "bar",
+            &["foo".to_string(), "foo2".to_string()],
+            &mut cache,
+        )
+        .unwrap();
+        assert_eq!(found, vec!["foo".to_string(), "foo2".to_string()]);
+    }
+
+    /// A rename target whose name collides with a Factory
+    /// package of another project still expands its groups
+    /// here: the filter must ask the devel link, not the
+    /// index, whether the entry belongs to this project.
+    /// `bar` is foo's devel name in devel:bar, and also a
+    /// Factory package mapped to devel:other; alice reaches
+    /// it only through the entry's @-group.
+    #[test]
+    fn git_scope_group_expansion_uses_the_devel_link_not_the_index() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\nbar devel:other\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar\"/></package>",
+            )
+            .with(
+                "https://host.example/api/v1/repos/org/repo/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"bar": {"users": [], "groups": ["team-x"]}}}"#,
+            )
+            .with(
+                "https://api.opensuse.org/group/team-x",
+                "<group><person userid=\"alice\"/></group>",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "x".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://host.example",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let group = GitRepoGroup {
+            host: Some("host.example".to_string()),
+            owner: "org".to_string(),
+            repo: "repo".to_string(),
+            packages: vec!["foo".to_string()],
+        };
+        let mut caches = GitPassCaches {
+            group_members: HashMap::new(),
+            files: HashMap::new(),
+            devel: HashMap::new(),
+        };
+        let outcome = git_maintained_packages_for_group(
+            &obs,
+            &gitea,
+            "devel:bar",
+            &group,
+            "alice",
+            &mut caches,
+        );
+        assert!(
+            outcome.partial_failures.is_empty(),
+            "failures: {:?}",
+            outcome
+                .partial_failures
+                .iter()
+                .map(|failure| failure.error.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(outcome.packages, vec!["foo".to_string()]);
     }
 }

@@ -1423,6 +1423,10 @@ mod tests {
                 "<project name=\"devel:bar\"><title>devel:bar</title></project>",
             )
             .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar1/_meta",
+                "<package name=\"bar1\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar1\"/></package>",
+            )
+            .with(
                 "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
                 "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: https://user:secret@src.opensuse.org/onlyone?token=abc123\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
             );
