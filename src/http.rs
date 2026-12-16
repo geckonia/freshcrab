@@ -176,6 +176,30 @@ fn map_ureq_auth_error(e: ureq::Error) -> HttpError {
     }
 }
 
+/// Map a ureq error from reading a response body to [`HttpError`]:
+/// a timeout after the headers is a timeout, not a plain failure.
+/// The body read returns `ureq::Error` directly (not an io
+/// error), so a stalled body surfaces as `Error::Timeout` — the
+/// same variant the request phase maps — and the retry decision
+/// keys on it. A raw io timeout (`Error::Io` with a TimedOut or
+/// WouldBlock kind, the kinds a socket read timeout surfaces
+/// as) maps the same way. Any other read failure — a truncated
+/// body, a reset connection — is a plain failure.
+fn map_body_read_error(e: ureq::Error) -> HttpError {
+    match &e {
+        ureq::Error::Timeout(_) => HttpError::Timeout(e.to_string()),
+        ureq::Error::Io(io)
+            if matches!(
+                io.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) =>
+        {
+            HttpError::Timeout(e.to_string())
+        }
+        _ => HttpError::Other(e.to_string()),
+    }
+}
+
 /// The value for an HTTP `Authorization: Basic ...` header. Uses the
 /// `base64` crate (a direct dependency).
 pub fn basic_auth_header(username: &str, password: &str) -> String {
@@ -441,7 +465,7 @@ impl UreqClient {
         let body = response
             .body_mut()
             .read_to_string()
-            .map_err(|e| HttpError::Other(e.to_string()))?;
+            .map_err(map_body_read_error)?;
         if stale_pending {
             self.stats.lock().unwrap().stale += 1;
         }
@@ -498,7 +522,7 @@ impl HttpClient for UreqClient {
             .map_err(map_ureq_error)?;
         resp.body_mut()
             .read_to_string()
-            .map_err(|e| HttpError::Other(e.to_string()))
+            .map_err(map_body_read_error)
     }
 
     fn get_auth(&self, url: &str, username: &str, password: &str) -> Result<String, HttpError> {
@@ -511,7 +535,7 @@ impl HttpClient for UreqClient {
             .map_err(map_ureq_auth_error)?;
         resp.body_mut()
             .read_to_string()
-            .map_err(|e| HttpError::Other(e.to_string()))
+            .map_err(map_body_read_error)
     }
 
     fn get_bearer(&self, url: &str, token: &str) -> Result<String, HttpError> {
@@ -524,7 +548,7 @@ impl HttpClient for UreqClient {
             .map_err(map_ureq_auth_error)?;
         resp.body_mut()
             .read_to_string()
-            .map_err(|e| HttpError::Other(e.to_string()))
+            .map_err(map_body_read_error)
     }
 
     fn post(&self, url: &str, body: &str, auth: Option<(&str, &str)>) -> Result<String, HttpError> {
@@ -547,7 +571,7 @@ impl HttpClient for UreqClient {
         let mut resp = req.send(body).map_err(map_err)?;
         resp.body_mut()
             .read_to_string()
-            .map_err(|e| HttpError::Other(e.to_string()))
+            .map_err(map_body_read_error)
     }
 
     fn post_json(&self, url: &str, body: &str) -> Result<String, HttpError> {
@@ -560,7 +584,7 @@ impl HttpClient for UreqClient {
             .map_err(|e| map_ureq_webhook_error(url, e))?;
         resp.body_mut()
             .read_to_string()
-            .map_err(|e| HttpError::Other(e.to_string()))
+            .map_err(map_body_read_error)
     }
 }
 
@@ -1203,10 +1227,10 @@ mod tests {
 
     impl std::io::Read for DeadlineReader<'_> {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            let remaining = self
+            let until_deadline = self
                 .deadline
-                .saturating_duration_since(std::time::Instant::now())
-                .min(ACCEPTED_SOCKET_TIMEOUT);
+                .saturating_duration_since(std::time::Instant::now());
+            let remaining = until_deadline.min(ACCEPTED_SOCKET_TIMEOUT);
             if remaining.is_zero() {
                 // The deadline is already past: a zero socket
                 // timeout would make the read return WouldBlock
@@ -1218,7 +1242,36 @@ mod tests {
                 ));
             }
             self.inner.set_read_timeout(Some(remaining))?;
-            self.inner.read(buf)
+            match self.inner.read(buf) {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) && until_deadline <= ACCEPTED_SOCKET_TIMEOUT =>
+                {
+                    // The socket timeout was the time left until
+                    // the deadline, not the inactivity cap, so a
+                    // read that waits it out is a deadline expiry.
+                    // Report it as such, so callers see a deadline
+                    // error (TimedOut, message starting with
+                    // "deadline reached") whether the deadline was
+                    // already past (above) or expired under the
+                    // read. Without this a drip that lands on the
+                    // deadline surfaces as a bare WouldBlock /
+                    // TimedOut instead of a deadline error. The
+                    // message keeps the socket kind so the
+                    // proximate cause is not lost.
+                    // When the cap bounds the read instead, the
+                    // raw timeout propagates: the total deadline
+                    // still holds, and the caller can tell socket
+                    // inactivity from it.
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "deadline reached",
+                    ))
+                }
+                other => other,
+            }
         }
     }
 
@@ -1231,12 +1284,17 @@ mod tests {
     /// Read one request's headers off an accepted socket, bounded
     /// in total by `deadline` and in size by MAX_HEADER_BYTES.
     ///
-    /// Two timeouts, kept distinct: a read that sees no bytes for
-    /// ACCEPTED_SOCKET_TIMEOUT fails on socket inactivity (the
-    /// per-read timeout `DeadlineReader` sets, capped at that
-    /// bound), while a peer that keeps sending but never finishes
-    /// fails when the total `deadline` passes — the deadline bounds
-    /// the whole head, not each read. The head is capped
+    /// Two timeouts bound the read: the per-read cap
+    /// (ACCEPTED_SOCKET_TIMEOUT) on socket inactivity, and the
+    /// total `deadline` on the whole head. `DeadlineReader`
+    /// sets each read's timeout to the smaller of the time left
+    /// until the deadline and the cap, and reports a timeout
+    /// as a deadline expiry when the deadline is the binding
+    /// bound, so a silent read near the deadline fails as a
+    /// deadline expiry, not inactivity, while a peer that
+    /// keeps sending but never finishes fails when the total
+    /// `deadline` passes. The deadline bounds the whole head,
+    /// not each read. The head is capped
     /// incrementally on raw bytes, terminators included: the cap is
     /// checked before each chunk is appended, so one long line
     /// cannot grow the buffer past it. (Same shape as webui's
@@ -1246,16 +1304,19 @@ mod tests {
     /// Accepted sockets inherit the listener's nonblocking mode on
     /// macOS, and a read timeout does not restore blocking: with
     /// O_NONBLOCK set, reads fail with WouldBlock instead of
-    /// waiting out the timeout. Restore blocking mode before
-    /// reading, and bound the reply write with the same timeout —
+    /// waiting out the timeout. configure_accepted() restores
+    /// blocking mode and bounds the I/O before reading —
     /// every socket these servers write to has been read here
     /// first, so the bound applies before any write.
     fn read_request_headers(socket: &std::net::TcpStream, deadline: std::time::Instant) -> String {
         use std::io::Read;
-        socket.set_nonblocking(false).unwrap();
-        socket
-            .set_write_timeout(Some(ACCEPTED_SOCKET_TIMEOUT))
-            .unwrap();
+        // One shared accepted-socket setup (blocking mode, both
+        // timeouts, asserted) — the same helper the probe test
+        // and the capture server use — instead of inlining part
+        // of it here. The read timeout it sets is a baseline:
+        // DeadlineReader overrides it per read with the time
+        // left until the deadline.
+        configure_accepted(socket);
         let mut reader = DeadlineReader {
             inner: socket,
             deadline,
@@ -1851,11 +1912,14 @@ mod tests {
         // incompatible_304_retries_once_without_reusing_another_package
         // and conditional_redirect_restarts_without_validators. The
         // fix restores blocking mode on accept and bounds the
-        // socket's I/O; this test pins that deterministically: the
-        // server probes the configured mode with a read attempted
-        // before the client writes anything, and the client writes
-        // only after the server signals it is reading — no sleep
-        // stands in for the ordering.
+        // socket's I/O; this test pins that deterministically, and
+        // pins it on the production path: the server configures
+        // nothing itself, the client writes only after the server
+        // signals it has accepted, and the probe runs after the
+        // production setup (read_request_headers) and before the
+        // reply is written, so a dropped setup fails the test
+        // instead of being masked by the test's own setup. No
+        // sleep stands in for the ordering.
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1864,13 +1928,33 @@ mod tests {
             let server = scope.spawn(move || {
                 listener.set_nonblocking(true).unwrap();
                 let mut socket = accept_with_deadline(&listener);
-                configure_accepted(&socket);
-                // No request bytes have been written yet, so a
-                // probe read can only stall until its timeout on
-                // a blocking socket — on a non-blocking socket
-                // it returns at once. Probe with a short timeout
-                // so the pin stays fast, then restore the
-                // configured one before reading the request.
+                // The server does not configure the socket itself:
+                // the production GET path below (read_request_headers)
+                // is the only setup. The probe therefore verifies the
+                // mode that path established: on macOS, where an
+                // accepted socket inherits non-blocking mode, a
+                // dropped configure_accepted would make the probe
+                // return at once instead of stalling.
+                ready_tx.send(()).unwrap();
+                let deadline = std::time::Instant::now() + ACCEPTED_SOCKET_TIMEOUT;
+                let request = read_request_headers(&socket, deadline).to_ascii_lowercase();
+                // The write timeout is set only by configure_accepted
+                // (DeadlineReader touches the read timeout alone), so
+                // this pins that the production setup ran. On Linux,
+                // where an accepted socket is blocking by default, the
+                // probe read alone would not catch a dropped setup.
+                assert_eq!(
+                    socket.write_timeout().unwrap(),
+                    Some(ACCEPTED_SOCKET_TIMEOUT),
+                    "read_request_headers did not configure the accepted socket"
+                );
+                // Probe after setup, before releasing the writer: the
+                // client sent the full head and nothing more, so a
+                // probe read can only stall until its timeout on a
+                // blocking socket. On a non-blocking socket it returns
+                // at once. Probe with a short timeout so the pin stays
+                // fast, then restore the configured one before writing
+                // the reply.
                 socket
                     .set_read_timeout(Some(std::time::Duration::from_millis(100)))
                     .unwrap();
@@ -1882,7 +1966,7 @@ mod tests {
                 // stall, not a failure. What proves the socket is
                 // blocking is that the read waited out the probe
                 // timeout: on a non-blocking socket it returns at
-                // once, before the client has written anything.
+                // once.
                 assert!(
                     matches!(
                         err.kind(),
@@ -1898,9 +1982,6 @@ mod tests {
                 socket
                     .set_read_timeout(Some(ACCEPTED_SOCKET_TIMEOUT))
                     .unwrap();
-                ready_tx.send(()).unwrap();
-                let deadline = std::time::Instant::now() + ACCEPTED_SOCKET_TIMEOUT;
-                let request = read_request_headers(&socket, deadline).to_ascii_lowercase();
                 write!(
                     socket,
                     "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
@@ -1909,9 +1990,8 @@ mod tests {
                 request
             });
             let mut stream = std::net::TcpStream::connect(addr).unwrap();
-            // The server has accepted, configured the socket and
-            // attempted a read; only now does the client write,
-            // so the slow first request is ordered, not slept for.
+            // The server has accepted; only now does the client
+            // write, so the first request is ordered, not slept for.
             ready_rx.recv().unwrap();
             write!(stream, "GET /pkg HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
             // Bound the client read too, in time and in bytes:
@@ -1944,7 +2024,11 @@ mod tests {
             let stream = std::net::TcpStream::connect(addr).unwrap();
             feed(stream);
         });
-        let (socket, _) = listener.accept().unwrap();
+        // Bounded accept: a peer that fails to connect must fail
+        // the test after the missing-request guard, not hang the
+        // suite on an unbounded accept.
+        listener.set_nonblocking(true).unwrap();
+        let socket = accept_with_deadline(&listener);
         let start = std::time::Instant::now();
         let reader = std::thread::spawn(move || read_request_headers(&socket, start + deadline));
         let result = reader.join();
@@ -2060,6 +2144,91 @@ mod tests {
                 && elapsed < std::time::Duration::from_secs(20),
             "silent read took {elapsed:?}, expected around the 10 s inactivity timeout"
         );
+    }
+
+    #[test]
+    fn stalled_body_after_headers_is_a_timeout() {
+        // A server that sends headers promising a body and then
+        // stalls: the body never arrives, so the client's read
+        // must time out — and the timeout must keep its Timeout
+        // classification, not become Other. The client carries
+        // a 1 s global timeout so the pin stays fast; the elapsed
+        // time proves the timeout fired (around 1 s), not a hang.
+        // The server stalls 3 s past it, then closes.
+        // The two phases are proven separately, client-side:
+        // call() returns only once the headers arrive, so Ok
+        // there is what establishes the client obtained the
+        // response, and the body read below then times out on
+        // the stalled body. A server that never sends headers
+        // fails the call() assertion, not the body assertion.
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let url = format!("http://{addr}/pkg");
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut socket = accept_with_deadline(&listener);
+            // No setup of its own: the production GET path
+            // (read_request_headers) configures the socket, so a
+            // dropped setup is not masked by the test (see
+            // scripted_server_waits_for_a_slow_first_request).
+            let deadline = std::time::Instant::now() + ACCEPTED_SOCKET_TIMEOUT;
+            let _request = read_request_headers(&socket, deadline);
+            // The header write must succeed: a synchronous
+            // write failure (the client already gone) is a loud
+            // failure, not a silent one. It does not by itself
+            // prove the peer read the headers — a write that
+            // merely entered the kernel send buffer succeeds
+            // too — so receipt is proven client-side below, by
+            // call() returning Ok.
+            write!(
+                socket,
+                "HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        });
+        let client = UreqClient {
+            agent: ureq::Agent::config_builder()
+                .proxy(None)
+                .timeout_global(Some(std::time::Duration::from_secs(1)))
+                .build()
+                .into(),
+            ..UreqClient::new()
+        };
+        let start = std::time::Instant::now();
+        // call() returns only once the response headers arrive:
+        // Ok here proves the client obtained the response, so
+        // the timeout below is for the body, not the headers.
+        // (A server that never sends headers fails here, with
+        // a timeout from call(), not below.)
+        let mut response = client
+            .agent
+            .get(&url)
+            .header("User-Agent", USER_AGENT)
+            .call()
+            .expect("response headers not received");
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            response
+                .headers()
+                .get("Content-Length")
+                .and_then(|value| value.to_str().ok()),
+            Some("100")
+        );
+        let err = response
+            .body_mut()
+            .read_to_string()
+            .map_err(map_body_read_error)
+            .unwrap_err();
+        let elapsed = start.elapsed();
+        assert!(err.is_timeout(), "stalled body failed as: {err}");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(900)
+                && elapsed < std::time::Duration::from_secs(5),
+            "stalled body took {elapsed:?}, expected around the 1 s global timeout"
+        );
+        server.join().unwrap();
     }
 
     #[test]
@@ -2375,6 +2544,27 @@ mod tests {
             webhook.to_string(),
             "http error (timed out): timeout: global"
         );
+    }
+
+    #[test]
+    fn body_read_error_mapper_keeps_timeout() {
+        // The body-read mapper preserves the Timeout variant a
+        // stalled body produces (ureq::Error::Timeout), and a raw
+        // io timeout kind too; anything else is a plain failure.
+        assert!(map_body_read_error(ureq::Error::Timeout(ureq::Timeout::Global)).is_timeout());
+        for kind in [std::io::ErrorKind::TimedOut, std::io::ErrorKind::WouldBlock] {
+            assert!(
+                map_body_read_error(ureq::Error::Io(std::io::Error::new(kind, "stalled")))
+                    .is_timeout(),
+                "io {kind:?} should map to Timeout"
+            );
+        }
+        assert!(!map_body_read_error(ureq::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "eof"
+        )))
+        .is_timeout());
+        assert!(!map_body_read_error(ureq::Error::StatusCode(500)).is_timeout());
     }
 
     #[test]
