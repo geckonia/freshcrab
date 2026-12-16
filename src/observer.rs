@@ -485,11 +485,41 @@ thread_local! {
         const { std::cell::Cell::new(0) };
 }
 
+// Test-only: seconds the pinned clock advances on every
+// `now_unix()` read while armed. Zero (the default) pins the
+// clock still, as before. Separate from `PINNED_TICK_SECS`
+// (which ticks `today_utc()` reads): the observer's check and
+// commit paths read `now_unix()` for reservation leases while
+// a today-tick is armed, so ticking epoch reads from the same
+// arm would move the lease arithmetic. A test arms this only
+// when it wants a boundary between two epoch reads inside one
+// call.
+#[cfg(test)]
+thread_local! {
+    static PINNED_EPOCH_TICK_SECS: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The pinned test-clock instant (epoch seconds), if a test
 /// pinned the clock on this thread.
 #[cfg(test)]
 pub(crate) fn pinned_now() -> Option<u64> {
     PINNED_NOW.with(|pinned| pinned.get())
+}
+
+/// Advance the pinned instant by the armed epoch tick, if any:
+/// a `now_unix()` read returns the pre-advance instant, like
+/// `today_utc()` returns the pre-advance date.
+#[cfg(test)]
+pub(crate) fn advance_pinned_epoch_tick() {
+    let tick = PINNED_EPOCH_TICK_SECS.with(|tick| tick.get());
+    if tick > 0 {
+        PINNED_NOW.with(|pinned| {
+            if let Some(now) = pinned.get() {
+                pinned.set(Some(now + tick));
+            }
+        });
+    }
 }
 
 /// The injected clock for one test: pinning captures the current
@@ -587,6 +617,33 @@ impl PinnedTick {
 impl Drop for PinnedTick {
     fn drop(&mut self) {
         PINNED_TICK_SECS.with(|tick| tick.set(self.prev));
+    }
+}
+
+/// Arm the pinned clock to advance by `step` seconds on every
+/// `now_unix()` read: a test can place a minute boundary
+/// between the capture and a later epoch read inside one call,
+/// so the test discriminates a fix that captures the epoch once
+/// from code that re-reads it. The step lifts when the guard
+/// drops. The today-tick (`PinnedTick`) is untouched — see the
+/// `PINNED_EPOCH_TICK_SECS` note above.
+#[cfg(test)]
+pub(crate) struct PinnedEpochTick {
+    prev: u64,
+}
+
+#[cfg(test)]
+impl PinnedEpochTick {
+    pub(crate) fn arm(step: u64) -> Self {
+        let prev = PINNED_EPOCH_TICK_SECS.with(|tick| tick.replace(step));
+        Self { prev }
+    }
+}
+
+#[cfg(test)]
+impl Drop for PinnedEpochTick {
+    fn drop(&mut self) {
+        PINNED_EPOCH_TICK_SECS.with(|tick| tick.set(self.prev));
     }
 }
 

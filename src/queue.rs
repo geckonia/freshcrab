@@ -2367,6 +2367,7 @@ fn now_epoch() -> u64 {
     // reads agree even across midnight (see `observer`).
     #[cfg(test)]
     if let Some(now) = crate::observer::pinned_now() {
+        crate::observer::advance_pinned_epoch_tick();
         return now;
     }
     std::time::SystemTime::now()
