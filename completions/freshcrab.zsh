@@ -121,6 +121,7 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (heartbeat)
 _arguments "${_arguments_options[@]}" : \
+'--watcher=[the handover backend whose watcher reports liveness (\`muse\` or \`external\`)\: touches \`<handover-dir>/<backend>.alive\` instead of reporting on a queue item — no target, no step, no refs]:backend:_default' \
 '--step=[the pipeline step reached\: branch, bump, build, validate, file for updater entries; comment, request-changes, accept, follow-up for review records]:step:_default' \
 '--branch-project=[the branch project the worker resolved]:project:_default' \
 '--gate-stamp-tree=[the gate-stamp tree key for the tree under work]:tree:_default' \
@@ -131,7 +132,7 @@ _arguments "${_arguments_options[@]}" : \
 '--pending-filing[a filing is pending for this item]' \
 '-h[Print help]' \
 '--help[Print help]' \
-':target -- the package (updater entry) or reference (review record) whose lock reports progress:_default' \
+'::target -- the package (updater entry) or reference (review record) whose lock reports progress:_default' \
 && ret=0
 ;;
 (event)
@@ -257,7 +258,7 @@ _freshcrab_commands() {
 'clear-backoff:clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default; pass --live before clear-backoff to write (--live is a top-level flag, not a clear-backoff flag)' \
 'decide:record a human decision on an escalated update-queue item and unpark it\: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step' \
 'record-verdict:stage a verdict grade for a review record\: the daemon reviewer stage records it on the next cycle; dry-run by default, pass --live before record-verdict to write (--live is a top-level flag, not a record-verdict flag)' \
-'heartbeat:report progress on a locked queue item\: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag)' \
+'heartbeat:report progress on a locked queue item\: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag). With --watcher, report watcher liveness instead\: touch the backend'\''s liveness file, no queue item involved' \
 'event:record one board event for a queue entry, from an external orchestrator\: the phase transition lands in the per-entry event journal; dry-run by default, pass --live before event to write (--live is a top-level flag, not an event flag). A queued event for an unknown item creates the entry (needs --factory-version and --upstream-version); --ask opens a decision (waiting-user only) and the notification carries the ask and its options; resolution goes through decide, not --resolve' \
 'claim:take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content-silence escalation work for it; dry-run by default, pass --live before claim to write (--live is a top-level flag, not a claim flag)' \
 'record-tokens:record metered tokens for one package and step, from an external watcher\: the full split lands in the ledger and the attribution rows; dry-run by default, pass --live before record-tokens to write (--live is a top-level flag, not a record-tokens flag)' \
@@ -304,7 +305,7 @@ _freshcrab__subcmd__help_commands() {
 'clear-backoff:clear the unreadable waits for one package — the retry backoff, cooldown and submitter retry the daemon waits out — and exit; dry-run by default; pass --live before clear-backoff to write (--live is a top-level flag, not a clear-backoff flag)' \
 'decide:record a human decision on an escalated update-queue item and unpark it\: the entry returns to pending with the decision attached, and the next dispatch resumes from the unknown step' \
 'record-verdict:stage a verdict grade for a review record\: the daemon reviewer stage records it on the next cycle; dry-run by default, pass --live before record-verdict to write (--live is a top-level flag, not a record-verdict flag)' \
-'heartbeat:report progress on a locked queue item\: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag)' \
+'heartbeat:report progress on a locked queue item\: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag). With --watcher, report watcher liveness instead\: touch the backend'\''s liveness file, no queue item involved' \
 'event:record one board event for a queue entry, from an external orchestrator\: the phase transition lands in the per-entry event journal; dry-run by default, pass --live before event to write (--live is a top-level flag, not an event flag). A queued event for an unknown item creates the entry (needs --factory-version and --upstream-version); --ask opens a decision (waiting-user only) and the notification carries the ask and its options; resolution goes through decide, not --resolve' \
 'claim:take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content-silence escalation work for it; dry-run by default, pass --live before claim to write (--live is a top-level flag, not a claim flag)' \
 'record-tokens:record metered tokens for one package and step, from an external watcher\: the full split lands in the ledger and the attribution rows; dry-run by default, pass --live before record-tokens to write (--live is a top-level flag, not a record-tokens flag)' \

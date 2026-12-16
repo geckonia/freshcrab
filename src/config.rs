@@ -206,6 +206,16 @@ pub const DEFAULT_AGENT_COMMAND: &str = "opencode";
 /// default below reads this.
 pub const DEFAULT_AGENT_MAX_RUN_SECS: u64 = 6 * 60 * 60;
 
+/// The default claim window for a handover backend, in seconds:
+/// 20 minutes — 2 watcher cycles at the 10-minute watcher
+/// cadence (design §1e/§6). A handover still `requested` past
+/// it, with no fresh watcher liveness signal, means the watcher
+/// never claimed it — the backend is down. One home for the
+/// number: `require_agent` reads this as the default for both
+/// per-backend windows, and `handover_backend_down` reads the
+/// configured value.
+pub const DEFAULT_CLAIM_WINDOW_SECS: u64 = 20 * 60;
+
 /// The live-executor backend an `agent:` section selects: which
 /// agent runs a dispatched item. `opencode` (the default) spawns
 /// the worker container; `muse` hands the item to the Muse
@@ -300,6 +310,16 @@ pub struct AgentSettings {
     /// review agent, never a person: no whitespace and no `:`
     /// (the `:` separates the prefix from the run id).
     pub grader_prefix: Option<String>,
+    /// The claim window for the Muse backend, in seconds: a
+    /// Muse handover still `requested` past it, with no fresh
+    /// watcher liveness signal, declares the Muse backend down.
+    /// Default 20 minutes (`DEFAULT_CLAIM_WINDOW_SECS`); must
+    /// be >= 1.
+    pub muse_claim_window_secs: u64,
+    /// The claim window for the external backend, in seconds:
+    /// the same rule as `muse_claim_window_secs`, for the
+    /// external watcher. Default 20 minutes; must be >= 1.
+    pub external_claim_window_secs: u64,
 }
 
 impl AgentSettings {
@@ -331,6 +351,17 @@ impl AgentSettings {
             && valid_model_name(&self.model)
             && !self.container_image.trim().is_empty()
             && !self.workdir_root.trim().is_empty()
+    }
+
+    /// The claim window for a handover backend: the per-backend
+    /// value above. A non-handover backend has no claim window,
+    /// so it reads the default instead.
+    pub fn claim_window_secs(&self, backend: AgentBackend) -> u64 {
+        match backend {
+            AgentBackend::Muse => self.muse_claim_window_secs,
+            AgentBackend::External => self.external_claim_window_secs,
+            _ => DEFAULT_CLAIM_WINDOW_SECS,
+        }
     }
 }
 
@@ -2269,6 +2300,8 @@ const AGENT_KEYS: &[&str] = &[
     "backend",
     "agent",
     "grader_prefix",
+    "muse_claim_window_secs",
+    "external_claim_window_secs",
 ];
 
 /// Validate the `agent:` section into `AgentSettings`. Absent
@@ -2290,6 +2323,8 @@ const AGENT_KEYS: &[&str] = &[
 /// `container_image` and `workdir_root` are trimmed before the
 /// required checks, so a whitespace-only value is rejected at
 /// load; `max_run_secs` defaults to 6 hours and must be >= 1;
+/// `muse_claim_window_secs` and `external_claim_window_secs`
+/// default to 20 minutes and must be >= 1;
 /// `backend` defaults to `opencode`
 /// (`opencode | muse | external | auto`). `external` requires
 /// a `grader_prefix`: the review-agent identity the daemon
@@ -2418,6 +2453,22 @@ fn require_agent(
         1,
         i64::MAX,
     )? as u64;
+    let muse_claim_window_secs = require_section_int(
+        section,
+        "muse_claim_window_secs",
+        "agent",
+        DEFAULT_CLAIM_WINDOW_SECS as i64,
+        1,
+        i64::MAX,
+    )? as u64;
+    let external_claim_window_secs = require_section_int(
+        section,
+        "external_claim_window_secs",
+        "agent",
+        DEFAULT_CLAIM_WINDOW_SECS as i64,
+        1,
+        i64::MAX,
+    )? as u64;
     Ok(Some(AgentSettings {
         command,
         model,
@@ -2427,6 +2478,8 @@ fn require_agent(
         backend,
         agent,
         grader_prefix,
+        muse_claim_window_secs,
+        external_claim_window_secs,
     }))
 }
 
@@ -4379,6 +4432,10 @@ mod tests {
         assert_eq!(agent.container_image, "localhost/freshcrab-worker:latest");
         assert_eq!(agent.workdir_root, "/srv/freshcrab/runs");
         assert_eq!(agent.max_run_secs, 6 * 60 * 60);
+        assert_eq!(agent.muse_claim_window_secs, 20 * 60);
+        assert_eq!(agent.external_claim_window_secs, 20 * 60);
+        assert_eq!(agent.claim_window_secs(AgentBackend::Muse), 20 * 60);
+        assert_eq!(agent.claim_window_secs(AgentBackend::External), 20 * 60);
         assert!(cfg.agent_configured());
         assert!(cfg.require_agent_for_live(true).is_ok());
         // Command and backstop override.
@@ -4387,6 +4444,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.agent.as_ref().unwrap().max_run_secs, 3600);
+        // Claim windows override per backend.
+        let cfg = load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  muse_claim_window_secs: 300\n  external_claim_window_secs: 1800\n",
+        )
+        .unwrap();
+        let agent = cfg.agent.as_ref().unwrap();
+        assert_eq!(agent.muse_claim_window_secs, 300);
+        assert_eq!(agent.external_claim_window_secs, 1800);
+        assert_eq!(agent.claim_window_secs(AgentBackend::Muse), 300);
+        assert_eq!(agent.claim_window_secs(AgentBackend::External), 1800);
+        // A zero window is rejected at load, not late in the check.
+        assert!(load_config_text(
+            "observer:\n  prices:\n    - test-model=1.00:2.00\nagent:\n  model: test-model\n  container_image: localhost/freshcrab-worker:latest\n  workdir_root: /srv/freshcrab/runs\n  muse_claim_window_secs: 0\n",
+        )
+        .is_err());
         // An empty section means not configured.
         let cfg = load_config_text("agent:\n").unwrap();
         assert_eq!(cfg.agent, None);

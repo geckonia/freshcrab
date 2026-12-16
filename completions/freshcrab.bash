@@ -337,12 +337,16 @@ _freshcrab() {
             return 0
             ;;
         freshcrab__subcmd__heartbeat)
-            opts="-h --step --branch-project --gate-stamp-tree --pending-filing --instance --packages --packages-file --maintainer --help"
+            opts="-h --watcher --step --branch-project --gate-stamp-tree --pending-filing --instance --packages --packages-file --maintainer --help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 2 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
             fi
             case "${prev}" in
+                --watcher)
+                    COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
                 --step)
                     COMPREPLY=($(compgen -f "${cur}"))
                     return 0

@@ -54,16 +54,17 @@ type DecideArgs = (
 );
 
 /// The `heartbeat` subcommand's args (target, step, branch project,
-/// gate-stamp tree key, pending filing, instance), carried from
-/// detection — before the hygiene branch moves `cli.command` — to
-/// the heartbeat arm below, after the config load and dry-run
-/// resolve.
+/// gate-stamp tree key, pending filing, instance, watcher backend),
+/// carried from detection — before the hygiene branch moves
+/// `cli.command` — to the heartbeat arm below, after the config
+/// load and dry-run resolve.
 type HeartbeatArgs = (
-    String,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
     bool,
+    Option<String>,
     Option<String>,
 );
 
@@ -599,6 +600,7 @@ fn main() -> ExitCode {
         gate_stamp_tree,
         pending_filing,
         instance,
+        watcher,
     }) = &cli.command
     {
         if let Some(code) = refuse_unused_flags(
@@ -626,6 +628,39 @@ fn main() -> ExitCode {
             }
             _ => {}
         }
+        // A watcher liveness report names a backend, never a
+        // queue item: `--watcher` takes `muse` or `external`
+        // and refuses a target or any per-item flag, and a
+        // progress report needs its target.
+        match watcher {
+            Some(watcher) => {
+                if !matches!(watcher.as_str(), "muse" | "external") {
+                    eprintln!("--watcher {watcher:?} is not a handover backend (muse | external)");
+                    return ExitCode::from(2);
+                }
+                if target.is_some() {
+                    eprintln!("--watcher reports watcher liveness; it names no queue item");
+                    return ExitCode::from(2);
+                }
+                if step.is_some()
+                    || branch_project.is_some()
+                    || gate_stamp_tree.is_some()
+                    || *pending_filing
+                    || instance.is_some()
+                {
+                    eprintln!(
+                        "--watcher reports watcher liveness; --step, --branch-project, --gate-stamp-tree, --pending-filing and --instance name a queue item, not a watcher"
+                    );
+                    return ExitCode::from(2);
+                }
+            }
+            None => {
+                if target.is_none() {
+                    eprintln!("heartbeat needs a target or --watcher <backend>");
+                    return ExitCode::from(2);
+                }
+            }
+        }
         heartbeat_args = Some((
             target.clone(),
             step.clone(),
@@ -633,6 +668,7 @@ fn main() -> ExitCode {
             gate_stamp_tree.clone(),
             *pending_filing,
             instance.clone(),
+            watcher.clone(),
         ));
     }
     // The event subcommand is detected before the hygiene branch
@@ -1505,9 +1541,65 @@ fn main() -> ExitCode {
     // lookup to one instance, and an ambiguous target without one
     // is refused, never guessed. Dry-run by default: pass --live
     // before heartbeat to write.
-    if let Some((target, step, branch_project, gate_stamp_tree, pending_filing, instance)) =
-        heartbeat_args
+    if let Some((
+        target,
+        step,
+        branch_project,
+        gate_stamp_tree,
+        pending_filing,
+        instance,
+        watcher,
+    )) = heartbeat_args
     {
+        // A watcher liveness report names no queue item: it
+        // touches the backend's liveness file under the queue's
+        // handover dir, so the backend-down check reads the
+        // watcher, not the age of unclaimed handovers. Dry-run
+        // logs the would-do like every other heartbeat write;
+        // `--live` before heartbeat writes.
+        if let Some(watcher) = watcher {
+            let backend = match watcher.as_str() {
+                "muse" => freshcrab::config::AgentBackend::Muse,
+                "external" => freshcrab::config::AgentBackend::External,
+                _ => unreachable!("--watcher validated at detection"),
+            };
+            let handover_dir = match Queue::open_read(&queue_path) {
+                Ok(store) => match store.data_dir() {
+                    Ok(dir) => dir.join("handover"),
+                    Err(e) => {
+                        eprintln!("cannot resolve queue data dir for watcher liveness: {e}");
+                        return ExitCode::from(1);
+                    }
+                },
+                Err(e) => {
+                    eprintln!("{e}");
+                    return ExitCode::from(1);
+                }
+            };
+            if dry_run.enabled() {
+                eprintln!(
+                    "would record watcher liveness for {} in {}",
+                    watcher,
+                    handover_dir.display()
+                );
+                return ExitCode::from(0);
+            }
+            return match freshcrab::handover::touch_watcher_liveness(&handover_dir, backend) {
+                Ok(()) => {
+                    eprintln!(
+                        "recorded watcher liveness for {} in {}",
+                        watcher,
+                        handover_dir.display()
+                    );
+                    ExitCode::from(0)
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+        let target = target.expect("heartbeat target validated at detection");
         let progress = HandoffProgress {
             branch_project,
             gate_stamp_tree,

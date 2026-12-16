@@ -90,13 +90,14 @@ pub fn reclaim_at_startup(
     queue: &mut Queue,
     now: u64,
     dry_run: &DryRun,
+    claim_window: &dyn Fn(crate::config::AgentBackend) -> u64,
 ) -> Result<ReclaimSummary, String> {
     // The startup reclaim is the one reclaim pass
     // (`reclaim_for_cycle` in `pipeline.rs`): the daemon runs it
     // once at start, and the pipeline runs it once per cycle, so
     // the startup and per-cycle reclaims are the same driver, not
     // two copies of the same four store calls.
-    reclaim_for_cycle(queue, now, dry_run, &PodmanInspector)
+    reclaim_for_cycle(queue, now, dry_run, &PodmanInspector, claim_window)
 }
 
 /// Probe the budget headroom for one cycle: a `check` with a zero
@@ -1889,7 +1890,18 @@ pub fn run_daemon(
         eprintln!("{e}");
         return ExitCode::from(1);
     }
-    match reclaim_at_startup(&mut queue, now_unix(), dry_run) {
+    // The claim window is the configured per-backend window,
+    // the same one backend selection reads: a watcher that touched
+    // its marker inside it is live, so the startup reclaim
+    // preserves the request it is about to claim.
+    let claim_window = |backend: crate::config::AgentBackend| {
+        config
+            .agent
+            .as_ref()
+            .map(|agent| agent.claim_window_secs(backend))
+            .unwrap_or(crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+    };
+    match reclaim_at_startup(&mut queue, now_unix(), dry_run, &claim_window) {
         Ok(reclaim) => eprintln!(
             "reclaim at startup: queue requeued {} parked {} content-silence {}, review requeued {} parked {} content-silence {}",
             reclaim.queue_requeued,
@@ -4108,7 +4120,10 @@ mod tests {
             review.save(&live()).unwrap();
         }
         queue.save(&live()).unwrap();
-        let summary = reclaim_at_startup(&mut queue, 8200, &live()).unwrap();
+        let summary = reclaim_at_startup(&mut queue, 8200, &live(), &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 1);
         assert_eq!(summary.queue_parked, 0);
         assert_eq!(summary.review_requeued, 1);
@@ -4159,7 +4174,10 @@ mod tests {
             review.save(&live()).unwrap();
         }
         queue.save(&live()).unwrap();
-        let summary = reclaim_at_startup(&mut queue, 8200, &live()).unwrap();
+        let summary = reclaim_at_startup(&mut queue, 8200, &live(), &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.review_parked, 1);
         assert_eq!(summary.review_requeued, 0);
         // The escalation posted (one post per channel) — it did
@@ -4232,7 +4250,10 @@ mod tests {
             review.save(&live()).unwrap();
         }
         queue.save(&live()).unwrap();
-        let summary = reclaim_at_startup(&mut queue, 8200, &live()).unwrap();
+        let summary = reclaim_at_startup(&mut queue, 8200, &live(), &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_content_silence, 1);
         assert_eq!(summary.review_content_silence, 1);
         assert_eq!(summary.queue_requeued, 0);

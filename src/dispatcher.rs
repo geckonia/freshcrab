@@ -6170,7 +6170,10 @@ mod tests {
         // The reclaim runs in the pipeline before dispatch (see
         // `reclaim_for_cycle`): the entry is reclaimed or parked
         // there, so dispatch only resets what is left.
-        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live, &StubInspector).unwrap();
+        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live, &StubInspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert!(report.outcomes.is_empty());
@@ -6234,7 +6237,10 @@ mod tests {
         // The reclaim runs in the pipeline before dispatch (see
         // `reclaim_for_cycle`): the entry is reclaimed or parked
         // there, so dispatch only resets what is left.
-        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live, &StubInspector).unwrap();
+        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live, &StubInspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert!(report.outcomes.is_empty());
@@ -6784,7 +6790,10 @@ mod tests {
         // The reclaim runs in the pipeline before dispatch (see
         // `reclaim_for_cycle`): the entry is reclaimed or parked
         // there, so dispatch only resets what is left.
-        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live, &StubInspector).unwrap();
+        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live, &StubInspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         assert_eq!(report.filed, 0);
         assert_eq!(report.outcomes[0].outcome, "stuck");
@@ -6840,7 +6849,10 @@ mod tests {
         // The reclaim runs in the pipeline before dispatch (see
         // `reclaim_for_cycle`): the entry is reclaimed or parked
         // there, so dispatch only resets what is left.
-        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live, &StubInspector).unwrap();
+        crate::pipeline::reclaim_for_cycle(&mut queue, now_unix(), &live, &StubInspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         let report = dispatcher.dispatch(&mut queue, None).unwrap();
         // The park happens in the reclaim before the batch is
         // taken, so it is not a batch outcome: the report counts

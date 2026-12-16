@@ -255,11 +255,15 @@ pub enum Commands {
         stamp_key: String,
     },
 
-    /// report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag)
+    /// report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag). With --watcher, report watcher liveness instead: touch the backend's liveness file, no queue item involved
     Heartbeat {
         /// the package (updater entry) or reference (review record) whose lock reports progress
         #[arg(value_name = "target")]
-        target: String,
+        target: Option<String>,
+
+        /// the handover backend whose watcher reports liveness (`muse` or `external`): touches `<handover-dir>/<backend>.alive` instead of reporting on a queue item — no target, no step, no refs
+        #[arg(long, value_name = "backend")]
+        watcher: Option<String>,
 
         /// the pipeline step reached: branch, bump, build, validate, file for updater entries; comment, request-changes, accept, follow-up for review records
         #[arg(long, value_name = "step")]
@@ -458,8 +462,10 @@ mod tests {
                 gate_stamp_tree,
                 pending_filing,
                 instance,
+                watcher,
             }) => {
-                assert_eq!(target, "foo");
+                assert_eq!(target.as_deref(), Some("foo"));
+                assert_eq!(watcher, None);
                 assert_eq!(step.as_deref(), Some("build"));
                 assert_eq!(branch_project.as_deref(), Some("home:alice:branches:foo"));
                 assert_eq!(gate_stamp_tree.as_deref(), Some("abc123"));
@@ -508,13 +514,42 @@ mod tests {
                 gate_stamp_tree,
                 pending_filing,
                 instance,
+                watcher,
             }) => {
-                assert_eq!(target, "foo");
+                assert_eq!(target.as_deref(), Some("foo"));
+                assert_eq!(watcher, None);
                 assert_eq!(step, None);
                 assert_eq!(branch_project, None);
                 assert_eq!(gate_stamp_tree, None);
                 assert!(!pending_filing);
                 assert_eq!(instance, None);
+            }
+            _ => panic!("expected the heartbeat subcommand"),
+        }
+    }
+
+    #[test]
+    fn heartbeat_watcher_flag_parsed() {
+        // A watcher liveness report names a backend, never a
+        // queue item: no target, no step, no refs.
+        let cli = Cli::try_parse_from(["freshcrab", "heartbeat", "--watcher", "external"]).unwrap();
+        match cli.command {
+            Some(Commands::Heartbeat {
+                target,
+                step,
+                branch_project,
+                gate_stamp_tree,
+                pending_filing,
+                instance,
+                watcher,
+            }) => {
+                assert_eq!(target, None);
+                assert_eq!(step, None);
+                assert_eq!(branch_project, None);
+                assert_eq!(gate_stamp_tree, None);
+                assert!(!pending_filing);
+                assert_eq!(instance, None);
+                assert_eq!(watcher.as_deref(), Some("external"));
             }
             _ => panic!("expected the heartbeat subcommand"),
         }

@@ -6949,6 +6949,16 @@ impl Queue {
     /// same package. Each reclaim goes through the
     /// dry-run guard. Returns what happened (in dry-run the report
     /// is all zeros: nothing was requeued or parked, only planned).
+    /// A live, unclaimed request is preserved, never reclaimed: a
+    /// spawn whose handover file is still `requested` and whose
+    /// watcher touched its liveness marker within the claim window
+    /// is a full watcher queuing internally, not a dead one — the
+    /// watcher is about to claim the request, so revoking it would
+    /// destroy work the live watcher owns (see
+    /// `handover_is_live_unclaimed_request`). Only the live,
+    /// unclaimed request is preserved; a claimed, completed, or
+    /// failed handover, or a stale or absent marker, reclaims as
+    /// before.
     /// The reclaimable entries: `in_progress` or `pending` with a
     /// lock reclaimable at `now`. The one reclaimable-entry filter:
     /// `reclaim_stale` and `reclaimable_spawns` both read it, so the
@@ -6971,8 +6981,9 @@ impl Queue {
         &mut self,
         now: u64,
         dry_run: &DryRun,
+        claim_window: &dyn Fn(AgentBackend) -> u64,
     ) -> Result<ReclaimReport, QueueError> {
-        let reclaimable: Vec<(String, String, Option<String>)> = self
+        let reclaimable: Vec<(String, String, Option<String>, Option<AgentBackend>)> = self
             .reclaimable_entries(now)
             // A finished Muse run stays parked for collect: the worker
             // wrote its completion, so the
@@ -6984,11 +6995,38 @@ impl Queue {
                     e.package.clone(),
                     e.instance.clone(),
                     e.action_intent.clone(),
+                    e.spawn_record.as_ref().map(|spawn| spawn.backend),
                 )
             })
             .collect();
         let mut report = ReclaimReport::default();
-        for (package, instance, intent) in reclaimable {
+        for (package, instance, intent, backend) in reclaimable {
+            // A live watcher queues internally when full: an
+            // unclaimed handover with a fresh liveness marker is
+            // a full watcher, not a dead one — revoking it would
+            // destroy a request the watcher is about to claim.
+            // Only the live, unclaimed request is preserved; a
+            // claimed, completed, or failed handover, or a stale
+            // or absent marker, reclaims as before.
+            if let Some(backend) = backend {
+                if self.handover_is_live_unclaimed_request(
+                    &package,
+                    &instance,
+                    backend,
+                    now,
+                    claim_window(backend),
+                ) {
+                    // Live only: in dry-run nothing would have
+                    // been reclaimed anyway, so there is no
+                    // preservation to report.
+                    if dry_run.live() {
+                        eprintln!(
+                            "reclaim: {package}: handover still requested with a fresh watcher liveness signal; preserving the live request"
+                        );
+                    }
+                    continue;
+                }
+            }
             let reason = match &intent {
                 Some(intent) => format!("reclaimed with unreconciled action intent: {intent}"),
                 None => "reclaimed stale lock".to_string(),
@@ -7092,6 +7130,60 @@ impl Queue {
             }
         }
         Ok(report)
+    }
+
+    /// Whether a reclaimable entry's handover is a live, unclaimed
+    /// request the reclaim must preserve: the spawn's handover file
+    /// is still `requested` and the watcher for the spawn's backend
+    /// touched its liveness marker within the claim window. A live
+    /// watcher queues internally when full, so an unclaimed handover
+    /// is a full watcher, not a dead one — revoking it would destroy
+    /// a request the watcher is about to claim. Anything else
+    /// reclaims as before: a claimed, completed, or failed handover
+    /// is not an unclaimed request (the revoke still writes
+    /// `revoked` into a claimed file so the worker closes, and a
+    /// finished file stays parked for collect), and a stale or
+    /// absent marker means the watcher is dead or never adopted the
+    /// signal, so the age rule applies. A handover the reclaim
+    /// cannot read, or a data dir it cannot resolve, is not
+    /// evidence of a live watcher — the age rule applies, loudly
+    /// as before, instead of preserving on a guess.
+    /// Collect shares this predicate: collect runs before reclaim
+    /// in the live cycle, so a live request must park in collect
+    /// too, or the crash would destroy what reclaim preserves.
+    pub(crate) fn handover_is_live_unclaimed_request(
+        &self,
+        package: &str,
+        instance: &str,
+        backend: AgentBackend,
+        now: u64,
+        claim_window_secs: u64,
+    ) -> bool {
+        let Some(path) = self.spawn_handover_path_for(package, instance) else {
+            return false;
+        };
+        let handover = match crate::handover::HandoverFile::read_from(std::path::Path::new(&path)) {
+            Ok(handover) => handover,
+            Err(_) => return false,
+        };
+        if handover.state != crate::handover::HANDOVER_STATE_REQUESTED {
+            return false;
+        }
+        let dir = match self.data_dir() {
+            Ok(dir) => dir,
+            Err(e) => {
+                eprintln!(
+                    "handover: {package}: cannot resolve queue data dir ({e}); falling back to the handover-age rule"
+                );
+                return false;
+            }
+        };
+        crate::handover::watcher_liveness_fresh(
+            &dir.join("handover"),
+            backend,
+            now,
+            claim_window_secs,
+        )
     }
 
     /// Snapshot the reclaimable entries carrying a live-executor
@@ -14739,7 +14831,9 @@ mod tests {
         // is still listed, so the kill pass sees the same set
         // the entries carry.
         assert_eq!(names, ["foo", "qux", "quux"]);
-        let report = q.reclaim_stale(4600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
         assert_eq!(report.requeued, 3);
         assert_eq!(report.parked, 0);
         // The finished Muse run stays parked for collect: still
@@ -17175,7 +17269,11 @@ mod tests {
         add_entry(&mut q, "foo", UpdateKind::Routine);
         q.set_status("foo", "in_progress", &live()).unwrap();
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
-        let report = q.reclaim_stale(1000 + 3600, &dry()).unwrap();
+        let report = q
+            .reclaim_stale(1000 + 3600, &dry(), &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
         assert_eq!(
             report,
             ReclaimReport {
@@ -17202,7 +17300,11 @@ mod tests {
         // reclaimed like an in_progress one.
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
         assert_eq!(q.find("foo").unwrap().status, "pending");
-        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(1000 + 3600, &live(), &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
         assert_eq!(
             report,
             ReclaimReport {
@@ -17228,7 +17330,11 @@ mod tests {
         add_entry(&mut q, "foo", UpdateKind::Routine);
         q.set_status("foo", "in_progress", &live()).unwrap();
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
-        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(1000 + 3600, &live(), &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
         assert_eq!(
             report,
             ReclaimReport {
@@ -17266,7 +17372,11 @@ mod tests {
         .unwrap();
         q.set_status("foo", "in_progress", &live()).unwrap();
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
-        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(1000 + 3600, &live(), &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
         assert_eq!(
             report,
             ReclaimReport {
@@ -17319,7 +17429,11 @@ mod tests {
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
         q.record_action_intent("foo", "file SR 1401757 for foo", &live())
             .unwrap();
-        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(1000 + 3600, &live(), &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
         assert_eq!(
             report,
             ReclaimReport {
@@ -17362,7 +17476,11 @@ mod tests {
         .unwrap();
         q.set_status("foo", "in_progress", &live()).unwrap();
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
-        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(1000 + 3600, &live(), &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
         assert_eq!(report.requeued, 0);
         assert_eq!(report.parked, 1);
         let entry = q.find("foo").unwrap();
@@ -17416,7 +17534,11 @@ mod tests {
         .unwrap();
         q.set_status("foo", "in_progress", &live()).unwrap();
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
-        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(1000 + 3600, &live(), &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
         assert_eq!(report.requeued, 0);
         assert_eq!(report.parked, 0);
         let entry = q.find("foo").unwrap();
@@ -17485,7 +17607,11 @@ mod tests {
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
         q.record_action_intent("foo", "file SR 1401757 for foo", &live())
             .unwrap();
-        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(1000 + 3600, &live(), &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
         assert_eq!(
             report,
             ReclaimReport {
@@ -17561,7 +17687,11 @@ mod tests {
         q.save(&live()).unwrap();
         drop(q);
         let mut q = Queue::open(&path).unwrap();
-        let report = q.reclaim_stale(1000 + 3600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(1000 + 3600, &live(), &|_| {
+                crate::config::DEFAULT_CLAIM_WINDOW_SECS
+            })
+            .unwrap();
         assert_eq!(
             report,
             ReclaimReport {
@@ -17685,7 +17815,9 @@ mod tests {
             .unwrap();
         q.lock_entry_for("foo", "gitlab:example", "worker-2", 4000, &live())
             .unwrap();
-        let report = q.reclaim_stale(4600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
         assert_eq!(
             report,
             ReclaimReport {
@@ -17738,7 +17870,9 @@ mod tests {
             .position(|e| e.matches_identity("foo", "github:example"))
             .unwrap();
         q.entries[at].action_intent = Some("file SR 1401757 for foo".to_string());
-        let report = q.reclaim_stale(4600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
         assert_eq!(
             report,
             ReclaimReport {
@@ -17776,7 +17910,9 @@ mod tests {
         // silence at 5000, so its lock is not stale.
         q.heartbeat_entry("busy", None, HandoffProgress::default(), 4000, &live())
             .unwrap();
-        let report = q.reclaim_stale(5000, &live()).unwrap();
+        let report = q
+            .reclaim_stale(5000, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
         assert_eq!(
             report,
             ReclaimReport {

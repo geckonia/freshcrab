@@ -1121,6 +1121,7 @@ fn heartbeat_help_lists_the_flags() {
         "--gate-stamp-tree",
         "--pending-filing",
         "--instance",
+        "--watcher",
     ] {
         assert!(stdout.contains(flag), "help missing {flag}:\n{stdout}");
     }
@@ -1241,6 +1242,94 @@ fn heartbeat_live_on_locked_entry_writes_the_report() {
     let saved = std::fs::read_to_string(&queue).unwrap();
     assert!(saved.contains("\"step\": \"build\""), "{saved}");
     assert!(saved.contains("\"branch_project\": \"home:x\""), "{saved}");
+}
+
+#[test]
+fn heartbeat_watcher_dry_run_writes_nothing() {
+    // A watcher liveness report in dry-run logs the would-do
+    // and touches nothing: no liveness file appears.
+    let dir = heartbeat_fixture("watcher-dry-run", "[]", "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat", "--watcher", "muse"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("would record watcher liveness for muse"),
+        "{stderr}"
+    );
+    assert!(!dir.join("handover").join("muse.alive").exists());
+}
+
+#[test]
+fn heartbeat_watcher_live_touches_the_liveness_file() {
+    // Live: the backend's liveness file lands under the
+    // queue's handover dir, empty — its mtime is the signal.
+    let dir = heartbeat_fixture("watcher-live", "[]", "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["--live", "heartbeat", "--watcher", "external"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("recorded watcher liveness for external"),
+        "{stderr}"
+    );
+    let liveness = dir.join("handover").join("external.alive");
+    assert!(liveness.exists());
+    assert_eq!(std::fs::read(&liveness).unwrap().len(), 0);
+}
+
+#[test]
+fn heartbeat_watcher_unknown_backend_exits_two() {
+    let dir = heartbeat_fixture("watcher-bad-backend", "[]", "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat", "--watcher", "bogus"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("not a handover backend"), "{stderr}");
+}
+
+#[test]
+fn heartbeat_watcher_with_target_exits_two() {
+    // A liveness report names a backend, never a queue item.
+    let dir = heartbeat_fixture("watcher-target", "[]", "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat", "foo", "--watcher", "muse"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("names no queue item"), "{stderr}");
+}
+
+#[test]
+fn heartbeat_without_target_or_watcher_exits_two() {
+    let dir = heartbeat_fixture("watcher-no-target", "[]", "[]");
+    let out = freshcrab()
+        .current_dir(&dir)
+        .args(["heartbeat"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("needs a target or --watcher"), "{stderr}");
 }
 
 #[test]
