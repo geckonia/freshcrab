@@ -277,6 +277,18 @@ fn guard_lock_path(path: &Path) -> PathBuf {
 /// within the retry window is a real error, not a change: the caller
 /// must not treat it as "the file changed" and retry silently.
 pub(crate) fn guard_lock(path: &Path) -> Result<std::fs::File, String> {
+    guard_lock_with_retry_hook(path, &mut || {})
+}
+
+/// Take the exclusive compare-and-replace lock for `path`, calling
+/// `on_would_block` on every `WouldBlock` before sleeping for the next
+/// attempt. Production callers pass a no-op through `guard_lock`;
+/// tests inject a hook that drives the contention deterministically
+/// instead of depending on a scheduling window.
+fn guard_lock_with_retry_hook(
+    path: &Path,
+    on_would_block: &mut dyn FnMut(),
+) -> Result<std::fs::File, String> {
     let lock_path = guard_lock_path(path);
     let file = OpenOptions::new()
         .create(true)
@@ -293,6 +305,7 @@ pub(crate) fn guard_lock(path: &Path) -> Result<std::fs::File, String> {
         match file.try_lock_exclusive() {
             Ok(()) => return Ok(file),
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                on_would_block();
                 std::thread::sleep(GUARD_LOCK_RETRY_DELAY);
             }
             Err(e) => {
@@ -487,31 +500,42 @@ mod tests {
     fn guard_lock_waiter_acquires_when_holder_releases_inside_window() {
         // The zero-timeout expectation, under controlled lock
         // scheduling rather than the shared contention benchmark:
-        // one holder releases after a fixed 100 ms hold, well
-        // inside the 50 x 10 ms retry window, so the single
-        // waiter must acquire the lock instead of timing out. No
-        // other writer contends, so no filesystem latency or
-        // scheduling unfairness can push the wait past the window.
-        use std::sync::mpsc;
+        // the waiter's retry hook releases the held guard the
+        // first time the waiter observes `WouldBlock`, so the
+        // waiter must acquire on a later attempt. No scheduling
+        // window, no sleep as the mechanism: the waiter cannot
+        // acquire before the hook runs (the lock is held until
+        // then), and once the hook has released it no other
+        // writer contends, so a later attempt must succeed.
+        // Asserting the hook ran proves the waiter actually
+        // retried instead of passing without ever contending.
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex};
 
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("state");
-        let guard = guard_lock(&path).unwrap();
-        let (started_tx, started_rx) = mpsc::channel();
+        let holder = Arc::new(Mutex::new(Some(guard_lock(&path).unwrap())));
+        let released = Arc::new(AtomicBool::new(false));
         let waiter_path = path.clone();
-        let waiter = std::thread::spawn(move || {
-            let _ = started_tx.send(());
-            guard_lock(&waiter_path)
+        let waiter = std::thread::spawn({
+            let holder = Arc::clone(&holder);
+            let released = Arc::clone(&released);
+            move || {
+                guard_lock_with_retry_hook(&waiter_path, &mut || {
+                    if holder.lock().unwrap().take().is_some() {
+                        released.store(true, Ordering::SeqCst);
+                    }
+                })
+            }
         });
-        // The waiter has started its retry loop before the holder
-        // begins its bounded hold.
-        started_rx.recv().unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        drop(guard);
         let acquired = waiter.join().unwrap();
         assert!(
+            released.load(Ordering::SeqCst),
+            "retry hook must have run: the waiter never observed WouldBlock, so the test proved nothing about the retry"
+        );
+        assert!(
             acquired.is_ok(),
-            "waiter must acquire the lock when the holder releases inside the retry window"
+            "waiter must acquire the lock once the holder releases on the first WouldBlock"
         );
     }
 
