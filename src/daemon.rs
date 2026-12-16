@@ -60,6 +60,7 @@ use crate::watcher::Watcher;
 use crate::webui::{
     lock_observer, lock_queue, spawn_ui_server, CycleStatus, PublishedState, UiState,
 };
+use crate::worker_log::{RunStepObserver, WorkerLogRing};
 use geectl::gitea::GiteaClient;
 use geectl::http::UreqClient;
 use geectl::obs::ObsClient;
@@ -1931,10 +1932,20 @@ pub fn run_daemon(
     // shows live reservations. The daemon loop locks
     // it per cycle, like the queue.
     let shared_observer = Arc::new(Mutex::new(observer));
+    // The worker-log ring is shared with the dashboard server
+    // thread the same way: the daemon's per-cycle observer feeds
+    // it from the queue it already holds, and the log endpoint
+    // reads it — never a forge, provider, Podman, or worktree
+    // read in a request handler. The observer is born here, so a
+    // run it first sees already in progress is marked as a
+    // restart gap, not presented as a clean start.
+    let shared_log_ring = Arc::new(Mutex::new(WorkerLogRing::new()));
+    let mut step_observer = RunStepObserver::new(now_unix());
     let ui_state = Arc::new(UiState {
         queue: Arc::clone(&shared_queue),
         observer: Arc::clone(&shared_observer),
         published: ArcSwap::from_pointee(PublishedState::default()),
+        log_ring: Arc::clone(&shared_log_ring),
         config_path: config_path.to_string(),
         dry_run_override,
     });
@@ -2044,6 +2055,12 @@ pub fn run_daemon(
                     finished_at: Some(now_unix()),
                 },
             );
+            // Feed the worker-log ring from the post-cycle queue:
+            // spawn, step, and end events for every run the queue
+            // names. The observer only reads the queue and pushes
+            // through try_lock, so a contended ring skips the
+            // cycle instead of blocking it.
+            step_observer.observe(queue.entries(), &shared_log_ring, now_unix());
             (outcome, clean)
         };
         queue_clean = clean;

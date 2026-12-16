@@ -805,6 +805,72 @@ queue twice) fails fast with a lock error and exits 1 — that run is
 skipped, not partial, and nothing is lost. Just re-run it; the next
 scheduled run picks the packages up.
 
+## Follow a running worker's log
+
+The item page shows the latest worker-log events for a running
+entry; `GET /api/item/log` streams the same events as JSON for
+an operator watching one run:
+
+```sh
+# Poll the run for one updater entry (run id from the item page).
+# `after` is the `next` cursor of the previous response; `limit`
+# caps the page at 200 events.
+curl "http://127.0.0.1:8080/api/item/log?kind=updater&package=foo&run_id=run-1&after=0"
+```
+
+```json
+{
+  "run_id": "run-1",
+  "events": [
+    {"run_id": "run-1", "seq": 1, "at": 1000, "step": "spawned", "severity": "info", "message": "", "source": "phase"},
+    {"run_id": "run-1", "seq": 2, "at": 1001, "step": "bump", "severity": "info", "message": "branch home:alice:branches:foo-2.0", "source": "heartbeat"}
+  ],
+  "next": 2,
+  "gap": false,
+  "terminal": false,
+  "coverage": "full",
+  "evicted": 0
+}
+```
+
+Poll in a loop, passing the previous `next` as `after`, and stop
+when `terminal` is true. Pause by simply not polling (the ring
+keeps the run's tail for 24 hours) and resume with the last
+`next` — replays never duplicate events. Back off when a
+response carries `gap: true` (the daemon never captured this
+run, or the run predates the daemon) or an empty `events` list:
+wait a few seconds and retry with the same `after`. A `gap`
+that persists with empty events and a cursor at or above the
+run's latest sequence means the cursor itself is stale (reused
+from another run, say) — restart polling from `after=0`. A 404
+`{"error": "no such run"}` means the run id is unknown and the
+item is not running it; a 503 means the log ring is busy — retry
+with the same cursor.
+
+Limitations:
+
+- The stream is public-safe events only: run id, sequence,
+  time, step, severity, a sanitized message, and the source.
+  Raw stdout, prompts, tool output, and credentials never reach
+  the queue, the API, or the log — the daemon does not capture a
+  raw console at all.
+- `coverage: "phase-only"` means the daemon only saw the run's
+  phase transitions (spawned, restarted, collected, ended) and
+  no heartbeat steps; that is labelled as such, never presented
+  as a full log.
+- `coverage: "none"` means the daemon captured nothing for this
+  run at all — never seen, or evicted whole. `evicted` still
+  counts what was lost; the count survives a whole-run
+  eviction.
+- The ring is bounded and in-memory: 512 events and 256 KiB per
+  run, 64 runs, 4 MiB total, 24-hour retention. Older events are
+  evicted, `evicted` counts them, and a read past an evicted
+  cursor returns `gap: true` instead of silently skipping.
+- A run the daemon never saw (restarted daemon, replaced run)
+  reads as a gap or a finished tail, never as empty success.
+  `terminal` is true only when the item no longer carries that
+  run id.
+
 ## Hotfix arrivals
 
 A hotfix arrival means a review record was graded FIXABLE: an

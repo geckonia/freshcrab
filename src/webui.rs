@@ -118,6 +118,7 @@ use crate::status::{
     held_filings, in_progress_entries, in_progress_records, orphaned_records, parked_records,
     present_instance_names, StatusData,
 };
+use crate::worker_log::{WorkerLogRing, DEFAULT_LOG_LIMIT, MAX_LOG_EVENTS_PER_RESPONSE};
 
 /// The largest request the parser accepts (headers + body): 64 KiB.
 /// A dashboard request is a short GET line; anything larger is a
@@ -276,6 +277,11 @@ pub(crate) struct UiState {
     /// in with an RCU update — neither can be defeated by a
     /// live lock held elsewhere.
     pub(crate) published: ArcSwap<PublishedState>,
+    /// The daemon's worker-log ring: the per-cycle observer feeds
+    /// it from the queue it already holds, and the log endpoint
+    /// reads it — never a forge, provider, Podman, or worktree
+    /// read in a request handler.
+    pub(crate) log_ring: Arc<Mutex<WorkerLogRing>>,
     /// The daemon's observer: the budget snapshot is taken from
     /// here per request, never from the ledger file, so the panel
     /// shows live reservations.
@@ -784,6 +790,7 @@ fn handle_connection(
                 &state.config_path,
                 &state.queue,
                 &state.published,
+                &state.log_ring,
                 state.dry_run_override,
                 stream.peer_addr().ok(),
             )
@@ -1318,6 +1325,20 @@ impl Response {
             json,
             &Self::json_error_body("no such item"),
             "<!DOCTYPE html><html><body><h1>404 no such item</h1><p><a href=\"/\">back to the queue</a></p></body></html>",
+        )
+    }
+
+    /// A 404 for a run the log ring never captured: distinct from
+    /// `not_found`, so an unknown run is never confused with a
+    /// missing item — missing evidence is unknown, never success.
+    /// The log endpoint is JSON-only, so this is JSON always.
+    fn no_such_run() -> Self {
+        Self::error(
+            404,
+            "Not Found",
+            true,
+            &Self::json_error_body("no such run"),
+            "no such run",
         )
     }
 
@@ -2031,9 +2052,10 @@ fn handle_review_decide(
 /// Route one request (§2.2): `GET /` is the dashboard, `GET
 /// /api/queue` the same list as JSON, `GET /api/budget` the
 /// budget panel as JSON, `GET /item?...` and `GET /api/item?...`
-/// one item as HTML or JSON, `GET /activity` the activity page
-/// and `GET /api/activity` the same stats as JSON, `POST
-/// /api/decide` and `POST /api/review-decide` the human
+/// one item as HTML or JSON, `GET /api/item/log?...` one run's
+/// sanitized execution log as JSON, `GET /activity` the
+/// activity page and `GET /api/activity` the same stats as JSON,
+/// `POST /api/decide` and `POST /api/review-decide` the human
 /// decisions (§2.11) through the CLI sequence.
 /// The path is matched
 /// first: an unknown path is 404 whatever the method, a known
@@ -2059,6 +2081,7 @@ fn route(
     config_path: &str,
     queue: &Mutex<Queue>,
     published: &ArcSwap<PublishedState>,
+    log_ring: &Mutex<WorkerLogRing>,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
 ) -> Response {
@@ -2072,6 +2095,7 @@ fn route(
             | "/api/budget"
             | "/item"
             | "/api/item"
+            | "/api/item/log"
             | "/activity"
             | "/api/activity"
             | "/api/priority"
@@ -2175,12 +2199,13 @@ fn route(
         "/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(item)) => Response::ok(
                 "text/html; charset=utf-8",
-                render_item(snapshot, config, item),
+                render_item(snapshot, config, item, log_ring),
             ),
             Ok(None) => Response::not_found(false),
             Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(false),
             Err(ItemLookupError::BadRequest) => Response::bad_request(false),
         },
+        "/api/item/log" => handle_item_log(request, snapshot, log_ring),
         "/api/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(Item::Updater(entry))) => Response::json(&serde_json::json!({
                 "kind": "updater",
@@ -2464,6 +2489,93 @@ struct QueueRow {
     cooldown_remaining_secs: Option<u64>,
     /// Seconds of grace remaining, while a grace is running.
     grace_remaining_secs: Option<u64>,
+}
+
+/// One run's sanitized execution log (`GET /api/item/log`: the item the query names, plus `run_id`, `after`
+/// (the cursor to resume from, default 0) and `limit` (default
+/// 100, clamped to 200). The answer is `{run_id, events, next,
+/// gap, terminal, coverage, evicted}`: `events` past the cursor
+/// only (no duplicates on resume), `next` the cursor to resume
+/// from, `gap` true when the reader missed events (eviction, or
+/// a run the ring never captured), `terminal` true when the
+/// entry no longer carries the run (the run ended — poll again
+/// only for the tail, then stop), `coverage` `phase-only` when
+/// the stream holds no worker-reported step (a phase-only
+/// fallback, labelled as such) and `full` otherwise, `evicted`
+/// how many events this run shed to its caps. A cursor cannot
+/// cross runs: reads are keyed by run id, and a run id the entry
+/// no longer carries and the ring never held is 404 (unknown,
+/// never success). The read takes the ring lock briefly and
+/// never invokes Podman or touches a worktree; a contended ring
+/// is a 503 to retry, never a wait on the server thread.
+fn handle_item_log(
+    request: &HttpRequest,
+    snapshot: &QueueSnapshot,
+    log_ring: &Mutex<WorkerLogRing>,
+) -> Response {
+    let get = |key: &str| {
+        request
+            .query
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_str())
+    };
+    let entry = match item_from_query(snapshot, &request.query) {
+        Ok(Some(Item::Updater(entry))) => entry,
+        Ok(Some(Item::Reviewer(_))) => return Response::no_such_run(),
+        Ok(None) => return Response::not_found(true),
+        Err(ItemLookupError::Ambiguous) => return Response::ambiguous_item(true),
+        Err(ItemLookupError::BadRequest) => return Response::bad_request(true),
+    };
+    let run_id = match get("run_id") {
+        Some(run_id) if !run_id.is_empty() => run_id,
+        _ => return Response::bad_request(true),
+    };
+    let after = match get("after").map_or(Ok(0), |v| v.parse::<u64>()) {
+        Ok(after) => after,
+        Err(_) => return Response::bad_request(true),
+    };
+    let limit = match get("limit").map_or(Ok(DEFAULT_LOG_LIMIT), |v| v.parse::<usize>()) {
+        Ok(limit) => limit.clamp(1, MAX_LOG_EVENTS_PER_RESPONSE),
+        Err(_) => return Response::bad_request(true),
+    };
+    let current = entry
+        .spawn_record
+        .as_ref()
+        .is_some_and(|spawn| spawn.run_id == run_id);
+    let Ok(ring) = log_ring.try_lock() else {
+        return Response::service_unavailable(true, "log ring busy, retry");
+    };
+    if !current && !ring.contains(run_id) {
+        return Response::no_such_run();
+    }
+    let terminal = !current;
+    match ring.read(run_id, after, limit) {
+        Some(read) => Response::json(&serde_json::json!({
+            "run_id": run_id,
+            "events": read.events,
+            "next": read.next,
+            "gap": read.gap,
+            "terminal": terminal,
+            "coverage": if ring.has_heartbeat(run_id) { "full" } else { "phase-only" },
+            "evicted": read.evicted,
+        })),
+        // The run is known but the ring holds nothing for it:
+        // the observer has not seen it this cycle, or the run
+        // was evicted whole. A gap, not an empty success — and
+        // no coverage claim at all: nothing was captured, so
+        // neither "full" nor "phase-only" is true. The evicted
+        // count survives a whole-run drop (see `evicted_for`).
+        None => Response::json(&serde_json::json!({
+            "run_id": run_id,
+            "events": [],
+            "next": after,
+            "gap": true,
+            "terminal": terminal,
+            "coverage": "none",
+            "evicted": ring.evicted_for(run_id),
+        })),
+    }
 }
 
 /// The queue an updater entry belongs to (§2.3). Precedence is
@@ -3594,7 +3706,12 @@ fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
 /// The item page (§2.4): the key fields as a readable list, the
 /// forge link, and the full record as JSON, so every field is
 /// present. Values are store-read, labelled as such.
-fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> String {
+fn render_item(
+    snapshot: &QueueSnapshot,
+    config: &Config,
+    item: Item<'_>,
+    log_ring: &Mutex<WorkerLogRing>,
+) -> String {
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>freshcrab item</title>\n<style>body{font-family:sans-serif;margin:1em;max-width:1200px}.store-read{color:#555}dt{font-weight:bold}dd{margin:0 0 4px 1em}</style></head>\n<body>\n");
     out.push_str("<p><a href=\"/\">&larr; queue</a></p>\n");
@@ -3653,6 +3770,65 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                 );
             }
             out.push_str("</dl>\n");
+            // The worker log for the entry's current run: the
+            // latest events from the ring, HTML-escaped, with a
+            // link to the JSON stream for incremental polling.
+            // The section shows the same events the JSON endpoint
+            // serves, so HTML and JSON never disagree; a run the
+            // ring never captured reads as a gap, never as an
+            // empty success.
+            if let Some(spawn) = &entry.spawn_record {
+                out.push_str("<h2>Worker log</h2>\n");
+                let log_href = format!(
+                    "/api/item/log?kind=updater&package={}&instance={}&run_id={}",
+                    utf8_percent_encode(&entry.package, NON_ALPHANUMERIC),
+                    utf8_percent_encode(&entry.instance, NON_ALPHANUMERIC),
+                    utf8_percent_encode(&spawn.run_id, NON_ALPHANUMERIC),
+                );
+                match log_ring.try_lock() {
+                    Ok(ring) => match ring.read(
+                        &spawn.run_id,
+                        ring.latest_seq(&spawn.run_id)
+                            .map(|latest| latest.saturating_sub(10))
+                            .unwrap_or(0),
+                        10,
+                    ) {
+                        Some(read) => {
+                            if read.gap {
+                                out.push_str("<p>Earlier events were evicted or never captured — this stream starts mid-run.</p>\n");
+                            }
+                            if read.events.is_empty() {
+                                out.push_str("<p>No log events captured for this run yet — the stream starts on the next cycle.</p>\n");
+                            } else {
+                                out.push_str("<ol>\n");
+                                for event in &read.events {
+                                    out.push_str(&format!(
+                                        "<li>[{}] {}: {}</li>\n",
+                                        escape_html(&event.at.to_string()),
+                                        escape_html(&event.step),
+                                        escape_html(&event.message),
+                                    ));
+                                }
+                                out.push_str("</ol>\n");
+                            }
+                            out.push_str(&format!(
+                                "<p><a href=\"{}\">JSON stream</a> — poll with <code>after</code> for new events, stop when <code>terminal</code> is true.</p>\n",
+                                escape_html(&log_href),
+                            ));
+                        }
+                        None => {
+                            out.push_str("<p>No log events captured for this run — the daemon restarted or capture began after the run started.</p>\n");
+                            out.push_str(&format!(
+                                "<p><a href=\"{}\">JSON stream</a></p>\n",
+                                escape_html(&log_href),
+                            ));
+                        }
+                    },
+                    Err(_) => {
+                        out.push_str("<p>Worker log temporarily unavailable — retry.</p>\n");
+                    }
+                }
+            }
             if let Some(link) = forge_link_entry(entry) {
                 out.push_str(&format!(
                     "<p>Forge: <a href=\"{}\">{}</a></p>\n",
@@ -4840,6 +5016,7 @@ mod tests {
         let dashboard = dashboard_for(snapshot, &canned_budget());
         let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
         let published = ArcSwap::from_pointee(PublishedState::default());
+        let log_ring = Mutex::new(WorkerLogRing::new());
         route(
             request,
             &dashboard,
@@ -4849,6 +5026,7 @@ mod tests {
             config_path,
             queue,
             &published,
+            &log_ring,
             None,
             remote,
         )
@@ -4926,6 +5104,7 @@ mod tests {
         let path = dir.path().join("queue.json");
         let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
         let published = ArcSwap::from_pointee(PublishedState::default());
+        let log_ring = Mutex::new(WorkerLogRing::new());
         let response = route(
             request,
             &dashboard,
@@ -4935,12 +5114,76 @@ mod tests {
             "config.yaml",
             &queue,
             &published,
+            &log_ring,
             None,
             None,
         );
         drop(queue);
         drop(dir);
         response
+    }
+
+    /// Route a request in tests against a pre-filled log ring:
+    /// like `route_test`, but the log endpoint reads this ring
+    /// instead of an empty one.
+    fn route_log_test(
+        request: &HttpRequest,
+        snapshot: &QueueSnapshot,
+        config: &Config,
+        log_ring: &Mutex<WorkerLogRing>,
+    ) -> Response {
+        let dashboard = dashboard_for(snapshot, &canned_budget());
+        let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
+        let published = ArcSwap::from_pointee(PublishedState::default());
+        let response = route(
+            request,
+            &dashboard,
+            &panel,
+            config,
+            &mut ScanCache::default(),
+            "config.yaml",
+            &queue,
+            &published,
+            log_ring,
+            None,
+            None,
+        );
+        drop(queue);
+        drop(dir);
+        response
+    }
+
+    /// An entry with a live spawn record for the log tests.
+    fn spawned_entry(package: &str, run_id: &str) -> QueueEntry {
+        let mut entry = test_entry(package, UpdateKind::Routine);
+        entry.status = "in_progress".to_string();
+        entry.spawn_record = Some(crate::queue::SpawnRecord {
+            run_id: run_id.to_string(),
+            backend: crate::config::AgentBackend::Opencode,
+            container_id: Some("container-1".to_string()),
+            container_name: Some(format!("freshcrab-worker-{run_id}")),
+            started_at: "1000".to_string(),
+            workdir: "/tmp/run-1".to_string(),
+            handover_path: None,
+        });
+        entry
+    }
+
+    /// A minimal snapshot for the log tests: only the entries
+    /// named, nothing else.
+    fn log_snapshot(entries: Vec<QueueEntry>) -> QueueSnapshot {
+        QueueSnapshot {
+            entries,
+            reviews: Vec::new(),
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            reserved_sr_slots: 0,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: 2000,
+        }
     }
 
     /// A canned budget take for the handler tests: a fixed
@@ -5984,7 +6227,7 @@ mod tests {
         let item = item_from_query(&snapshot, &parse_query("kind=review&ref=obs:123"))
             .unwrap()
             .unwrap();
-        let html = render_item(&snapshot, &config, item);
+        let html = render_item(&snapshot, &config, item, &Mutex::new(WorkerLogRing::new()));
         assert!(html.contains("Store-read snapshot as of"), "got: {html}");
         assert!(
             html.contains("https://build.opensuse.org/request/show/123"),
@@ -5997,7 +6240,7 @@ mod tests {
         let item = item_from_query(&snapshot, &parse_query("kind=updater&package=theta"))
             .unwrap()
             .unwrap();
-        let html = render_item(&snapshot, &config, item);
+        let html = render_item(&snapshot, &config, item, &Mutex::new(WorkerLogRing::new()));
         assert!(
             html.contains("https://build.opensuse.org/request/show/456"),
             "got: {html}"
@@ -6075,6 +6318,405 @@ mod tests {
         assert_eq!(response.body, "ambiguous item\n");
     }
 
+    #[test]
+    fn item_log_returns_events_past_the_cursor() {
+        use crate::worker_log::{LogSeverity, LogSource};
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-1")]);
+        let config = canned_config();
+        let mut ring = WorkerLogRing::new();
+        ring.push(
+            "run-1",
+            "spawned",
+            LogSeverity::Info,
+            "",
+            LogSource::Phase,
+            1000,
+        );
+        ring.push(
+            "run-1",
+            "bump",
+            LogSeverity::Info,
+            "branch x",
+            LogSource::Heartbeat,
+            1001,
+        );
+        let ring = Mutex::new(ring);
+        let response = route_log_test(
+            &get("/api/item/log?kind=updater&package=theta&run_id=run-1"),
+            &snapshot,
+            &config,
+            &ring,
+        );
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["run_id"], "run-1");
+        assert_eq!(json["events"].as_array().unwrap().len(), 2);
+        assert_eq!(json["events"][0]["seq"], 1);
+        assert_eq!(json["events"][1]["step"], "bump");
+        assert_eq!(json["next"], 2);
+        assert_eq!(json["gap"], false);
+        assert_eq!(json["terminal"], false);
+        assert_eq!(json["coverage"], "full");
+        // Resume from the cursor: no duplicates.
+        let response = route_log_test(
+            &get("/api/item/log?kind=updater&package=theta&run_id=run-1&after=2"),
+            &snapshot,
+            &config,
+            &ring,
+        );
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert!(json["events"].as_array().unwrap().is_empty());
+        assert_eq!(json["next"], 2);
+        assert_eq!(json["gap"], false);
+        // A bounded page returns the first event only.
+        let response = route_log_test(
+            &get("/api/item/log?kind=updater&package=theta&run_id=run-1&limit=1"),
+            &snapshot,
+            &config,
+            &ring,
+        );
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["events"].as_array().unwrap().len(), 1);
+        assert_eq!(json["next"], 1);
+    }
+
+    #[test]
+    fn item_log_contended_ring_is_503_not_a_wait() {
+        // A held ring lock answers 503 immediately: the handler
+        // never waits on the server thread for the cycle to free
+        // it, and the client retries after the cycle.
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-1")]);
+        let config = canned_config();
+        let ring = Mutex::new(WorkerLogRing::new());
+        let _held = ring.lock().unwrap();
+        let response = route_log_test(
+            &get("/api/item/log?kind=updater&package=theta&run_id=run-1"),
+            &snapshot,
+            &config,
+            &ring,
+        );
+        assert_eq!(response.status, 503);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["error"], "log ring busy, retry");
+    }
+
+    #[test]
+    fn item_log_unknown_run_is_404_not_empty_success() {
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-1")]);
+        let config = canned_config();
+        let ring = Mutex::new(WorkerLogRing::new());
+        let response = route_log_test(
+            &get("/api/item/log?kind=updater&package=theta&run_id=run-9"),
+            &snapshot,
+            &config,
+            &ring,
+        );
+        assert_eq!(response.status, 404);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["error"], "no such run");
+    }
+
+    #[test]
+    fn item_log_finished_run_is_terminal() {
+        use crate::worker_log::{LogSeverity, LogSource};
+        // The entry no longer carries a spawn record, but the
+        // ring still holds the run: the tail serves, terminal.
+        let snapshot = log_snapshot(vec![test_entry("theta", UpdateKind::Routine)]);
+        let config = canned_config();
+        let mut ring = WorkerLogRing::new();
+        ring.push(
+            "run-1",
+            "spawned",
+            LogSeverity::Info,
+            "",
+            LogSource::Phase,
+            1000,
+        );
+        ring.push(
+            "run-1",
+            "collected",
+            LogSeverity::Info,
+            "run collected: entry done",
+            LogSource::Phase,
+            1100,
+        );
+        let ring = Mutex::new(ring);
+        let response = route_log_test(
+            &get("/api/item/log?kind=updater&package=theta&run_id=run-1"),
+            &snapshot,
+            &config,
+            &ring,
+        );
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["terminal"], true);
+        assert_eq!(json["events"].as_array().unwrap().len(), 2);
+        assert_eq!(json["coverage"], "phase-only");
+    }
+
+    #[test]
+    fn item_log_replaced_run_serves_the_finished_tail() {
+        use crate::worker_log::{LogSeverity, LogSource};
+        // The entry now runs run-2; run-1's tail still serves,
+        // terminal, while run-2 reads live.
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-2")]);
+        let config = canned_config();
+        let mut ring = WorkerLogRing::new();
+        ring.push(
+            "run-1",
+            "spawned",
+            LogSeverity::Info,
+            "",
+            LogSource::Phase,
+            1000,
+        );
+        ring.push(
+            "run-1",
+            "ended",
+            LogSeverity::Info,
+            "run replaced by run-2",
+            LogSource::Phase,
+            1100,
+        );
+        let ring = Mutex::new(ring);
+        let response = route_log_test(
+            &get("/api/item/log?kind=updater&package=theta&run_id=run-1"),
+            &snapshot,
+            &config,
+            &ring,
+        );
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["terminal"], true);
+        assert_eq!(json["events"][1]["step"], "ended");
+    }
+
+    #[test]
+    fn item_log_bad_params_are_400() {
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-1")]);
+        let config = canned_config();
+        let ring = Mutex::new(WorkerLogRing::new());
+        for path in [
+            "/api/item/log?kind=updater&package=theta",
+            "/api/item/log?kind=updater&package=theta&run_id=run-1&after=abc",
+            "/api/item/log?kind=updater&package=theta&run_id=run-1&limit=abc",
+        ] {
+            let response = route_log_test(&get(path), &snapshot, &config, &ring);
+            assert_eq!(response.status, 400, "{path}");
+        }
+    }
+
+    #[test]
+    fn item_log_rejects_a_post() {
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-1")]);
+        let config = canned_config();
+        let ring = Mutex::new(WorkerLogRing::new());
+        let mut request = get("/api/item/log?kind=updater&package=theta&run_id=run-1");
+        request.method = "POST".to_string();
+        let response = route_log_test(&request, &snapshot, &config, &ring);
+        assert_eq!(response.status, 405);
+    }
+
+    #[test]
+    fn item_log_limit_clamps_to_200() {
+        use crate::worker_log::{LogSeverity, LogSource};
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-1")]);
+        let config = canned_config();
+        let mut ring = WorkerLogRing::new();
+        for i in 0..210 {
+            ring.push(
+                "run-1",
+                "bump",
+                LogSeverity::Info,
+                "",
+                LogSource::Heartbeat,
+                1000 + i,
+            );
+        }
+        let ring = Mutex::new(ring);
+        let response = route_log_test(
+            &get("/api/item/log?kind=updater&package=theta&run_id=run-1&limit=500"),
+            &snapshot,
+            &config,
+            &ring,
+        );
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["events"].as_array().unwrap().len(), 200);
+    }
+
+    #[test]
+    fn item_log_live_run_with_no_capture_is_a_gap() {
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-1")]);
+        let config = canned_config();
+        let ring = Mutex::new(WorkerLogRing::new());
+        let response = route_log_test(
+            &get("/api/item/log?kind=updater&package=theta&run_id=run-1"),
+            &snapshot,
+            &config,
+            &ring,
+        );
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert!(json["events"].as_array().unwrap().is_empty());
+        assert_eq!(json["gap"], true);
+        assert_eq!(json["terminal"], false);
+        // Nothing was captured at all: the response must not
+        // claim phase transitions were seen, and the evicted
+        // count is a measured zero, not a placeholder.
+        assert_eq!(json["coverage"], "none");
+        assert_eq!(json["evicted"], 0);
+    }
+
+    #[test]
+    fn item_log_evicted_whole_run_reports_the_preserved_count() {
+        use crate::worker_log::{LogSeverity, LogSource};
+        // Run-1 sheds 88 events to its per-run cap, then the
+        // ring fills and evicts it whole — while the entry still
+        // carries it as its live run. The gap response keeps the
+        // lost count instead of reporting zero.
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-1")]);
+        let config = canned_config();
+        let mut ring = WorkerLogRing::new();
+        for i in 0..600u64 {
+            assert!(ring.push(
+                "run-1",
+                "bump",
+                LogSeverity::Info,
+                "x",
+                LogSource::Heartbeat,
+                1000 + i
+            ));
+        }
+        for n in 2..=64u64 {
+            assert!(ring.push(
+                &format!("run-{n}"),
+                "bump",
+                LogSeverity::Info,
+                "x",
+                LogSource::Heartbeat,
+                2000
+            ));
+        }
+        assert!(ring.push(
+            "run-65",
+            "bump",
+            LogSeverity::Info,
+            "x",
+            LogSource::Heartbeat,
+            2001
+        ));
+        assert!(!ring.contains("run-1"));
+        let ring = Mutex::new(ring);
+        let response = route_log_test(
+            &get("/api/item/log?kind=updater&package=theta&run_id=run-1"),
+            &snapshot,
+            &config,
+            &ring,
+        );
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert!(json["events"].as_array().unwrap().is_empty());
+        assert_eq!(json["gap"], true);
+        assert_eq!(json["terminal"], false);
+        assert_eq!(json["coverage"], "none");
+        assert_eq!(json["evicted"], 88);
+    }
+
+    #[test]
+    fn item_log_review_item_has_no_run() {
+        let mut snapshot = log_snapshot(vec![]);
+        snapshot.reviews.push(test_record("obs:1", "default"));
+        let config = canned_config();
+        let ring = Mutex::new(WorkerLogRing::new());
+        let response = route_log_test(
+            &get("/api/item/log?kind=review&ref=obs:1&run_id=run-1"),
+            &snapshot,
+            &config,
+            &ring,
+        );
+        assert_eq!(response.status, 404);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["error"], "no such run");
+    }
+
+    #[test]
+    fn item_page_shows_the_worker_log_escaped() {
+        use crate::worker_log::{LogSeverity, LogSource};
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-1")]);
+        let config = canned_config();
+        let mut ring = WorkerLogRing::new();
+        ring.push(
+            "run-1",
+            "bump",
+            LogSeverity::Info,
+            "<script>alert(1)</script>",
+            LogSource::Heartbeat,
+            1001,
+        );
+        let ring = Mutex::new(ring);
+        let page = render_item(
+            &snapshot,
+            &config,
+            Item::Updater(&snapshot.entries[0]),
+            &ring,
+        );
+        assert!(page.contains("Worker log"));
+        assert!(page.contains("bump"));
+        assert!(page.contains("&lt;script&gt;"));
+        assert!(!page.contains("<script>alert(1)</script>"));
+        assert!(page.contains("/api/item/log?kind=updater&amp;package=theta"));
+    }
+
+    #[test]
+    fn item_page_shows_the_latest_events_not_the_oldest() {
+        use crate::worker_log::{LogSeverity, LogSource};
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-1")]);
+        let config = canned_config();
+        let mut ring = WorkerLogRing::new();
+        for i in 1..=12u64 {
+            ring.push(
+                "run-1",
+                "bump",
+                LogSeverity::Info,
+                &format!("event-{i:02}"),
+                LogSource::Heartbeat,
+                1000 + i,
+            );
+        }
+        let ring = Mutex::new(ring);
+        let page = render_item(
+            &snapshot,
+            &config,
+            Item::Updater(&snapshot.entries[0]),
+            &ring,
+        );
+        assert!(page.contains("Worker log"));
+        // The tail: the newest events are shown...
+        assert!(page.contains("event-12"));
+        assert!(page.contains("event-03"));
+        // ...and the oldest two are outside the 10-event window.
+        assert!(!page.contains("event-01"));
+        assert!(!page.contains("event-02"));
+    }
+
+    #[test]
+    fn item_page_shows_unavailable_note_when_ring_is_contended() {
+        // The item page renders the same refusal the endpoint
+        // serves: a held ring lock is a "temporarily unavailable"
+        // note, never a wait and never a missing section.
+        let snapshot = log_snapshot(vec![spawned_entry("theta", "run-1")]);
+        let config = canned_config();
+        let ring = Mutex::new(WorkerLogRing::new());
+        let _held = ring.lock().unwrap();
+        let page = render_item(
+            &snapshot,
+            &config,
+            Item::Updater(&snapshot.entries[0]),
+            &ring,
+        );
+        assert!(page.contains("Worker log"));
+        assert!(page.contains("Worker log temporarily unavailable — retry."));
+    }
+
     /// Build a decide-mutation request in tests: a POST to the
     /// given path with a JSON body and the `Content-Type:
     /// application/json` header set.
@@ -6116,6 +6758,7 @@ mod tests {
         let dashboard = dashboard_for(&snapshot, &canned_budget());
         let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
         let published = ArcSwap::from_pointee(PublishedState::default());
+        let log_ring = Mutex::new(WorkerLogRing::new());
         route(
             request,
             &dashboard,
@@ -6125,6 +6768,7 @@ mod tests {
             "config.yaml",
             queue,
             &published,
+            &log_ring,
             dry_run_override,
             remote,
         )
@@ -6233,7 +6877,12 @@ mod tests {
         let locked = lock_queue(&queue);
         let snapshot = QueueSnapshot::from_queue_at(&locked, now_unix());
         let entry = locked.find("esc-pkg").unwrap();
-        let page = render_item(&snapshot, &live_config(), Item::Updater(entry));
+        let page = render_item(
+            &snapshot,
+            &live_config(),
+            Item::Updater(entry),
+            &Mutex::new(WorkerLogRing::new()),
+        );
         assert!(page.contains("retry"), "page was: {page}");
         assert!(page.contains("build:why?"), "page was: {page}");
     }
@@ -6629,6 +7278,7 @@ mod tests {
             "config.yaml",
             &state.queue,
             &state.published,
+            &state.log_ring,
             dry_run_override,
             remote,
         )
@@ -6644,6 +7294,7 @@ mod tests {
             queue: Arc::new(queue),
             observer,
             published: ArcSwap::from_pointee(PublishedState::default()),
+            log_ring: Arc::new(Mutex::new(WorkerLogRing::new())),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
         });
@@ -8027,6 +8678,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: Arc::clone(&observer),
             published: ArcSwap::from_pointee(PublishedState::default()),
+            log_ring: Arc::new(Mutex::new(WorkerLogRing::new())),
             config_path: "config.yaml".to_string(),
             dry_run_override: None,
         };
@@ -8125,6 +8777,7 @@ mod tests {
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
+            log_ring: Arc::new(Mutex::new(WorkerLogRing::new())),
         });
         {
             let queue_guard = state.queue.lock().unwrap();
@@ -8267,6 +8920,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: Arc::clone(&observer),
             published: ArcSwap::from_pointee(PublishedState::default()),
+            log_ring: Arc::new(Mutex::new(WorkerLogRing::new())),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
         });
@@ -8359,6 +9013,7 @@ mod tests {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
             published: ArcSwap::from_pointee(PublishedState::default()),
+            log_ring: Arc::new(Mutex::new(WorkerLogRing::new())),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
         });
@@ -8771,6 +9426,7 @@ mod tests {
         let state = Arc::new(UiState {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
+            log_ring: Arc::new(Mutex::new(WorkerLogRing::new())),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
@@ -8826,6 +9482,7 @@ mod tests {
         let state = Arc::new(UiState {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
+            log_ring: Arc::new(Mutex::new(WorkerLogRing::new())),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
@@ -8882,6 +9539,7 @@ mod tests {
         let state = Arc::new(UiState {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
+            log_ring: Arc::new(Mutex::new(WorkerLogRing::new())),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
@@ -8925,6 +9583,7 @@ mod tests {
         let state = Arc::new(UiState {
             queue: Arc::new(Mutex::new(queue)),
             observer: test_observer(path.to_str().unwrap()),
+            log_ring: Arc::new(Mutex::new(WorkerLogRing::new())),
             config_path: path.to_str().unwrap().to_string() + ".missing-config.yaml",
             dry_run_override: None,
             published: ArcSwap::from_pointee(PublishedState::default()),
