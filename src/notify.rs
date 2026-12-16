@@ -2496,6 +2496,7 @@ mod tests {
             handoff_decision: None,
             graduation_decision: None,
             gate_stamp: None,
+            spec_diff: None,
             ocr_verdict: None,
             pending_filing: None,
             testing: false,

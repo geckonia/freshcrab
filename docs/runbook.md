@@ -805,6 +805,46 @@ queue twice) fails fast with a lock error and exits 1 — that run is
 skipped, not partial, and nothing is lost. Just re-run it; the next
 scheduled run picks the packages up.
 
+## Inspect a held filing's spec and changelog diff
+
+Before filing, an operator can see the actual `.spec` and
+`.changes` edits the gate judged — on the item page, or as JSON:
+
+```sh
+curl -s 'http://127.0.0.1:8080/api/item?kind=updater&package=foo' | jq '.item.spec_diff'
+```
+
+The comparison is revision-bound: it diffs the devel baseline
+bytes the gate read against the validated branch bytes, pinned
+by the content-bound baseline revision and the gated tree — it
+never compares against today's moving devel head. The item page
+shows both identities, the hunks with git-style old/new line
+numbers, and the same view as JSON.
+
+What the view says:
+
+- No record yet: the gate has not recorded a comparison for
+  the entry — unknown, never a clean diff.
+- Unavailable with a reason: no comparison could be captured
+  (for example a new package has no devel baseline to compare
+  against, or the branch carries no `.changes` file).
+- Stale with a reason: the entry moved past the capture — a
+  retry re-gated a new tree, a refresh moved the upstream
+  version, or the pending filing names a different tree. The
+  hunks are hidden in HTML and in raw JSON alike; only the
+  identities and the reason show.
+- Truncated: a bound cut the comparison short (256 KiB combined
+  input, 2,000 lines per side, 64 KiB rendered patch). A skipped
+  file names its reason (too large, too many lines, not valid
+  UTF-8); the record is partial, never silently complete.
+
+Limitations: only `.spec`/`.changes` text files are compared;
+only the current comparison per item is kept, so a re-gate
+replaces the record. Display evidence never changes gate
+evidence and never authorizes a filing — a missing or stale
+comparison is not a pass. The handler is store-read: repeated
+GETs answer from the snapshot and make no forge calls.
+
 ## Hotfix arrivals
 
 A hotfix arrival means a review record was graded FIXABLE: an

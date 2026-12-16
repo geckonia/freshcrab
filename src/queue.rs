@@ -37,6 +37,7 @@ use crate::review_queue::{
     TERMINAL_RETENTION_DAYS,
 };
 use crate::sources::ForgeKind;
+use crate::spec_diff::SpecDiffRecord;
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::{compare_evr, is_newer};
 use crate::waits::WaitState;
@@ -1563,6 +1564,20 @@ pub struct QueueEntry {
     /// separate record the daemon core owns (see `src/gates.rs`).
     #[serde(default)]
     pub gate_stamp: Option<GateStamp>,
+    /// The revision-bound spec/changelog comparison the gate
+    /// captured for this entry (#742): the bounded unified diff
+    /// between the pinned devel baseline and the validated branch
+    /// bytes, with the baseline identity and the gated tree it was
+    /// captured under. None until a gate run captures one; a
+    /// refresh or a red run clears it, and recording a new
+    /// comparison replaces the old — at most the current
+    /// comparison per item. Queue files without a `spec_diff`
+    /// field load with `None`: a missing record is unknown,
+    /// never success. The dashboard renders it only while its
+    /// currency check still passes (see
+    /// `crate::spec_diff::currency`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec_diff: Option<SpecDiffRecord>,
     /// The OCR verdict recorded beside the filing:
     /// the independent verdict on the exact final diff, bound to
     /// the gate-stamp tree key it judged. None until the dispatcher
@@ -1890,6 +1905,7 @@ impl QueueEntry {
             handoff_decision: None,
             graduation_decision: None,
             gate_stamp: None,
+            spec_diff: None,
             ocr_verdict: None,
             pending_filing: None,
             testing: false,
@@ -2337,6 +2353,9 @@ impl QueueEntry {
         }
         self.gate_stamp = None;
         self.ocr_verdict = None;
+        // A red run drops the gate evidence: the comparison was
+        // captured for the dropped tree, so it goes with it.
+        self.spec_diff = None;
         self.updated_at = now_iso();
         true
     }
@@ -4549,6 +4568,11 @@ impl Queue {
             existing.sr_id = None;
             existing.filed_at = None;
             existing.pending_filing = None;
+            // A refresh is a new update: the comparison was
+            // captured for the old version's tree, so it goes
+            // with the old filing — the next gate run captures a
+            // fresh one for the new version.
+            existing.spec_diff = None;
             // A refresh is a new update: the old action intent
             // names the old version's filing, so it must not
             // survive — without the clear the submitter escalates
@@ -5082,6 +5106,34 @@ impl Queue {
         // strand a cycle with a reserved cap slot.
         entry.status = "pending".to_string();
         entry.lock = None;
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Record the revision-bound spec/changelog comparison the
+    /// gate captured for one entry (#742). Recording replaces
+    /// any previous comparison: at most the current comparison
+    /// per item. A dry run records nothing (the gate never
+    /// stamps in dry-run, so the capture point is never reached
+    /// there either — this guard is belt and braces). The record
+    /// is display evidence only: it never changes gate evidence
+    /// and never authorizes a filing.
+    pub fn record_spec_diff(
+        &mut self,
+        package: &str,
+        instance: &str,
+        record: SpecDiffRecord,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("record spec diff for {package}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        entry.spec_diff = Some(record);
         entry.updated_at = now_iso();
         Ok(())
     }
@@ -10166,6 +10218,160 @@ mod tests {
         assert_eq!(rule, None);
         assert_eq!(count, 0);
         let _ = fs::remove_file(&path);
+    }
+
+    fn spec_snapshot(files: &[(&str, &str)]) -> geectl::changelog::PackageSnapshot {
+        geectl::changelog::PackageSnapshot {
+            files: files
+                .iter()
+                .map(|(name, content)| (name.to_string(), content.to_string()))
+                .collect(),
+        }
+    }
+
+    fn spec_record() -> SpecDiffRecord {
+        crate::spec_diff::capture(
+            Some(&spec_snapshot(&[("foo.spec", "a\n")])),
+            "openSUSE:Factory",
+            "foo",
+            Some(&spec_snapshot(&[("foo.spec", "b\n")])),
+            "tree-abc",
+            "foo",
+            "",
+            "2.0",
+        )
+    }
+
+    #[test]
+    fn record_spec_diff_replaces_and_survives_reload() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_spec_diff("foo", "", spec_record(), &live())
+            .unwrap();
+        assert!(q.find("foo").unwrap().spec_diff.is_some());
+        // A second capture replaces the first: at most the
+        // current comparison per item.
+        let mut second = spec_record();
+        second.gated_tree = "tree-def".to_string();
+        q.record_spec_diff("foo", "", second, &live()).unwrap();
+        assert_eq!(
+            q.find("foo")
+                .unwrap()
+                .spec_diff
+                .as_ref()
+                .expect("record")
+                .gated_tree,
+            "tree-def"
+        );
+        q.save(&live()).unwrap();
+        // The first Queue holds the flock; drop it before reopening.
+        drop(q);
+        let reloaded = Queue::open(&path).unwrap();
+        assert_eq!(
+            reloaded
+                .find("foo")
+                .unwrap()
+                .spec_diff
+                .as_ref()
+                .expect("record survives reload")
+                .gated_tree,
+            "tree-def"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn record_spec_diff_dry_run_records_nothing() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_spec_diff("foo", "", spec_record(), &dry())
+            .unwrap();
+        assert!(q.find("foo").unwrap().spec_diff.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn refresh_clears_spec_diff() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        q.record_spec_diff("foo", "", spec_record(), &live())
+            .unwrap();
+        assert!(q.find("foo").unwrap().spec_diff.is_some());
+        // A pending entry never refreshes (in_flight_for skips
+        // it): park it as blocked first, so the refresh path runs.
+        q.set_status_for("foo", "", "blocked", &live()).unwrap();
+        // A newer upstream version refreshes the entry in place:
+        // the old version'"'"'s comparison goes with it.
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.1",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        assert!(q.find("foo").unwrap().spec_diff.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn drop_gate_stamp_clears_spec_diff() {
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        add_foo(&mut q);
+        {
+            let entry = q
+                .entries
+                .iter_mut()
+                .find(|e| e.package == "foo")
+                .expect("entry");
+            assert!(entry.record_gate_green(BTreeMap::from([(
+                "foo.spec".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string()
+            )])));
+        }
+        q.record_spec_diff("foo", "", spec_record(), &live())
+            .unwrap();
+        assert!(q.find("foo").unwrap().spec_diff.is_some());
+        {
+            let entry = q
+                .entries
+                .iter_mut()
+                .find(|e| e.package == "foo")
+                .expect("entry");
+            assert!(entry.drop_gate_stamp());
+        }
+        assert!(q.find("foo").unwrap().spec_diff.is_none());
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn entry_without_spec_diff_field_loads_as_none() {
+        // An old queue fixture — written before the field
+        // existed — loads with no record: a missing record is
+        // unknown, never success.
+        let mut entry = QueueEntry::new(
+            "foo",
+            "1.9",
+            "2.0",
+            "repology",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        entry.spec_diff = Some(spec_record());
+        let mut value = serde_json::to_value(&entry).unwrap();
+        assert!(value.get("spec_diff").is_some());
+        value.as_object_mut().unwrap().remove("spec_diff");
+        let back: QueueEntry = serde_json::from_value(value).unwrap();
+        assert!(back.spec_diff.is_none());
     }
 
     #[test]

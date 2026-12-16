@@ -2184,7 +2184,7 @@ fn route(
         "/api/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(Item::Updater(entry))) => Response::json(&serde_json::json!({
                 "kind": "updater",
-                "item": entry,
+                "item": entry_api_json(entry),
             })),
             Ok(Some(Item::Reviewer(record))) => Response::json(&serde_json::json!({
                 "kind": "review",
@@ -3660,7 +3660,8 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                     escape_html(&link)
                 ));
             }
-            let json = Response::pretty_json(entry);
+            render_spec_diff(&mut out, entry);
+            let json = Response::pretty_json(&entry_api_json(entry));
             out.push_str("<h2>Full record (store-read)</h2>\n<pre>");
             out.push_str(&escape_html(&json));
             out.push_str("</pre>\n");
@@ -3755,6 +3756,207 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
     }
     out.push_str("</body></html>\n");
     out
+}
+
+/// What the item page and the read API show for an entry's
+/// captured spec/changelog comparison: the record only while
+/// every identity still matches; the identities plus the reason
+/// when the record went stale; the reason when no comparison
+/// could be captured; nothing when no gate run recorded one.
+/// Stale hunks are hidden in HTML and in raw JSON alike — a
+/// comparison for the wrong revision must never display as the
+/// current one.
+enum SpecDiffView<'a> {
+    Missing,
+    Unavailable {
+        record: &'a crate::spec_diff::SpecDiffRecord,
+        reason: &'a str,
+    },
+    Current(&'a crate::spec_diff::SpecDiffRecord),
+    Stale {
+        record: &'a crate::spec_diff::SpecDiffRecord,
+        reason: String,
+    },
+}
+
+/// The view for one entry: an unavailable record stays
+/// unavailable (its reason is current information, not a stale
+/// comparison); a ready record is current only while the gated
+/// tree, the upstream version and the pending filing's tree all
+/// still match the capture.
+fn spec_diff_view(entry: &QueueEntry) -> SpecDiffView<'_> {
+    let Some(record) = entry.spec_diff.as_ref() else {
+        return SpecDiffView::Missing;
+    };
+    if let crate::spec_diff::SpecDiffStatus::Unavailable { reason } = &record.status {
+        return SpecDiffView::Unavailable { record, reason };
+    }
+    match crate::spec_diff::currency(
+        record,
+        entry.gate_stamp.as_ref().map(|stamp| stamp.tree.as_str()),
+        &entry.upstream_version,
+        entry
+            .pending_filing
+            .as_ref()
+            .map(|filing| filing.tree.as_str()),
+    ) {
+        crate::spec_diff::SpecDiffCurrency::Current => SpecDiffView::Current(record),
+        crate::spec_diff::SpecDiffCurrency::Stale { reason } => {
+            SpecDiffView::Stale { record, reason }
+        }
+    }
+}
+
+/// The `spec_diff` value the read API and the item page's full
+/// record show: the record while current; the record with its
+/// status replaced by the stale reason and its files dropped
+/// when stale; the record with its (empty) files dropped when
+/// unavailable; null when nothing was captured.
+fn spec_diff_view_json(entry: &QueueEntry) -> serde_json::Value {
+    match spec_diff_view(entry) {
+        SpecDiffView::Missing => serde_json::Value::Null,
+        SpecDiffView::Unavailable { record, .. } => {
+            let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
+            if let Some(object) = value.as_object_mut() {
+                object.remove("files");
+            }
+            value
+        }
+        SpecDiffView::Current(record) => {
+            serde_json::to_value(record).unwrap_or(serde_json::Value::Null)
+        }
+        SpecDiffView::Stale { record, reason } => {
+            let mut value = serde_json::to_value(record).unwrap_or(serde_json::Value::Null);
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "status".to_string(),
+                    serde_json::json!({"kind": "stale", "reason": reason}),
+                );
+                object.remove("files");
+            }
+            value
+        }
+    }
+}
+
+/// The entry as the read API shows it: the stored entry with
+/// `spec_diff` replaced by the view, so a stale comparison's
+/// hunks never leak through raw JSON.
+fn entry_api_json(entry: &QueueEntry) -> serde_json::Value {
+    let mut value = serde_json::to_value(entry).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(object) = value.as_object_mut() {
+        object.insert("spec_diff".to_string(), spec_diff_view_json(entry));
+    }
+    value
+}
+
+/// The first characters of a content-bound identity, for
+/// display: an empty identity (an unavailable record has no
+/// baseline revision) shortens to the empty string, never a
+/// panic on a short slice.
+fn short_id(value: &str) -> &str {
+    &value[..value.len().min(12)]
+}
+
+/// The identities a comparison was captured under: the devel
+/// project and package the baseline was read from, the
+/// content-bound baseline revision, the gated tree and the
+/// upstream version.
+fn render_spec_diff_identities(out: &mut String, record: &crate::spec_diff::SpecDiffRecord) {
+    out.push_str(&format!(
+        "<p>Baseline {}:{} ({}), gated tree {}, upstream {}.</p>\n",
+        escape_html(&record.baseline_project),
+        escape_html(&record.baseline_package),
+        escape_html(short_id(&record.baseline_revision)),
+        escape_html(short_id(&record.gated_tree)),
+        escape_html(&record.upstream_version),
+    ));
+}
+
+/// One file of a current comparison: the status, the rename
+/// when there is one, the skip reason when there is one, and
+/// the hunks with git-style old/new line numbers in the header.
+fn render_spec_diff_files(out: &mut String, record: &crate::spec_diff::SpecDiffRecord) {
+    use crate::spec_diff::DiffLineKind;
+    use crate::spec_diff::SpecDiffFileStatus;
+    for file in &record.files {
+        let status = match &file.status {
+            SpecDiffFileStatus::Added => "added".to_string(),
+            SpecDiffFileStatus::Removed => "removed".to_string(),
+            SpecDiffFileStatus::Modified => "modified".to_string(),
+            SpecDiffFileStatus::Unchanged => "unchanged".to_string(),
+            SpecDiffFileStatus::Renamed => "renamed".to_string(),
+            SpecDiffFileStatus::Skipped { reason } => {
+                format!("skipped: {reason}")
+            }
+        };
+        let path = match &file.old_path {
+            Some(old) => format!("{} \u{2192} {}", old, file.path),
+            None => file.path.clone(),
+        };
+        out.push_str(&format!(
+            "<h3>{} ({})</h3>\n",
+            escape_html(&path),
+            escape_html(&status)
+        ));
+        for hunk in &file.hunks {
+            let mut block = format!(
+                "@@ -{},{} +{},{} @@\n",
+                hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines
+            );
+            for line in &hunk.lines {
+                let marker = match line.kind {
+                    DiffLineKind::Context => " ",
+                    DiffLineKind::Addition => "+",
+                    DiffLineKind::Deletion => "-",
+                };
+                block.push_str(marker);
+                block.push_str(&line.text);
+                block.push('\n');
+            }
+            out.push_str("<pre>");
+            out.push_str(&escape_html(&block));
+            out.push_str("</pre>\n");
+        }
+    }
+}
+
+/// The spec and changelog diff section of the item page, from
+/// the view: both identities and the hunks while current; the
+/// reason and no hunks when unavailable or stale; a note when
+/// nothing was captured. Every line is HTML-escaped.
+fn render_spec_diff(out: &mut String, entry: &QueueEntry) {
+    out.push_str("<h2>Spec and changelog diff</h2>\n");
+    match spec_diff_view(entry) {
+        SpecDiffView::Missing => {
+            out.push_str(
+                "<p>No comparison captured yet — the gate has not recorded one for this entry.</p>\n",
+            );
+        }
+        SpecDiffView::Unavailable { record, reason } => {
+            out.push_str(&format!(
+                "<p>No comparison captured: {}.</p>\n",
+                escape_html(reason)
+            ));
+            render_spec_diff_identities(out, record);
+        }
+        SpecDiffView::Current(record) => {
+            render_spec_diff_identities(out, record);
+            if record.truncated {
+                out.push_str(
+                    "<p>Truncated: a bound cut the comparison short — the record is partial, not complete.</p>\n",
+                );
+            }
+            render_spec_diff_files(out, record);
+        }
+        SpecDiffView::Stale { record, reason } => {
+            out.push_str(&format!(
+                "<p>Stale comparison — its hunks are hidden: {}.</p>\n",
+                escape_html(&reason)
+            ));
+            render_spec_diff_identities(out, record);
+        }
+    }
 }
 
 /// One definition-list field on the item page.
@@ -6073,6 +6275,276 @@ mod tests {
         let response = route_test(&get("/item?kind=review&ref=obs:1"), &ambiguous, &config);
         assert_eq!(response.status, 400);
         assert_eq!(response.body, "ambiguous item\n");
+    }
+
+    /// A snapshot of two text files, for the spec-diff view tests.
+    fn spec_diff_snapshot(files: &[(&str, &str)]) -> geectl::changelog::PackageSnapshot {
+        geectl::changelog::PackageSnapshot {
+            files: files
+                .iter()
+                .map(|(name, content)| (name.to_string(), content.to_string()))
+                .collect(),
+        }
+    }
+
+    /// An entry with a current Ready spec-diff record: the gate
+    /// stamp names the tree the record was captured under, so the
+    /// currency check passes and the hunks display.
+    fn spec_diff_entry() -> QueueEntry {
+        let mut entry = test_entry("foo", UpdateKind::Routine);
+        entry.upstream_version = "2.0".to_string();
+        assert!(entry.record_gate_green(std::collections::BTreeMap::from([
+            (
+                "foo.spec".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+            (
+                "foo.changes".to_string(),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+        ])));
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        entry.spec_diff = Some(crate::spec_diff::capture(
+            Some(&spec_diff_snapshot(&[
+                ("foo.spec", "Name:           foo\nVersion:        1.9\n"),
+                ("foo.changes", "old changes\n"),
+            ])),
+            "devel:languages:python",
+            "foo",
+            Some(&spec_diff_snapshot(&[
+                ("foo.spec", "Name:           foo\nVersion:        2.0\n"),
+                ("foo.changes", "new changes with <b>html</b>\n"),
+            ])),
+            &tree,
+            "foo",
+            "",
+            "2.0",
+        ));
+        entry
+    }
+
+    /// A snapshot holding only the given entry, for the item-page
+    /// and read-API spec-diff tests.
+    fn spec_diff_snapshot_for(entry: QueueEntry) -> QueueSnapshot {
+        QueueSnapshot {
+            entries: vec![entry],
+            reviews: Vec::new(),
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            reserved_sr_slots: 0,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: 1_700_000_000,
+        }
+    }
+
+    #[test]
+    fn item_page_shows_current_spec_diff_with_escaped_lines() {
+        let snapshot = spec_diff_snapshot_for(spec_diff_entry());
+        let response = route_test(
+            &get("/item?kind=updater&package=foo"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        assert!(
+            response.body.contains("Spec and changelog diff"),
+            "{}",
+            response.body
+        );
+        assert!(
+            response.body.contains("devel:languages:python:foo"),
+            "{}",
+            response.body
+        );
+        assert!(response.body.contains("@@ -"), "{}", response.body);
+        assert!(
+            response.body.contains("+Version:        2.0"),
+            "{}",
+            response.body
+        );
+        assert!(
+            response.body.contains("&lt;b&gt;html&lt;/b&gt;"),
+            "{}",
+            response.body
+        );
+        assert!(
+            !response.body.contains("<b>html</b>"),
+            "hunk lines are HTML-escaped: {}",
+            response.body
+        );
+    }
+
+    #[test]
+    fn item_page_hides_stale_spec_diff_hunks() {
+        // A refresh to a newer upstream version moves the entry
+        // past the capture: the page shows the stale reason and
+        // the identities, never the hunks — in the section or in
+        // the full record below it.
+        let mut entry = spec_diff_entry();
+        entry.upstream_version = "2.1".to_string();
+        let snapshot = spec_diff_snapshot_for(entry);
+        let response = route_test(
+            &get("/item?kind=updater&package=foo"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        assert!(
+            response.body.contains("Stale comparison"),
+            "{}",
+            response.body
+        );
+        assert!(
+            response
+                .body
+                .contains("refreshed to a newer upstream version"),
+            "{}",
+            response.body
+        );
+        assert!(
+            !response.body.contains("+Version:        2.0"),
+            "stale hunks are hidden: {}",
+            response.body
+        );
+        assert!(
+            !response.body.contains("-Version:        1.9"),
+            "stale hunks are hidden: {}",
+            response.body
+        );
+    }
+
+    #[test]
+    fn item_page_shows_unavailable_spec_diff_reason() {
+        // No devel baseline snapshot: the capture records an
+        // explicit unavailable reason instead of an empty clean
+        // diff, and the page shows it.
+        let mut entry = spec_diff_entry();
+        entry.spec_diff = Some(crate::spec_diff::capture(
+            None,
+            "devel:languages:python",
+            "foo",
+            Some(&spec_diff_snapshot(&[("foo.spec", "x\n")])),
+            "tree-abc",
+            "foo",
+            "",
+            "2.0",
+        ));
+        let snapshot = spec_diff_snapshot_for(entry);
+        let response = route_test(
+            &get("/item?kind=updater&package=foo"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        assert!(
+            response
+                .body
+                .contains("No comparison captured: no devel baseline snapshot"),
+            "{}",
+            response.body
+        );
+        assert!(
+            !response.body.contains("@@ -"),
+            "an unavailable record carries no hunks: {}",
+            response.body
+        );
+    }
+
+    #[test]
+    fn item_page_notes_missing_spec_diff() {
+        let snapshot = spec_diff_snapshot_for(test_entry("foo", UpdateKind::Routine));
+        let response = route_test(
+            &get("/item?kind=updater&package=foo"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        assert!(
+            response.body.contains("No comparison captured yet"),
+            "{}",
+            response.body
+        );
+    }
+
+    #[test]
+    fn api_item_shows_current_spec_diff_and_repeated_gets_agree() {
+        let snapshot = spec_diff_snapshot_for(spec_diff_entry());
+        let config = canned_config();
+        let first = route_test(
+            &get("/api/item?kind=updater&package=foo"),
+            &snapshot,
+            &config,
+        );
+        let second = route_test(
+            &get("/api/item?kind=updater&package=foo"),
+            &snapshot,
+            &config,
+        );
+        assert_eq!(first.status, 200);
+        assert_eq!(
+            first.body, second.body,
+            "repeated GETs answer identically: the handler is store-read, so no forge call can change the answer"
+        );
+        let json: serde_json::Value = serde_json::from_str(&first.body).unwrap();
+        let files = json["item"]["spec_diff"]["files"]
+            .as_array()
+            .expect("current record carries files");
+        assert_eq!(files.len(), 2);
+        let spec = files
+            .iter()
+            .find(|file| file["path"] == "foo.spec")
+            .expect("spec file");
+        assert_eq!(spec["status"]["kind"], "modified");
+        assert_eq!(
+            json["item"]["spec_diff"]["baseline_project"],
+            "devel:languages:python"
+        );
+    }
+
+    #[test]
+    fn api_item_hides_stale_spec_diff_hunks() {
+        let mut entry = spec_diff_entry();
+        entry.upstream_version = "2.1".to_string();
+        let snapshot = spec_diff_snapshot_for(entry);
+        let response = route_test(
+            &get("/api/item?kind=updater&package=foo"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        let diff = &json["item"]["spec_diff"];
+        assert_eq!(diff["status"]["kind"], "stale");
+        assert!(
+            diff["status"]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("newer upstream version"),
+            "{diff}"
+        );
+        assert!(
+            diff.get("files").is_none(),
+            "stale hunks are hidden, not emptied: {diff}"
+        );
+        assert_eq!(diff["baseline_project"], "devel:languages:python");
+        assert_eq!(diff["upstream_version"], "2.0");
+    }
+
+    #[test]
+    fn api_item_shows_null_spec_diff_when_nothing_captured() {
+        let snapshot = spec_diff_snapshot_for(test_entry("foo", UpdateKind::Routine));
+        let response = route_test(
+            &get("/api/item?kind=updater&package=foo"),
+            &snapshot,
+            &canned_config(),
+        );
+        assert_eq!(response.status, 200);
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert!(
+            json["item"]["spec_diff"].is_null(),
+            "a missing record is null, never a clean diff: {}",
+            json["item"]["spec_diff"]
+        );
     }
 
     /// Build a decide-mutation request in tests: a POST to the

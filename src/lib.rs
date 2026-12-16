@@ -41,6 +41,7 @@ pub mod queue;
 pub mod review_queue;
 pub mod scope;
 pub mod sources;
+pub mod spec_diff;
 pub mod status;
 pub mod submitter;
 pub mod target;

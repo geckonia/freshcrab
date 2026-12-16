@@ -3139,7 +3139,7 @@ impl<'a> Worker<'a> {
                 (devel, devel)
             }
         };
-        let (files, changelog, local_snapshot) = match maintenance_target {
+        let (files, changelog, local_snapshot, target_snapshot) = match maintenance_target {
             Some(MaintenanceTarget::Gitea { repo, options, .. }) => {
                 let Some((login, branch)) = options.head.split_once(':') else {
                     return Err(GeectlError::new(
@@ -3158,9 +3158,9 @@ impl<'a> Worker<'a> {
                             format!("gate tree read failed for {}: {e}", plan.package),
                         )
                     })?;
-                let (changelog, local_snapshot) =
+                let (changelog, local_snapshot, target_snapshot) =
                     self.gitea_changelog_outcome(plan, gateway, login, repo, branch)?;
-                (files, changelog, local_snapshot)
+                (files, changelog, local_snapshot, target_snapshot)
             }
             _ => {
                 let branch_project = plan.branch_project.as_deref().ok_or_else(|| {
@@ -3180,7 +3180,7 @@ impl<'a> Worker<'a> {
                             format!("gate tree read failed for {}: {e}", plan.package),
                         )
                     })?;
-                let (changelog, local_snapshot) = self.changelog_outcome(
+                let (changelog, local_snapshot, target_snapshot) = self.changelog_outcome(
                     plan,
                     gateway,
                     branch_project,
@@ -3188,7 +3188,7 @@ impl<'a> Worker<'a> {
                     local_stem,
                     changelog_target,
                 )?;
-                (files, changelog, local_snapshot)
+                (files, changelog, local_snapshot, target_snapshot)
             }
         };
         // The branch entry check: the branch tree's latest `.changes`
@@ -3224,12 +3224,40 @@ impl<'a> Worker<'a> {
                     .find(|e| e.package == plan.package)
                     .and_then(|e| e.gate_stamp.as_ref())
                     .map(|stamp| stamp.tree.clone());
-                tree.ok_or_else(|| {
+                let tree = tree.ok_or_else(|| {
                     GeectlError::new(
                         ErrorKind::InternalError,
                         format!("gate stamped for {} but no stamp reads back", plan.package),
                     )
-                })
+                })?;
+                // Capture the revision-bound comparison for the
+                // operator UI (#742): both snapshots were read in
+                // this same gate pass, so the baseline is pinned
+                // to the bytes the gate judged — never re-read
+                // from the moving devel head. A missing snapshot
+                // records an explicit unavailable reason instead
+                // of failing the filing: display evidence must
+                // never change gate evidence or authorize a filing.
+                let (baseline_project, baseline_package) = changelog_target.unwrap_or(("", ""));
+                let record = crate::spec_diff::capture(
+                    target_snapshot.as_ref(),
+                    baseline_project,
+                    baseline_package,
+                    local_snapshot.as_ref(),
+                    &tree,
+                    &plan.package,
+                    &plan.instance,
+                    &plan.upstream_version,
+                );
+                queue
+                    .record_spec_diff(&plan.package, &plan.instance, record, self.dry_run)
+                    .map_err(|e| {
+                        GeectlError::new(
+                            ErrorKind::InternalError,
+                            format!("spec diff record failed for {}: {e}", plan.package),
+                        )
+                    })?;
+                Ok(tree)
             }
             _ => Err(GeectlError::new(
                 ErrorKind::InternalError,
@@ -3278,7 +3306,14 @@ impl<'a> Worker<'a> {
         owner: &str,
         repo: &str,
         branch: &str,
-    ) -> Result<(CheckOutcome, Option<PackageSnapshot>), GeectlError> {
+    ) -> Result<
+        (
+            CheckOutcome,
+            Option<PackageSnapshot>,
+            Option<PackageSnapshot>,
+        ),
+        GeectlError,
+    > {
         let local = match self.read_gitea_changelog_snapshot(
             gateway,
             owner,
@@ -3293,9 +3328,13 @@ impl<'a> Worker<'a> {
                         reason: format!("no .changes file on the fix branch for {}", plan.package),
                     },
                     None,
+                    None,
                 ));
             }
         };
+        // The Gitea arm has no OBS target: the target snapshot is
+        // None, so the #742 capture records the explicit
+        // unavailable reason instead of a comparison.
         Ok((
             validate_changelog_snapshots(
                 &local,
@@ -3304,6 +3343,7 @@ impl<'a> Worker<'a> {
                 Self::planned_spec_version(plan),
             ),
             Some(local),
+            None,
         ))
     }
 
@@ -3341,7 +3381,14 @@ impl<'a> Worker<'a> {
         branch_package: &str,
         file_stem: &str,
         target: Option<(&str, &str)>,
-    ) -> Result<(CheckOutcome, Option<PackageSnapshot>), GeectlError> {
+    ) -> Result<
+        (
+            CheckOutcome,
+            Option<PackageSnapshot>,
+            Option<PackageSnapshot>,
+        ),
+        GeectlError,
+    > {
         let local = match self.read_changelog_snapshot(
             gateway,
             branch_project,
@@ -3355,6 +3402,7 @@ impl<'a> Worker<'a> {
                         reason: format!("no .changes file on the branch for {}", plan.package),
                     },
                     None,
+                    None,
                 ));
             }
         };
@@ -3364,6 +3412,9 @@ impl<'a> Worker<'a> {
                 self.read_changelog_snapshot(gateway, project, package, package)?
             }
         };
+        // The target snapshot is returned alongside the local
+        // one: the #742 capture diffs the baseline bytes this
+        // pass read, never a re-read of the moving devel head.
         Ok((
             validate_changelog_snapshots(
                 &local,
@@ -3372,6 +3423,7 @@ impl<'a> Worker<'a> {
                 Self::planned_spec_version(plan),
             ),
             Some(local),
+            target_snapshot,
         ))
     }
 
@@ -4293,7 +4345,7 @@ mod tests {
             "foo",
             "foo-leap-16.0",
         ) {
-            Ok((CheckOutcome::Fail { reason }, _)) => {
+            Ok((CheckOutcome::Fail { reason }, _, _)) => {
                 assert!(
                     reason.contains("entry-author-matches-submitter"),
                     "fail names the author rule: {reason}"
@@ -5388,6 +5440,151 @@ mod tests {
                 Some(("devel:languages:python".to_string(), "foo".to_string(),)),
             )],
             "the target resolves through the gateway with the step-1 pair"
+        );
+    }
+
+    #[test]
+    fn run_factory_gate_records_spec_diff_for_the_operator_ui() {
+        // The gate run captures the revision-bound comparison
+        // for the operator UI (#742): the branch entry matches
+        // the plan entry verbatim, so every gate check passes,
+        // the run stamps, and the entry carries a Ready record
+        // comparing the baseline bytes the gate judged against
+        // the branch bytes — never a re-read of the moving devel
+        // head.
+        struct CompletedExecutor;
+        impl UpdateExecutor for CompletedExecutor {
+            fn execute(
+                &self,
+                _plan: &UpdatePlan,
+                _gateway: &dyn ObsGateway,
+                _dry_run: &DryRun,
+                _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _handoff: Option<&HandoffRecord>,
+                _handoff_decision: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(CompletedSteps::all(), test_verdict()))
+            }
+        }
+        let dry = DryRun::new(false);
+        let mut gateway = gateway_for_foo("1.9", false);
+        gateway.source_files = Ok(gate_tree_files());
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "home:scarabeus_iv:branches:foo-2.0".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_branch_changes_from_plan(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            changelog_spec("1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            changelog_target_changes(),
+        );
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+        let entry = entry("foo");
+        let mut queue = test_queue();
+        queue
+            .add(entry.clone(), DedupChecks::none(), &dry)
+            .expect("queue add");
+        match worker.run(&entry, &mut queue) {
+            WorkerOutcome::ReadyToFile { .. } => {}
+            other => panic!("expected ReadyToFile, got {other:?}"),
+        }
+        let stored = queue.find("foo").unwrap();
+        let record = stored
+            .spec_diff
+            .as_ref()
+            .expect("the gate run records a spec diff");
+        assert_eq!(
+            record.status,
+            crate::spec_diff::SpecDiffStatus::Ready,
+            "the comparison captured"
+        );
+        assert_eq!(record.baseline_project, "devel:languages:python");
+        assert_eq!(record.baseline_package, "foo");
+        assert_eq!(record.upstream_version, "2.0");
+        assert_eq!(
+            record.gated_tree,
+            stored.gate_stamp.as_ref().unwrap().tree,
+            "the record is bound to the stamped tree"
+        );
+        let target_files: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::from([
+                ("foo.spec".to_string(), changelog_spec("1.9")),
+                ("foo.changes".to_string(), changelog_target_changes()),
+            ]);
+        assert_eq!(
+            record.baseline_revision,
+            crate::spec_diff::baseline_revision(&target_files),
+            "the baseline identity is the content-bound identity of the target bytes the gate read"
+        );
+        let spec = record
+            .files
+            .iter()
+            .find(|file| file.path == "foo.spec")
+            .expect("spec file");
+        assert_eq!(spec.status, crate::spec_diff::SpecDiffFileStatus::Modified);
+        assert!(
+            spec.hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .any(|line| line.kind == crate::spec_diff::DiffLineKind::Deletion
+                    && line.text.contains("Version:        1.9")),
+            "the spec hunk drops the old version: {spec:?}"
+        );
+        assert!(
+            spec.hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .any(|line| line.kind == crate::spec_diff::DiffLineKind::Addition
+                    && line.text.contains("Version:        2.0")),
+            "the spec hunk adds the new version: {spec:?}"
+        );
+        let changes = record
+            .files
+            .iter()
+            .find(|file| file.path == "foo.changes")
+            .expect("changes file");
+        assert!(
+            changes
+                .hunks
+                .iter()
+                .flat_map(|hunk| &hunk.lines)
+                .any(|line| line.kind == crate::spec_diff::DiffLineKind::Addition
+                    && line.text.contains("Update to version 2.0.")),
+            "the changes hunk adds the plan entry: {changes:?}"
+        );
+        assert_eq!(
+            crate::spec_diff::currency(
+                record,
+                stored.gate_stamp.as_ref().map(|stamp| stamp.tree.as_str()),
+                &stored.upstream_version,
+                None,
+            ),
+            crate::spec_diff::SpecDiffCurrency::Current,
+            "the captured record is current for the stored entry"
         );
     }
 
