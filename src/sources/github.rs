@@ -52,9 +52,10 @@ pub(crate) const DEFAULT_HOST: &str = "github.com";
 /// collapsing a prefix as the latest state.
 const GITHUB_MAX_REVIEW_PAGES: u32 = 3;
 
-/// The most check-runs pages one detail read fetches. A full
-/// page at the cap reports truncated: the tail may hold a newer
-/// run for a check name, so a prefix never collapses as the
+/// The most check-runs pages one detail read fetches. Past the
+/// cap the collected set stands or falls on the advertised
+/// total: a complete set is the whole history, while a short
+/// set reports truncated — a prefix never collapses as the
 /// latest state.
 const GITHUB_MAX_CHECK_RUN_PAGES: u32 = 3;
 
@@ -758,8 +759,10 @@ impl<'a> GitHubSource<'a> {
 
     /// The check runs of one head commit, across pages until a
     /// short page. Page 1 omits the `page` parameter, like the
-    /// reviews fetch. A full page at the cap reports truncated:
-    /// the tail may hold a newer run for a check name, so a
+    /// reviews fetch. A full page at the cap ends the read, and
+    /// the collected set stands or falls on the advertised
+    /// total below: a complete set is the whole history, so it
+    /// is accepted, while a short set reports truncated — a
     /// prefix never collapses as the latest state. The answer is
     /// an object, not a bare list: the runs live under
     /// `check_runs`, so a missing or mistyped key is a wrong
@@ -769,6 +772,11 @@ impl<'a> GitHubSource<'a> {
     /// is the completeness check: the runs collected across all
     /// pages must equal it, so a response advertising two checks
     /// but returning only one success never reads as complete.
+    /// Every page must advertise that same total, and a run id
+    /// may appear only once across pages: a repeated id or a
+    /// changed total means the pages overlap or the query moved,
+    /// so the read fails instead of counting a repeated success
+    /// as the missing check.
     /// Every page charges against the shared enrichment budget
     /// (`pages`), like the reviews fetch: a page attempted is a
     /// page spent.
@@ -782,6 +790,10 @@ impl<'a> GitHubSource<'a> {
     ) -> Result<Vec<GitHubCheckRun>, SourceError> {
         let mut runs = Vec::new();
         let mut advertised: u64 = 0;
+        // Run ids seen on earlier pages: a repeated id means the
+        // pages overlap, so the count below would vouch for a run
+        // the server returned twice instead of the missing one.
+        let mut seen_ids: HashSet<i64> = HashSet::new();
         let mut page: u32 = 1;
         loop {
             let mut url = format!(
@@ -837,15 +849,34 @@ impl<'a> GitHubSource<'a> {
                 };
             // The advertised total is the query total, identical
             // on every page: the first page's number is the count
-            // the pagination was planned against.
+            // the pagination was planned against, and a later page
+            // advertising another total means the query moved while
+            // paging — the collected rows no longer match any one
+            // advertised count, so the read fails.
             if page == 1 {
                 advertised = total;
+            } else if total != advertised {
+                return Err(SourceError::WrongResponse(
+                    "github check-runs response total changed during collection".to_string(),
+                ));
             }
             let raw_rows = values.len();
             let mut skipped = false;
             for value in values {
-                match serde_json::from_value(value) {
-                    Ok(run) => runs.push(run),
+                match serde_json::from_value::<GitHubCheckRun>(value) {
+                    Ok(run) => {
+                        // A run id the server already returned on an
+                        // earlier page is a repeated row, not a second
+                        // run: counting it would let a page that
+                        // repeats the boundary success stand in for
+                        // the failed check it replaced.
+                        if !seen_ids.insert(run.id) {
+                            return Err(SourceError::WrongResponse(
+                                "github check-runs response repeated a run".to_string(),
+                            ));
+                        }
+                        runs.push(run);
+                    }
                     Err(_) => {
                         eprintln!(
                             "github: skipping a malformed row in the github check-runs response"
@@ -864,19 +895,26 @@ impl<'a> GitHubSource<'a> {
                 break;
             }
             if page >= GITHUB_MAX_CHECK_RUN_PAGES {
-                return Err(SourceError::WrongResponse(
-                    "github check-runs response truncated".to_string(),
-                ));
+                // No fourth page to ask: the collected set stands
+                // or falls on the advertised total below — a
+                // complete set at the cap is the whole history,
+                // not a prefix, so it is accepted there.
+                break;
             }
             page = page.saturating_add(1);
         }
         // Completeness: fewer runs than advertised means the
         // server cut the history short — the collapse must never
-        // read a partial history as the latest state.
+        // read a partial history as the latest state. More runs
+        // than advertised means runs were created while paging;
+        // nothing was cut short, so that direction says so.
         if runs.len() as u64 != advertised {
-            return Err(SourceError::WrongResponse(
-                "github check-runs response truncated".to_string(),
-            ));
+            let message = if runs.len() as u64 > advertised {
+                "github check-runs response grew during collection"
+            } else {
+                "github check-runs response truncated"
+            };
+            return Err(SourceError::WrongResponse(message.to_string()));
         }
         Ok(runs)
     }
@@ -1731,15 +1769,18 @@ mod tests {
         }
     }
 
-    fn many_check_runs_json(count: u64) -> String {
-        many_check_runs_json_total(count, count)
-    }
-
     /// `count` runs on one page advertising `total` overall: the
     /// real API advertises the query total on every page, so a
     /// paged read advertises the same total on each page.
     fn many_check_runs_json_total(count: u64, total: u64) -> String {
-        let rows: Vec<String> = (1..=count)
+        many_check_runs_json_total_from(1, count, total)
+    }
+
+    /// `count` runs starting at `first_id` on one page advertising
+    /// `total` overall: successive pages carry disjoint id ranges,
+    /// as a real paged read does.
+    fn many_check_runs_json_total_from(first_id: u64, count: u64, total: u64) -> String {
+        let rows: Vec<String> = (first_id..first_id + count)
             .map(|n| {
                 format!(
                     r#"{{"id": {n}, "name": "run{n}", "status": "completed", "conclusion": "success", "completed_at": "2026-12-16T09:00:00Z"}}"#
@@ -3243,22 +3284,19 @@ mod tests {
     }
 
     #[test]
-    fn fetch_check_runs_reports_truncated_after_page_cap() {
-        // Three full pages and still no short page: the tail may
-        // hold a newer run for a check name, so the read fails
-        // instead of collapsing a prefix as the latest state.
+    fn fetch_check_runs_reports_repeated_run_id() {
+        // Total 101 with 100 successes on page one, then page two
+        // repeating the boundary success instead of returning the
+        // failed check: the count still reaches 101, but the
+        // repeated id proves the pages overlap — the read fails
+        // instead of collapsing the repeated success as complete.
+        let first = many_check_runs_json_total(100, 101);
+        let second = r#"{"total_count": 101, "check_runs": [{"id": 100, "name": "run100", "status": "completed", "conclusion": "success", "completed_at": "2026-12-16T09:00:00Z"}]}"#;
         let http = FakeHttpClient::new()
-            .with(
-                &check_runs_url("geckonia", "freshcrab", "aaa1111"),
-                &many_check_runs_json(100),
-            )
+            .with(&check_runs_url("geckonia", "freshcrab", "aaa1111"), &first)
             .with(
                 &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 2),
-                &many_check_runs_json(100),
-            )
-            .with(
-                &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 3),
-                &many_check_runs_json(100),
+                second,
             );
         let source = new_source(&http, &repos());
         let mut pages = 0;
@@ -3266,6 +3304,118 @@ mod tests {
             .fetch_check_runs(TOKEN, "geckonia", "freshcrab", "aaa1111", &mut pages)
             .unwrap_err();
         assert!(matches!(error, SourceError::WrongResponse(_)));
+        assert!(error.to_string().contains("repeated a run"));
+        assert_eq!(pages, 2);
+    }
+
+    #[test]
+    fn fetch_check_runs_reports_changed_total() {
+        // Total 101 with 100 successes on page one, then page two
+        // advertising 102 while returning one row: the count still
+        // reaches 101, but the query moved while paging — the read
+        // fails instead of trusting rows against a stale total.
+        let first = many_check_runs_json_total(100, 101);
+        let second = r#"{"total_count": 102, "check_runs": [{"id": 101, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T10:00:00Z"}]}"#;
+        let http = FakeHttpClient::new()
+            .with(&check_runs_url("geckonia", "freshcrab", "aaa1111"), &first)
+            .with(
+                &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 2),
+                second,
+            );
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let error = source
+            .fetch_check_runs(TOKEN, "geckonia", "freshcrab", "aaa1111", &mut pages)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::WrongResponse(_)));
+        assert!(error.to_string().contains("total changed"));
+        assert_eq!(pages, 2);
+    }
+
+    #[test]
+    fn fetch_check_runs_reports_grown_when_set_exceeds_total_at_page_cap() {
+        // Three full pages advertising a total of 100 while
+        // delivering 300 distinct runs: the collected set
+        // exceeds the advertised total, so the read reports the
+        // response as grown, not truncated. Each page carries
+        // its own id range, so the read reaches the cap instead
+        // of failing on a repeated run.
+        let http = FakeHttpClient::new()
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "aaa1111"),
+                &many_check_runs_json_total_from(1, 100, 100),
+            )
+            .with(
+                &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 2),
+                &many_check_runs_json_total_from(101, 100, 100),
+            )
+            .with(
+                &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 3),
+                &many_check_runs_json_total_from(201, 100, 100),
+            );
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let error = source
+            .fetch_check_runs(TOKEN, "geckonia", "freshcrab", "aaa1111", &mut pages)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::WrongResponse(_)));
+        assert!(error.to_string().contains("grew during collection"));
+        assert_eq!(pages, 3);
+    }
+
+    #[test]
+    fn fetch_check_runs_accepts_complete_set_at_page_cap() {
+        // Exactly 300 distinct runs with a stable total of 300:
+        // three full pages is the whole advertised set, not a
+        // prefix — the read succeeds instead of reporting the
+        // last full page as truncated.
+        let http = FakeHttpClient::new()
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "aaa1111"),
+                &many_check_runs_json_total_from(1, 100, 300),
+            )
+            .with(
+                &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 2),
+                &many_check_runs_json_total_from(101, 100, 300),
+            )
+            .with(
+                &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 3),
+                &many_check_runs_json_total_from(201, 100, 300),
+            );
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let runs = source
+            .fetch_check_runs(TOKEN, "geckonia", "freshcrab", "aaa1111", &mut pages)
+            .unwrap();
+        assert_eq!(runs.len(), 300);
+        assert_eq!(pages, 3);
+    }
+
+    #[test]
+    fn fetch_check_runs_reports_truncated_when_set_incomplete_at_page_cap() {
+        // Three full pages but a total of 301: the advertised set
+        // is one run short, so the read still fails instead of
+        // collapsing a prefix as the latest state.
+        let http = FakeHttpClient::new()
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "aaa1111"),
+                &many_check_runs_json_total_from(1, 100, 301),
+            )
+            .with(
+                &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 2),
+                &many_check_runs_json_total_from(101, 100, 301),
+            )
+            .with(
+                &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 3),
+                &many_check_runs_json_total_from(201, 100, 301),
+            );
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let error = source
+            .fetch_check_runs(TOKEN, "geckonia", "freshcrab", "aaa1111", &mut pages)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::WrongResponse(_)));
+        assert!(error.to_string().contains("truncated"));
         assert_eq!(pages, 3);
     }
 
