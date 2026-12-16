@@ -194,6 +194,26 @@ struct GitHubCheckRun {
     /// slug. A run without an app parses with none.
     #[serde(default)]
     app: Option<GitHubApp>,
+    /// The check suite the run belongs to, when the response
+    /// carries it. The suite carries the workflow-run identity
+    /// the collapse keys on: reruns of one workflow share a
+    /// suite, so same-name runs in one suite are one check, while
+    /// runs in different suites are different checks. A run
+    /// without a suite parses with none and never collapses with
+    /// another run.
+    #[serde(default)]
+    check_suite: Option<GitHubCheckSuite>,
+}
+
+/// The check suite a check run belongs to, from the check-runs
+/// answer. The `id` is the workflow-run identity: two runs in one
+/// suite are reruns of one workflow, two runs in different suites
+/// are different workflow runs. A suite without an id carries no
+/// identity, so the run reads as suite-less.
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubCheckSuite {
+    #[serde(default)]
+    id: Option<i64>,
 }
 
 /// The GitHub App that published a check run, from the
@@ -743,11 +763,15 @@ impl<'a> GitHubSource<'a> {
     /// prefix never collapses as the latest state. The answer is
     /// an object, not a bare list: the runs live under
     /// `check_runs`, so a missing or mistyped key is a wrong
-    /// response, and a malformed run inside the list skips only
-    /// itself — the history is a prefix, so the collapse below
-    /// would read a partial history as the latest state. Every page
-    /// charges against the shared enrichment budget (`pages`), like
-    /// the reviews fetch: a page attempted is a page spent.
+    /// response, and a malformed run fails the read — the history
+    /// is a prefix, so the collapse below would read a partial
+    /// history as the latest state. The advertised `total_count`
+    /// is the completeness check: the runs collected across all
+    /// pages must equal it, so a response advertising two checks
+    /// but returning only one success never reads as complete.
+    /// Every page charges against the shared enrichment budget
+    /// (`pages`), like the reviews fetch: a page attempted is a
+    /// page spent.
     fn fetch_check_runs(
         &self,
         token: &str,
@@ -757,6 +781,7 @@ impl<'a> GitHubSource<'a> {
         pages: &mut u32,
     ) -> Result<Vec<GitHubCheckRun>, SourceError> {
         let mut runs = Vec::new();
+        let mut advertised: u64 = 0;
         let mut page: u32 = 1;
         loop {
             let mut url = format!(
@@ -786,16 +811,23 @@ impl<'a> GitHubSource<'a> {
                     "github request failed",
                 )
             })?;
-            let values: Vec<serde_json::Value> =
+            let (total, values): (u64, Vec<serde_json::Value>) =
                 match serde_json::from_str::<serde_json::Value>(&body) {
-                    Ok(value) => match value.get("check_runs") {
-                        Some(serde_json::Value::Array(values)) => values.clone(),
-                        _ => {
+                    Ok(value) => {
+                        let Some(total) = value.get("total_count").and_then(|v| v.as_u64()) else {
                             return Err(SourceError::WrongResponse(
                                 "unexpected value in github check-runs response".to_string(),
                             ));
+                        };
+                        match value.get("check_runs") {
+                            Some(serde_json::Value::Array(values)) => (total, values.clone()),
+                            _ => {
+                                return Err(SourceError::WrongResponse(
+                                    "unexpected value in github check-runs response".to_string(),
+                                ));
+                            }
                         }
-                    },
+                    }
                     Err(error) => {
                         return Err(SourceError::WrongResponse(parse_failure_description(
                             &error,
@@ -803,6 +835,12 @@ impl<'a> GitHubSource<'a> {
                         )));
                     }
                 };
+            // The advertised total is the query total, identical
+            // on every page: the first page's number is the count
+            // the pagination was planned against.
+            if page == 1 {
+                advertised = total;
+            }
             let raw_rows = values.len();
             let mut skipped = false;
             for value in values {
@@ -832,12 +870,20 @@ impl<'a> GitHubSource<'a> {
             }
             page = page.saturating_add(1);
         }
+        // Completeness: fewer runs than advertised means the
+        // server cut the history short — the collapse must never
+        // read a partial history as the latest state.
+        if runs.len() as u64 != advertised {
+            return Err(SourceError::WrongResponse(
+                "github check-runs response truncated".to_string(),
+            ));
+        }
         Ok(runs)
     }
 
     /// The collapsed check state of one pull request: the latest
-    /// run per (check name, publisher) and the dominance state
-    /// over them. The publisher is the stable app id when the run
+    /// run per (check name, publisher, suite) and the dominance
+    /// state over them. The publisher is the stable app id when the run
     /// carries one, the slug when it carries only that, and the
     /// run itself when it carries neither — two unknown publishers
     /// share no identity, so each run is its own entry. The latest
@@ -899,6 +945,19 @@ impl<'a> GitHubSource<'a> {
                     None => (String::new(), format!("run:{}", run.id)),
                 },
                 None => (String::new(), format!("run:{}", run.id)),
+            };
+            // The suite the run belongs to: reruns of one workflow
+            // share a suite, so same-name runs in one suite are one
+            // check and the newest wins; runs in different suites
+            // are different checks even under the same name and
+            // publisher, so both stay and a failure in either fails
+            // the aggregate. A run without a suite carries no
+            // identity to collapse on — it is its own entry, so a
+            // failure it carries can never be hidden by a newer
+            // success the code cannot prove is the same check.
+            let key = match run.check_suite.as_ref().and_then(|suite| suite.id) {
+                Some(id) => format!("{key}|suite:{id}"),
+                None => format!("{key}|run:{}", run.id),
             };
             let entry = SourceCheck {
                 name: run.name.clone(),
@@ -1575,12 +1634,12 @@ mod tests {
 
     fn check_runs_json() -> &'static str {
         r#"{"total_count": 6, "check_runs": [
-            {"id": 1, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": "2026-12-16T09:00:00Z", "app": {"slug": "github-actions"}},
-            {"id": 2, "name": "clippy", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T09:05:00Z", "app": {"slug": "github-actions"}},
-            {"id": 3, "name": "fmt", "status": "in_progress", "conclusion": null, "app": {"slug": "github-actions"}},
-            {"id": 4, "name": "docs", "status": "completed", "conclusion": "neutral", "completed_at": "2026-12-16T09:15:00Z", "app": {"slug": "github-actions"}},
-            {"id": 5, "name": "skip-me", "status": "completed", "conclusion": "skipped", "completed_at": "2026-12-16T09:20:00Z", "app": {"slug": "github-actions"}},
-            {"id": 6, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T09:30:00Z", "app": {"slug": "github-actions"}}
+            {"id": 1, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": "2026-12-16T09:00:00Z", "app": {"slug": "github-actions"}, "check_suite": {"id": 900}},
+            {"id": 2, "name": "clippy", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T09:05:00Z", "app": {"slug": "github-actions"}, "check_suite": {"id": 900}},
+            {"id": 3, "name": "fmt", "status": "in_progress", "conclusion": null, "app": {"slug": "github-actions"}, "check_suite": {"id": 900}},
+            {"id": 4, "name": "docs", "status": "completed", "conclusion": "neutral", "completed_at": "2026-12-16T09:15:00Z", "app": {"slug": "github-actions"}, "check_suite": {"id": 900}},
+            {"id": 5, "name": "skip-me", "status": "completed", "conclusion": "skipped", "completed_at": "2026-12-16T09:20:00Z", "app": {"slug": "github-actions"}, "check_suite": {"id": 900}},
+            {"id": 6, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T09:30:00Z", "app": {"slug": "github-actions"}, "check_suite": {"id": 900}}
         ]}"#
     }
 
@@ -1619,14 +1678,42 @@ mod tests {
                 id: None,
                 slug: slug.to_string(),
             }),
+            check_suite: None,
         }
     }
 
-    fn check_run_app_id(
+    /// A check run in a named suite: same-name runs in one suite
+    /// are reruns of one workflow, so the collapse keeps the
+    /// newest; runs in different suites are different checks.
+    fn check_run_app_suite(
+        id: i64,
+        name: &str,
+        app: &str,
+        suite: i64,
+        status: &str,
+        conclusion: Option<&str>,
+    ) -> GitHubCheckRun {
+        GitHubCheckRun {
+            id,
+            name: name.to_string(),
+            status: status.to_string(),
+            conclusion: conclusion.map(str::to_string),
+            completed_at: None,
+            app: Some(GitHubApp {
+                id: None,
+                slug: app.to_string(),
+            }),
+            check_suite: Some(GitHubCheckSuite { id: Some(suite) }),
+        }
+    }
+
+    /// A check run from a renamed app in a named suite.
+    fn check_run_app_id_suite(
         id: i64,
         name: &str,
         app_id: i64,
         slug: &str,
+        suite: i64,
         status: &str,
         conclusion: Option<&str>,
     ) -> GitHubCheckRun {
@@ -1640,10 +1727,18 @@ mod tests {
                 id: Some(app_id),
                 slug: slug.to_string(),
             }),
+            check_suite: Some(GitHubCheckSuite { id: Some(suite) }),
         }
     }
 
     fn many_check_runs_json(count: u64) -> String {
+        many_check_runs_json_total(count, count)
+    }
+
+    /// `count` runs on one page advertising `total` overall: the
+    /// real API advertises the query total on every page, so a
+    /// paged read advertises the same total on each page.
+    fn many_check_runs_json_total(count: u64, total: u64) -> String {
         let rows: Vec<String> = (1..=count)
             .map(|n| {
                 format!(
@@ -1652,7 +1747,7 @@ mod tests {
             })
             .collect();
         format!(
-            r#"{{"total_count": {count}, "check_runs": [{}]}}"#,
+            r#"{{"total_count": {total}, "check_runs": [{}]}}"#,
             rows.join(",")
         )
     }
@@ -1661,8 +1756,10 @@ mod tests {
         // 101 runs: a hundred passing runs on the first page, then
         // a failing run for a new check name on the tail page —
         // the collapse must read the tail page to see the failure.
-        let first = many_check_runs_json(100);
-        let second = r#"{"total_count": 1, "check_runs": [{"id": 101, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T10:00:00Z"}]}"#.to_string();
+        // Both pages advertise the query total (101), as the real
+        // API does.
+        let first = many_check_runs_json_total(100, 101);
+        let second = r#"{"total_count": 101, "check_runs": [{"id": 101, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T10:00:00Z"}]}"#.to_string();
         (first, second)
     }
 
@@ -2972,24 +3069,12 @@ mod tests {
     fn collapse_check_runs_latest_run_per_name_wins() {
         // The greatest run id is the newest run whatever order the
         // pages arrived in: both orders collapse the same way.
-        // The runs share one publisher: two runs with no app are
-        // two unknown publishers and never collapse (see
-        // `collapse_check_runs_unknown_publishers_both_kept`).
+        // The runs share one publisher and one suite: two runs
+        // with no app are two unknown publishers and never
+        // collapse (see `collapse_check_runs_unknown_publishers_both_kept`).
         let newer_first = vec![
-            check_run_app(
-                6,
-                "ci",
-                Some("github-actions"),
-                "completed",
-                Some("success"),
-            ),
-            check_run_app(
-                1,
-                "ci",
-                Some("github-actions"),
-                "completed",
-                Some("failure"),
-            ),
+            check_run_app_suite(6, "ci", "github-actions", 900, "completed", Some("success")),
+            check_run_app_suite(1, "ci", "github-actions", 900, "completed", Some("failure")),
         ];
         let (state, entries) = GitHubSource::collapse_check_runs(&newer_first);
         assert_eq!(state, "success");
@@ -2997,20 +3082,8 @@ mod tests {
         assert_eq!(entries[0].state, "success");
         assert_eq!(entries[0].event_id, Some(6));
         let older_first = vec![
-            check_run_app(
-                1,
-                "ci",
-                Some("github-actions"),
-                "completed",
-                Some("failure"),
-            ),
-            check_run_app(
-                6,
-                "ci",
-                Some("github-actions"),
-                "completed",
-                Some("success"),
-            ),
+            check_run_app_suite(1, "ci", "github-actions", 900, "completed", Some("failure")),
+            check_run_app_suite(6, "ci", "github-actions", 900, "completed", Some("success")),
         ];
         let (state, entries) = GitHubSource::collapse_check_runs(&older_first);
         assert_eq!(state, "success");
@@ -3047,13 +3120,7 @@ mod tests {
         // older failure: the two are different checks, so both
         // stay and the failure fails the aggregate.
         let runs = vec![
-            check_run_app(
-                1,
-                "ci",
-                Some("github-actions"),
-                "completed",
-                Some("failure"),
-            ),
+            check_run_app_suite(1, "ci", "github-actions", 900, "completed", Some("failure")),
             check_run_app(6, "ci", Some("other-ci"), "completed", Some("success")),
         ];
         let (state, entries) = GitHubSource::collapse_check_runs(&runs);
@@ -3087,20 +3154,8 @@ mod tests {
         // The same name from the same app is one check: the
         // newest run replaces the older one.
         let runs = vec![
-            check_run_app(
-                1,
-                "ci",
-                Some("github-actions"),
-                "completed",
-                Some("failure"),
-            ),
-            check_run_app(
-                6,
-                "ci",
-                Some("github-actions"),
-                "completed",
-                Some("success"),
-            ),
+            check_run_app_suite(1, "ci", "github-actions", 900, "completed", Some("failure")),
+            check_run_app_suite(6, "ci", "github-actions", 900, "completed", Some("success")),
         ];
         let (state, entries) = GitHubSource::collapse_check_runs(&runs);
         assert_eq!(state, "success");
@@ -3117,8 +3172,8 @@ mod tests {
         // newest run replaces the older one instead of leaving a
         // stale failure beside the new success.
         let runs = vec![
-            check_run_app_id(1, "ci", 5, "old-slug", "completed", Some("failure")),
-            check_run_app_id(6, "ci", 5, "new-slug", "completed", Some("success")),
+            check_run_app_id_suite(1, "ci", 5, "old-slug", 900, "completed", Some("failure")),
+            check_run_app_id_suite(6, "ci", 5, "new-slug", 900, "completed", Some("success")),
         ];
         let (state, entries) = GitHubSource::collapse_check_runs(&runs);
         assert_eq!(state, "success");
@@ -3284,6 +3339,86 @@ mod tests {
         assert_eq!(text, "source forbidden: github request forbidden");
         assert!(!text.contains(TOKEN));
         assert!(!text.contains("api.github.com"));
+    }
+
+    #[test]
+    fn fetch_check_runs_short_total_is_truncated() {
+        // A response advertising two checks but returning only one
+        // success is not complete: the collapse must never read a
+        // partial history as the latest state.
+        let body = r#"{"total_count": 2, "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}"#;
+        let http =
+            FakeHttpClient::new().with(&check_runs_url("geckonia", "freshcrab", "aaa1111"), body);
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let error = source
+            .fetch_check_runs(TOKEN, "geckonia", "freshcrab", "aaa1111", &mut pages)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::WrongResponse(_)));
+        assert_eq!(pages, 1);
+    }
+
+    #[test]
+    fn fetch_check_runs_missing_total_is_wrong_response() {
+        // No advertised total means the response shape is wrong:
+        // completeness cannot be verified, so the read fails
+        // instead of trusting the partial list.
+        let body = r#"{"check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}]}"#;
+        let http =
+            FakeHttpClient::new().with(&check_runs_url("geckonia", "freshcrab", "aaa1111"), body);
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let error = source
+            .fetch_check_runs(TOKEN, "geckonia", "freshcrab", "aaa1111", &mut pages)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::WrongResponse(_)));
+        assert_eq!(pages, 1);
+    }
+
+    #[test]
+    fn collapse_check_runs_same_name_different_suites_both_kept() {
+        // Two workflows on one SHA using the same job name and the
+        // same app are different checks: the failure in one suite
+        // must survive the success in the other, whatever the ids.
+        let runs = vec![
+            check_run_app_suite(1, "ci", "github-actions", 900, "completed", Some("failure")),
+            check_run_app_suite(6, "ci", "github-actions", 901, "completed", Some("success")),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "failed");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].state, "failure");
+        assert_eq!(entries[1].state, "success");
+    }
+
+    #[test]
+    fn collapse_check_runs_suite_less_runs_never_collapse() {
+        // Runs without a suite carry no identity to collapse on:
+        // same name, same app, no suite — both stay, so the older
+        // failure still fails the aggregate instead of being
+        // hidden by a newer success the code cannot prove is the
+        // same check.
+        let runs = vec![
+            check_run_app(
+                1,
+                "ci",
+                Some("github-actions"),
+                "completed",
+                Some("failure"),
+            ),
+            check_run_app(
+                6,
+                "ci",
+                Some("github-actions"),
+                "completed",
+                Some("success"),
+            ),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "failed");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].state, "failure");
+        assert_eq!(entries[1].state, "success");
     }
 
     #[test]
