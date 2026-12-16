@@ -76,8 +76,10 @@ const GITHUB_MAX_ENRICHMENT_FAILURES: u32 = 3;
 /// of successful reads, still stop at the same bound instead of
 /// consuming the whole poll. Twenty pages covers ten items at
 /// the typical one page per read (two reads per item); a poll
-/// with more items leaves the tail unread this cycle and the
-/// next cycle retries it, like the list phase's page budget.
+/// with more items leaves the tail unread this cycle, and the
+/// enrichment start rotates (see `enrichment_start`) so the next
+/// cycle continues where this one left off instead of retrying
+/// the same first items.
 const GITHUB_MAX_ENRICHMENT_PAGES: u32 = 20;
 
 /// The fixed string a spent enrichment page budget reads as:
@@ -300,6 +302,18 @@ pub struct GitHubSource<'a> {
     /// classifier re-verifies a team ask per pull request, and the
     /// membership of one team does not change mid-cycle.
     memberships: RefCell<HashMap<(String, String, String), bool>>,
+    /// The enrichment start offset for the next poll: the poll
+    /// starts the detail reads at this offset modulo the retained
+    /// count, and advances it by the number of items enriched,
+    /// so a source polled repeatedly continues where the last
+    /// poll left off instead of always starting at the first
+    /// retained PR. The offset is not the index itself: with a
+    /// shorter retained list the start wraps. The daemon rebuilds
+    /// the source each cycle and re-seeds the offset from the
+    /// wall clock (see `set_enrichment_start`), so the advance
+    /// carries only across repeated polls of one source; tests
+    /// leave it at 0, so a first poll is deterministic.
+    enrichment_start: RefCell<usize>,
 }
 
 impl<'a> GitHubSource<'a> {
@@ -325,7 +339,31 @@ impl<'a> GitHubSource<'a> {
                 .filter(|token| !token.is_empty()),
             identity: RefCell::new(None),
             memberships: RefCell::new(HashMap::new()),
+            enrichment_start: RefCell::new(0),
         }
+    }
+
+    /// Seed the enrichment start for this cycle: the daemon
+    /// rebuilds the source each cycle, so a rotation offset held
+    /// on the source would not survive to the next cycle — a
+    /// fresh source would start at the first retained PR every
+    /// poll and the tail would never refresh. The caller passes
+    /// `rotation_seed(now_unix())`; tests leave the start at 0,
+    /// so a first poll is deterministic.
+    pub(crate) fn set_enrichment_start(&self, start: usize) {
+        *self.enrichment_start.borrow_mut() = start;
+    }
+
+    /// A rotation seed from the wall clock: a multiplicative hash
+    /// that spreads consecutive timestamps across residues, so
+    /// successive polls usually start at different offsets
+    /// instead of always starting at the first retained PR (a
+    /// 120s interval over 12 PRs would otherwise seed the same
+    /// offset every cycle). The spread is probabilistic, not a
+    /// guarantee: two timestamps can still hash to the same
+    /// residue, so a repeat is unlikely, never impossible.
+    pub(crate) fn rotation_seed(now: u64) -> usize {
+        (now.wrapping_mul(0x9E3779B97F4A7C15) >> 32) as usize
     }
 
     /// The REST base for this host: the cloud base for github.com,
@@ -1284,8 +1322,33 @@ impl ForgeSource for GitHubSource<'_> {
         // `owner/repo`.
         let mut reviews_denied: HashSet<String> = HashSet::new();
         let mut checks_denied: HashSet<String> = HashSet::new();
-        let mut items: Vec<SourceItem> = Vec::new();
-        for pending in pending {
+        // Rotate the enrichment start fairly: the page budget
+        // covers only the first ten of twelve PRs, so a poll that
+        // always starts at the first retained PR leaves the tail
+        // unread forever. The start advances by the number of
+        // items enriched this poll (see the tail of the loop), so
+        // successive polls continue where the last left off; the
+        // daemon seeds the start per cycle (see
+        // `set_enrichment_start`), and a source polled repeatedly
+        // rotates on its own. Output order stays the list order:
+        // the items are slotted by their original position.
+        let count = pending.len();
+        let start = if count == 0 {
+            0
+        } else {
+            *self.enrichment_start.borrow() % count
+        };
+        let mut ordered: Vec<(usize, PendingPull)> = pending.into_iter().enumerate().collect();
+        ordered.rotate_left(start);
+        let mut slots: Vec<Option<SourceItem>> = vec![None; count];
+        let mut enriched_items: u32 = 0;
+        for (index, pending) in ordered {
+            // Whether this item had at least one detail read
+            // attempted this poll: the start advances only over
+            // enriched items, so a skipped item (empty head, a
+            // stopped or denied endpoint, a spent budget) does not
+            // consume a rotation step.
+            let mut processed = false;
             // The denial key for this item's repository: an
             // endpoint denial scopes to the repository that
             // failed it, never to the whole poll.
@@ -1302,6 +1365,7 @@ impl ForgeSource for GitHubSource<'_> {
             {
                 (String::new(), Vec::new(), String::new())
             } else {
+                processed = true;
                 match self.fetch_reviews(
                     token,
                     &pending.owner,
@@ -1342,6 +1406,7 @@ impl ForgeSource for GitHubSource<'_> {
             {
                 (String::new(), Vec::new(), String::new())
             } else {
+                processed = true;
                 match self.fetch_check_runs(
                     token,
                     &pending.owner,
@@ -1370,7 +1435,7 @@ impl ForgeSource for GitHubSource<'_> {
                     }
                 }
             };
-            items.push(SourceItem {
+            slots[index] = Some(SourceItem {
                 handle: github_handle(&self.host, &pending.owner, &pending.name, pending.number),
                 forge: ForgeKind::GitHub,
                 instance: self.host.clone(),
@@ -1391,6 +1456,17 @@ impl ForgeSource for GitHubSource<'_> {
                 checks,
                 check_sha,
             });
+            if processed {
+                enriched_items += 1;
+            }
+        }
+        let items: Vec<SourceItem> = slots.into_iter().flatten().collect();
+        // The next poll continues where this one left off: the
+        // start moves past the items enriched this poll, wrapping
+        // around the list, so every item refreshes over successive
+        // polls while the page cap stays fixed.
+        if count > 0 {
+            *self.enrichment_start.borrow_mut() = (start + enriched_items as usize) % count;
         }
         Ok(PollPage { items, truncated })
     }

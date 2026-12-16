@@ -664,16 +664,20 @@ pub fn build_registry<'a>(
             }
             ForgeKind::GitHub => {
                 let host = ForgeKind::GitHub.normalize_host(&entry.instance);
-                register_direct_source(
-                    &mut sources,
-                    &mut seen_hosts,
-                    Box::new(GitHubSource::new(
-                        http,
-                        &entry.instance,
-                        config.github_repos_for_host(&host),
-                        github_tokens.get(&host).cloned().flatten(),
-                    )),
-                )
+                // The registry is rebuilt each cycle, so the
+                // enrichment start is seeded from the wall clock
+                // (see `GitHubSource::rotation_seed`): successive
+                // cycles usually start at different offsets and
+                // the tail refreshes instead of the same first
+                // ten items every poll.
+                let github = GitHubSource::new(
+                    http,
+                    &entry.instance,
+                    config.github_repos_for_host(&host),
+                    github_tokens.get(&host).cloned().flatten(),
+                );
+                github.set_enrichment_start(GitHubSource::rotation_seed(crate::queue::now_unix()));
+                register_direct_source(&mut sources, &mut seen_hosts, Box::new(github))
             }
             ForgeKind::GitLab => {
                 let host = ForgeKind::GitLab.normalize_host(&entry.instance);
