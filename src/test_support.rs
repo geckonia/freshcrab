@@ -1356,6 +1356,45 @@ pub fn test_tempdir() -> std::io::Result<tempfile::TempDir> {
     Ok(dir)
 }
 
+/// Create a fresh, exclusively-created fixture directory under the
+/// test-temp root and mark it owned: the name is unique per call and
+/// the creation is exclusive (`create_dir`, not `create_dir_all`), so
+/// a leftover from a previous run can never be adopted and marked
+/// for recursive deletion. A failed marking removes the fresh dir
+/// again, so a half-marked dir is never handed out.
+pub fn test_tmp_fixture_dir(prefix: &str) -> std::io::Result<std::path::PathBuf> {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    for _ in 0..100 {
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = test_tmp_root().join(format!("{prefix}-{}-{n}-{nanos}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => match test_tmp_mark_owned(&dir) {
+                Ok(()) => return Ok(dir),
+                Err(e) => {
+                    // The marking may have created the marker and the
+                    // lock before failing: remove both first, or the
+                    // dir is non-empty and remove_dir silently leaves
+                    // a half-marked dir behind.
+                    let _ = std::fs::remove_file(dir.join(TEST_TMP_OWNERSHIP_MARKER));
+                    let _ = std::fs::remove_file(dir.join(TEST_TMP_OWNERSHIP_LOCK));
+                    let _ = std::fs::remove_dir(&dir);
+                    return Err(e);
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a fresh test fixture directory",
+    ))
+}
+
 /// Names of the entries in a test temp dir besides the harness-owned
 /// marker and lock files: what the operation under test left behind.
 /// Tests asserting an operation wrote nothing use this instead of
