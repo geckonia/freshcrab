@@ -23,7 +23,7 @@
 //! The priority mutation (§2.6): `POST /api/priority`
 //! stores a priority override through the same
 //! `config::set_priority_override` the CLI uses, with the §2.7
-//! auth rule (loopback-or-token, 403 + log otherwise), the
+//! auth rule (loopback-only, 403 + log otherwise), the
 //! unknown-handle warning, and one stderr audit line per
 //! adjustment.
 //!
@@ -45,7 +45,7 @@
 //! and escalated entries, `--review-decide` on review records —
 //! through the exact CLI sequence via shared code (the queue
 //! recorders), no new decision kinds, no second path. The §2.7
-//! auth rule (loopback-or-token, 403 + log otherwise) and one
+//! auth rule (loopback-only, 403 + log otherwise) and one
 //! stderr audit line per decision apply, like the priority
 //! mutation; the item page shows the recorded decision
 //! afterwards.
@@ -80,7 +80,6 @@ use std::time::{Duration, Instant, SystemTime};
 use geectl::config as geectl_config;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 
 use crate::config::{load_config, set_priority_override, valid_override_handle, Config, Priority};
 use crate::daemon::effective_dry_run;
@@ -608,7 +607,6 @@ fn handle_connection(
                 &state.queue,
                 state.dry_run_override,
                 stream.peer_addr().ok(),
-                ui_token().as_deref(),
             )
         }
         Err(ParseError::Oversized(target)) => {
@@ -717,11 +715,6 @@ struct HttpRequest {
     path: String,
     query: Vec<(String, String)>,
     body: Vec<u8>,
-    /// The `Authorization` header value, if one was sent
-    /// (trimmed, scheme included). Only the priority mutation
-    /// reads it; every other route ignores it. The value is a
-    /// credential: it is compared, never logged.
-    authorization: Option<String>,
     /// The `Content-Type` header value, if one was sent
     /// (trimmed). Only the priority mutation reads it: a POST
     /// without `application/json` is refused (415), so a
@@ -844,7 +837,7 @@ fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpReques
             break end + 4;
         }
     };
-    let (_, target, content_length, _, _) = parse_head(&head[..head_end])?;
+    let (_, target, content_length, _) = parse_head(&head[..head_end])?;
     if content_length > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target.clone())));
     }
@@ -873,7 +866,7 @@ fn read_request<R: Read>(reader: &mut R, deadline: Instant) -> Result<HttpReques
 /// tests pin this directly; `read_request` feeds it.
 fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
     let end = find_subslice(bytes, b"\r\n\r\n").ok_or(ParseError::Incomplete)?;
-    let (method, target, expected, authorization, content_type) = parse_head(&bytes[..end + 4])?;
+    let (method, target, expected, content_type) = parse_head(&bytes[..end + 4])?;
     if expected > MAX_BODY_BYTES {
         return Err(ParseError::Oversized(Some(target)));
     }
@@ -890,24 +883,19 @@ fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
         path: path.to_string(),
         query: parse_query(query),
         body: body[..expected].to_vec(),
-        authorization,
         content_type,
     })
 }
 
 /// Parse the request line and the headers of one head (including
 /// its trailing blank line): the method, the target, the
-/// Content-Length (0 when absent), the `Authorization` header
-/// value (None when absent), and the `Content-Type` header value
-/// (None when absent). A duplicate Content-Length,
-/// `Authorization`, or `Content-Type`, a non-numeric
-/// Content-Length, a bad version, or a malformed line is a 400,
-/// never a guess: an ambiguous header must not be resolved by
-/// picking one.
+/// Content-Length (0 when absent), and the `Content-Type` header
+/// value (None when absent). A duplicate Content-Length or
+/// `Content-Type`, a non-numeric Content-Length, a bad version,
+/// or a malformed line is a 400, never a guess: an ambiguous
+/// header must not be resolved by picking one.
 #[allow(clippy::type_complexity)]
-fn parse_head(
-    bytes: &[u8],
-) -> Result<(String, String, usize, Option<String>, Option<String>), ParseError> {
+fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), ParseError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ParseError::Malformed(None))?;
     let mut lines = text.lines();
     let request_line = lines.next().ok_or(ParseError::Malformed(None))?;
@@ -924,7 +912,6 @@ fn parse_head(
         return Err(ParseError::Malformed(Some(target.to_string())));
     }
     let mut content_length: Option<usize> = None;
-    let mut authorization: Option<String> = None;
     let mut content_type: Option<String> = None;
     for line in lines {
         if line.is_empty() {
@@ -943,11 +930,6 @@ fn parse_head(
                 .parse::<usize>()
                 .map_err(|_| ParseError::Malformed(Some(target.to_string())))?;
             content_length = Some(len);
-        } else if name.eq_ignore_ascii_case("authorization") {
-            if authorization.is_some() {
-                return Err(ParseError::Malformed(Some(target.to_string())));
-            }
-            authorization = Some(value.trim().to_string());
         } else if name.eq_ignore_ascii_case("content-type") {
             if content_type.is_some() {
                 return Err(ParseError::Malformed(Some(target.to_string())));
@@ -959,7 +941,6 @@ fn parse_head(
         method.to_string(),
         target.to_string(),
         content_length.unwrap_or(0),
-        authorization,
         content_type,
     ))
 }
@@ -1163,7 +1144,7 @@ impl Response {
     }
 
     /// A 403 for a mutation refused by the auth rule: loopback
-    /// or a valid token, nothing else.
+    /// only, nothing else.
     fn forbidden(json: bool) -> Self {
         Self::error(
             403,
@@ -1226,46 +1207,12 @@ fn respond<W: Write>(writer: &mut W, response: &Response) {
     let _ = writer.flush();
 }
 
-/// The environment variable carrying the UI mutation token
-/// (§2.7): env-only, never a config key, like the webhook URLs.
-const UI_TOKEN_ENV: &str = "FRESHCRAB_UI_TOKEN";
-
-/// The configured mutation token, if one is set: an empty value
-/// counts as unset (loopback-only mutation), never as an empty
-/// token that any empty bearer would match.
-fn ui_token() -> Option<String> {
-    std::env::var(UI_TOKEN_ENV)
-        .ok()
-        .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty())
-}
-
-/// Whether a mutation request is authorized (§2.7), and how:
-/// loopback needs no token; anything else needs a bearer token
-/// whose sha256 matches the configured token's sha256. The
-/// configured token is a parameter so tests pin the rule
-/// without touching the process environment. Returns
-/// (authorized, via) with via "loopback" or "token".
-fn mutation_authorized(
-    remote: Option<SocketAddr>,
-    authorization: Option<&str>,
-    configured_token: Option<&str>,
-) -> (bool, &'static str) {
-    if remote.is_some_and(|addr| addr.ip().is_loopback()) {
-        return (true, "loopback");
-    }
-    let Some(configured) = configured_token.filter(|token| !token.is_empty()) else {
-        return (false, "token");
-    };
-    let Some((_, presented)) = authorization
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-    else {
-        return (false, "token");
-    };
-    let presented_hash = Sha256::digest(presented.trim().as_bytes());
-    let configured_hash = Sha256::digest(configured.as_bytes());
-    (presented_hash == configured_hash, "token")
+/// Whether a mutation request is authorized (§2.7): loopback
+/// only. There is no token: a non-loopback peer is refused
+/// whatever it presents, and an unknown peer (None) counts as
+/// non-loopback.
+fn mutation_authorized(remote: Option<SocketAddr>) -> bool {
+    remote.is_some_and(|addr| addr.ip().is_loopback())
 }
 
 /// Parse the priority body: `{"handle": ..., "priority": ...}`
@@ -1295,15 +1242,15 @@ fn is_json_content_type(value: Option<&str>) -> bool {
 /// {handle, priority}` stores a priority override through the
 /// same `config::set_priority_override` the CLI uses — one path,
 /// not two. Auth (§2.7) runs before the body is parsed: loopback
-/// or a valid token, else 403 + log. After auth, a POST whose
+/// only, else 403 + log. After auth, a POST whose
 /// `Content-Type` is not `application/json` is refused with 415,
 /// before the body is parsed: a cross-origin text/plain body can
 /// never land the mutation. The response is
 /// `{handle, priority, effective}` after read-back, plus the
 /// next-cycle bound; a handle matching no current item warns,
 /// never refuses. Each adjustment is logged to stderr (handle,
-/// old → new effective priority, remote address,
-/// loopback-or-token). A store failure is a 500 with the detail
+/// old → new effective priority, remote address). A store
+/// failure is a 500 with the detail
 /// on stderr, never in the response — the store error can name
 /// config content.
 fn handle_priority(
@@ -1312,16 +1259,12 @@ fn handle_priority(
     config: &Config,
     config_path: &str,
     remote: Option<SocketAddr>,
-    ui_token: Option<&str>,
 ) -> Response {
     let remote_str = remote
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    let (authorized, via) = mutation_authorized(remote, request.authorization.as_deref(), ui_token);
-    if !authorized {
-        eprintln!(
-            "freshcrab-ui: refused priority mutation from {remote_str} (not loopback, no valid token)"
-        );
+    if !mutation_authorized(remote) {
+        eprintln!("freshcrab-ui: refused priority mutation from {remote_str} (not loopback)");
         return Response::forbidden(true);
     }
     if !is_json_content_type(request.content_type.as_deref()) {
@@ -1397,7 +1340,7 @@ fn handle_priority(
         body["warning"] = serde_json::json!("no current item matches this handle");
     }
     eprintln!(
-        "freshcrab-ui: priority {}: {old} -> {} from {remote_str} via {via}{}",
+        "freshcrab-ui: priority {}: {old} -> {} from {remote_str}{}",
         sanitize_for_log(&handle),
         stored.as_str(),
         if unknown {
@@ -1478,7 +1421,7 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
 /// (`record_handoff_decision`) on the daemon's live queue, the
 /// same save after a successful act — no new decision kinds, no
 /// second path. Auth (§2.7) runs before the body is parsed:
-/// loopback or a valid token, else 403 + log. After auth, a POST
+/// loopback only, else 403 + log. After auth, a POST
 /// whose `Content-Type` is not `application/json` is refused
 /// with 415, before the body is parsed. The response names the
 /// outcome the CLI reports — `unparked`,
@@ -1494,7 +1437,7 @@ fn parse_decide_body(body: &[u8]) -> Option<DecideBody> {
 /// graduated, not
 /// eligible) is 400 with the reason on stderr, never in the
 /// response. Each decision is logged to stderr (package,
-/// decision, outcome, remote address, loopback-or-token). A
+/// decision, outcome, remote address). A
 /// store failure is a 500 with the detail on stderr, never in
 /// the response.
 fn handle_decide(
@@ -1503,16 +1446,12 @@ fn handle_decide(
     config: &Config,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
-    ui_token: Option<&str>,
 ) -> Response {
     let remote_str = remote
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    let (authorized, via) = mutation_authorized(remote, request.authorization.as_deref(), ui_token);
-    if !authorized {
-        eprintln!(
-            "freshcrab-ui: refused decide mutation from {remote_str} (not loopback, no valid token)"
-        );
+    if !mutation_authorized(remote) {
+        eprintln!("freshcrab-ui: refused decide mutation from {remote_str} (not loopback)");
         return Response::forbidden(true);
     }
     if !is_json_content_type(request.content_type.as_deref()) {
@@ -1646,7 +1585,7 @@ fn handle_decide(
     }
     let recorded = !dry_run.enabled();
     eprintln!(
-        "freshcrab-ui: decide {}: {} ({outcome}) from {remote_str} via {via}{}",
+        "freshcrab-ui: decide {}: {} ({outcome}) from {remote_str}{}",
         sanitize_for_log(&body.package),
         sanitize_for_log(&body.decision),
         if recorded {
@@ -1704,16 +1643,12 @@ fn handle_review_decide(
     config: &Config,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
-    ui_token: Option<&str>,
 ) -> Response {
     let remote_str = remote
         .map(|addr| addr.to_string())
         .unwrap_or_else(|| "unknown".to_string());
-    let (authorized, via) = mutation_authorized(remote, request.authorization.as_deref(), ui_token);
-    if !authorized {
-        eprintln!(
-            "freshcrab-ui: refused review-decide mutation from {remote_str} (not loopback, no valid token)"
-        );
+    if !mutation_authorized(remote) {
+        eprintln!("freshcrab-ui: refused review-decide mutation from {remote_str} (not loopback)");
         return Response::forbidden(true);
     }
     if !is_json_content_type(request.content_type.as_deref()) {
@@ -1761,7 +1696,7 @@ fn handle_review_decide(
             return Response::not_found(true);
         }
         eprintln!(
-            "freshcrab-ui: review-decide {} on {}: {} (would-record, dry-run: not recorded) from {remote_str} via {via}",
+            "freshcrab-ui: review-decide {} on {}: {} (would-record, dry-run: not recorded) from {remote_str}",
             sanitize_for_log(&reference),
             sanitize_for_log(&instance),
             sanitize_for_log(&decision)
@@ -1789,7 +1724,7 @@ fn handle_review_decide(
                 return Response::internal_error(true);
             }
             eprintln!(
-                "freshcrab-ui: review-decide {} on {}: {} (recorded) from {remote_str} via {via}",
+                "freshcrab-ui: review-decide {} on {}: {} (recorded) from {remote_str}",
                 sanitize_for_log(&reference),
                 sanitize_for_log(&instance),
                 sanitize_for_log(&decision)
@@ -1835,10 +1770,9 @@ fn handle_review_decide(
 /// mutations act on, `dry_run_override` the daemon's startup
 /// dry-run override for them; `remote` is the peer address for
 /// the mutation's auth rule and audit line (None when unknown —
-/// treated as non-loopback, so it needs a token); `ui_token` is
-/// the configured mutation token (None when unset — loopback-only
-/// mutation). The mutation's inputs ride as parameters so tests
-/// pin them without touching the process environment.
+/// treated as non-loopback, so it is refused). The mutation's
+/// inputs ride as parameters so tests pin them without touching
+/// the process environment.
 #[allow(clippy::too_many_arguments)]
 fn route(
     request: &HttpRequest,
@@ -1850,7 +1784,6 @@ fn route(
     queue: &Mutex<Queue>,
     dry_run_override: Option<bool>,
     remote: Option<SocketAddr>,
-    ui_token: Option<&str>,
 ) -> Response {
     let json = is_api_target(Some(&request.path));
     // The path is matched before the method: POST to an unknown
@@ -1873,19 +1806,19 @@ fn route(
         if request.method != "POST" {
             return Response::method_not_allowed_post(json);
         }
-        return handle_priority(request, snapshot, config, config_path, remote, ui_token);
+        return handle_priority(request, snapshot, config, config_path, remote);
     }
     if request.path == "/api/decide" {
         if request.method != "POST" {
             return Response::method_not_allowed_post(json);
         }
-        return handle_decide(request, queue, config, dry_run_override, remote, ui_token);
+        return handle_decide(request, queue, config, dry_run_override, remote);
     }
     if request.path == "/api/review-decide" {
         if request.method != "POST" {
             return Response::method_not_allowed_post(json);
         }
-        return handle_review_decide(request, queue, config, dry_run_override, remote, ui_token);
+        return handle_review_decide(request, queue, config, dry_run_override, remote);
     }
     if request.method != "GET" {
         return Response::method_not_allowed(json);
@@ -4404,21 +4337,19 @@ mod tests {
             path: path.to_string(),
             query: parse_query(query),
             body: Vec::new(),
-            authorization: None,
             content_type: None,
         }
     }
 
     /// Build a priority-mutation request in tests: a POST to
     /// `/api/priority` with a JSON body (Content-Type:
-    /// `application/json`) and an optional `Authorization` header.
-    fn post_priority(body: &str, authorization: Option<&str>) -> HttpRequest {
+    /// `application/json`).
+    fn post_priority(body: &str) -> HttpRequest {
         HttpRequest {
             method: "POST".to_string(),
             path: "/api/priority".to_string(),
             query: Vec::new(),
             body: body.as_bytes().to_vec(),
-            authorization: authorization.map(|value| value.to_string()),
             content_type: Some("application/json".to_string()),
         }
     }
@@ -4431,21 +4362,19 @@ mod tests {
             path: "/api/priority".to_string(),
             query: Vec::new(),
             body: body.as_bytes().to_vec(),
-            authorization: None,
             content_type: content_type.map(str::to_string),
         }
     }
 
     /// Route a priority mutation in tests, with an explicit
-    /// config file, peer address, and configured token: the
-    /// production route with the mutation's inputs made explicit.
+    /// config file and peer address: the production route with
+    /// the mutation's inputs made explicit.
     fn route_priority_test(
         request: &HttpRequest,
         snapshot: &QueueSnapshot,
         config: &Config,
         config_path: &str,
         remote: Option<SocketAddr>,
-        ui_token: Option<&str>,
     ) -> Response {
         let panel =
             BudgetPanel::from_snapshots(&dashboard_for(snapshot, &canned_budget()), config, None);
@@ -4462,7 +4391,6 @@ mod tests {
             &queue,
             None,
             remote,
-            ui_token,
         );
         drop(queue);
         drop(dir);
@@ -4483,18 +4411,16 @@ mod tests {
         body: &str,
         initial: &str,
         remote: Option<SocketAddr>,
-        ui_token: Option<&str>,
     ) -> (Response, String, tempfile::TempDir) {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, initial).unwrap();
         let response = route_priority_test(
-            &post_priority(body, None),
+            &post_priority(body),
             &canned_snapshot(),
             &canned_config(),
             path.to_str().unwrap(),
             remote,
-            ui_token,
         );
         let text = std::fs::read_to_string(&path).unwrap();
         (response, text, dir)
@@ -4524,7 +4450,6 @@ mod tests {
             &mut ScanCache::default(),
             "config.yaml",
             &queue,
-            None,
             None,
             None,
         );
@@ -5521,16 +5446,14 @@ mod tests {
     }
 
     /// Build a decide-mutation request in tests: a POST to the
-    /// given path with a JSON body, the `Content-Type:
-    /// application/json` header set, and the given bearer
-    /// authorization (None = absent).
-    fn post_decide(path: &str, body: &str, authorization: Option<&str>) -> HttpRequest {
+    /// given path with a JSON body and the `Content-Type:
+    /// application/json` header set.
+    fn post_decide(path: &str, body: &str) -> HttpRequest {
         HttpRequest {
             method: "POST".to_string(),
             path: path.to_string(),
             query: Vec::new(),
             body: body.as_bytes().to_vec(),
-            authorization: authorization.map(|value| value.to_string()),
             content_type: Some("application/json".to_string()),
         }
     }
@@ -5543,23 +5466,21 @@ mod tests {
             path: path.to_string(),
             query: Vec::new(),
             body: body.as_bytes().to_vec(),
-            authorization: None,
             content_type: content_type.map(str::to_string),
         }
     }
 
     /// Route a decide mutation in tests: the production route
-    /// over the test queue, with the dry-run override, peer
-    /// address, and configured token made explicit — the snapshot
-    /// is canned (the decide handlers read post-act state from
-    /// the live queue, not the snapshot).
+    /// over the test queue, with the dry-run override and peer
+    /// address made explicit — the snapshot is canned (the decide
+    /// handlers read post-act state from the live queue, not the
+    /// snapshot).
     fn route_decide_test(
         request: &HttpRequest,
         queue: &Mutex<Queue>,
         config: &Config,
         dry_run_override: Option<bool>,
         remote: Option<SocketAddr>,
-        ui_token: Option<&str>,
     ) -> Response {
         let snapshot = canned_snapshot();
         let panel =
@@ -5574,7 +5495,6 @@ mod tests {
             queue,
             dry_run_override,
             remote,
-            ui_token,
         )
     }
 
@@ -5629,13 +5549,6 @@ mod tests {
         config
     }
 
-    /// An `Authorization: Bearer <token>` header value,
-    /// assembled from the token so the header and the configured
-    /// token cannot drift apart.
-    fn bearer(token: &str) -> String {
-        format!("Bearer {token}")
-    }
-
     #[test]
     fn decide_unparks_escalated_entry_and_persists() {
         let (queue, _dir, path) = decide_test_queue();
@@ -5643,13 +5556,11 @@ mod tests {
             &post_decide(
                 "/api/decide",
                 r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -5677,13 +5588,11 @@ mod tests {
             &post_decide(
                 "/api/decide",
                 r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         // The item page is store-read: re-snapshot from the live
@@ -5716,12 +5625,11 @@ mod tests {
         })
         .to_string();
         let response = route_decide_test(
-            &post_decide("/api/decide", &body_text, None),
+            &post_decide("/api/decide", &body_text),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -5784,12 +5692,11 @@ mod tests {
         })
         .to_string();
         let response = route_decide_test(
-            &post_decide("/api/decide", &body_text, None),
+            &post_decide("/api/decide", &body_text),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -5833,13 +5740,11 @@ mod tests {
             &post_decide(
                 "/api/decide",
                 r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 503);
     }
@@ -5854,13 +5759,11 @@ mod tests {
             &post_decide(
                 "/api/review-decide",
                 r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 503);
     }
@@ -5872,13 +5775,11 @@ mod tests {
             &post_decide(
                 "/api/decide",
                 r#"{"package":"grad-pkg","fingerprint":"testing-graduation:grad-pkg","decision":"approve","decided_by":"tom"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -5894,13 +5795,11 @@ mod tests {
             &post_decide(
                 "/api/decide",
                 r#"{"package":"esc-pkg","fingerprint":"build:something-else","decision":"retry","decided_by":"tom"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 400);
         // Nothing moved: the entry is still escalated.
@@ -5915,13 +5814,11 @@ mod tests {
             &post_decide(
                 "/api/decide",
                 r#"{"package":"nope","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 404);
     }
@@ -5944,13 +5841,11 @@ mod tests {
             &post_decide(
                 "/api/decide",
                 r#"{"package":"hotfix-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 400);
     }
@@ -5962,13 +5857,11 @@ mod tests {
             &post_decide(
                 "/api/decide",
                 r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom","review_event_id":"42"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 400);
         let locked = lock_queue(&queue);
@@ -5982,13 +5875,11 @@ mod tests {
             &post_decide(
                 "/api/decide",
                 r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             Some(true),
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -6017,13 +5908,11 @@ mod tests {
             &post_decide(
                 "/api/decide",
                 r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
-                None,
             ),
             &queue,
             &canned_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -6040,13 +5929,11 @@ mod tests {
             &post_decide(
                 "/api/decide",
                 r#"{"package":"grad-pkg","fingerprint":"testing-graduation:grad-pkg","decision":"approve","decided_by":"tom"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             Some(true),
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -6063,13 +5950,11 @@ mod tests {
             &post_decide(
                 "/api/review-decide",
                 r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -6088,13 +5973,11 @@ mod tests {
             &post_decide(
                 "/api/review-decide",
                 r#"{"instance":"default","reference":"obs:9","decision":"maybe"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 400);
         let locked = lock_queue(&queue);
@@ -6116,12 +5999,11 @@ mod tests {
             serde_json::to_string(&decision).unwrap()
         );
         let response = route_decide_test(
-            &post_decide("/api/review-decide", &body, None),
+            &post_decide("/api/review-decide", &body),
             &queue,
             &live_config(),
             Some(true),
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 400);
         let locked = lock_queue(&queue);
@@ -6137,13 +6019,11 @@ mod tests {
             &post_decide(
                 "/api/review-decide",
                 r#"{"instance":"default","reference":"obs:404","decision":"approved"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 404);
     }
@@ -6155,13 +6035,11 @@ mod tests {
             &post_decide(
                 "/api/review-decide",
                 r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             Some(true),
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -6182,54 +6060,36 @@ mod tests {
     }
 
     #[test]
-    fn decide_auth_token_allows_a_remote_client() {
+    fn decide_auth_refuses_a_remote_client_even_with_a_token() {
+        // There is no token: a bearer header from a remote peer is
+        // refused like any other non-loopback request. The header
+        // arrives through the real parser, so the test pins the
+        // whole path, not just the rule fn.
         let (queue, _dir, _path) = decide_test_queue();
-        let presented = bearer("s3cret");
-        let response = route_decide_test(
-            &post_decide(
-                "/api/decide",
-                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
-                Some(&presented),
-            ),
-            &queue,
-            &live_config(),
-            None,
-            Some(remote_addr()),
-            Some("s3cret"),
+        let body = r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#;
+        let raw = format!(
+            "POST /api/decide HTTP/1.1\r\nAuthorization: Bearer <redacted>\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
         );
-        assert_eq!(response.status, 200);
+        let request = parse_request(raw.as_bytes()).unwrap();
+        let response =
+            route_decide_test(&request, &queue, &live_config(), None, Some(remote_addr()));
+        assert_eq!(response.status, 403);
     }
 
     #[test]
-    fn decide_auth_refuses_a_remote_client_without_a_valid_token() {
+    fn decide_auth_refuses_a_remote_client() {
         let (queue, _dir, _path) = decide_test_queue();
-        // No header, no token configured.
         let response = route_decide_test(
             &post_decide(
                 "/api/decide",
                 r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
-                None,
             ),
             &queue,
             &live_config(),
             None,
             Some(remote_addr()),
-            None,
-        );
-        assert_eq!(response.status, 403);
-        // Wrong token.
-        let wrong = bearer("wrong");
-        let response = route_decide_test(
-            &post_decide(
-                "/api/decide",
-                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
-                Some(&wrong),
-            ),
-            &queue,
-            &live_config(),
-            None,
-            Some(remote_addr()),
-            Some("s3cret"),
         );
         assert_eq!(response.status, 403);
     }
@@ -6243,7 +6103,6 @@ mod tests {
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 405);
         let response = route_decide_test(
@@ -6252,7 +6111,6 @@ mod tests {
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 405);
     }
@@ -6270,7 +6128,6 @@ mod tests {
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 415);
     }
@@ -6279,113 +6136,49 @@ mod tests {
     fn decide_malformed_json_is_400() {
         let (queue, _dir, _path) = decide_test_queue();
         let response = route_decide_test(
-            &post_decide("/api/decide", "{not json", None),
+            &post_decide("/api/decide", "{not json"),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 400);
         let response = route_decide_test(
-            &post_decide("/api/review-decide", "{not json", None),
+            &post_decide("/api/review-decide", "{not json"),
             &queue,
             &live_config(),
             None,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 400);
     }
 
     #[test]
-    fn priority_auth_loopback_needs_no_token() {
-        assert_eq!(
-            mutation_authorized(Some(loopback_addr()), None, None),
-            (true, "loopback")
-        );
-        assert_eq!(
-            mutation_authorized(Some(loopback_addr()), None, Some("s3cret")),
-            (true, "loopback")
-        );
-        assert_eq!(
-            mutation_authorized(Some(loopback_addr()), Some("Bearer nope"), Some("s3cret")),
-            (true, "loopback")
-        );
+    fn priority_auth_loopback_only() {
+        // Loopback is authorized; anything else is refused, and
+        // an unknown peer counts as non-loopback. There is no
+        // token to present.
+        assert!(mutation_authorized(Some(loopback_addr())));
+        assert!(!mutation_authorized(Some(remote_addr())));
+        assert!(!mutation_authorized(None));
     }
 
     #[test]
-    fn priority_auth_token_allows_a_remote_client() {
-        assert_eq!(
-            mutation_authorized(Some(remote_addr()), Some("Bearer s3cret"), Some("s3cret")),
-            (true, "token")
-        );
-        // The scheme match is case-insensitive; the token itself
-        // is not.
-        assert_eq!(
-            mutation_authorized(Some(remote_addr()), Some("bearer s3cret"), Some("s3cret")),
-            (true, "token")
-        );
-    }
-
-    #[test]
-    fn priority_auth_refuses_a_remote_client_without_a_valid_token() {
-        // No header, no token configured.
-        assert_eq!(
-            mutation_authorized(Some(remote_addr()), None, None),
-            (false, "token")
-        );
-        // No header, token configured.
-        assert_eq!(
-            mutation_authorized(Some(remote_addr()), None, Some("s3cret")),
-            (false, "token")
-        );
-        // Wrong token.
-        assert_eq!(
-            mutation_authorized(Some(remote_addr()), Some("Bearer wrong"), Some("s3cret")),
-            (false, "token")
-        );
-        // Wrong scheme.
-        assert_eq!(
-            mutation_authorized(Some(remote_addr()), Some("Basic s3cret"), Some("s3cret")),
-            (false, "token")
-        );
-        // Bare scheme, no token.
-        assert_eq!(
-            mutation_authorized(Some(remote_addr()), Some("Bearer"), Some("s3cret")),
-            (false, "token")
-        );
-        // An empty configured token counts as unset: no bearer
-        // can match it.
-        assert_eq!(
-            mutation_authorized(Some(remote_addr()), Some("Bearer "), Some("")),
-            (false, "token")
-        );
-        // An unknown peer address is non-loopback: it needs a
-        // token, like any remote client.
-        assert_eq!(
-            mutation_authorized(None, None, Some("s3cret")),
-            (false, "token")
-        );
-    }
-
-    #[test]
-    fn priority_parser_captures_the_authorization_header() {
+    fn priority_parser_ignores_the_authorization_header() {
+        // The header is no longer captured: a request carrying
+        // one parses like any other, and a duplicate is not
+        // ambiguous — there is nothing to disambiguate.
         let request = parse_request(
-            b"POST /api/priority HTTP/1.1\r\nAuthorization: Bearer s3cret\r\nContent-Length: 2\r\n\r\n{}",
+            b"POST /api/priority HTTP/1.1\r\nAuthorization: Bearer <redacted>\r\nContent-Length: 2\r\n\r\n{}",
         )
         .unwrap();
-        assert_eq!(request.authorization.as_deref(), Some("Bearer s3cret"));
-        let request = parse_request(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-        assert_eq!(request.authorization, None);
-        // A duplicate Authorization header is ambiguous: 400,
-        // never a guess at which one the client meant.
-        assert_eq!(
-            parse_request(
-                b"POST /api/priority HTTP/1.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\nContent-Length: 2\r\n\r\n{}",
-            ),
-            Err(ParseError::Malformed(Some("/api/priority".to_string())))
-        );
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/priority");
+        let request = parse_request(
+            b"POST /api/priority HTTP/1.1\r\nAuthorization: Bearer <redacted>\r\nAuthorization: Bearer <redacted>\r\nContent-Length: 2\r\n\r\n{}",
+        )
+        .unwrap();
+        assert_eq!(request.method, "POST");
     }
 
     #[test]
@@ -6394,7 +6187,6 @@ mod tests {
             r#"{"handle":"alpha","priority":"security"}"#,
             "",
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -6424,7 +6216,6 @@ mod tests {
             r#"{"handle":"obs:2","priority":"routine"}"#,
             "",
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -6444,7 +6235,6 @@ mod tests {
             r#"{"handle":"kernel","priority":"hotfix"}"#,
             initial,
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 500);
         assert_eq!(text, initial);
@@ -6455,12 +6245,11 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("missing.yaml");
         let response = route_priority_test(
-            &post_priority(r#"{"handle":"alpha","priority":"security"}"#, None),
+            &post_priority(r#"{"handle":"alpha","priority":"security"}"#),
             &canned_snapshot(),
             &canned_config(),
             path.to_str().unwrap(),
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 500);
         assert!(!path.exists());
@@ -6472,7 +6261,6 @@ mod tests {
             r#"{"handle":"not-queued","priority":"hotfix"}"#,
             "",
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
@@ -6481,53 +6269,39 @@ mod tests {
     }
 
     #[test]
-    fn priority_remote_client_needs_a_valid_token() {
+    fn priority_remote_client_is_refused() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "").unwrap();
         let path_str = path.to_str().unwrap();
-        // No header, no token configured: 403.
+        // No header: 403.
         let response = route_priority_test(
-            &post_priority(r#"{"handle":"alpha","priority":"security"}"#, None),
+            &post_priority(r#"{"handle":"alpha","priority":"security"}"#),
             &canned_snapshot(),
             &canned_config(),
             path_str,
             Some(remote_addr()),
-            None,
         );
         assert_eq!(response.status, 403);
-        // Wrong token: 403.
+        // A bearer header does not open it: there is no token.
+        // The header arrives through the real parser, so the test
+        // pins the whole path, not just the rule fn.
+        let body = r#"{"handle":"alpha","priority":"security"}"#;
+        let raw = format!(
+            "POST /api/priority HTTP/1.1\r\nAuthorization: Bearer <redacted>\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let request = parse_request(raw.as_bytes()).unwrap();
         let response = route_priority_test(
-            &post_priority(
-                r#"{"handle":"alpha","priority":"security"}"#,
-                Some("Bearer wrong"),
-            ),
+            &request,
             &canned_snapshot(),
             &canned_config(),
             path_str,
             Some(remote_addr()),
-            Some("s3cret"),
         );
         assert_eq!(response.status, 403);
-        // Valid token: 200, and the override is stored.
-        let response = route_priority_test(
-            &post_priority(
-                r#"{"handle":"alpha","priority":"security"}"#,
-                Some("Bearer s3cret"),
-            ),
-            &canned_snapshot(),
-            &canned_config(),
-            path_str,
-            Some(remote_addr()),
-            Some("s3cret"),
-        );
-        assert_eq!(response.status, 200);
-        assert!(
-            std::fs::read_to_string(&path)
-                .unwrap()
-                .contains("alpha:security"),
-            "config was not stored"
-        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
     #[test]
@@ -6546,7 +6320,6 @@ mod tests {
             &canned_config(),
             path.to_str().unwrap(),
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 415);
         assert_eq!(
@@ -6567,7 +6340,6 @@ mod tests {
             &canned_config(),
             path.to_str().unwrap(),
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 415);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
@@ -6588,7 +6360,6 @@ mod tests {
             &canned_config(),
             path.to_str().unwrap(),
             Some(loopback_addr()),
-            None,
         );
         assert_eq!(response.status, 200);
         assert!(
@@ -6625,7 +6396,7 @@ mod tests {
             r#"{"handle":42,"priority":"security"}"#,
         ] {
             let (response, _text, _dir) =
-                post_priority_on_temp_config(body, "", Some(loopback_addr()), None);
+                post_priority_on_temp_config(body, "", Some(loopback_addr()));
             assert_eq!(response.status, 400, "body was: {body}");
         }
     }

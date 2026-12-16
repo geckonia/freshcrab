@@ -1089,7 +1089,7 @@ every value is labelled store-read.
   handle matching no current item warns, never refuses. It is not
   gated by dry-run or `report_only`: it edits config, not queue
   state. Each adjustment is logged to stderr (handle, old → new
-  effective priority, remote address, loopback-or-token).
+  effective priority, remote address).
 - The decisions: `POST /api/decide {package, fingerprint,
   decision, decided_by, review_event_id?, snapshot_hash?}` and
   `POST /api/review-decide {instance, reference, decision}`
@@ -1107,9 +1107,8 @@ every value is labelled store-read.
   validates and reports would-do like the CLI instead of writing;
   the review-decide recorder has no dry-run gate, so the handler
   validates without calling it. Each decision is logged to stderr
-  (package, decision, outcome, remote address,
-  loopback-or-token). The item page shows the recorded decision
-  afterwards.
+  (package, decision, outcome, remote address). The item page
+  shows the recorded decision afterwards.
 - Auth: reads are open to anyone who can reach the dashboard —
   the same trust boundary as the container's shell. Mutations are
   loopback-only; there is no token. Anything else is refused
