@@ -324,20 +324,20 @@ fn find_heading_line(text: &str, heading: &str) -> Option<usize> {
 }
 
 /// The splice ranges resolved on the pristine brief must be
-/// disjoint: an overlapping pair means a heading matched inline
-/// or a deeper heading, and applying the splices would panic — a
+/// disjoint: an overlapping pair means the resolved sections
+/// are inconsistent, and applying the splices would panic — a
 /// later splice reuses a range an earlier one already shortened
 /// — or delete the wrong text. Fail closed before mutating
 /// anything. Empty ranges never overlap.
-fn check_ranges_disjoint(ranges: &[(usize, usize)]) -> Result<(), String> {
+fn check_ranges_disjoint(ranges: &[(&str, usize, usize)]) -> Result<(), String> {
     let mut sorted = ranges.to_vec();
-    sorted.sort_unstable();
+    sorted.sort_unstable_by_key(|&(_, start, end)| (start, end));
     for pair in sorted.windows(2) {
-        let (a_start, a_end) = pair[0];
-        let (b_start, b_end) = pair[1];
+        let (a_name, a_start, a_end) = pair[0];
+        let (b_name, b_start, b_end) = pair[1];
         if a_start < b_end && b_start < a_end {
             return Err(format!(
-                "brief sections overlap: {a_start}..{a_end} and {b_start}..{b_end}"
+                "brief sections overlap: {a_name} {a_start}..{a_end} and {b_name} {b_start}..{b_end}"
             ));
         }
     }
@@ -586,14 +586,29 @@ pub fn render_muse_brief(
         // then completion, step 7, tools. Each splice only
         // touches text at or after its own range, so a range
         // resolved earlier in the document stays valid.
-        let mut splices: Vec<(usize, usize, String)> = vec![
-            (appendix_start, appendix_end, String::new()),
-            (completion_start, completion_end, completion),
-            (step_start, step_end, step_7.trim_matches('\n').to_string()),
-            (tools_start, tools_end, tools),
+        let mut splices: Vec<(&str, usize, usize, String)> = vec![
+            (
+                MUSE_VARIANT_HEADING,
+                appendix_start,
+                appendix_end,
+                String::new(),
+            ),
+            (
+                "## Completion file",
+                completion_start,
+                completion_end,
+                completion,
+            ),
+            (
+                "Step 7",
+                step_start,
+                step_end,
+                step_7.trim_matches('\n').to_string(),
+            ),
+            ("## Tools in the container", tools_start, tools_end, tools),
         ];
         if let Some((start, end)) = external_appendix {
-            splices.push((start, end, String::new()));
+            splices.push((EXTERNAL_VARIANT_HEADING, start, end, String::new()));
         }
         // The ranges were resolved on the pristine brief and
         // must be disjoint before anything is mutated — see
@@ -601,11 +616,11 @@ pub fn render_muse_brief(
         check_ranges_disjoint(
             &splices
                 .iter()
-                .map(|(start, end, _)| (*start, *end))
+                .map(|(name, start, end, _)| (*name, *start, *end))
                 .collect::<Vec<_>>(),
         )?;
-        splices.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
-        for (start, end, replacement) in splices {
+        splices.sort_by_key(|(_, start, _, _)| std::cmp::Reverse(*start));
+        for (_, start, end, replacement) in splices {
             brief.replace_range(start..end, &replacement);
         }
     }
@@ -735,14 +750,29 @@ pub fn render_external_brief(
         // render: each splice only touches text at or after its
         // own range, so a range resolved earlier in the document
         // stays valid.
-        let mut splices: Vec<(usize, usize, String)> = vec![
-            (appendix_start, appendix_end, String::new()),
-            (completion_start, completion_end, completion),
-            (step_start, step_end, step_7.trim_matches('\n').to_string()),
-            (tools_start, tools_end, tools),
+        let mut splices: Vec<(&str, usize, usize, String)> = vec![
+            (
+                EXTERNAL_VARIANT_HEADING,
+                appendix_start,
+                appendix_end,
+                String::new(),
+            ),
+            (
+                "## Completion file",
+                completion_start,
+                completion_end,
+                completion,
+            ),
+            (
+                "Step 7",
+                step_start,
+                step_end,
+                step_7.trim_matches('\n').to_string(),
+            ),
+            ("## Tools in the container", tools_start, tools_end, tools),
         ];
         if let Some((start, end)) = muse_appendix {
-            splices.push((start, end, String::new()));
+            splices.push((MUSE_VARIANT_HEADING, start, end, String::new()));
         }
         // The ranges were resolved on the pristine brief and
         // must be disjoint before anything is mutated — see
@@ -750,11 +780,11 @@ pub fn render_external_brief(
         check_ranges_disjoint(
             &splices
                 .iter()
-                .map(|(start, end, _)| (*start, *end))
+                .map(|(name, start, end, _)| (*name, *start, *end))
                 .collect::<Vec<_>>(),
         )?;
-        splices.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
-        for (start, end, replacement) in splices {
+        splices.sort_by_key(|(_, start, _, _)| std::cmp::Reverse(*start));
+        for (_, start, end, replacement) in splices {
             brief.replace_range(start..end, &replacement);
         }
     }
@@ -3921,21 +3951,58 @@ mod tests {
     }
 
     #[test]
+    fn render_external_brief_ignores_inline_tools_mention() {
+        // #725, external variant: same inline Tools mention —
+        // the external render resolves the Tools section the
+        // same way, so the mention must not be mistaken for
+        // the section either.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## Tools in the container\n",
+            "See ## Tools in the container for the tools.\n\n## Tools in the container\n",
+            1,
+        );
+        let rendered = render_external_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools on PATH"));
+        // The genuine Tools section body must be gone: on the
+        // old code the splice only covered up to the genuine
+        // heading, leaving the container Tools section behind.
+        // (The mention line itself is base-brief prose before
+        // the section, so it survives — only the section goes.)
+        assert!(!rendered.contains("All tools are the distro versions"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+    }
+
+    #[test]
     fn splice_ranges_must_be_disjoint() {
         // #725: the splice ranges resolved on the pristine brief
-        // must be disjoint — an overlap means a heading matched
-        // inline or a deeper heading, and applying the splices
+        // must be disjoint — an overlap means the resolved
+        // sections are inconsistent, and applying the splices
         // would panic or delete the wrong text.
-        assert!(check_ranges_disjoint(&[(0, 10), (10, 20), (30, 40)]).is_ok());
-        assert!(check_ranges_disjoint(&[(0, 10), (20, 30)]).is_ok());
+        assert!(check_ranges_disjoint(&[("a", 0, 10), ("b", 10, 20), ("c", 30, 40)]).is_ok());
+        assert!(check_ranges_disjoint(&[("a", 0, 10), ("b", 20, 30)]).is_ok());
         // Empty ranges never overlap, and ranges touching at a
         // point are disjoint.
-        assert!(check_ranges_disjoint(&[(5, 5), (5, 5)]).is_ok());
-        assert!(check_ranges_disjoint(&[(0, 10), (10, 10)]).is_ok());
+        assert!(check_ranges_disjoint(&[("a", 5, 5), ("b", 5, 5)]).is_ok());
+        assert!(check_ranges_disjoint(&[("a", 0, 10), ("b", 10, 10)]).is_ok());
         // A partial overlap, and a range nested inside another.
-        assert!(check_ranges_disjoint(&[(0, 10), (5, 15)]).is_err());
-        assert!(check_ranges_disjoint(&[(0, 20), (5, 10)]).is_err());
-        assert!(check_ranges_disjoint(&[(10, 20), (0, 10), (15, 25)]).is_err());
+        assert!(check_ranges_disjoint(&[("a", 0, 10), ("b", 5, 15)]).is_err());
+        assert!(check_ranges_disjoint(&[("a", 0, 20), ("b", 5, 10)]).is_err());
+        assert!(check_ranges_disjoint(&[("a", 10, 20), ("b", 0, 10), ("c", 15, 25)]).is_err());
+        // The error names the overlapping sections, not just
+        // the byte ranges, so a failure says which sections
+        // collided.
+        let err = check_ranges_disjoint(&[("Tools", 0, 10), ("Step 7", 5, 15)]).unwrap_err();
+        assert!(err.contains("Tools"), "{err}");
+        assert!(err.contains("Step 7"), "{err}");
     }
 
     #[test]
@@ -3964,6 +4031,30 @@ mod tests {
             "run-1",
             "default",
             Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        assert!(rendered.contains("1. **Branch from the devel project.**"));
+    }
+
+    #[test]
+    fn render_external_brief_ignores_inline_step_7_mention() {
+        // #725, external variant: same inline Step 7 mention
+        // inside the appendix — the subsection lookup matches
+        // a heading line too.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "### Step 7 (External)\n",
+            "See ### Step 7 (External) below.\n\n### Step 7 (External)\n",
+            1,
+        );
+        let rendered = render_external_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/config.yaml",
             "/srv/freshcrab/queue.json",
         )
         .unwrap();
