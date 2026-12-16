@@ -3095,27 +3095,10 @@ mod tests {
         // assert its stderr carries no stop-failure line. The child
         // runs exactly one test (--exact, qualified name) with
         // output uncaptured, so a log line would reach its stderr.
-        // The stdout assertion guards against a vacuous run (a
-        // filter matching nothing still exits 0).
-        let exe = std::env::current_exe().unwrap();
-        let out = std::process::Command::new(exe)
-            .arg("--exact")
-            .arg("live_executor::tests::stop_spawn_missing_container_is_silent")
-            .arg("--nocapture")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "silence test failed in child\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let stdout = String::from_utf8(out.stdout).unwrap();
-        assert!(
-            stdout.contains("1 passed"),
-            "child ran no test, stdout was: {stdout}"
+        // run_child_test asserts the child ran exactly one test,
+        // so a filter miss cannot pass vacuously.
+        let out = crate::test_support::run_child_test(
+            "live_executor::tests::stop_spawn_missing_container_is_silent",
         );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
@@ -3152,20 +3135,8 @@ mod tests {
         // assert its stderr carries the stop-failure line. The child
         // runs exactly one test (--exact, qualified name) with
         // output uncaptured, so the line reaches its stderr.
-        let exe = std::env::current_exe().unwrap();
-        let out = std::process::Command::new(exe)
-            .arg("--exact")
-            .arg("live_executor::tests::stop_spawn_other_kill_failure_is_logged")
-            .arg("--nocapture")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "log test failed in child\nstdout:\n{}\nstderr:\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+        let out = crate::test_support::run_child_test(
+            "live_executor::tests::stop_spawn_other_kill_failure_is_logged",
         );
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(
