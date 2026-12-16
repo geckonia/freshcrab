@@ -346,7 +346,7 @@ fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<()> {
         .open(dir.join(TEST_TMP_OWNERSHIP_LOCK))?;
     file.try_lock_exclusive()?;
     hold_test_tmp_lock(dir, file)?;
-    match std::fs::File::create_new(dir.join(TEST_TMP_OWNERSHIP_MARKER)) {
+    let outcome = match std::fs::File::create_new(dir.join(TEST_TMP_OWNERSHIP_MARKER)) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // The marker already exists: only a regular file proves
@@ -362,7 +362,11 @@ fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<()> {
             }
         }
         Err(e) => Err(e),
+    };
+    if outcome.is_err() {
+        release_test_tmp_lock(dir);
     }
+    outcome
 }
 
 /// Keep a flocked ownership lock for the process: the held lock is
@@ -370,6 +374,15 @@ fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<()> {
 /// lock is held is never reaped while the owner runs. Entries for
 /// directories that no longer exist are pruned, so the set stays
 /// bounded by the live dirs.
+/// Drop the held lock for `dir`, releasing its flock: used when
+/// marking fails after the lock was taken, so a retry sees the real
+/// failure instead of a directory owned by a live process.
+fn release_test_tmp_lock(dir: &Path) {
+    if let Ok(mut held) = HELD_TEST_TMP_LOCKS.lock() {
+        held.retain(|(path, _)| path != dir);
+    }
+}
+
 fn hold_test_tmp_lock(dir: &Path, file: std::fs::File) -> std::io::Result<()> {
     match HELD_TEST_TMP_LOCKS.lock() {
         Ok(mut held) => {
@@ -412,7 +425,9 @@ pub fn test_tmp_mark_owned(dir: &Path) -> std::io::Result<()> {
         let marker_ok = std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_MARKER))
             .map(|m| m.is_file())
             .unwrap_or(false);
-        let lock_ok = std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_LOCK)).is_ok();
+        let lock_ok = std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_LOCK))
+            .map(|m| m.is_file())
+            .unwrap_or(false);
         if marker_ok && lock_ok {
             return Ok(());
         }
@@ -499,7 +514,7 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
         }
     };
     hold_test_tmp_lock(dir, file)?;
-    match rustix::fs::openat(
+    let outcome = match rustix::fs::openat(
         &dirfd,
         TEST_TMP_OWNERSHIP_MARKER,
         rustix::fs::OFlags::WRONLY
@@ -520,7 +535,11 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
             }
         }
         Err(e) => Err(e.into()),
+    };
+    if outcome.is_err() {
+        release_test_tmp_lock(dir);
     }
+    outcome
 }
 
 /// Complete the marking of a leftover directory whose lock file
@@ -550,7 +569,7 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
         }
     };
     hold_test_tmp_lock(dir, file)?;
-    match std::fs::File::create_new(dir.join(TEST_TMP_OWNERSHIP_MARKER)) {
+    let outcome = match std::fs::File::create_new(dir.join(TEST_TMP_OWNERSHIP_MARKER)) {
         Ok(_) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             if dir_is_freshcrab_owned(dir) {
@@ -563,7 +582,11 @@ fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
             }
         }
         Err(e) => Err(e),
+    };
+    if outcome.is_err() {
+        release_test_tmp_lock(dir);
     }
+    outcome
 }
 
 /// Whether `dir` carries the ownership marker as a regular file:
@@ -1102,14 +1125,15 @@ fn entry_is_reapable(
 /// Remove one entry inside the directory `dirfd` names, through
 /// the handle, and report whether it is gone: a directory is
 /// opened without following a link, emptied first, proven still
-/// the entry just emptied, and only then unlinked; a file is
-/// opened without following a link and proven still the file just
-/// statted before it is unlinked. A failure anywhere leaves the
-/// entry in place and reports false, so the caller keeps the
-/// marker and the lock for a later sweep to retry.
+/// the entry just emptied, and only then unlinked; a non-directory
+/// entry is re-statted by name and proven still the entry just
+/// statted before it is unlinked — opening it to verify would
+/// refuse symlinks, sockets, and unreadable files and leave the
+/// directory unreapable. A failure anywhere leaves the entry in
+/// place and reports false, so the caller keeps the marker and the
+/// lock for a later sweep to retry.
 #[cfg(unix)]
 fn remove_tree_entry_at(dirfd: &rustix::fd::OwnedFd, name: &std::ffi::CString) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let Ok(meta) = rustix::fs::statat(
         dirfd,
         name.as_c_str(),
@@ -1147,26 +1171,23 @@ fn remove_tree_entry_at(dirfd: &rustix::fd::OwnedFd, name: &std::ffi::CString) -
         }
         rustix::fs::unlinkat(dirfd, name.as_c_str(), rustix::fs::AtFlags::REMOVEDIR).is_ok()
     } else {
-        // Open without blocking: a FIFO opens for reading only once
-        // a writer appears, and the swept directory's owner is dead
-        // — without NONBLOCK the sweep would hang the test binary.
-        // The fstat below proves the file is still the one statted,
-        // so the open is only ever used to verify, never to read.
-        let Ok(file) = rustix::fs::openat(
+        // Verify the entry is still the one statted, immediately
+        // before unlinking, by re-statting by name: a symlink, a
+        // socket, a device, or a file whose permissions deny opening
+        // cannot be opened to verify (NOFOLLOW fails ELOOP on a link,
+        // ENXIO on a socket), so opening would refuse the removal and
+        // leave the directory unreapable — and opening a FIFO for
+        // reading would hang until a writer appears. The unlink only
+        // ever removes the name, never follows it, so the re-stat is
+        // the whole proof.
+        let Ok(now) = rustix::fs::statat(
             dirfd,
             name.as_c_str(),
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::NOFOLLOW
-                | rustix::fs::OFlags::NONBLOCK
-                | rustix::fs::OFlags::CLOEXEC,
-            rustix::fs::Mode::empty(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
         ) else {
             return false;
         };
-        let Ok(fmeta) = std::fs::File::from(file).metadata() else {
-            return false;
-        };
-        if meta.st_dev != fmeta.dev() || meta.st_ino != fmeta.ino() {
+        if now.st_dev != meta.st_dev || now.st_ino != meta.st_ino {
             return false;
         }
         rustix::fs::unlinkat(dirfd, name.as_c_str(), rustix::fs::AtFlags::empty()).is_ok()
@@ -4436,9 +4457,10 @@ mod tests {
         assert!(!dead.exists(), "repaired dir was not reaped on retry");
     }
 
-    /// A FIFO inside a stale marked directory does not hang the
-    /// sweep: the file branch opens entries without blocking, so a
-    /// dead owner's FIFO is unlinked like any other file.
+    /// A FIFO inside a stale marked directory is unlinked: the
+    /// removal verifies by re-statting by name, never opening the
+    /// entry, so a dead owner's FIFO is removed like any other file
+    /// instead of hanging the sweep waiting for a writer.
     #[test]
     #[cfg(unix)]
     fn sweep_reaps_a_stale_dir_containing_a_fifo() {
@@ -4458,6 +4480,63 @@ mod tests {
             TEST_TMP_PID_DIR_MAX_AGE,
         );
         assert!(!dead.exists(), "stale dir containing a FIFO was not reaped");
+    }
+
+    /// A symlink inside a stale marked directory is unlinked, and
+    /// its target is left alone: the removal verifies by re-statting
+    /// by name, and opening a link to verify would refuse it and
+    /// leave the directory unreapable.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_reaps_a_stale_dir_containing_a_symlink() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let dead = owned_dir_under(root, &i32::MAX.to_string());
+        let target = root.join("link-target");
+        std::fs::write(&target, "not ours").unwrap();
+        std::os::unix::fs::symlink(&target, dead.join("link")).unwrap();
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(
+            !dead.exists(),
+            "stale dir containing a symlink was not reaped"
+        );
+        assert!(
+            target.exists(),
+            "sweep followed the symlink and removed its target"
+        );
+    }
+
+    /// A file whose permissions deny opening is still unlinked: the
+    /// removal verifies by re-statting by name, never opening the
+    /// file, so an unreadable file does not leave the directory
+    /// unreapable.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_reaps_a_stale_dir_containing_an_unreadable_file() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let dead = owned_dir_under(root, &i32::MAX.to_string());
+        let unreadable = dead.join("secret");
+        std::fs::write(&unreadable, "x").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(
+            !dead.exists(),
+            "stale dir containing an unreadable file was not reaped"
+        );
     }
 
     /// A subdir named with this process's own pid is a recycled pid
