@@ -3082,6 +3082,16 @@ mod tests {
                 )),
                 "{rendered}"
             );
+            // The second checkout is a separate command from
+            // the branch checkout above: assert it on its own,
+            // or a devel checkout that reverted to the raw
+            // package would pass the test unnoticed.
+            assert!(
+                rendered.contains(&format!(
+                    "geectl checkout <devel project> '{quoted_package}'"
+                )),
+                "{rendered}"
+            );
             assert!(
                 rendered.contains(&format!("<devel project, : as %3A>/{quoted_package}'")),
                 "{rendered}"
