@@ -891,12 +891,14 @@ pub(crate) struct BudgetTake {
 /// that one instant — the snapshot comes from the observer's
 /// single-date-read seam (`Observer::snapshot_at`) on the day of
 /// `now`, never from a fresh `today_utc()` read — so the spend
-/// and allowances and the stamp can never straddle midnight. The
-/// caller captures the instant once and both halves of a
-/// publication share it (see `publish`).
+/// and allowances and the stamp can never straddle midnight, and
+/// the reservation expiry is read at the same instant, so the
+/// snapshot can never straddle a lease expiry either. The caller
+/// captures the instant once and both halves of a publication
+/// share it (see `publish`).
 fn take_budget_at(observer: &Observer, now: u64) -> BudgetTake {
     BudgetTake {
-        snapshot: observer.snapshot_at(civil_from_days(day_of_epoch(now) as i64)),
+        snapshot: observer.snapshot_at(civil_from_days(day_of_epoch(now) as i64), now),
         degraded: observer.degraded().map(|e| e.0.clone()),
         at: now,
     }

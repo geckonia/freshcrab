@@ -1167,16 +1167,20 @@ impl Observer {
     /// The handoff record carries this remainder, so the dispatcher
     /// can refuse a re-spawn that cannot fit it.
     pub fn remaining_daily_tokens(&self) -> Option<u64> {
-        self.remaining_daily_tokens_at(today_utc())
+        let now = now_unix();
+        self.remaining_daily_tokens_at(civil_from_days((now / 86_400) as i64), now)
     }
 
     /// The tokens left in today's allowance for one captured
-    /// date: the single-date-read seam, as for
-    /// `daily_allowance_tokens_at`.
-    fn remaining_daily_tokens_at(&self, today: (u32, u32, u32)) -> Option<u64> {
+    /// date and instant: the single-date-read seam, as for
+    /// `daily_allowance_tokens_at`, with the reservation expiry
+    /// read at the same captured instant, never a fresh clock
+    /// read — so the remainder cannot straddle a lease expiry
+    /// mid-read.
+    fn remaining_daily_tokens_at(&self, today: (u32, u32, u32), now: u64) -> Option<u64> {
         let allowance = self.daily_allowance_tokens_at(today)?;
         let (spent, _) = self.spent_today_at(today);
-        let (reserved, _) = self.reserved();
+        let (reserved, _) = self.reserved_at(now);
         Some(allowance.saturating_sub(spent.saturating_add(reserved)))
     }
 
@@ -1187,16 +1191,20 @@ impl Observer {
     /// it — the money allowance binds first when the model is
     /// expensive.
     pub fn remaining_daily_micros(&self) -> Option<u64> {
-        self.remaining_daily_micros_at(today_utc())
+        let now = now_unix();
+        self.remaining_daily_micros_at(civil_from_days((now / 86_400) as i64), now)
     }
 
     /// The micro-dollars left in today's allowance for one captured
-    /// date: the single-date-read seam, as for
-    /// `daily_allowance_micros_at`.
-    fn remaining_daily_micros_at(&self, today: (u32, u32, u32)) -> Option<u64> {
+    /// date and instant: the single-date-read seam, as for
+    /// `daily_allowance_micros_at`, with the reservation expiry
+    /// read at the same captured instant, never a fresh clock
+    /// read — so the remainder cannot straddle a lease expiry
+    /// mid-read.
+    fn remaining_daily_micros_at(&self, today: (u32, u32, u32), now: u64) -> Option<u64> {
         let allowance = self.daily_allowance_micros_at(today)?;
         let (_, spent) = self.spent_today_at(today);
-        let (_, reserved) = self.reserved();
+        let (_, reserved) = self.reserved_at(now);
         Some(allowance.saturating_sub(spent.saturating_add(reserved)))
     }
 
@@ -1221,7 +1229,8 @@ impl Observer {
     /// The status snapshot: the money control for the current
     /// month (see `BudgetSnapshot`).
     pub fn snapshot(&self) -> BudgetSnapshot {
-        self.snapshot_at(today_utc())
+        let now = now_unix();
+        self.snapshot_at(civil_from_days((now / 86_400) as i64), now)
     }
 
     /// The degradation, if the ledger could not be saved: a
@@ -1232,14 +1241,18 @@ impl Observer {
         self.degraded.as_ref()
     }
 
-    /// The status snapshot for one captured date: the
-    /// single-date-read seam — the caller captures today once,
-    /// so the month, the spend, and the allowances it reports
-    /// cannot straddle a midnight boundary. The web UI's budget
-    /// take calls this with the day of the publication's one
-    /// captured instant (see `take_budget_at`), never with a
-    /// fresh `today_utc()` read.
-    pub(crate) fn snapshot_at(&self, today: (u32, u32, u32)) -> BudgetSnapshot {
+    /// The status snapshot for one captured date and instant:
+    /// the single-date-read seam — the caller captures today
+    /// once, so the month, the spend, and the allowances it
+    /// reports cannot straddle a midnight boundary, and the
+    /// reservation expiry is read at the same captured instant
+    /// (see `reserved_at`), never a fresh clock read, so the
+    /// snapshot cannot straddle a lease expiry either. The web
+    /// UI's budget take calls this with the day and the instant
+    /// of the publication's one captured instant (see
+    /// `take_budget_at`), never with a fresh `today_utc()` or
+    /// `now_unix()` read.
+    pub(crate) fn snapshot_at(&self, today: (u32, u32, u32), now: u64) -> BudgetSnapshot {
         let spent_month = self.spent_in_current_month_at(today);
         BudgetSnapshot {
             month: month_key(today.0, today.1),
@@ -1250,7 +1263,7 @@ impl Observer {
                 self.daily_allowance_tokens_at(today),
                 self.daily_allowance_micros_at(today),
             ),
-            reserved: self.reserved(),
+            reserved: self.reserved_at(now),
             pacing: (
                 self.settings
                     .token_cap
@@ -1315,9 +1328,19 @@ impl Observer {
 
     /// Reserved but not yet spent: (raw tokens, micro-dollars).
     /// Expired holds are not counted: a leaked reservation stops
-    /// shrinking the allowance at the end of its lease.
+    /// shrinking the allowance at the end of its lease. Reads
+    /// the clock once, for callers with no captured instant;
+    /// callers that captured one use `reserved_at`.
     pub fn reserved(&self) -> (u64, u64) {
-        let now = now_unix();
+        self.reserved_at(now_unix())
+    }
+
+    /// Reserved but not yet spent at one captured instant:
+    /// (raw tokens, micro-dollars). The expiry of every hold is
+    /// calculated at `now`, never at a fresh clock read, so a
+    /// snapshot or remainder taken at a captured instant cannot
+    /// straddle a lease expiry mid-read.
+    pub fn reserved_at(&self, now: u64) -> (u64, u64) {
         self.reservations
             .iter()
             .filter(|r| !r.is_expired(now))
@@ -1394,12 +1417,16 @@ impl Observer {
         // Today, captured once for the whole check: the rollover,
         // the spend read, and both allowances all see the same
         // date, so the gate cannot straddle a midnight boundary.
+        // The epoch is captured once too: the prune and the
+        // reservation read see the same instant, so the gate
+        // cannot straddle a lease expiry either.
         let today = today_utc();
+        let now = now_unix();
         self.maybe_rollover_at(today)?;
-        self.prune_expired_reservations(now_unix());
+        self.prune_expired_reservations(now);
         let estimate_micros = self.cost_of(model, estimate)?;
         let (spent_tokens, spent_micros) = self.spent_in_current_month_at(today);
-        let (reserved_tokens, reserved_micros) = self.reserved();
+        let (reserved_tokens, reserved_micros) = self.reserved_at(now);
         let (month_tokens, month_micros) = projected_spend(
             (spent_tokens, spent_micros),
             (reserved_tokens, reserved_micros),
@@ -1457,7 +1484,7 @@ impl Observer {
             model: model.to_string(),
             estimate,
             estimate_micros,
-            created_secs: now_unix(),
+            created_secs: now,
         };
         self.next_reservation += 1;
         self.reservations.push(reservation.clone());
@@ -2292,13 +2319,16 @@ mod tests {
         let mut observer = observer_in(dir.path(), s);
         let today = clock.today();
         let allowance = observer.daily_allowance_tokens_at(today).unwrap();
-        assert_eq!(observer.remaining_daily_tokens_at(today), Some(allowance));
+        assert_eq!(
+            observer.remaining_daily_tokens_at(today, now_unix()),
+            Some(allowance)
+        );
         // A live reservation counts against the remainder.
         let BudgetDecision::Proceed(reservation) = observer.check_action_unit().unwrap() else {
             panic!("expected a reservation");
         };
         assert_eq!(
-            observer.remaining_daily_tokens_at(today),
+            observer.remaining_daily_tokens_at(today, now_unix()),
             Some(allowance - 30)
         );
         // Committing converts the hold into spend. Today's spend
@@ -2317,7 +2347,7 @@ mod tests {
         assert_eq!(observer.reserved(), (0, 0));
         assert_eq!(observer.spent_today_at(today).0, 30);
         assert_eq!(
-            observer.remaining_daily_tokens_at(today),
+            observer.remaining_daily_tokens_at(today, now_unix()),
             Some(observer.daily_allowance_tokens_at(today).unwrap() - 30)
         );
         // Uncapped: no allowance, no remainder.
@@ -2343,14 +2373,17 @@ mod tests {
         let mut observer = observer_in(dir.path(), s);
         let today = clock.today();
         let allowance = observer.daily_allowance_micros_at(today).unwrap();
-        assert_eq!(observer.remaining_daily_micros_at(today), Some(allowance));
+        assert_eq!(
+            observer.remaining_daily_micros_at(today, now_unix()),
+            Some(allowance)
+        );
         // A live reservation counts against the remainder: 20 in
         // at 1 micro each + 10 out at 2 micros.
         let BudgetDecision::Proceed(reservation) = observer.check_action_unit().unwrap() else {
             panic!("expected a reservation");
         };
         assert_eq!(
-            observer.remaining_daily_micros_at(today),
+            observer.remaining_daily_micros_at(today, now_unix()),
             Some(allowance - 40)
         );
         // Committing converts the hold into spend. Today's spend
@@ -2369,7 +2402,7 @@ mod tests {
         assert_eq!(observer.reserved(), (0, 0));
         assert_eq!(observer.spent_today_at(today).1, 40);
         assert_eq!(
-            observer.remaining_daily_micros_at(today),
+            observer.remaining_daily_micros_at(today, now_unix()),
             Some(observer.daily_allowance_micros_at(today).unwrap() - 40)
         );
         // Uncapped: no allowance, no remainder.
@@ -2476,7 +2509,7 @@ mod tests {
             Some(money_allowance)
         );
         assert_eq!(
-            observer.remaining_daily_tokens_at(today),
+            observer.remaining_daily_tokens_at(today, now_unix()),
             Some(allowance - 5_000)
         );
         // The gate spends the full allowance: exactly the
@@ -2554,7 +2587,7 @@ mod tests {
             let reloaded =
                 Observer::load(&settings(300_000, 3_000_000_000), &queue_path, &dry).unwrap();
             assert_eq!(
-                reloaded.remaining_daily_tokens_at(today),
+                reloaded.remaining_daily_tokens_at(today, now_unix()),
                 Some(allowance - 12_000),
                 "round {_round}: both overlapping spends must land"
             );
@@ -2618,7 +2651,7 @@ mod tests {
         let clock = PinnedToday::pin();
         let observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
         let today = clock.today();
-        let snapshot = observer.snapshot_at(today);
+        let snapshot = observer.snapshot_at(today, now_unix());
         assert_eq!(snapshot.month, month_key(today.0, today.1));
         assert_eq!(
             snapshot.spent_month,
@@ -2633,13 +2666,92 @@ mod tests {
             )
         );
         assert_eq!(
-            observer.remaining_daily_tokens_at(today),
+            observer.remaining_daily_tokens_at(today, now_unix()),
             Some(
                 observer
                     .daily_allowance_tokens_at(today)
                     .unwrap()
                     .saturating_sub(observer.spent_today_at(today).0)
             )
+        );
+    }
+
+    #[test]
+    fn snapshot_reservation_expiry_ignores_a_later_render_clock() {
+        // #759, discriminating test: the render clock moves past
+        // the lease expiry between the capture and the snapshot
+        // read, but the snapshot still counts the reservation —
+        // its expiry is the captured epoch, not the clock at
+        // render time. Before the fix `reserved()` re-read the
+        // clock, so the moved clock excluded it.
+        let dir = tmpdir();
+        let clock = PinnedToday::pin();
+        let today = clock.today();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let estimate = TokenUsage {
+            input: 1_000,
+            output: 500,
+        };
+        let BudgetDecision::Proceed(reservation) = observer
+            .check(BudgetClient::Obs, "test-model", estimate)
+            .unwrap()
+        else {
+            panic!("expected a reservation");
+        };
+        let granted = reservation.created_secs;
+        // Move the render clock to the expiry instant: one
+        // `now_unix()` read advances the pinned clock by the
+        // armed step and returns the pre-advance instant.
+        let _tick = PinnedEpochTick::arm(RESERVATION_TTL_SECS);
+        let _ = now_unix();
+        // The render clock really moved: this read returns the
+        // pre-advance instant, granted + TTL, so the arm advanced
+        // the clock by exactly the TTL. The snapshot below takes
+        // its instant explicitly, so where the clock rests after
+        // this read does not matter.
+        assert_eq!(now_unix(), granted + RESERVATION_TTL_SECS);
+        assert_eq!(
+            observer
+                .snapshot_at(today, granted + RESERVATION_TTL_SECS - 1)
+                .reserved,
+            (1_500, 2_000)
+        );
+    }
+
+    #[test]
+    fn snapshot_reservation_expiry_is_pinned_to_the_captured_epoch() {
+        // #759: the snapshot's reservation expiry is calculated
+        // at the captured epoch, not at render time. A snapshot
+        // taken just before a reservation's lease runs out still
+        // counts it; a snapshot taken at expiry excludes it — and
+        // the day, the spend and the allowances all come from the
+        // same captured instant.
+        let dir = tmpdir();
+        let clock = PinnedToday::pin();
+        let today = clock.today();
+        let mut observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
+        let estimate = TokenUsage {
+            input: 1_000,
+            output: 500,
+        };
+        let BudgetDecision::Proceed(reservation) = observer
+            .check(BudgetClient::Obs, "test-model", estimate)
+            .unwrap()
+        else {
+            panic!("expected a reservation");
+        };
+        let granted = reservation.created_secs;
+        assert_eq!(
+            observer
+                .snapshot_at(today, granted + RESERVATION_TTL_SECS - 1)
+                .reserved,
+            (1_500, 2_000)
+        );
+        assert_eq!(
+            observer
+                .snapshot_at(today, granted + RESERVATION_TTL_SECS)
+                .reserved,
+            (0, 0)
         );
     }
 
@@ -4620,7 +4732,7 @@ mod tests {
             )
             .unwrap();
         let today = clock.today();
-        let snapshot = observer.snapshot_at(today);
+        let snapshot = observer.snapshot_at(today, now_unix());
         let (year, month, _) = today;
         assert_eq!(snapshot.month, month_key(year, month));
         // Recorded: 800_000 in (800_000 micros) + 400_000 out
@@ -5025,7 +5137,7 @@ mod tests {
             )
             .unwrap();
         observer.ledger.month = "2020-01".to_string();
-        let snapshot = observer.snapshot_at(clock.today());
+        let snapshot = observer.snapshot_at(clock.today(), now_unix());
         assert_eq!(snapshot.attribution_today.len(), 1);
         assert!(snapshot.attribution_month.is_empty());
     }
