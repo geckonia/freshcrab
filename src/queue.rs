@@ -827,11 +827,11 @@ pub struct ReclaimReport {
     pub cleared_handover_paths: Vec<(String, String)>,
 }
 
-/// One deferred run-worktree cleanup: a Muse spawn cleared
-/// while its run was not yet confirmed terminal (see
-/// `Queue::clear_spawn_for`). The cache deletion waits until the
-/// watcher reports the terminal stop; the reclaim sweep
-/// re-checks the handover file each cycle (see
+/// One deferred run-worktree cleanup: a Muse spawn whose cache
+/// deletion could not finish when it was cleared (see
+/// `Queue::clear_spawn_for`) — an unconfirmed handover, a failed
+/// deletion, or a failed data-dir resolution. The reclaim sweep
+/// retries it each cycle (see
 /// `Queue::sweep_pending_target_cleanups`). Persisted with the
 /// store, so a restart does not lose the deferral — the list is
 /// daemon-owned, never written by the heartbeat CLI.
@@ -1631,6 +1631,18 @@ pub struct QueueEntry {
     /// Queue files without a `spawn_record` field load with `None`.
     #[serde(default)]
     pub spawn_record: Option<SpawnRecord>,
+    /// When the daemon last revoked this entry's handover (epoch
+    /// seconds, like `updated_at`): the start of the bounded
+    /// attestation window a fresh revoke keeps open (see
+    /// `ATTESTATION_WINDOW_SECS`). A completion landing just after
+    /// the revoke probe still reaches collect while the window
+    /// runs; past it the spawn may be cleared. Set by reclaim on
+    /// the first park after a revoke with no sidecar, cleared
+    /// whenever the spawn is cleared or replaced. None when the
+    /// handover was never revoked or no spawn is recorded.
+    /// Queue files without a `revoked_at` field load with `None`.
+    #[serde(default)]
+    pub revoked_at: Option<String>,
     /// The append-only per-entry event journal (#632): board
     /// transitions recorded through `freshcrab event`, escalations,
     /// decisions, and claims, oldest first, capped at
@@ -1913,6 +1925,7 @@ impl QueueEntry {
             testing_graduation_streak: 0,
             testing_graduated: false,
             spawn_record: None,
+            revoked_at: None,
             events: Vec::new(),
             escalation_notified: None,
             escalation_pending: None,
@@ -2705,8 +2718,9 @@ struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
     #[serde(default)]
     last_cycle_dispatch: Option<LastCycleDispatch>,
     /// The deferred run-worktree cleanups (see
-    /// `PendingTargetCleanup`): runs cleared while unconfirmed.
-    /// Queue files without the field load with none.
+    /// `PendingTargetCleanup`): runs whose cache deletion could
+    /// not finish when the spawn was cleared. Queue files
+    /// without the field load with none.
     #[serde(default)]
     pending_target_cleanups: Vec<PendingTargetCleanup>,
 }
@@ -2856,9 +2870,11 @@ pub struct Queue {
     /// Persisted with the store (see `QueueStoreFile`).
     last_cycle_dispatch: Option<LastCycleDispatch>,
     /// The deferred run-worktree cleanups (see
-    /// `PendingTargetCleanup`): runs cleared while their handover
-    /// was not yet terminal, waiting for the reclaim sweep.
-    /// Persisted with the store (see `QueueStoreFile`).
+    /// `PendingTargetCleanup`): runs whose cache deletion could
+    /// not finish when the spawn was cleared — an unconfirmed
+    /// handover, a failed deletion, or a failed data-dir
+    /// resolution — waiting for the reclaim sweep. Persisted
+    /// with the store (see `QueueStoreFile`).
     pending_target_cleanups: Vec<PendingTargetCleanup>,
     /// Daily-SR-cap slots the dispatcher has reserved for handoffs
     /// this run. In-memory only, never persisted (see
@@ -4192,11 +4208,19 @@ impl Queue {
 
     /// Map a handover revoke outcome to the takeover refusal it
     /// carries, if any: a completed or failed run stays parked for
-    /// collect, a permanently unreadable file stays for triage, a
-    /// transient failure stays for the next cycle. One mapping for
-    /// both the read-only inspect and the live revoke, so the two
-    /// never drift apart; a revocable or gone file carries no
-    /// refusal.
+    /// collect, a revoked run with an unattested completion stays
+    /// parked for watcher attestation, a permanently unreadable
+    /// file stays for triage, a transient failure stays for the
+    /// next cycle. One mapping for both the read-only inspect and
+    /// the live revoke, so the two never drift apart — except the
+    /// revoked-with-completion and revoked-with-unusable-completion
+    /// arms, which only the live revoke reports (the inspect never
+    /// checks for a sidecar), so a dry-run eligibility check passes
+    /// the entry and the live reconcile refuses it; the live path
+    /// is the enforcement point. A plain revoked handover is
+    /// likewise live-only: the reconcile refuses it inside the
+    /// attestation window and only takes over past it. A revocable
+    /// or gone file carries no refusal.
     fn handover_takeover_refusal(
         package: &str,
         path: &str,
@@ -4208,6 +4232,12 @@ impl Queue {
             ))),
             Ok(Some(crate::handover::RevokeOutcome::Failed)) => Err(QueueError(format!(
                 "cannot take over {package}: its handover already failed and awaits collection; run collect or reclaim first"
+            ))),
+            Ok(Some(crate::handover::RevokeOutcome::RevokedWithCompletion)) => Err(QueueError(format!(
+                "cannot take over {package}: its handover was revoked with an unattested completion and awaits watcher attestation; run reclaim first"
+            ))),
+            Ok(Some(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion)) => Err(QueueError(format!(
+                "cannot take over {package}: its handover was revoked with an unusable completion sidecar and awaits triage; run reclaim first"
             ))),
             Ok(Some(_)) | Ok(None) => Ok(()),
             Err(e) if e.is_permanent() => Err(QueueError(format!(
@@ -4226,12 +4256,15 @@ impl Queue {
     /// finished handover stays parked for collect, an
     /// unreconciled action intent stays for the reclaim cycle,
     /// and an unreadable handover stays for triage or retry —
-    /// without revoking, clearing, or dropping anything. A
-    /// dry-run claim or event reports those refusals like the
-    /// live path; only the revoke, the spawn clear, and the lock
-    /// drop are live-only. Returns `true` when a stale lock is
-    /// present and may be taken over, `false` when no stale lock
-    /// is present.
+    /// without revoking, clearing, or dropping anything, except
+    /// a revoked handover — with an unattested or unusable
+    /// completion, or inside the attestation window — which only
+    /// the live revoke reports and the live reconcile refuses.
+    /// A dry-run claim or event reports those refusals
+    /// like the live path; only the revoke, the spawn clear, and
+    /// the lock drop are live-only. Returns `true` when a stale
+    /// lock is present and may be taken over, `false` when no
+    /// stale lock is present.
     fn stale_takeover_eligible(
         &self,
         package: &str,
@@ -4268,7 +4301,9 @@ impl Queue {
             )));
         }
         if let Some(path) = self.spawn_handover_path_for(package, instance) {
-            let outcome = crate::handover::inspect_handover_for_revoke(std::path::Path::new(&path));
+            let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
+            let outcome =
+                crate::handover::inspect_handover_for_revoke(std::path::Path::new(&path), &run_id);
             Self::handover_takeover_refusal(package, &path, outcome)?;
         }
         Ok(true)
@@ -4287,11 +4322,14 @@ impl Queue {
     /// a completed or failed run keeps its record for collect, a
     /// permanently unreadable one stays for reclaim's triage, and
     /// a transient revoke failure leaves the entry for the next
-    /// cycle. Only a revoked, removed, or gone handover clears
-    /// the spawn and drops the lock. The eligibility runs in
-    /// dry-run too (see `stale_takeover_eligible`); the gate
-    /// below guards only the revoke, the spawn clear, and the
-    /// lock drop.
+    /// cycle. Only a revoked handover without a completion
+    /// sidecar past the attestation window, a removed, or a gone
+    /// handover clears the spawn and drops the lock — inside the
+    /// window the takeover refuses like the reclaim parks, so a
+    /// completion landing after the probe still reaches collect.
+    /// The eligibility runs in dry-run too
+    /// (see `stale_takeover_eligible`); the gate below guards
+    /// only the revoke, the spawn clear, and the lock drop.
     pub fn reconcile_stale_lock_for(
         &mut self,
         package: &str,
@@ -4308,9 +4346,28 @@ impl Queue {
         }
         if let Some(path) = self.spawn_handover_path_for(package, instance) {
             let reason = "reclaimed for takeover by a new claim";
+            let run_id = self.spawn_run_id_for(package, instance).unwrap_or_default();
             let outcome =
-                crate::handover::revoke_handover_file(std::path::Path::new(&path), reason);
-            Self::handover_takeover_refusal(package, &path, outcome.map(Some))?;
+                crate::handover::revoke_handover_file(std::path::Path::new(&path), &run_id, reason);
+            match outcome {
+                Ok(crate::handover::RevokeOutcome::Revoked) => {
+                    // A revoked handover with no sidecar at the
+                    // probe is the same race reclaim guards: a
+                    // completion landing just after the probe
+                    // must still reach collect, so the takeover
+                    // waits out the attestation window like the
+                    // reclaim does instead of clearing the spawn
+                    // in the same cycle as the revoke. Past the
+                    // window the run never finished and the
+                    // takeover proceeds.
+                    if self.park_revoked_for_attestation(package, instance, now, dry_run)? {
+                        return Err(QueueError(format!(
+                            "cannot take over {package}: its handover was revoked and awaits watcher attestation for the attestation window; run reclaim first"
+                        )));
+                    }
+                }
+                other => Self::handover_takeover_refusal(package, &path, other.map(Some))?,
+            }
         }
         // The spawn record clears with the lock, like the reclaim
         // arms: a lingering record would refuse the next spawn
@@ -4331,8 +4388,11 @@ impl Queue {
     /// filing may be pending, a stale lock must be takeable (see
     /// `stale_takeover_eligible`), and a lock held by another
     /// live holder refuses — the same refusals the live
-    /// transition enforces, checked before the dry-run gate so a
-    /// dry-run claim or event reports them.
+    /// transition enforces, except a revoked handover — with an
+    /// unattested or unusable completion, or inside the
+    /// attestation window — which only the live revoke reports
+    /// and the live transition refuses — checked before the
+    /// dry-run gate so a dry-run claim or event reports them.
     fn working_transition_eligible(
         &self,
         package: &str,
@@ -5215,7 +5275,44 @@ impl Queue {
             )));
         }
         entry.spawn_record = Some(spawn);
+        // A fresh spawn supersedes any earlier revoke: its window
+        // starts from its own revoke, never from a previous run's.
+        entry.revoked_at = None;
         entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// Restore a spawn record cleared by `clear_spawn_for` after
+    /// a routing failure that mutated nothing (see
+    /// `route_and_clear_spawn` in pipeline.rs): the spawn comes
+    /// back together with the revocation timestamp the clear
+    /// took, so the attestation window keeps running from the
+    /// original revoke instead of restarting. `record_spawn_for`
+    /// alone cannot do this: a fresh spawn supersedes any earlier
+    /// revoke and clears `revoked_at`, so restoring through it
+    /// would lose the deadline. In dry-run, logs the would-do
+    /// and changes nothing, like every other queue mutator.
+    pub fn restore_spawn_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        spawn: SpawnRecord,
+        revoked_at: Option<String>,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("restore spawn for {package}")) {
+            return Ok(());
+        }
+        self.record_spawn_for(package, instance, spawn, dry_run)?;
+        if let Some(revoked_at) = revoked_at {
+            let entry = self
+                .entries
+                .iter_mut()
+                .find(|e| e.matches_identity(package, instance))
+                .ok_or_else(|| Self::no_entry_error(package, instance))?;
+            entry.revoked_at = Some(revoked_at);
+            entry.updated_at = now_iso();
+        }
         Ok(())
     }
 
@@ -5250,6 +5347,10 @@ impl Queue {
         let Some(spawn) = entry.spawn_record.take() else {
             return Ok(None);
         };
+        // The spawn is gone, so the attestation window is moot:
+        // a later spawn starts its own window from its own
+        // revoke, never from this run's.
+        entry.revoked_at = None;
         entry.updated_at = now_iso();
         // A cleared Muse spawn's worktree is dead: the run id
         // is never reused (see `new_run_id`), so no later run
@@ -5312,17 +5413,41 @@ impl Queue {
                             // and deletes the cache then, instead
                             // of leaking it forever.
                             if let Some(path) = &spawn.handover_path {
-                                self.record_pending_target_cleanup(&spawn.run_id, path);
+                                self.record_pending_target_cleanup(
+                                    &spawn.run_id,
+                                    path,
+                                    "target deletion failed",
+                                );
                             }
                         }
                     }
-                    Err(e) => eprintln!(
-                        "failed to clean run worktree target for {}: {e}",
-                        spawn.run_id
-                    ),
+                    Err(e) => {
+                        eprintln!(
+                            "failed to clean run worktree target for {}: {e}",
+                            spawn.run_id
+                        );
+                        // A data-dir resolution failure is transient:
+                        // keep the retry instead of dropping the
+                        // cleanup — the sweep re-resolves the dir
+                        // next cycle and deletes the cache then.
+                        // Without the entry the cache would leak:
+                        // the spawn is already taken, so nothing
+                        // else re-checks it.
+                        if let Some(path) = &spawn.handover_path {
+                            self.record_pending_target_cleanup(
+                                &spawn.run_id,
+                                path,
+                                "data-dir resolution failed",
+                            );
+                        }
+                    }
                 }
             } else if let Some(path) = &spawn.handover_path {
-                self.record_pending_target_cleanup(&spawn.run_id, path);
+                self.record_pending_target_cleanup(
+                    &spawn.run_id,
+                    path,
+                    "handover not yet terminal",
+                );
             } else {
                 eprintln!(
                     "keeping run worktree target for run {}: no handover file to confirm terminality",
@@ -5334,19 +5459,21 @@ impl Queue {
     }
 
     /// The deferred run-worktree cleanups waiting for the reclaim
-    /// sweep: one entry per Muse run cleared while its handover
-    /// was not yet terminal. Test-only: production code reads the
-    /// field directly in the sweep.
+    /// sweep: one entry per Muse run whose cache deletion could
+    /// not finish when the spawn was cleared. Test-only:
+    /// production code reads the field directly in the sweep.
     #[cfg(test)]
     pub(crate) fn pending_target_cleanups(&self) -> &[PendingTargetCleanup] {
         &self.pending_target_cleanups
     }
 
     /// Record a deferred run-worktree cleanup: the run's cache
-    /// deletion waits until the watcher reports the terminal stop
-    /// (see `sweep_pending_target_cleanups`). One entry per run
-    /// id — a run is recorded once, however many clears name it.
-    fn record_pending_target_cleanup(&mut self, run_id: &str, handover_path: &str) {
+    /// deletion could not finish now, so the sweep retries it
+    /// next cycle (see `sweep_pending_target_cleanups`). One
+    /// entry per run id — a run is recorded once, however many
+    /// clears name it. The reason names why it deferred, so the
+    /// log line states the actual cause on every path.
+    fn record_pending_target_cleanup(&mut self, run_id: &str, handover_path: &str, reason: &str) {
         if self
             .pending_target_cleanups
             .iter()
@@ -5358,17 +5485,15 @@ impl Queue {
             run_id: run_id.to_string(),
             handover_path: handover_path.to_string(),
         });
-        eprintln!(
-            "deferring run worktree target cleanup for run {run_id}: handover not yet terminal"
-        );
+        eprintln!("deferring run worktree target cleanup for run {run_id}: {reason}");
     }
 
     /// Sweep the deferred run-worktree cleanups (see
-    /// `clear_spawn_for`): a run whose cache deletion deferred
-    /// because its handover was not yet terminal is re-checked
-    /// here, once per reclaim cycle. A run the watcher has
-    /// since stopped (`failed`, `completed`, `collected`, or its
-    /// file gone) has its `target/` deleted and leaves the list;
+    /// `clear_spawn_for`): a run whose cache deletion could not
+    /// finish when the spawn was cleared is re-checked here, once
+    /// per reclaim cycle. A run the watcher has since stopped
+    /// (`failed`, `completed`, `collected`, or its file gone)
+    /// has its `target/` deleted and leaves the list;
     /// a run still unconfirmed stays pending — the cache leaks
     /// rather than racing a live build, and a permanently
     /// unreadable file never cleans up (it stays for human
@@ -5427,6 +5552,111 @@ impl Queue {
         self.find_for(package, instance)
             .and_then(|entry| entry.spawn_record.as_ref())
             .and_then(|spawn| spawn.handover_path.clone())
+    }
+
+    /// The run id of the entry's live-executor spawn, if one is
+    /// recorded: the expected run every revoke read checks its
+    /// handover file against. `None` when no spawn is recorded.
+    pub fn spawn_run_id_for(&self, package: &str, instance: &str) -> Option<String> {
+        self.find_for(package, instance)
+            .and_then(|entry| entry.spawn_record.as_ref())
+            .map(|spawn| spawn.run_id.clone())
+    }
+
+    /// When the entry's handover was last revoked (epoch seconds),
+    /// if the attestation window is running for it: an unparsable
+    /// value reads as no window, so the next reclaim starts a
+    /// fresh one instead of clearing a spawn on a corrupt clock.
+    fn revoked_at_for(&self, package: &str, instance: &str) -> Option<u64> {
+        self.find_for(package, instance)
+            .and_then(|entry| entry.revoked_at.as_deref())
+            .and_then(|at| at.parse::<u64>().ok())
+    }
+
+    /// Record the revoke time that starts the attestation window
+    /// for the (package, instance) pair. In dry-run, logs the
+    /// would-do and changes nothing, like every other queue
+    /// mutator. The cycle-end save persists it, so the window
+    /// survives daemon restarts.
+    fn set_revoked_at_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("record revoke time for {package}")) {
+            return Ok(());
+        }
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+            .ok_or_else(|| Self::no_entry_error(package, instance))?;
+        entry.revoked_at = Some(now.to_string());
+        entry.updated_at = now_iso();
+        Ok(())
+    }
+
+    /// How long the attestation wait for a revoked run with an
+    /// unattested completion sidecar has been running, in seconds:
+    /// the longer of the sidecar's own age and the time since the
+    /// first revocation. The wait is capped by the persisted
+    /// first revocation time — a sidecar whose mtime is refreshed
+    /// (or dated in the future) cannot extend the window past the
+    /// deadline — and by the sidecar's own age, so a sidecar
+    /// already older than the window at revoke time escalates at
+    /// once. Anchors `revoked_at` on the first park when nothing
+    /// anchored it yet, like `park_revoked_for_attestation`, so
+    /// the cap survives daemon restarts. In dry-run nothing is
+    /// recorded and the elapsed time reads from the sidecar age
+    /// alone.
+    pub(crate) fn revoked_sidecar_wait_elapsed_secs(
+        &mut self,
+        package: &str,
+        instance: &str,
+        sidecar_age_secs: u64,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<u64, QueueError> {
+        let since_revoke = match self.revoked_at_for(package, instance) {
+            Some(revoked_at) => now.saturating_sub(revoked_at),
+            None => {
+                self.set_revoked_at_for(package, instance, now, dry_run)?;
+                0
+            }
+        };
+        Ok(sidecar_age_secs.max(since_revoke))
+    }
+
+    /// The bounded attestation window for a revoked run without a
+    /// completion sidecar: park the entry (keep the spawn, so a
+    /// completion landing just after the revoke probe still
+    /// reaches collect) while the window runs from the revoke,
+    /// clear it after. Returns true when the caller should park
+    /// and false when it should fall through to the normal stale
+    /// disposition. Sets `revoked_at` on the first park so the
+    /// window survives daemon restarts; a later park keeps the
+    /// original timestamp, so the window never extends.
+    fn park_revoked_for_attestation(
+        &mut self,
+        package: &str,
+        instance: &str,
+        now: u64,
+        dry_run: &DryRun,
+    ) -> Result<bool, QueueError> {
+        match self.revoked_at_for(package, instance) {
+            Some(revoked_at)
+                if now.saturating_sub(revoked_at) > crate::handover::ATTESTATION_WINDOW_SECS =>
+            {
+                Ok(false)
+            }
+            Some(_) => Ok(true),
+            None => {
+                self.set_revoked_at_for(package, instance, now, dry_run)?;
+                Ok(true)
+            }
+        }
     }
 
     /// Record the OCR verdict for the (package, instance) pair,
@@ -7321,8 +7551,12 @@ impl Queue {
             // report carries none.
             if dry_run.live() {
                 if let Some(path) = self.spawn_handover_path_for(&package, &instance) {
+                    let run_id = self
+                        .spawn_run_id_for(&package, &instance)
+                        .unwrap_or_default();
                     match crate::handover::revoke_handover_file(
                         std::path::Path::new(&path),
+                        &run_id,
                         &reason,
                     ) {
                         Ok(crate::handover::RevokeOutcome::Completed) => {
@@ -7336,6 +7570,130 @@ impl Queue {
                                 "reclaim: handover file {path} already failed, left parked for collect"
                             );
                             continue;
+                        }
+                        Ok(crate::handover::RevokeOutcome::RevokedWithCompletion) => {
+                            // A revoked run with a completion sidecar:
+                            // the worker finished but the watcher has
+                            // not attested the pair yet, so the revoke
+                            // stands but the collect path must survive
+                            // — the entry stays parked with its spawn
+                            // record, and the next cycle either
+                            // collects it once the watcher marks it
+                            // `completed` or reclaims it if the
+                            // sidecar proves stale. Clearing the spawn
+                            // here would leave only the cache deletion:
+                            // the finished work would never reach
+                            // triage. The park is bounded, not
+                            // forever: past the attestation window
+                            // the completion will never attest — a
+                            // completion with no verdict, a sidecar
+                            // the watcher never saw — so the run
+                            // escalates for triage instead, with
+                            // its handover file and workdir kept
+                            // for the human. A sidecar that vanished
+                            // between the revoke and the age check
+                            // is no sidecar at all: the run falls
+                            // through to the revoked handling below,
+                            // which keeps the collect path open for
+                            // the window instead of clearing it.
+                            match crate::handover::unattested_completion_age_secs(
+                                std::path::Path::new(&path),
+                                &run_id,
+                                now,
+                            ) {
+                                Some(age) => {
+                                    // The wait is capped by the
+                                    // persisted first revocation
+                                    // time, not the sidecar's mtime
+                                    // alone: a sidecar whose mtime
+                                    // is refreshed (or dated in the
+                                    // future) must not extend the
+                                    // window past the deadline — see
+                                    // `revoked_sidecar_wait_elapsed_secs`.
+                                    let elapsed = self.revoked_sidecar_wait_elapsed_secs(
+                                        &package, &instance, age, now, dry_run,
+                                    )?;
+                                    if elapsed > crate::handover::ATTESTATION_WINDOW_SECS {
+                                        let escalate_reason = format!(
+                                            "handover file {path} revoked with an unattested completion sidecar {age}s old; the attestation wait has run {elapsed}s and the watcher never attested the pair, escalating for triage"
+                                        );
+                                        eprintln!("reclaim: {escalate_reason}");
+                                        self.escalate_for(
+                                            &package,
+                                            &instance,
+                                            &escalate_reason,
+                                            dry_run,
+                                        )?;
+                                        if let Some(cleared) =
+                                            self.clear_spawn_for(&package, &instance, dry_run)?
+                                        {
+                                            report
+                                                .cleared_handover_paths
+                                                .push((cleared, escalate_reason));
+                                        }
+                                        report.parked += 1;
+                                        continue;
+                                    }
+                                    eprintln!(
+                                        "reclaim: handover file {path} revoked with an unattested completion, left parked for collect"
+                                    );
+                                    continue;
+                                }
+                                None => {
+                                    if self.park_revoked_for_attestation(
+                                        &package, &instance, now, dry_run,
+                                    )? {
+                                        eprintln!(
+                                            "reclaim: handover file {path} revoked and its completion sidecar vanished, left parked for the attestation window"
+                                        );
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                        Ok(crate::handover::RevokeOutcome::RevokedWithUnusableCompletion) => {
+                            // Something unusable sits at the
+                            // completion path — a directory, a
+                            // symlink, a FIFO — so no completion
+                            // can ever attest from it: waiting the
+                            // window out would only strand the
+                            // entry. Escalate at once for triage,
+                            // with the handover file and workdir
+                            // kept for the human.
+                            let escalate_reason = format!(
+                                "handover file {path} revoked with an unusable completion sidecar (not a regular file); escalating for triage"
+                            );
+                            eprintln!("reclaim: {escalate_reason}");
+                            self.escalate_for(&package, &instance, &escalate_reason, dry_run)?;
+                            if let Some(cleared) =
+                                self.clear_spawn_for(&package, &instance, dry_run)?
+                            {
+                                report
+                                    .cleared_handover_paths
+                                    .push((cleared, escalate_reason));
+                            }
+                            report.parked += 1;
+                            continue;
+                        }
+                        Ok(crate::handover::RevokeOutcome::Revoked) => {
+                            // No sidecar at the revoke probe — but
+                            // a completion landing just after the
+                            // probe must still reach collect, so
+                            // the spawn survives for the bounded
+                            // attestation window instead of being
+                            // cleared in the same cycle as the
+                            // revoke. Past the window the run never
+                            // finished, and the entry falls through
+                            // to the intent arms below, which clear
+                            // the spawn and requeue or escalate it.
+                            if self
+                                .park_revoked_for_attestation(&package, &instance, now, dry_run)?
+                            {
+                                eprintln!(
+                                    "reclaim: handover file {path} revoked with no completion sidecar, left parked for the attestation window"
+                                );
+                                continue;
+                            }
                         }
                         Ok(_) => {}
                         Err(e) if e.is_permanent() => {
@@ -7396,9 +7754,9 @@ impl Queue {
                 }
             }
         }
-        // Sweep the deferred worktree cleanups: a spawn cleared
-        // while its run was still unconfirmed waits here until
-        // the watcher reports the terminal stop — see
+        // Sweep the deferred worktree cleanups: a spawn whose
+        // cache deletion could not finish when it was cleared
+        // waits here for the sweep to retry it — see
         // `sweep_pending_target_cleanups`. The sweep runs every
         // reclaim cycle whether or not anything was reclaimable
         // this cycle, so a deferred cleanup is never stranded
@@ -14971,6 +15329,48 @@ mod tests {
     }
 
     #[test]
+    fn restore_spawn_for_keeps_the_original_revocation() {
+        // The rollback counterpart to `clear_spawn_for`: a
+        // cleared spawn comes back with the revocation timestamp
+        // the clear took, so the attestation window keeps its
+        // original deadline. `record_spawn_for` alone clears
+        // `revoked_at` (a fresh spawn supersedes any earlier
+        // revoke), so a restore through it would restart the
+        // window (plusky CR 6389914586).
+        let tmp = crate::test_support::test_tempdir().unwrap();
+        let dir = tmp.path().to_path_buf();
+        let path = dir.join("queue.json");
+        let mut q = Queue::open(path.to_str().unwrap()).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let spawn = SpawnRecord::new_muse("run-1", "/srv/handover/run-1.json", "/srv/work/run-1");
+        q.record_spawn_for("foo", "", spawn.clone(), &live())
+            .unwrap();
+        q.set_revoked_at_for("foo", "", 4600, &live()).unwrap();
+        let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
+        assert_eq!(cleared.as_deref(), Some("/srv/handover/run-1.json"));
+        assert!(q.find("foo").unwrap().spawn_record.is_none());
+        assert!(q.find("foo").unwrap().revoked_at.is_none());
+        q.restore_spawn_for("foo", "", spawn, Some("4600".to_string()), &live())
+            .unwrap();
+        let stored = q.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        assert_eq!(stored.revoked_at.as_deref(), Some("4600"));
+        drop(q);
+    }
+
+    #[test]
     fn clear_spawn_for_removes_muse_worktree_target() {
         // Clearing a Muse spawn drops the run worktree's build
         // cache with it: the run id is never reused, so the
@@ -15003,10 +15403,19 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         );
+        // The recorded handover path and workdir are missing
+        // paths under the fixture directory, never created: the
+        // test must not touch /tmp outside the fixture.
+        let handover_path = dir.join("handover").join("run-1.json");
+        let workdir = dir.join("run-1");
         q.record_spawn_for(
             "foo",
             "",
-            SpawnRecord::new_muse(&run_id, "/tmp/handover/run-1.json", "/tmp/run-1"),
+            SpawnRecord::new_muse(
+                &run_id,
+                handover_path.to_str().unwrap(),
+                workdir.to_str().unwrap(),
+            ),
             &live(),
         )
         .unwrap();
@@ -15021,7 +15430,7 @@ mod tests {
         std::fs::write(worktree.join("Cargo.toml"), "[package]").unwrap();
         std::fs::write(worktree.join("src").join("lib.rs"), "").unwrap();
         let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
-        assert_eq!(cleared.as_deref(), Some("/tmp/handover/run-1.json"));
+        assert_eq!(cleared.as_deref(), Some(handover_path.to_str().unwrap()));
         assert!(q.find("foo").unwrap().spawn_record.is_none());
         #[cfg(unix)]
         assert!(
@@ -15217,6 +15626,14 @@ mod tests {
         write_test_handover(&dir, "run-1.json", "run-1", "completed");
         let debug = worktree.join("target").join("debug");
         std::fs::set_permissions(&debug, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A privileged runner (root / DAC override) can still write
+        // under a 0555 dir, so a successful probe skips only this
+        // permission-dependent case instead of failing the suite.
+        if crate::test_support::dir_is_writable(&debug) {
+            eprintln!("skipping: chmod 0555 did not deny writes (running as root?)");
+            std::fs::set_permissions(&debug, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
         q.sweep_pending_target_cleanups(&live());
         assert_eq!(
             q.pending_target_cleanups().len(),
@@ -15273,6 +15690,14 @@ mod tests {
         let worktree = build_muse_worktree_with_cache(&dir, "run-1");
         let debug = worktree.join("target").join("debug");
         std::fs::set_permissions(&debug, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A privileged runner (root / DAC override) can still write
+        // under a 0555 dir, so a successful probe skips only this
+        // permission-dependent case instead of failing the suite.
+        if crate::test_support::dir_is_writable(&debug) {
+            eprintln!("skipping: chmod 0555 did not deny writes (running as root?)");
+            std::fs::set_permissions(&debug, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
         let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
         assert_eq!(cleared.as_deref(), Some(handover_path.to_str().unwrap()));
         assert!(q.find("foo").unwrap().spawn_record.is_none());
@@ -15291,6 +15716,65 @@ mod tests {
         assert!(
             !worktree.join("target").exists(),
             "the retry deletes the cache once the failure heals"
+        );
+        drop(q);
+    }
+
+    #[test]
+    fn clear_spawn_for_retries_when_the_data_dir_fails_to_resolve() {
+        // A data-dir resolution failure is transient: the clear
+        // records the pending cleanup instead of dropping it, so
+        // the sweep deletes the cache once the dir resolves
+        // again. The queue opens read-only on an empty path —
+        // the one shape `data_dir` refuses — and the path is
+        // restored to the worktree's dir to prove the retry.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut q = Queue::open_read("").unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "completed");
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let worktree = build_muse_worktree_with_cache(dir.path(), "run-1");
+        let cleared = q.clear_spawn_for("foo", "", &live()).unwrap();
+        assert_eq!(cleared.as_deref(), Some(handover_path.to_str().unwrap()));
+        assert!(q.find("foo").unwrap().spawn_record.is_none());
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        assert_eq!(q.pending_target_cleanups()[0].run_id, "run-1");
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "a data-dir failure must leave the cache in place for the retry"
+        );
+        // Restore the data dir: the sweep deletes the cache and
+        // drops the entry.
+        q.path = dir.path().join("queue.json").to_str().unwrap().to_string();
+        q.sweep_pending_target_cleanups(&live());
+        assert!(q.pending_target_cleanups().is_empty());
+        #[cfg(unix)]
+        assert!(
+            !worktree.join("target").exists(),
+            "the retry deletes the cache once the data dir resolves"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            worktree.join("target").exists(),
+            "without a confined walk the cleanup skips and the target stays"
         );
         drop(q);
     }
@@ -15416,8 +15900,16 @@ mod tests {
         let dir = tmp.path().to_path_buf();
         let path = dir.join("queue.json");
         let mut q = Queue::open(path.to_str().unwrap()).unwrap();
-        q.record_pending_target_cleanup("run-1", "/tmp/handover/run-1.json");
-        q.record_pending_target_cleanup("run-1", "/tmp/handover/run-1.json");
+        q.record_pending_target_cleanup(
+            "run-1",
+            "/tmp/handover/run-1.json",
+            "handover not yet terminal",
+        );
+        q.record_pending_target_cleanup(
+            "run-1",
+            "/tmp/handover/run-1.json",
+            "handover not yet terminal",
+        );
         assert_eq!(q.pending_target_cleanups().len(), 1);
         q.save(&live()).unwrap();
         drop(q);
@@ -15819,7 +16311,9 @@ mod tests {
             &live(),
         )
         .unwrap();
-        let report = q.reclaim_stale(4600, &live()).unwrap();
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
         assert_eq!(report.requeued, 1);
         assert_eq!(report.parked, 0);
         let entry = q.find("foo").unwrap();
@@ -15831,6 +16325,836 @@ mod tests {
         drop(q);
         let _ = fs::remove_file(&path);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_stale_parks_a_revoked_run_with_an_unattested_completion_sidecar() {
+        // The ordering plusky's CR6 pins: a stale Muse run the
+        // daemon revoked while its completion sidecar was still
+        // unattested keeps its collect path — the reclaim parks
+        // the entry with its spawn record instead of requeuing
+        // a fresh run and clearing it. The cache stays too: the
+        // pending cleanup only removes the target, so deleting
+        // it here would lose the finished work before triage.
+        // Once the watcher attests the pair `completed`, the
+        // next reclaim parks it for collect with the spawn
+        // record intact, and the finished run reads as
+        // collectable. A `requested` file with a sidecar is the
+        // opposite case (see
+        // `reclaim_stale_reclaims_unattested_sidecar_run`): no
+        // worker ever claimed it, so the revoke removes it and
+        // the run requeues.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "revoked");
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let worktree = build_muse_worktree_with_cache(dir.path(), "run-1");
+        // First reclaim: the revoke reports the sidecar, so the
+        // entry parks with its spawn record — nothing requeues,
+        // nothing escalates, and the cache is not deleted early.
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.lock.is_some());
+        assert!(entry.spawn_record.is_some());
+        assert!(!entry.muse_spawn_finished());
+        assert!(q.pending_target_cleanups().is_empty());
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "a revoked run with an unattested completion must keep its cache until attested"
+        );
+        // The watcher attests the pair: the next reclaim parks
+        // it for collect with the spawn record intact, and the
+        // finished run reads as collectable.
+        write_test_handover(dir.path(), "run-1.json", "run-1", "completed");
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.lock.is_some());
+        assert!(entry.spawn_record.is_some());
+        assert!(
+            entry.muse_spawn_finished(),
+            "once the watcher attests the completion, the parked run must read as collectable"
+        );
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "the reclaim parks the finished run; collect deletes the cache, not the reclaim"
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn reclaim_stale_escalates_a_revoked_run_whose_completion_was_never_attested() {
+        // The bounded window, not an indefinite park: a revoked
+        // run whose completion sidecar sat unattested past the
+        // window escalates for triage — and the evidence stays:
+        // the handover file, the sidecar and the build cache are
+        // all left for the human, only the spawn clears.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "revoked");
+        let sidecar = dir
+            .path()
+            .join("work")
+            .join("run-1")
+            .join("completion.json");
+        std::fs::write(&sidecar, "{}").unwrap();
+        // Age the sidecar past the window: mtime epoch + 500s,
+        // reclaim at 4600, so the age reads 4100s.
+        std::fs::File::open(&sidecar)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(500),
+            ))
+            .unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let worktree = build_muse_worktree_with_cache(dir.path(), "run-1");
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.lock.is_none());
+        assert!(entry.spawn_record.is_none());
+        assert!(
+            entry
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("4100s old"),
+            "{:?}",
+            entry.escalation_reason
+        );
+        assert!(
+            entry
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("never attested"),
+            "{:?}",
+            entry.escalation_reason
+        );
+        assert!(handover_path.exists());
+        assert!(sidecar.exists());
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "escalating an unattested run must keep its build cache for triage"
+        );
+        assert_eq!(q.pending_target_cleanups().len(), 1);
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_stale_escalates_a_revoked_run_whose_completion_sidecar_was_refreshed_past_the_revoked_deadline(
+    ) {
+        // The CR8 hole: the attestation window was measured from
+        // the sidecar's mtime alone, so a sidecar whose mtime is
+        // refreshed (or dated in the future) kept a revoked spawn
+        // parked past the deadline forever. The wait is capped by
+        // the persisted first revocation time: a sidecar still
+        // fresh after that deadline escalates, with the evidence
+        // kept for triage.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "revoked");
+        let sidecar = dir
+            .path()
+            .join("work")
+            .join("run-1")
+            .join("completion.json");
+        std::fs::write(&sidecar, "{}").unwrap();
+        // Fresh sidecar at the first reclaim: mtime epoch + 4600,
+        // so the age reads 0s.
+        std::fs::File::open(&sidecar)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(4600),
+            ))
+            .unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let worktree = build_muse_worktree_with_cache(dir.path(), "run-1");
+        // First reclaim parks it and anchors the window at the revoke.
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(entry.revoked_at.as_deref(), Some("4600"));
+        // The sidecar's mtime is refreshed just before the second
+        // reclaim: a 1s-old sidecar at 8201, but 3601s have passed
+        // since the first revocation.
+        std::fs::File::open(&sidecar)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(8200),
+            ))
+            .unwrap();
+        let report = q
+            .reclaim_stale(8201, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.lock.is_none());
+        assert!(entry.spawn_record.is_none());
+        assert!(
+            entry
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("3601s"),
+            "{:?}",
+            entry.escalation_reason
+        );
+        assert!(
+            entry
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("never attested"),
+            "{:?}",
+            entry.escalation_reason
+        );
+        assert!(handover_path.exists());
+        assert!(sidecar.exists());
+        assert!(
+            worktree.join("target").join("debug").join("foo").exists(),
+            "escalating an unattested run must keep its build cache for triage"
+        );
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_stale_escalates_a_revoked_run_with_a_directory_at_the_completion_path() {
+        // A directory at the completion path can never attest the
+        // run, so there is no window to wait out: the reclaim
+        // escalates at once, with the handover file and the
+        // directory kept for the human.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "revoked");
+        let sidecar = dir
+            .path()
+            .join("work")
+            .join("run-1")
+            .join("completion.json");
+        std::fs::create_dir(&sidecar).unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.lock.is_none());
+        assert!(entry.spawn_record.is_none());
+        assert!(
+            entry
+                .escalation_reason
+                .as_deref()
+                .unwrap()
+                .contains("unusable completion sidecar"),
+            "{:?}",
+            entry.escalation_reason
+        );
+        assert!(handover_path.exists());
+        assert!(sidecar.is_dir());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_stale_keeps_the_collect_path_open_across_the_attestation_window() {
+        // Ordering B at the reclaim level: a claimed run with no
+        // sidecar parks for the window; a completion landing
+        // inside the window parks again; the same sidecar aged
+        // past the window escalates with the evidence intact.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "working");
+        let sidecar = dir
+            .path()
+            .join("work")
+            .join("run-1")
+            .join("completion.json");
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        // No sidecar at the revoke probe: park, spawn intact,
+        // the window start recorded.
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(entry.revoked_at.as_deref(), Some("4600"));
+        // The completion lands inside the window: park again.
+        std::fs::write(&sidecar, "{}").unwrap();
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.spawn_record.is_some());
+        // The same sidecar aged past the window: escalate, with
+        // the handover file and the sidecar kept for triage.
+        std::fs::File::open(&sidecar)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(500),
+            ))
+            .unwrap();
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.spawn_record.is_none());
+        assert!(handover_path.exists());
+        assert!(sidecar.exists());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_stale_requeues_a_revoked_run_after_the_attestation_window_without_a_completion() {
+        // A claimed run with no completion ever landing is not
+        // stranded: the first reclaim parks it for the window,
+        // and a reclaim past the window requeues it and clears
+        // the spawn and the window start together.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "working");
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(entry.revoked_at.as_deref(), Some("4600"));
+        let report = q
+            .reclaim_stale(8201, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 1);
+        assert_eq!(report.parked, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.spawn_record.is_none());
+        assert!(entry.revoked_at.is_none());
+        assert!(handover_path.exists());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_stale_lock_refuses_a_revoked_run_inside_the_attestation_window() {
+        // The takeover sibling of the reclaim window: a stale lock
+        // on a claimed run the takeover itself revokes must not be
+        // taken over in the same cycle — a completion landing just
+        // after the probe still has to reach collect. The refusal
+        // anchors the window; past it the takeover proceeds and
+        // the spawn clears with the lock.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "working");
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let err = q
+            .reconcile_stale_lock_for("foo", "", "worker-2", 4600, &live())
+            .unwrap_err();
+        assert!(
+            err.0.contains("attestation window"),
+            "takeover must refuse a revoked run inside the window: {err}"
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.spawn_record.is_some());
+        assert_eq!(entry.revoked_at.as_deref(), Some("4600"));
+        // Exactly one window after the anchor still refuses:
+        // only strictly past the window does the takeover
+        // proceed.
+        let err = q
+            .reconcile_stale_lock_for("foo", "", "worker-2", 8200, &live())
+            .unwrap_err();
+        assert!(
+            err.0.contains("attestation window"),
+            "takeover must refuse at exactly the window boundary: {err}"
+        );
+        assert_eq!(q.find("foo").unwrap().revoked_at.as_deref(), Some("4600"));
+        assert!(q.find("foo").unwrap().spawn_record.is_some());
+        q.reconcile_stale_lock_for("foo", "", "worker-2", 8201, &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert!(entry.lock.is_none());
+        assert!(entry.spawn_record.is_none());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_stale_lock_refuses_a_takeover_mid_window_after_a_reclaim_park() {
+        // A reclaim park anchors the window; a takeover inside it
+        // refuses without moving the anchor — the window never
+        // extends — and past it the takeover proceeds.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "working");
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        assert_eq!(q.find("foo").unwrap().revoked_at.as_deref(), Some("4600"));
+        let err = q
+            .reconcile_stale_lock_for("foo", "", "worker-2", 5000, &live())
+            .unwrap_err();
+        assert!(
+            err.0.contains("attestation window"),
+            "takeover must refuse inside the window: {err}"
+        );
+        assert_eq!(
+            q.find("foo").unwrap().revoked_at.as_deref(),
+            Some("4600"),
+            "a refused takeover must not move the window anchor"
+        );
+        assert!(q.find("foo").unwrap().spawn_record.is_some());
+        q.reconcile_stale_lock_for("foo", "", "worker-2", 8201, &live())
+            .unwrap();
+        let entry = q.find("foo").unwrap();
+        assert!(entry.lock.is_none());
+        assert!(entry.spawn_record.is_none());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_stale_anchors_the_window_on_a_sidecar_park() {
+        // Ordering A with a vanishing sidecar: the first park
+        // anchors the window at the revoke, so when the sidecar
+        // vanishes the window runs from that anchor instead of
+        // restarting — the run requeues one window after the
+        // revoke, never two.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "revoked");
+        let sidecar = dir
+            .path()
+            .join("work")
+            .join("run-1")
+            .join("completion.json");
+        std::fs::write(&sidecar, "{}").unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        assert_eq!(q.find("foo").unwrap().revoked_at.as_deref(), Some("4600"));
+        std::fs::remove_file(&sidecar).unwrap();
+        let report = q
+            .reclaim_stale(8000, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        assert_eq!(
+            q.find("foo").unwrap().revoked_at.as_deref(),
+            Some("4600"),
+            "a later park must keep the original window anchor"
+        );
+        let report = q
+            .reclaim_stale(8201, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "pending");
+        assert!(entry.spawn_record.is_none());
+        assert!(handover_path.exists());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_stale_parks_at_the_exact_window_boundary_and_escalates_past_it() {
+        // The window bound is strict: a sidecar exactly the window
+        // old still parks — only strictly older escalates.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "revoked");
+        let sidecar = dir
+            .path()
+            .join("work")
+            .join("run-1")
+            .join("completion.json");
+        std::fs::write(&sidecar, "{}").unwrap();
+        std::fs::File::open(&sidecar)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000),
+            ))
+            .unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        // Age exactly 3600s at now 4600: parks.
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 0);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert!(entry.spawn_record.is_some());
+        // Age 3601s: escalates with the evidence intact.
+        std::fs::File::open(&sidecar)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(999),
+            ))
+            .unwrap();
+        let report = q
+            .reclaim_stale(4600, &live(), &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+            .unwrap();
+        assert_eq!(report.requeued, 0);
+        assert_eq!(report.parked, 1);
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        assert!(entry.spawn_record.is_none());
+        assert!(handover_path.exists());
+        assert!(sidecar.exists());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reconcile_stale_lock_refuses_a_revoked_run_with_an_unattested_completion_sidecar() {
+        // The takeover sibling of the reclaim park: a stale lock
+        // on a run the daemon revoked while its completion sidecar
+        // was still unattested must not be taken over — the new
+        // claim would clear the spawn record and drop the lock,
+        // and the finished work would never reach triage once
+        // the watcher attests it. The refusal leaves the entry
+        // in_progress with its stale lock and spawn for the
+        // reclaim/collect cycle.
+        let path = tmp_path();
+        let mut q = Queue::open(&path).unwrap();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_path = write_test_handover(dir.path(), "run-1.json", "run-1", "revoked");
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        q.add(
+            QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "repology",
+                &Target::Factory,
+                UpdateKind::Routine,
+            ),
+            DedupChecks::none(),
+            &live(),
+        )
+        .unwrap();
+        q.set_status("foo", "in_progress", &live()).unwrap();
+        q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
+        q.record_spawn_for(
+            "foo",
+            "",
+            SpawnRecord::new_muse("run-1", handover_path.to_str().unwrap(), "/tmp/run-1"),
+            &live(),
+        )
+        .unwrap();
+        let err = q
+            .reconcile_stale_lock_for("foo", "", "worker-2", 4600, &live())
+            .unwrap_err();
+        assert!(
+            err.0.contains("unattested completion"),
+            "takeover must refuse a revoked run with an unattested completion: {err}"
+        );
+        let entry = q.find("foo").unwrap();
+        assert_eq!(entry.status, "in_progress");
+        assert_eq!(entry.lock.as_ref().unwrap().locked_by, "worker-1");
+        assert!(entry.spawn_record.is_some());
+        drop(q);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
     }
 
     #[test]
@@ -17612,14 +18936,25 @@ mod tests {
         let path = tmp_path();
         let mut daemon = Queue::open(&path).unwrap();
         add_entry(&mut daemon, "foo", UpdateKind::Routine);
-        daemon.record_pending_target_cleanup("run-1", "/tmp/handover/run-1.json");
+        daemon.record_pending_target_cleanup(
+            "run-1",
+            "/tmp/handover/run-1.json",
+            "handover not yet terminal",
+        );
         daemon.save(&live()).unwrap();
         // The CLI takes over while the daemon holds the queue: it
-        // re-records the daemon's run and defers its own run's
-        // cleanup.
+        // changes the shared run's path and defers its own run's
+        // cleanup. The change is a direct mutation of the loaded
+        // entry: record_pending_target_cleanup refuses to overwrite
+        // an existing run id, so re-recording run-1 would be a
+        // no-op and the merge would have nothing to decide.
         let mut cli = Queue::open_read(&path).unwrap();
-        cli.record_pending_target_cleanup("run-1", "/tmp/handover/run-1-other.json");
-        cli.record_pending_target_cleanup("run-2", "/tmp/handover/run-2.json");
+        cli.pending_target_cleanups[0].handover_path = "/tmp/handover/run-1-other.json".to_string();
+        cli.record_pending_target_cleanup(
+            "run-2",
+            "/tmp/handover/run-2.json",
+            "handover not yet terminal",
+        );
         assert!(matches!(
             cli.save_if_unmodified(&live()).unwrap(),
             GuardedSave::Written

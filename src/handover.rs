@@ -1294,7 +1294,7 @@ pub(crate) fn remove_run_worktree_target(data_dir: &Path, run_id: &str, dry_run:
     if !dry_run.live() {
         return true;
     }
-    if run_id.is_empty() || run_id.contains('/') || run_id.contains('\\') {
+    if !is_plain_run_id(run_id) {
         eprintln!(
             "refusing to clean run worktree target for run id {run_id:?}: not a plain run id"
         );
@@ -1824,6 +1824,20 @@ impl UpdateExecutor for HandoverExecutor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevokeOutcome {
     Revoked,
+    /// Revoked, but the worker finished and wrote its completion
+    /// sidecar before the watcher attested the pair: the revoke
+    /// stands, yet the caller must keep the collect path — the
+    /// finished work still reaches triage once the watcher marks
+    /// the file `completed`.
+    RevokedWithCompletion,
+    /// Revoked, but something unusable sits at the recorded
+    /// completion path — a directory, a symlink, a FIFO — so no
+    /// completion can ever attest from it. The revoke stands, yet
+    /// the caller must escalate for triage instead of parking the
+    /// entry on a sidecar that will never become a completion or
+    /// clearing the spawn as if the run never finished: the
+    /// anomaly needs human eyes, and the evidence stays on disk.
+    RevokedWithUnusableCompletion,
     Removed,
     Gone,
     Completed,
@@ -2106,12 +2120,14 @@ fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::i
 /// or `failed` state the watcher wrote after the revoke stands,
 /// and the outcome reports it, so reclaim preserves the spawn
 /// for collect. A completion file appearing after the revoke
-/// write changes nothing: the sidecar is unattested until the
-/// watcher marks the pair `completed`, so the outcome reports
-/// the revoke and reclaim requeues a fresh run — the finished
-/// run is redone, never filed on an untrusted verdict. The
-/// `revoked` bytes stay as published in that case — the daemon
-/// never rewrites history it already showed the watcher.
+/// write changes nothing about the revoke: the sidecar is
+/// unattested until the watcher marks the pair `completed`, so
+/// the outcome reports the revoke with the sidecar named and
+/// reclaim parks the entry with its spawn record — the finished
+/// run is kept for collect, never filed on an untrusted verdict
+/// and never redone. The `revoked` bytes stay as published in
+/// that case — the daemon never rewrites history it already
+/// showed the watcher.
 /// The terminal guard is re-checked on a fresh read immediately
 /// before any mutation, so a claim landing after the first read
 /// is observed — a claimed file is revoked, never removed as
@@ -2128,6 +2144,19 @@ fn read_live_handover(path: &Path) -> Result<(PathBuf, String), (PathBuf, std::i
 /// for a confirmed-terminal run, deferring the rest — so a late
 /// completion only delays the cleanup, never races it.
 const REVOKE_RECHECK_ATTEMPTS: usize = 3;
+
+/// How long a revoked run's unattested completion may wait for the
+/// watcher to attest it before the daemon escalates it for triage:
+/// the watcher spawns the delegate grader when the completion
+/// appears, so the window covers grading plus the watcher's next
+/// mark — an hour, the same scale as the lock staleness bound
+/// (`RECLAIM_AFTER_SECS`). Past the window the run is unresolved,
+/// not merely slow: the completion will never attest, so parking
+/// it longer only strands the entry. The same window bounds the
+/// collect path a fresh revoke keeps open: a completion landing
+/// just after the revoke probe still reaches collect before the
+/// spawn is cleared (see `QueueEntry::revoked_at`).
+pub const ATTESTATION_WINDOW_SECS: u64 = 60 * 60;
 
 /// The outcome of re-checking the revoke target on a fresh read
 /// immediately before mutating it: the file finished or failed
@@ -2206,6 +2235,30 @@ fn permanent_read_failure(message: &str) -> bool {
     message.contains("not a regular file") || message.contains("-byte cap")
 }
 
+/// The run-id check every revoke read applies before trusting
+/// anything the file says: a file naming another run proves
+/// nothing about the run being revoked — a stale or replaced file
+/// must never park this run for collect, report another run's
+/// completion as this run's, or be mutated as if it were this
+/// run's. A mismatch is permanent (the file will not become this
+/// run's by waiting), so the caller escalates for triage instead
+/// of retrying it.
+fn check_revoke_run_id(
+    file: &HandoverFile,
+    expected_run_id: &str,
+    live: &Path,
+) -> Result<(), RevokeError> {
+    if file.run_id == expected_run_id {
+        return Ok(());
+    }
+    Err(RevokeError::Permanent(format!(
+        "handover file {} names run {} but the expected run is {}",
+        live.display(),
+        file.run_id,
+        expected_run_id
+    )))
+}
+
 /// The terminal outcome for a handover file as it stands: only
 /// watcher-confirmed terminal state counts — `completed` (or
 /// `collected`, which the daemon only writes after `completed`)
@@ -2239,7 +2292,10 @@ fn terminal_revoke_outcome(file: &HandoverFile) -> Option<RevokeOutcome> {
 /// A vanished file is already gone; a parse failure is permanent
 /// (the file will not un-malform itself), any other read failure
 /// is transient, so the file stays for the next cycle.
-fn recheck_revoke_target(path: &Path) -> Result<RecheckedRevoke, RevokeError> {
+fn recheck_revoke_target(
+    path: &Path,
+    expected_run_id: &str,
+) -> Result<RecheckedRevoke, RevokeError> {
     let (live, text) = match read_live_handover(path) {
         Ok(found) => found,
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2260,6 +2316,7 @@ fn recheck_revoke_target(path: &Path) -> Result<RecheckedRevoke, RevokeError> {
             live.display()
         ))
     })?;
+    check_revoke_run_id(&file, expected_run_id, &live)?;
     if let Some(outcome) = terminal_revoke_outcome(&file) {
         return Ok(RecheckedRevoke::Park(outcome));
     }
@@ -2280,7 +2337,10 @@ fn recheck_revoke_target(path: &Path) -> Result<RecheckedRevoke, RevokeError> {
 /// stays untouched. Returns the terminal outcome when the file
 /// parks for collect (`Completed`, `Failed`) or is already gone,
 /// and `None` when the file is revocable.
-pub fn inspect_handover_for_revoke(path: &Path) -> Result<Option<RevokeOutcome>, RevokeError> {
+pub fn inspect_handover_for_revoke(
+    path: &Path,
+    expected_run_id: &str,
+) -> Result<Option<RevokeOutcome>, RevokeError> {
     let (live, text) = match read_live_handover(path) {
         Ok(found) => found,
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2303,6 +2363,7 @@ pub fn inspect_handover_for_revoke(path: &Path) -> Result<Option<RevokeOutcome>,
             live.display()
         ))
     })?;
+    check_revoke_run_id(&file, expected_run_id, &live)?;
     Ok(terminal_revoke_outcome(&file))
 }
 
@@ -2345,14 +2406,18 @@ pub(crate) fn run_worktree_cleanup_safe(path: &Path, run_id: &str) -> bool {
     )
 }
 
-pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, RevokeError> {
+pub fn revoke_handover_file(
+    path: &Path,
+    expected_run_id: &str,
+    reason: &str,
+) -> Result<RevokeOutcome, RevokeError> {
     // A persistently failing unlink leaves one moved-aside file
     // per cycle: sweep the handover dir for stale trash on
     // every revoke, before anything else.
     if let Some(dir) = path.parent() {
         sweep_revoke_trash(dir);
     }
-    if let Some(outcome) = inspect_handover_for_revoke(path)? {
+    if let Some(outcome) = inspect_handover_for_revoke(path, expected_run_id)? {
         return Ok(outcome);
     }
     // The guard above was checked on the first read; re-check it
@@ -2364,13 +2429,15 @@ pub fn revoke_handover_file(path: &Path, reason: &str) -> Result<RevokeOutcome, 
     // caught by the post-write re-read, which reports the
     // watcher's outcome instead of restoring pre-revoke bytes.
     for _ in 0..REVOKE_RECHECK_ATTEMPTS {
-        match recheck_revoke_target(path)? {
+        match recheck_revoke_target(path, expected_run_id)? {
             RecheckedRevoke::Park(outcome) => return Ok(outcome),
             RecheckedRevoke::Gone => return Ok(RevokeOutcome::Gone),
-            RecheckedRevoke::Proceed(fresh) => match revoke_fresh_file(path, fresh, reason)? {
-                RevokeAttempt::Done(outcome) => return Ok(outcome),
-                RevokeAttempt::Changed => continue,
-            },
+            RecheckedRevoke::Proceed(fresh) => {
+                match revoke_fresh_file(path, fresh, expected_run_id, reason)? {
+                    RevokeAttempt::Done(outcome) => return Ok(outcome),
+                    RevokeAttempt::Changed => continue,
+                }
+            }
         }
     }
     Err(RevokeError::Transient(format!(
@@ -2410,14 +2477,17 @@ fn classify_guard_error(result: Result<bool, String>) -> Result<bool, RevokeErro
 /// wrote since — `completed` or `failed` stands as the watcher
 /// left it, a completion file that appeared since reports the
 /// revoke instead: the sidecar is unattested until the watcher
-/// marks the pair `completed`, so the outcome is `Revoked` and
-/// reclaim requeues a fresh run rather than parking an untrusted
-/// verdict for collect — and nothing is ever restored. A restore
-/// would rewrite history the watcher may already have acted on
-/// (it closes the worker on sight of `revoked`).
+/// marks the pair `completed`, so the outcome is `Revoked` when
+/// no sidecar is present and `RevokedWithCompletion` when one
+/// is, and reclaim parks the latter with its spawn record rather
+/// than filing an untrusted verdict for collect — and nothing is
+/// ever restored. A restore would rewrite history the watcher may
+/// already have acted on (it closes the worker on sight of
+/// `revoked`).
 fn revoke_fresh_file(
     path: &Path,
     mut fresh: RecheckedFile,
+    expected_run_id: &str,
     reason: &str,
 ) -> Result<RevokeAttempt, RevokeError> {
     if fresh.live.as_path() == path && fresh.file.state == HANDOVER_STATE_REQUESTED {
@@ -2446,7 +2516,373 @@ fn revoke_fresh_file(
     if !written {
         return Ok(RevokeAttempt::Changed);
     }
-    recheck_after_revoke(path)
+    recheck_after_revoke(path, expected_run_id)
+}
+
+/// True when `run_id` is one plain path component: non-empty,
+/// no separator, and neither `.` nor `..`. A `.`/`..` id would
+/// widen a `work/<run id>` boundary back to the shared
+/// directory it is meant to narrow — `work/..` collapses to
+/// the handover dir itself — so it is malformed here even
+/// though it names a directory. Both confined lookups that
+/// turn a run id into a path component share this guard.
+fn is_plain_run_id(run_id: &str) -> bool {
+    !run_id.is_empty()
+        && run_id != "."
+        && run_id != ".."
+        && !run_id.contains('/')
+        && !run_id.contains('\\')
+}
+
+/// Resolve `.` and `..` in a path lexically, without touching
+/// the filesystem: `..` drops the previous normal component,
+/// and at the root it is a no-op, matching how the kernel
+/// resolves the path. A relative path with nothing left to
+/// drop keeps the `..`, so an escape above its base stays
+/// visible instead of silently collapsing.
+fn normalize_path_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::ParentDir => {
+                // Drop only a normal component: `pop` reports
+                // success for a trailing `..` too, so popping
+                // blind would eat every second leading `..`
+                // and hide an escape above the base.
+                match out.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
+                    _ => {
+                        out.push("..");
+                    }
+                }
+            }
+            Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// What the run-confined metadata lookup found at the recorded
+/// completion path: the shared verdict both sidecar probes
+/// read, so a path the daemon must not trust never lends its
+/// existence — or its age — to the park/escalate decision.
+enum ConfinedCompletion {
+    /// No file at the confined path: the sidecar is absent.
+    Absent,
+    /// The recorded path names something that is not this
+    /// run's completion — an existing file outside the run's
+    /// work directory, a non-regular file, or a path the walk
+    /// cannot resolve with anything at it: unusable, never a
+    /// sidecar — the caller escalates it for triage instead of
+    /// parking on it. A path with nothing at it is absent, not
+    /// unusable.
+    Unusable,
+    /// A regular file inside the run's work directory,
+    /// with the metadata the age probe bounds the window from.
+    Present(std::fs::Metadata),
+}
+
+/// The metadata of the completion file the handover file
+/// names, confined to this run's work directory —
+/// `work/<expected run id>` below the handover directory
+/// holding the live handover file. The handover directory
+/// alone is not the boundary: it is shared by every run, so a
+/// recorded path naming a sibling run's completion
+/// (`work/<other run id>/completion.json`) would stay inside
+/// it and lend another run's file and mtime to this run's
+/// park/escalate decision. An absolute path outside the run's
+/// work directory, or a relative path escaping it via `..`,
+/// never names a sidecar for this run — an existing file there
+/// is unusable, a missing path is absent — because the
+/// watcher-written path is not trusted to stay inside the run.
+/// The confinement is by resolution, not by spelling:
+/// the anchor is opened once and pinned by its fd, then every
+/// component below it is opened without following symlinks,
+/// so a symlinked parent escapes nothing and the verdict
+/// comes from `fstat` on the opened file, not from the path
+/// that named it. The anchor itself carries no `O_NOFOLLOW`:
+/// an operator-symlinked handover dir is legitimate
+/// configuration, the same as the data-dir anchor in
+/// `remove_run_worktree_target_confined` — the boundary starts
+/// below it. A missing component reads as absent; any other
+/// failure — a symlink at any depth, a non-directory in the
+/// way, a refusal to open — reads as unusable. The final open
+/// is nonblocking, so a FIFO at the completion path reads as
+/// unusable instead of blocking the open forever. An empty
+/// recorded path reads as absent, like before: resolving it
+/// against the run directory yields the directory itself. A
+/// non-UTF-8 or NUL-bearing component reads as unusable. A
+/// walk failure that is not a missing component — a symlink
+/// at any depth, a non-directory in the way — falls back to
+/// the spelled path's existence: nothing there reads as
+/// absent, something there as unusable. The fallback never
+/// returns a present verdict and never lends metadata, so a
+/// symlinked parent still supplies neither existence nor age.
+/// On non-Unix the lookup falls back to `symlink_metadata`
+/// on the normalized confined path, which cannot see a
+/// symlinked parent — the same platform limitation the
+/// confined probe had before it was dropped. The per-run
+/// binding above it is lexical, so it holds on every
+/// platform; only the no-follow walk itself is Unix-only.
+fn confined_completion_metadata(
+    live: &Path,
+    expected_run_id: &str,
+    completion_path: &str,
+) -> ConfinedCompletion {
+    if completion_path.is_empty() {
+        return ConfinedCompletion::Absent;
+    }
+    let Some(run_dir) = live.parent() else {
+        return ConfinedCompletion::Absent;
+    };
+    let run_dir = normalize_path_lexically(run_dir);
+    if run_dir.as_os_str().is_empty() {
+        // No directory to confine to: the handover file has
+        // no parent to hold the completion inside of. A
+        // relative live path whose parent normalizes to empty
+        // ("." or a bare filename) reads as absent too — the
+        // check fails closed, and production paths are
+        // absolute.
+        return ConfinedCompletion::Absent;
+    }
+    // The run id is one plain component of the boundary:
+    // a separator, `.`, or `..` in it would widen
+    // `work/<run id>` the same way the shared handover dir
+    // did, so a malformed id reads as unusable — the lookup
+    // attributes nothing — instead of lending a file to the
+    // decision. Production ids are UUIDs and the fixtures use
+    // `run-N`.
+    if !is_plain_run_id(expected_run_id) {
+        return ConfinedCompletion::Unusable;
+    }
+    let run_workdir = normalize_path_lexically(&run_dir.join("work").join(expected_run_id));
+    let completion = Path::new(completion_path);
+    let completion = if completion.is_absolute() {
+        completion.to_path_buf()
+    } else {
+        run_dir.join(completion)
+    };
+    let completion = normalize_path_lexically(&completion);
+    if !completion.starts_with(&run_workdir) {
+        // An absolute path outside this run's work directory,
+        // or a relative path escaping it via `..` — including
+        // a sibling run's completion below `work/` — is never
+        // a sidecar for this run — but only unusable when
+        // something is actually there. A missing outside path
+        // reads as absent, like before: the revoke proceeds
+        // instead of escalating on nothing, and no age is lent
+        // to a window for a file that does not exist. The stat
+        // below only tells existence from absence: an existing
+        // outside file is unusable whatever it is, and its
+        // metadata is never read.
+        return match std::fs::symlink_metadata(&completion) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfinedCompletion::Absent,
+            _ => ConfinedCompletion::Unusable,
+        };
+    }
+    let Ok(relative) = completion.strip_prefix(&run_dir) else {
+        return ConfinedCompletion::Unusable;
+    };
+    if relative.as_os_str().is_empty() {
+        // The recorded path names the run directory itself.
+        return ConfinedCompletion::Absent;
+    }
+    #[cfg(unix)]
+    {
+        confined_completion_metadata_unix(&run_dir, relative)
+    }
+    #[cfg(not(unix))]
+    {
+        match std::fs::symlink_metadata(&completion) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfinedCompletion::Absent,
+            Err(_) => ConfinedCompletion::Unusable,
+            Ok(metadata) if metadata.is_file() => ConfinedCompletion::Present(metadata),
+            Ok(_) => ConfinedCompletion::Unusable,
+        }
+    }
+}
+
+/// The Unix half of `confined_completion_metadata`: walk
+/// `relative` below the handover directory with `openat` —
+/// `relative` is `work/<run id>/completion.json`, so the walk
+/// opens `work` and the run directory itself without
+/// following symlinks before the final component, which it
+/// opens without following one either — the same confinement as
+/// `confined_regular_file` had before it was dropped, but
+/// returning the opened file's metadata instead of a bool,
+/// so the age probe bounds the window from the same lookup
+/// the presence probe reads. The opens go through rustix, not
+/// raw libc: this crate forbids `unsafe` code, and the safe
+/// wrapper is what buys `openat` here. A missing component
+/// reads as absent; any other failure falls back to the
+/// spelled path's existence (see `confined_walk_fallback`),
+/// so only something actually there reads as unusable.
+/// What the confined walk could not resolve means: the walk
+/// fails closed on any component it cannot open without
+/// following a symlink, but a failure alone proves nothing
+/// about whether a sidecar exists — a symlink at an
+/// intermediate component fails the open even when the file
+/// below it is missing. The spelled path settles only that:
+/// nothing there reads as absent, something there as
+/// unusable. It never returns a present verdict and its
+/// metadata is never read, so the fallback cannot lend an
+/// unrelated file's existence or age to the decision.
+#[cfg(unix)]
+fn confined_walk_fallback(run_dir: &Path, relative: &Path) -> ConfinedCompletion {
+    match std::fs::symlink_metadata(run_dir.join(relative)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => ConfinedCompletion::Absent,
+        _ => ConfinedCompletion::Unusable,
+    }
+}
+
+#[cfg(unix)]
+fn confined_completion_metadata_unix(run_dir: &Path, relative: &Path) -> ConfinedCompletion {
+    use rustix::fd::AsFd as _;
+    use rustix::fs::{Mode, OFlags};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::Component;
+    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => parts.push(name),
+            Component::CurDir => {}
+            _ => return ConfinedCompletion::Unusable,
+        }
+    }
+    let Some((last, parents)) = parts.split_last() else {
+        return ConfinedCompletion::Absent;
+    };
+    let run_dir_c = match std::ffi::CString::new(run_dir.as_os_str().as_bytes()) {
+        Ok(path) => path,
+        Err(_) => return ConfinedCompletion::Unusable,
+    };
+    let mut dir = match rustix::fs::open(
+        run_dir_c.as_c_str(),
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(e) if e == rustix::io::Errno::NOENT => return ConfinedCompletion::Absent,
+        Err(_) => return confined_walk_fallback(run_dir, relative),
+    };
+    for parent in parents {
+        let name = match std::ffi::CString::new(parent.as_bytes()) {
+            Ok(name) => name,
+            Err(_) => return ConfinedCompletion::Unusable,
+        };
+        match open_subdir_nofollow(&dir.as_fd(), name.as_c_str()) {
+            Ok(next) => dir = next,
+            Err(e) if e == rustix::io::Errno::NOENT => return ConfinedCompletion::Absent,
+            Err(_) => return confined_walk_fallback(run_dir, relative),
+        }
+    }
+    let name = match std::ffi::CString::new(last.as_bytes()) {
+        Ok(name) => name,
+        Err(_) => return ConfinedCompletion::Unusable,
+    };
+    // The final open carries `O_NONBLOCK`: a FIFO at the
+    // completion path would block forever on open. The
+    // intermediates need none — `O_DIRECTORY` already fails
+    // them on non-directories.
+    let file = match rustix::fs::openat(
+        &dir,
+        name.as_c_str(),
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(file) => file,
+        Err(e) if e == rustix::io::Errno::NOENT => return ConfinedCompletion::Absent,
+        Err(_) => return confined_walk_fallback(run_dir, relative),
+    };
+    match std::fs::File::from(file).metadata() {
+        Ok(metadata) if metadata.is_file() => ConfinedCompletion::Present(metadata),
+        Ok(_) => ConfinedCompletion::Unusable,
+        Err(_) => ConfinedCompletion::Unusable,
+    }
+}
+
+/// What sits at the handover file's recorded completion path:
+/// the worker finished and wrote `completion.json`, but the
+/// watcher has not marked the pair `completed` yet, so the
+/// sidecar is unattested. A bare existence probe is not enough
+/// here: `exists()` follows symlinks and returns true for a
+/// directory, so either would park the entry forever on a path
+/// that can never become a completion. Only a regular file
+/// inside the run's work directory counts as a sidecar — a
+/// directory, a symlink, a FIFO, a path the daemon cannot stat,
+/// or a path escaping the run's work directory to an existing
+/// file is unusable instead, and the caller escalates it for
+/// triage rather than parking on it. A missing sidecar reads as
+/// absent — including a missing file at an escaping path — and
+/// a dangling one is unusable: the link itself stats but is not
+/// a regular file. The lookup is shared with the age probe and
+/// anchored to the live handover file: `live` is the path
+/// actually read, so a claimed handover anchors the same
+/// handover directory as the recorded one. The run id comes
+/// from the file itself, which the caller already checked
+/// against the expected run.
+enum CompletionSidecar {
+    Absent,
+    Present,
+    Unusable,
+}
+
+fn completion_sidecar_state(live: &Path, file: &HandoverFile) -> CompletionSidecar {
+    match confined_completion_metadata(live, &file.run_id, &file.completion_path) {
+        ConfinedCompletion::Absent => CompletionSidecar::Absent,
+        ConfinedCompletion::Unusable => CompletionSidecar::Unusable,
+        ConfinedCompletion::Present(_) => CompletionSidecar::Present,
+    }
+}
+
+/// Seconds since the unattested completion sidecar at the
+/// handover file's recorded path was written: the age the
+/// bounded attestation window measures from. `None` when no
+/// regular-file sidecar exists at the path — a missing, dangling,
+/// unusable, or run-escaping sidecar has no age to bound — and
+/// when the file names another run than the expected one: a
+/// swapped-in file must not lend its sidecar's age to this run's
+/// window. The sidecar is confined to the run's work directory
+/// below the handover directory holding the live handover file,
+/// the same lookup the presence probe reads. A sidecar dated in
+/// the future (clock skew) reads as
+/// fresh, never expired. Callers must not bound the attestation
+/// window on this age alone: a sidecar whose mtime is refreshed
+/// reads fresh again, so the wait is capped by the persisted
+/// first revocation time — see
+/// `Queue::revoked_sidecar_wait_elapsed_secs`.
+pub fn unattested_completion_age_secs(path: &Path, expected_run_id: &str, now: u64) -> Option<u64> {
+    let Ok((live, text)) = read_live_handover(path) else {
+        return None;
+    };
+    let Ok(file) = serde_json::from_str::<HandoverFile>(&text) else {
+        return None;
+    };
+    if file.run_id != expected_run_id {
+        return None;
+    }
+    // The age comes from the same run-confined lookup as the
+    // presence probe: a sidecar outside the run's work
+    // directory, or below a symlinked parent, has no age to
+    // bound — an unrelated file must not lend its mtime to this
+    // run's window, any more than its existence parks the run.
+    let ConfinedCompletion::Present(metadata) =
+        confined_completion_metadata(&live, expected_run_id, &file.completion_path)
+    else {
+        return None;
+    };
+    let mtime = metadata
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    Some(now.saturating_sub(mtime))
 }
 
 /// Re-read the handover after the `revoked` write landed and
@@ -2454,15 +2890,16 @@ fn revoke_fresh_file(
 /// `completed` or `failed` state stands as the watcher left it,
 /// a completion file that appeared since reports the revoke, not
 /// the completion — the sidecar is unattested until the watcher
-/// marks the pair `completed`, so reclaim requeues a fresh run
-/// instead of parking an untrusted verdict for collect — and a
-/// `revoked` file is a clean revoke either way. The `revoked`
-/// bytes stay as published: the daemon never rewrites history it
-/// already showed the watcher. A non-terminal state the watcher
-/// wrote over the revoked bytes is a change: the caller re-checks
-/// and retries. A file that vanished since the write is already
-/// gone.
-fn recheck_after_revoke(path: &Path) -> Result<RevokeAttempt, RevokeError> {
+/// marks the pair `completed`, so a revoked file carrying one
+/// reports `RevokedWithCompletion` and the caller keeps its
+/// collect path instead of filing an untrusted verdict for
+/// collect — and a `revoked` file without one is a clean revoke
+/// either way. The `revoked` bytes stay as published: the daemon
+/// never rewrites history it already showed the watcher. A
+/// non-terminal state the watcher wrote over the revoked bytes
+/// is a change: the caller re-checks and retries. A file that
+/// vanished since the write is already gone.
+fn recheck_after_revoke(path: &Path, expected_run_id: &str) -> Result<RevokeAttempt, RevokeError> {
     match read_live_handover(path) {
         Ok((live, text)) => {
             let file: HandoverFile = serde_json::from_str(&text).map_err(|e| {
@@ -2471,11 +2908,28 @@ fn recheck_after_revoke(path: &Path) -> Result<RevokeAttempt, RevokeError> {
                     live.display()
                 ))
             })?;
+            check_revoke_run_id(&file, expected_run_id, &live)?;
             if let Some(outcome) = terminal_revoke_outcome(&file) {
                 return Ok(RevokeAttempt::Done(outcome));
             }
             if file.state == HANDOVER_STATE_REVOKED {
-                return Ok(RevokeAttempt::Done(RevokeOutcome::Revoked));
+                // A completion sidecar on the revoked file means
+                // the worker finished but the watcher has not
+                // attested the pair yet: the revoke stands, but
+                // the caller must keep the collect path — the
+                // outcome names the sidecar so the reclaim parks
+                // the entry instead of clearing its spawn record
+                // for a fresh run. Only a regular file counts: a
+                // directory or symlink at the path can never
+                // become a completion, so it reports unusable and
+                // the caller escalates it for triage instead of
+                // parking on it forever.
+                let outcome = match completion_sidecar_state(&live, &file) {
+                    CompletionSidecar::Present => RevokeOutcome::RevokedWithCompletion,
+                    CompletionSidecar::Unusable => RevokeOutcome::RevokedWithUnusableCompletion,
+                    CompletionSidecar::Absent => RevokeOutcome::Revoked,
+                };
+                return Ok(RevokeAttempt::Done(outcome));
             }
             Ok(RevokeAttempt::Changed)
         }
@@ -5981,6 +6435,32 @@ always `null`
         serde_json::from_str(&text).unwrap()
     }
 
+    fn write_sibling_handover_file(
+        dir: &std::path::Path,
+        run_id: &str,
+        state: &str,
+    ) -> std::path::PathBuf {
+        // A second run sharing the handover dir: its own
+        // handover file and its own work directory, so a test
+        // can point one run's completion path at the other's
+        // file. `write_handover_file` always writes a run-1
+        // file, so the run id and paths are rewritten here.
+        let path = write_handover_file(dir, &format!("{run_id}.json"), state);
+        let workdir = dir.join("work").join(run_id);
+        std::fs::create_dir_all(&workdir).unwrap();
+        let mut file = read_handover_file(&path);
+        file.run_id = run_id.to_string();
+        file.workdir = workdir.to_string_lossy().into_owned();
+        file.completion_path = workdir
+            .join("completion.json")
+            .to_string_lossy()
+            .into_owned();
+        file.verdict_path = workdir.join("verdict.json").to_string_lossy().into_owned();
+        file.log_path = workdir.join("agent-log.txt").to_string_lossy().into_owned();
+        std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        path
+    }
+
     #[test]
     fn inspect_handover_for_revoke_reports_without_mutating() {
         // The read-only inspect mirrors the revoke's first phase:
@@ -5990,25 +6470,28 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         assert_eq!(
-            inspect_handover_for_revoke(&completed).unwrap(),
+            inspect_handover_for_revoke(&completed, "run-1").unwrap(),
             Some(RevokeOutcome::Completed)
         );
         let failed = write_handover_file(dir.path(), "run-2.json", HANDOVER_STATE_FAILED);
         assert_eq!(
-            inspect_handover_for_revoke(&failed).unwrap(),
+            inspect_handover_for_revoke(&failed, "run-1").unwrap(),
             Some(RevokeOutcome::Failed)
         );
         let requested = write_handover_file(dir.path(), "run-3.json", HANDOVER_STATE_REQUESTED);
         let bytes_before = std::fs::read(&requested).unwrap();
-        assert_eq!(inspect_handover_for_revoke(&requested).unwrap(), None);
+        assert_eq!(
+            inspect_handover_for_revoke(&requested, "run-1").unwrap(),
+            None
+        );
         assert_eq!(std::fs::read(&requested).unwrap(), bytes_before);
         assert_eq!(
-            inspect_handover_for_revoke(&dir.path().join("run-9.json")).unwrap(),
+            inspect_handover_for_revoke(&dir.path().join("run-9.json"), "run-1").unwrap(),
             Some(RevokeOutcome::Gone)
         );
         let malformed = dir.path().join("run-4.json");
         std::fs::write(&malformed, "{not json").unwrap();
-        let err = inspect_handover_for_revoke(&malformed).unwrap_err();
+        let err = inspect_handover_for_revoke(&malformed, "run-1").unwrap_err();
         assert!(err.is_permanent(), "{err}");
         assert!(malformed.exists());
     }
@@ -6021,7 +6504,7 @@ always `null`
         // The watcher claims by rename, not copy: after the
         // claim the recorded path is gone (nit 2).
         std::fs::rename(&recorded, &claimed).unwrap();
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Revoked);
         let revoked = read_handover_file(&claimed);
         assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
@@ -6033,7 +6516,7 @@ always `null`
     fn revoke_removes_unclaimed_file() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Removed);
         assert!(!recorded.exists());
     }
@@ -6041,8 +6524,12 @@ always `null`
     #[test]
     fn revoke_on_gone_file_is_gone() {
         let dir = crate::test_support::test_tempdir().unwrap();
-        let outcome =
-            revoke_handover_file(&dir.path().join("run-1.json"), "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(
+            &dir.path().join("run-1.json"),
+            "run-1",
+            "reclaimed stale lock",
+        )
+        .unwrap();
         assert_eq!(outcome, RevokeOutcome::Gone);
     }
 
@@ -6051,7 +6538,7 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("run-1.json");
         std::fs::write(&path, "{not json").unwrap();
-        let err = revoke_handover_file(&path, "reclaimed stale lock").unwrap_err();
+        let err = revoke_handover_file(&path, "run-1", "reclaimed stale lock").unwrap_err();
         assert!(err.is_permanent(), "{err}");
         assert!(
             err.message().contains("cannot parse handover file"),
@@ -6078,7 +6565,7 @@ always `null`
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         std::os::unix::fs::symlink("run-1.claimed.json", dir.path().join("run-1.claimed.json"))
             .unwrap();
-        let err = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap_err();
+        let err = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap_err();
         assert!(err.is_permanent(), "{err}");
         assert!(err.message().contains("is not a regular file"), "{err}");
         let untouched = read_handover_file(&recorded);
@@ -6097,7 +6584,7 @@ always `null`
         std::os::unix::fs::symlink("b", dir.path().join("a")).unwrap();
         std::os::unix::fs::symlink("a", dir.path().join("b")).unwrap();
         let recorded = dir.path().join("a").join("run-1.json");
-        let err = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap_err();
+        let err = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap_err();
         assert!(err.is_permanent(), "{err}");
         assert!(err.message().contains("is not a regular file"), "{err}");
     }
@@ -6109,7 +6596,7 @@ always `null`
         // exist, so it is revoked, never removed.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", "working");
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Revoked);
         let revoked = read_handover_file(&recorded);
         assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
@@ -6229,7 +6716,7 @@ always `null`
         // would drop the run collect is about to finish.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Completed);
         let parked = read_handover_file(&recorded);
         assert_eq!(parked.revoked, None);
@@ -6247,7 +6734,7 @@ always `null`
         let mut file = read_handover_file(&claimed);
         file.state = HANDOVER_STATE_COMPLETED.to_string();
         std::fs::write(&claimed, serde_json::to_string_pretty(&file).unwrap()).unwrap();
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Completed);
         let parked = read_handover_file(&claimed);
         assert_eq!(parked.revoked, None);
@@ -6278,8 +6765,8 @@ always `null`
             "{}",
         )
         .unwrap();
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
-        assert_eq!(outcome, RevokeOutcome::Revoked);
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithCompletion);
         let revoked = read_handover_file(&claimed);
         assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
         assert_eq!(revoked.state, HANDOVER_STATE_REVOKED);
@@ -6292,17 +6779,17 @@ always `null`
         // hash/mtime guard cannot see it, so the post-write
         // re-read sees it too — and still reports the revoke,
         // not the completion: the sidecar is unattested until
-        // the watcher marks the pair `completed`, so reclaim
-        // requeues a fresh run instead of parking an untrusted
-        // verdict for collect. The `revoked` bytes stay as
-        // published: the watcher saw them, so restoring the
-        // pre-revoke bytes would rewrite history it already
-        // acted on. The file is `working` at its recorded path
-        // so the attempt takes the write path, not the removal
-        // path.
+        // the watcher marks the pair `completed`, so the outcome
+        // names the sidecar and the caller keeps the collect
+        // path instead of requeuing a fresh run. The `revoked`
+        // bytes stay as published: the watcher saw them, so
+        // restoring the pre-revoke bytes would rewrite history
+        // it already acted on. The file is `working` at its
+        // recorded path so the attempt takes the write path, not
+        // the removal path.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", "working");
-        let fresh = match recheck_revoke_target(&recorded).unwrap() {
+        let fresh = match recheck_revoke_target(&recorded, "run-1").unwrap() {
             RecheckedRevoke::Proceed(fresh) => fresh,
             other => panic!("expected Proceed, got {other:?}"),
         };
@@ -6314,10 +6801,10 @@ always `null`
             "{}",
         )
         .unwrap();
-        let attempt = revoke_fresh_file(&recorded, fresh, "reclaimed stale lock").unwrap();
+        let attempt = revoke_fresh_file(&recorded, fresh, "run-1", "reclaimed stale lock").unwrap();
         assert!(matches!(
             attempt,
-            RevokeAttempt::Done(RevokeOutcome::Revoked)
+            RevokeAttempt::Done(RevokeOutcome::RevokedWithCompletion)
         ));
         let revoked = read_handover_file(&recorded);
         assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
@@ -6335,7 +6822,7 @@ always `null`
         // the spawn for a collect that has no file to read.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
-        let fresh = match recheck_revoke_target(&recorded).unwrap() {
+        let fresh = match recheck_revoke_target(&recorded, "run-1").unwrap() {
             RecheckedRevoke::Proceed(fresh) => fresh,
             other => panic!("expected Proceed, got {other:?}"),
         };
@@ -6347,7 +6834,7 @@ always `null`
             "{}",
         )
         .unwrap();
-        let attempt = revoke_fresh_file(&recorded, fresh, "reclaimed stale lock").unwrap();
+        let attempt = revoke_fresh_file(&recorded, fresh, "run-1", "reclaimed stale lock").unwrap();
         assert!(matches!(
             attempt,
             RevokeAttempt::Done(RevokeOutcome::Removed)
@@ -6361,7 +6848,7 @@ always `null`
         // revoke: revoking it would drop the failure report.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_FAILED);
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Failed);
         let parked = read_handover_file(&recorded);
         assert_eq!(parked.revoked, None);
@@ -6375,7 +6862,7 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_FAILED);
         assert!(matches!(
-            recheck_revoke_target(&recorded).unwrap(),
+            recheck_revoke_target(&recorded, "run-1").unwrap(),
             RecheckedRevoke::Park(RevokeOutcome::Failed)
         ));
     }
@@ -6389,7 +6876,7 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = dir.path().join("run-1.json");
         std::fs::write(&recorded, "{not json").unwrap();
-        let err = recheck_after_revoke(&recorded).unwrap_err();
+        let err = recheck_after_revoke(&recorded, "run-1").unwrap_err();
         assert!(err.is_permanent(), "{err}");
         assert!(err.message().contains("cannot parse"), "{err}");
     }
@@ -6427,7 +6914,7 @@ always `null`
         let mut completed = read_handover_file(&recorded);
         completed.state = HANDOVER_STATE_COMPLETED.to_string();
         std::fs::write(&recorded, serde_json::to_string_pretty(&completed).unwrap()).unwrap();
-        let attempt = recheck_after_revoke(&recorded).unwrap();
+        let attempt = recheck_after_revoke(&recorded, "run-1").unwrap();
         assert!(matches!(
             attempt,
             RevokeAttempt::Done(RevokeOutcome::Completed)
@@ -6443,8 +6930,10 @@ always `null`
         // The completion file appears after the revoke write: the
         // outcome reports the revoke, not the completion — the
         // sidecar is unattested until the watcher marks the pair
-        // `completed` — but the `revoked` bytes stay as published
-        // for the watcher to attest.
+        // `completed` — and names the sidecar, so the caller
+        // keeps the collect path instead of reclaiming the run.
+        // The `revoked` bytes stay as published for the watcher
+        // to attest.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", "working");
         let mut revoked = read_handover_file(&recorded);
@@ -6459,10 +6948,10 @@ always `null`
             "{}",
         )
         .unwrap();
-        let attempt = recheck_after_revoke(&recorded).unwrap();
+        let attempt = recheck_after_revoke(&recorded, "run-1").unwrap();
         assert!(matches!(
             attempt,
-            RevokeAttempt::Done(RevokeOutcome::Revoked)
+            RevokeAttempt::Done(RevokeOutcome::RevokedWithCompletion)
         ));
         let revoked = read_handover_file(&recorded);
         assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
@@ -6479,7 +6968,7 @@ always `null`
         revoked.state = HANDOVER_STATE_REVOKED.to_string();
         revoked.revoked = Some("reclaimed stale lock".to_string());
         std::fs::write(&recorded, serde_json::to_string_pretty(&revoked).unwrap()).unwrap();
-        let attempt = recheck_after_revoke(&recorded).unwrap();
+        let attempt = recheck_after_revoke(&recorded, "run-1").unwrap();
         assert!(matches!(
             attempt,
             RevokeAttempt::Done(RevokeOutcome::Revoked)
@@ -6502,8 +6991,554 @@ always `null`
         working.state = "working".to_string();
         working.revoked = None;
         std::fs::write(&recorded, serde_json::to_string_pretty(&working).unwrap()).unwrap();
-        let attempt = recheck_after_revoke(&recorded).unwrap();
+        let attempt = recheck_after_revoke(&recorded, "run-1").unwrap();
         assert_eq!(attempt, RevokeAttempt::Changed);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revoke_reports_unusable_completion_for_a_dangling_symlink_sidecar() {
+        // A dangling symlink stats as a link, not a regular file:
+        // the probe never follows it, so it is unusable like a
+        // directory — not absent, which would park the run on a
+        // path that can never become a completion.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        std::os::unix::fs::symlink(
+            dir.path().join("work").join("run-1").join("gone.json"),
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+        )
+        .unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithUnusableCompletion);
+        assert_eq!(read_handover_file(&recorded).state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revoke_reports_unusable_completion_for_a_fifo_sidecar() {
+        // A FIFO at the completion path is not a regular file
+        // either: the probe reports it unusable instead of
+        // parking the run — or, worse, opening it and blocking.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        // `mkfifo` has no safe std wrapper; the coreutils
+        // binary is the way the atomic tests make one.
+        let status = std::process::Command::new("mkfifo")
+            .arg(
+                dir.path()
+                    .join("work")
+                    .join("run-1")
+                    .join("completion.json"),
+            )
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithUnusableCompletion);
+        assert_eq!(read_handover_file(&recorded).state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    fn recheck_revoke_target_refuses_a_handover_for_another_run() {
+        // The re-check binds the run id directly, not only
+        // through the revoke entry point: a file naming another
+        // run never proceeds to the revoke write.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let err = recheck_revoke_target(&recorded, "run-2").unwrap_err();
+        assert!(err.is_permanent(), "{err}");
+        assert!(
+            err.message()
+                .contains("names run run-1 but the expected run is run-2"),
+            "{err}"
+        );
+        assert_eq!(read_handover_file(&recorded).state, "working");
+    }
+
+    #[test]
+    fn unattested_completion_age_is_none_for_another_run() {
+        // The age read is bound to the run: a file naming
+        // another run lends no age to this run's window — a
+        // swapped-in file must not escalate or park this run on
+        // its sidecar's age.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "revoked");
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        assert_eq!(
+            unattested_completion_age_secs(&recorded, "run-2", 4600),
+            None
+        );
+        assert_eq!(
+            unattested_completion_age_secs(&recorded, "run-1", 4600),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn normalize_path_lexically_keeps_leading_dotdot() {
+        // A `..` with nothing left to drop stays in the path:
+        // collapsing it would hide an escape above the base.
+        assert_eq!(
+            normalize_path_lexically(Path::new("../../a")),
+            PathBuf::from("../../a")
+        );
+        assert_eq!(
+            normalize_path_lexically(Path::new("../..")),
+            PathBuf::from("../..")
+        );
+        assert_eq!(
+            normalize_path_lexically(Path::new("a/../../b")),
+            PathBuf::from("../b")
+        );
+        assert_eq!(
+            normalize_path_lexically(Path::new("/../etc/passwd")),
+            PathBuf::from("/etc/passwd")
+        );
+        assert_eq!(
+            normalize_path_lexically(Path::new("work/run-1/../run-1/completion.json")),
+            PathBuf::from("work/run-1/completion.json")
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn unattested_completion_age_is_none_for_a_symlinked_parent() {
+        // The age read is confined like the presence probe: a
+        // real file below a symlinked parent is not this run's
+        // sidecar, so it lends no age to this run's window — a
+        // symlinked parent must not supply an unrelated file's
+        // mtime for the park/escalate decision.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "revoked");
+        let run_dir = dir.path().join("work").join("run-1");
+        let target = run_dir.join("evil-target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("completion.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&target, run_dir.join("evil")).unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = run_dir
+            .join("evil")
+            .join("completion.json")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert_eq!(
+            unattested_completion_age_secs(&recorded, "run-1", 4600),
+            None
+        );
+    }
+
+    #[test]
+    fn unattested_completion_age_is_none_for_an_outside_file() {
+        // An absolute path to a real regular file outside the
+        // run directory is not this run's sidecar: it lends no
+        // age to this run's window.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "revoked");
+        let outside_dir = crate::test_support::test_tempdir().unwrap();
+        let outside = outside_dir.path().join("completion.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = outside.to_string_lossy().into_owned();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert_eq!(
+            unattested_completion_age_secs(&recorded, "run-1", 4600),
+            None
+        );
+    }
+
+    #[test]
+    fn unattested_completion_age_is_none_for_a_sibling_runs_completion() {
+        // The age read is bound to the run's work directory,
+        // not the shared handover dir: a sibling run's fresh
+        // completion lends no age to this run's window — A
+        // referencing B's file reads as no sidecar at all,
+        // while B's own age still reads from its own file.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "revoked");
+        let sibling = write_sibling_handover_file(dir.path(), "run-2", "revoked");
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-2")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = dir
+            .path()
+            .join("work")
+            .join("run-2")
+            .join("completion.json")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert_eq!(
+            unattested_completion_age_secs(&recorded, "run-1", 4600),
+            None
+        );
+        assert_eq!(
+            unattested_completion_age_secs(&sibling, "run-2", 4600),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn unattested_completion_age_is_none_for_a_dot_run_id() {
+        // `.` would collapse `work/<run id>` to `work/`, so a
+        // sibling run's completion would read as this run's
+        // sidecar and lend its age: a `.` run id has no age to
+        // bound, while the sibling's own age still reads.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "revoked");
+        let sibling = write_sibling_handover_file(dir.path(), "run-2", "revoked");
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-2")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.run_id = ".".to_string();
+        file.completion_path = dir
+            .path()
+            .join("work")
+            .join("run-2")
+            .join("completion.json")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        assert_eq!(unattested_completion_age_secs(&recorded, ".", 4600), None);
+        assert_eq!(
+            unattested_completion_age_secs(&sibling, "run-2", 4600),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn revoke_reports_unusable_completion_for_a_directory_sidecar() {
+        // A directory at the completion path can never attest the
+        // run: the revoke reports it unusable instead of parking
+        // the run indefinitely, so the caller escalates with the
+        // evidence intact.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        std::fs::create_dir(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+        )
+        .unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithUnusableCompletion);
+        assert_eq!(read_handover_file(&recorded).state, HANDOVER_STATE_REVOKED);
+        assert!(dir
+            .path()
+            .join("work")
+            .join("run-1")
+            .join("completion.json")
+            .is_dir());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revoke_reports_unusable_completion_for_a_symlinked_parent() {
+        // A symlink in a parent component escapes the run
+        // directory even though the spelled path stays inside
+        // it: `work/run-1/evil` points at a real directory with
+        // a real file below it, but that file is not this run's
+        // completion — the revoke reports the sidecar unusable
+        // instead of parking the run on an unrelated file.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let run_dir = dir.path().join("work").join("run-1");
+        let target = run_dir.join("evil-target");
+        std::fs::create_dir(&target).unwrap();
+        std::fs::write(target.join("completion.json"), "{}").unwrap();
+        std::os::unix::fs::symlink(&target, run_dir.join("evil")).unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = run_dir
+            .join("evil")
+            .join("completion.json")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithUnusableCompletion);
+        assert_eq!(read_handover_file(&recorded).state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    fn revoke_reports_unusable_completion_for_an_outside_file() {
+        // An absolute path to a real regular file outside the
+        // run directory is unusable, not present: the file is
+        // not this run's completion, so the revoke escalates
+        // instead of parking the run on an unrelated file.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let outside_dir = crate::test_support::test_tempdir().unwrap();
+        let outside = outside_dir.path().join("completion.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = outside.to_string_lossy().into_owned();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithUnusableCompletion);
+        assert_eq!(read_handover_file(&recorded).state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    fn revoke_reports_unusable_completion_for_a_sibling_runs_completion() {
+        // The presence probe is bound to the run's work
+        // directory, not the shared handover dir: A keeps its
+        // correct run id but points its completion path at B's
+        // real completion, and the revoke reports the sidecar
+        // unusable instead of parking A on B's file — while
+        // B's own revoke still sees its own sidecar.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let sibling = write_sibling_handover_file(dir.path(), "run-2", "working");
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-2")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = dir
+            .path()
+            .join("work")
+            .join("run-2")
+            .join("completion.json")
+            .to_string_lossy()
+            .into_owned();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithUnusableCompletion);
+        assert_eq!(read_handover_file(&recorded).state, HANDOVER_STATE_REVOKED);
+        let outcome = revoke_handover_file(&sibling, "run-2", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithCompletion);
+        assert_eq!(read_handover_file(&sibling).state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    fn revoke_reports_unusable_completion_for_a_dotdot_run_id() {
+        // The run-id guard is one plain component: `..` would
+        // collapse `work/<run id>` back to the handover dir,
+        // so any file below it would read as this run's
+        // sidecar — the exact shared boundary this round
+        // closes. A `..` run id reads unusable instead.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.run_id = "..".to_string();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let outcome = revoke_handover_file(&recorded, "..", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithUnusableCompletion);
+        assert_eq!(read_handover_file(&recorded).state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revoke_reports_unusable_completion_for_a_symlinked_work_dir() {
+        // `work` is the leading component of the confined
+        // walk: a symlinked `work` dir must fail the walk
+        // closed instead of lending the file below it — the
+        // no-follow checks cover the run-directory components,
+        // not just the final file.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let real_work = dir.path().join("real-work");
+        std::fs::create_dir_all(real_work.join("run-1")).unwrap();
+        std::fs::write(real_work.join("run-1").join("completion.json"), "{}").unwrap();
+        std::fs::remove_dir_all(dir.path().join("work")).unwrap();
+        std::os::unix::fs::symlink(&real_work, dir.path().join("work")).unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithUnusableCompletion);
+        assert_eq!(read_handover_file(&recorded).state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn revoke_reports_unusable_completion_for_a_symlink_sidecar() {
+        // A symlink at the completion path is unusable the same
+        // way a directory is: the probe never follows it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let target = dir
+            .path()
+            .join("work")
+            .join("run-1")
+            .join("real-completion.json");
+        std::fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(
+            &target,
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+        )
+        .unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithUnusableCompletion);
+        assert_eq!(read_handover_file(&recorded).state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    fn revoke_refuses_a_handover_for_another_run() {
+        // The revoke read is bound to the run reclaim routed: a
+        // file naming another run is left in place, not revoked —
+        // the replacement must keep its own state for its own
+        // reclaim.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let err = revoke_handover_file(&recorded, "run-2", "reclaimed stale lock").unwrap_err();
+        assert!(err.is_permanent(), "{err}");
+        assert!(
+            err.message()
+                .contains("names run run-1 but the expected run is run-2"),
+            "{err}"
+        );
+        assert_eq!(read_handover_file(&recorded).state, "working");
+        assert!(read_handover_file(&recorded).revoked.is_none());
+    }
+
+    #[test]
+    fn inspect_refuses_a_handover_for_another_run() {
+        // The read-only inspect checks the run id too: a takeover
+        // probe must not report another run's file as revocable.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let err = inspect_handover_for_revoke(&recorded, "run-2").unwrap_err();
+        assert!(err.is_permanent(), "{err}");
+        assert!(
+            err.message()
+                .contains("names run run-1 but the expected run is run-2"),
+            "{err}"
+        );
+        assert_eq!(read_handover_file(&recorded).state, "working");
+    }
+
+    #[test]
+    fn recheck_after_revoke_refuses_a_handover_for_another_run() {
+        // The post-revoke re-check checks the run id too: a
+        // replacement file landing between the write and the
+        // re-check is never reported as this run's revoke.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let mut revoked = read_handover_file(&recorded);
+        revoked.state = HANDOVER_STATE_REVOKED.to_string();
+        revoked.revoked = Some("reclaimed stale lock".to_string());
+        std::fs::write(&recorded, serde_json::to_string_pretty(&revoked).unwrap()).unwrap();
+        let err = recheck_after_revoke(&recorded, "run-2").unwrap_err();
+        assert!(err.is_permanent(), "{err}");
+        assert!(
+            err.message()
+                .contains("names run run-1 but the expected run is run-2"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn revoke_reports_completion_when_the_sidecar_precedes_the_revoke() {
+        // Ordering A: the completion lands before the revoke
+        // probe — the outcome reports the revoke with the
+        // sidecar, so the caller keeps the collect path instead
+        // of reclaiming the run.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithCompletion);
+        let revoked = read_handover_file(&recorded);
+        assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
+        assert_eq!(revoked.state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    fn revoke_reports_completion_when_the_sidecar_lands_after_the_revoke() {
+        // Ordering B: the completion lands just after the revoke
+        // probe — the first revoke reports plain revoked, and a
+        // second revoke on the still-revoked file sees the
+        // sidecar, so the caller still keeps the collect path.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Revoked);
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithCompletion);
+        let revoked = read_handover_file(&recorded);
+        assert_eq!(revoked.revoked.as_deref(), Some("reclaimed stale lock"));
+        assert_eq!(revoked.state, HANDOVER_STATE_REVOKED);
+    }
+
+    #[test]
+    fn revoke_reports_completion_for_a_relative_path_inside_the_run_dir() {
+        // A relative recorded path staying inside the run
+        // directory still reads as the run's sidecar,
+        // including one that collapses an interior `..` back
+        // inside: the confinement is by resolution, not by
+        // spelling the path absolute.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let recorded = write_handover_file(dir.path(), "run-1.json", "working");
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = "work/run-1/completion.json".to_string();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithCompletion);
+        let mut file = read_handover_file(&recorded);
+        file.completion_path = "work/run-1/../run-1/completion.json".to_string();
+        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::RevokedWithCompletion);
     }
 
     #[test]
@@ -6549,14 +7584,14 @@ always `null`
         // caller re-checks it.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
-        let fresh = match recheck_revoke_target(&recorded).unwrap() {
+        let fresh = match recheck_revoke_target(&recorded, "run-1").unwrap() {
             RecheckedRevoke::Proceed(fresh) => fresh,
             other => panic!("expected Proceed, got {other:?}"),
         };
         let mut replaced = read_handover_file(&recorded);
         replaced.state = "working".to_string();
         std::fs::write(&recorded, serde_json::to_string_pretty(&replaced).unwrap()).unwrap();
-        let attempt = revoke_fresh_file(&recorded, fresh, "reclaimed stale lock").unwrap();
+        let attempt = revoke_fresh_file(&recorded, fresh, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(attempt, RevokeAttempt::Changed);
         let kept = read_handover_file(&recorded);
         assert_eq!(kept.state, "working");
@@ -6569,7 +7604,7 @@ always `null`
         // it: no moved-aside copy may survive a clean removal.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Removed);
         assert!(!recorded.exists());
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
@@ -6711,7 +7746,7 @@ always `null`
             HANDOVER_STATE_REQUESTED,
         );
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Removed);
         assert!(!litter.exists());
     }
@@ -6734,7 +7769,7 @@ always `null`
             std::fs::set_permissions(&recorded, std::fs::Permissions::from_mode(0o644)).unwrap();
             return;
         }
-        let err = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap_err();
+        let err = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap_err();
         assert!(!err.is_permanent(), "{err}");
         std::fs::set_permissions(&recorded, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(recorded.exists());
@@ -6748,7 +7783,7 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         assert!(matches!(
-            recheck_revoke_target(&recorded).unwrap(),
+            recheck_revoke_target(&recorded, "run-1").unwrap(),
             RecheckedRevoke::Park(RevokeOutcome::Completed)
         ));
     }
@@ -6768,7 +7803,7 @@ always `null`
         )
         .unwrap();
         assert!(matches!(
-            recheck_revoke_target(&recorded).unwrap(),
+            recheck_revoke_target(&recorded, "run-1").unwrap(),
             RecheckedRevoke::Proceed(_)
         ));
     }
@@ -6778,7 +7813,7 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("run-1.json");
         assert!(matches!(
-            recheck_revoke_target(&path).unwrap(),
+            recheck_revoke_target(&path, "run-1").unwrap(),
             RecheckedRevoke::Gone
         ));
     }
@@ -6787,7 +7822,7 @@ always `null`
     fn recheck_returns_the_fresh_file_for_a_live_run() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
-        match recheck_revoke_target(&recorded).unwrap() {
+        match recheck_revoke_target(&recorded, "run-1").unwrap() {
             RecheckedRevoke::Proceed(fresh) => {
                 assert_eq!(fresh.live, recorded);
                 assert_eq!(fresh.file.state, HANDOVER_STATE_REQUESTED);
@@ -6806,7 +7841,7 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("run-1.json");
         std::fs::write(&path, " ".repeat((MAX_COMPLETION_FILE_BYTES + 1) as usize)).unwrap();
-        let err = revoke_handover_file(&path, "reclaimed stale lock").unwrap_err();
+        let err = revoke_handover_file(&path, "run-1", "reclaimed stale lock").unwrap_err();
         assert!(err.is_permanent(), "{err}");
         assert!(err.message().contains("over the"), "{err}");
         assert!(path.exists());
@@ -6827,7 +7862,7 @@ always `null`
         )
         .unwrap();
         assert!(!handover_completion_present(&recorded));
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Removed);
         assert!(!recorded.exists());
     }
@@ -6855,7 +7890,7 @@ always `null`
         )
         .unwrap();
         assert!(!handover_completion_present(&recorded));
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Removed);
         assert!(!recorded.exists());
     }
@@ -6882,7 +7917,7 @@ always `null`
             .into_owned();
         std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
         assert!(!handover_completion_present(&recorded));
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Removed);
         assert!(!recorded.exists());
     }
@@ -6974,7 +8009,7 @@ always `null`
         file.completion_path = outside.to_string_lossy().into_owned();
         std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
         assert!(!handover_completion_present(&recorded));
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Removed);
         assert!(!recorded.exists());
     }
@@ -6994,7 +8029,7 @@ always `null`
         file.completion_path = "../escape.json".to_string();
         std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
         assert!(!handover_completion_present(&recorded));
-        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        let outcome = revoke_handover_file(&recorded, "run-1", "reclaimed stale lock").unwrap();
         assert_eq!(outcome, RevokeOutcome::Removed);
         assert!(!recorded.exists());
     }
