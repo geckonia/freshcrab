@@ -1107,7 +1107,7 @@ every value is labelled store-read.
   (package, decision, outcome, remote address,
   loopback-or-token). The item page shows the recorded decision
   afterwards.
-- Auth: reads are open to anyone who can reach the bind address —
+- Auth: reads are open to anyone who can reach the dashboard —
   the same trust boundary as the container's shell. The mutation
   requires loopback or a bearer token (`FRESHCRAB_UI_TOKEN`, env
   only, never in config.yaml; compared by sha256, empty counts as
