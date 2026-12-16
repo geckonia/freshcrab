@@ -42,7 +42,8 @@ use crate::error::store_error;
 use crate::factory::{parse_spec_version, FACTORY_PROJECT};
 use crate::forward::{
     autoforward_gate, evaluate_forward, gate_input_from_authority, DevelRelation, ForwardDecision,
-    ForwardFiling, ForwardInput, ForwardProof, ForwardState, ForwardVerdict, ReviewerRole,
+    ForwardFiling, ForwardInput, ForwardInputs, ForwardProof, ForwardState, ForwardVerdict,
+    ReviewerRole,
 };
 use crate::gates::{pool_gate_input, pool_route, record_pool_stamp_from_gate, PoolRoute};
 use crate::hygiene::is_branch_of;
@@ -1907,7 +1908,7 @@ fn decide_forward_live(
     gateway: &dyn ObsGateway,
     candidate: &ForwardCandidate,
     acting_login: &str,
-) -> Result<Option<(ForwardDecision, Request)>, GeectlError> {
+) -> Result<Option<(ForwardDecision, Request, String)>, GeectlError> {
     let Some(read) = build_forward_input(gateway, candidate, acting_login)? else {
         return Ok(None);
     };
@@ -1924,7 +1925,7 @@ fn decide_forward_live(
         &candidate.binding_head.clone().unwrap_or_default(),
         acting_login,
     );
-    Ok(Some((decision, read.original)))
+    Ok(Some((decision, read.original, read.factory_package)))
 }
 
 /// The stranded/landed re-check for a pending direct filing:
@@ -2019,7 +2020,7 @@ fn stranded_or_landed(
         // Undecidable this cycle: the forward evaluation defers
         // it and re-evaluates next cycle; the direct filing is not
         // held on a state nobody can judge.
-        if let Some((decision, _)) = decide_forward_live(gateway, candidate, &acting_login)? {
+        if let Some((decision, _, _)) = decide_forward_live(gateway, candidate, &acting_login)? {
             if decision.verdict == ForwardVerdict::Due {
                 return Ok(Some(format!("a forward for {} is due", entry.package)));
             }
@@ -2418,45 +2419,56 @@ fn evaluate_forward_for_record(
     // The live decision: the same fresh evaluation the direct
     // filings' stranded re-check judges, so both halves read the
     // same state in the same run.
-    let (decision, original) = match decide_forward_live(gateway, candidate, &acting_login) {
-        Ok(Some((decision, original))) => (decision, original),
-        Ok(None) => {
-            // Undecidable is not a verdict: leave the recorded
-            // verdict untouched and defer the candidate for an hour,
-            // like a failed read — stamping UNKNOWN over a standing
-            // DUE would clear the pipeline gate's stranded-forward
-            // signal for a state nobody judged.
-            let reason = format!(
-                "the forward state for {} could not be judged this cycle",
-                candidate.package
-            );
-            set_submitter_retry(queue, candidate, &reason, dry_run)?;
-            return Ok(ForwardOutcome::Skipped(reason));
-        }
-        Err(err) => {
-            // A failed read is not a verdict: leave the recorded
-            // verdict untouched and defer the candidate for an hour,
-            // so a transient failure cannot wipe a DUE verdict and
-            // clear the pipeline gate's stranded-forward signal. An
-            // authentication failure stops the whole run instead.
-            if is_auth_error(&err) {
-                return Ok(ForwardOutcome::AuthFailed);
+    let (decision, original, factory_package) =
+        match decide_forward_live(gateway, candidate, &acting_login) {
+            Ok(Some((decision, original, factory_package))) => {
+                (decision, original, factory_package)
             }
-            let reason = format!(
-                "cannot read the forward state for {}: {err}",
-                candidate.package
-            );
-            set_submitter_retry(queue, candidate, &reason, dry_run)?;
-            return Ok(ForwardOutcome::Skipped(reason));
-        }
-    };
+            Ok(None) => {
+                // Undecidable is not a verdict: leave the recorded
+                // verdict untouched and defer the candidate for an hour,
+                // like a failed read — stamping UNKNOWN over a standing
+                // DUE would clear the pipeline gate's stranded-forward
+                // signal for a state nobody judged.
+                let reason = format!(
+                    "the forward state for {} could not be judged this cycle",
+                    candidate.package
+                );
+                set_submitter_retry(queue, candidate, &reason, dry_run)?;
+                return Ok(ForwardOutcome::Skipped(reason));
+            }
+            Err(err) => {
+                // A failed read is not a verdict: leave the recorded
+                // verdict untouched and defer the candidate for an hour,
+                // so a transient failure cannot wipe a DUE verdict and
+                // clear the pipeline gate's stranded-forward signal. An
+                // authentication failure stops the whole run instead.
+                if is_auth_error(&err) {
+                    return Ok(ForwardOutcome::AuthFailed);
+                }
+                let reason = format!(
+                    "cannot read the forward state for {}: {err}",
+                    candidate.package
+                );
+                set_submitter_retry(queue, candidate, &reason, dry_run)?;
+                return Ok(ForwardOutcome::Skipped(reason));
+            }
+        };
     {
         let mut reviews = ReviewQueue::new(queue);
         reviews.record_forward_verdict(&candidate.instance, &candidate.reference, &decision);
         save_reviews(&mut reviews, dry_run)?;
     }
     let outcome = match decision.filing {
-        ForwardFiling::File => file_forward(queue, gateway, config, candidate, &original, dry_run)?,
+        ForwardFiling::File => file_forward(
+            queue,
+            gateway,
+            config,
+            candidate,
+            &original,
+            &factory_package,
+            dry_run,
+        )?,
         ForwardFiling::Ask => {
             let (reason, question) = match decision.verdict {
                 ForwardVerdict::ForeignDeclined => (
@@ -2518,17 +2530,23 @@ fn evaluate_forward_for_record(
 }
 
 /// The forward input, built fresh from live OBS reads, plus the
-/// record's original request (its description files the forward).
+/// record's original request (its description files the forward)
+/// and the Factory package the input was judged under: filing
+/// must submit under that name, never re-derive it — the judged
+/// alias is what the open/declined/accepted legs matched.
 struct ForwardRead {
     input: ForwardInput,
     original: Request,
+    factory_package: String,
 }
 
 /// The forward input, built fresh from live OBS reads:
 /// `Ok(Some)` when the reads succeeded, `Ok(None)` when the state
 /// is genuinely undecidable (a malformed reference, an unparsable
 /// scmsync URL, over-limit open requests, a truncated declined
-/// page), and `Err` when a read failed — the caller defers the
+/// page, an original forwarding the package under two different
+/// Factory names, or a Factory alias the mapping cannot confirm),
+/// and `Err` when a read failed — the caller defers the
 /// candidate on `Ok(None)` like on `Err` instead of stamping
 /// UNKNOWN over its recorded verdict.
 fn build_forward_input(
@@ -2543,16 +2561,198 @@ fn build_forward_input(
         return Ok(None);
     };
     let original = gateway.show_request(&id.to_string())?;
+    // Landed is exactly Accepted: a terminal Superseded, Revoked,
+    // or Deleted request never landed, so it reads not-landed like
+    // a New or Review one — never as landed.
+    let landed = original.state.name == RequestState::Accepted;
+    let devel_declined = original.state.name == RequestState::Declined;
+    let submitted_not_landed = !landed && !devel_declined;
+    // The Factory name: the forward's submit action names the
+    // target package when it names one — a renamed devel package
+    // submits under the Factory name, and the Factory-side reads
+    // must use it. An action naming no target package falls back
+    // to the devel name, the pre-existing behaviour for
+    // whole-project or unnamed targets. Two actions forwarding
+    // this package under different Factory names bind no single
+    // alias: the state is undecidable, so the caller defers the
+    // candidate instead of filing under a name the verdict never
+    // judged. A branch-to-devel original names no Factory target
+    // at all — the common case — so its alias resolves from the
+    // mapping instead (see `resolve_factory_alias`): the devel
+    // name stands unless the mapping is silent over a Factory
+    // package that exists, where the alias is unestablished and
+    // the candidate defers.
+    let factory_targets =
+        forward_target_packages(&original, &candidate.devel_project, &candidate.package);
+    if factory_targets.len() > 1 {
+        return Ok(None);
+    }
+    let factory_package = match factory_targets.into_iter().next() {
+        Some(target) => target,
+        None => match resolve_factory_alias(gateway, candidate)? {
+            Some(alias) => alias,
+            None => return Ok(None),
+        },
+    };
+    let inputs = forward_input_for_project(
+        gateway,
+        &candidate.devel_project,
+        &candidate.package,
+        &factory_package,
+        acting_login,
+        submitted_not_landed,
+        devel_declined,
+        candidate.hold,
+    )?;
+    Ok(inputs.map(|inputs| ForwardRead {
+        input: inputs.forward,
+        original,
+        factory_package,
+    }))
+}
+
+/// The Factory packages a forward submits as: the effective
+/// target package of every submit action that forwards this
+/// devel package to Factory — the named target, or the source
+/// name when the action names none — deduplicated, in action
+/// order. Empty when no action forwards this package.
+fn forward_target_packages(
+    request: &Request,
+    devel_project: &str,
+    devel_package: &str,
+) -> Vec<String> {
+    let mut targets: Vec<String> = Vec::new();
+    for action in &request.actions {
+        let RequestAction::Submit {
+            target_project: Some(target),
+            source_project,
+            source_package,
+            target_package,
+            ..
+        } = action
+        else {
+            continue;
+        };
+        if target != FACTORY_PROJECT
+            || source_package != devel_package
+            || !is_branch_of(source_project, devel_project)
+        {
+            continue;
+        }
+        let target = target_package
+            .clone()
+            .unwrap_or_else(|| source_package.clone());
+        if !targets.contains(&target) {
+            targets.push(target);
+        }
+    }
+    targets
+}
+
+/// The Factory name for a candidate whose original carries no
+/// Factory-targeting action — the normal branch-to-devel original:
+/// the alias cannot come from the request, so it resolves from
+/// the authoritative mapping, `devel_project` on the Factory
+/// package. A recorded mapping leaves the name to the full-pair
+/// check below: a match confirms the devel name is Factory's
+/// name for this package, and a mismatch refuses WRONG-DEVEL —
+/// the definitive verdict for a stale candidate, never a
+/// deferral. Only a silent mapping is ambiguous: over a Factory
+/// package that exists it leaves the alias unestablished, so the
+/// caller defers instead of judging a name the verdict never
+/// confirmed; over a name Factory does not hold at all the devel
+/// name stands — a new package has no other name to file under,
+/// and there is no same-name Factory package to misjudge.
+/// `Ok(None)` when the alias is unestablished, `Err` when a read
+/// failed.
+///
+/// Known limit: a renamed package whose Factory name exists but
+/// whose devel name is silent and unheld still resolves to the
+/// devel name — the mapping answers Factory-to-devel, never the
+/// reverse, so no read here can name the Factory package. The
+/// accepted-forward leg catches the SR-forwarded rename below
+/// (`factory_held_under_other_name` confirms the other name
+/// through the mapping), so such a candidate reads NEW-IN-FACTORY
+/// (or UNKNOWN when the first revision cannot be read) instead of
+/// filing under the devel name; only a Factory package
+/// created without an accepted forward from this source leaves no
+/// request evidence at all, and that candidate still waits for
+/// proof under the devel name instead of filing.
+fn resolve_factory_alias(
+    gateway: &dyn ObsGateway,
+    candidate: &ForwardCandidate,
+) -> Result<Option<String>, GeectlError> {
+    if gateway
+        .devel_project(FACTORY_PROJECT, &candidate.package)?
+        .is_some()
+    {
+        return Ok(Some(candidate.package.clone()));
+    }
+    match gateway.source_files(FACTORY_PROJECT, &candidate.package) {
+        Ok(_) => Ok(None),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(Some(candidate.package.clone())),
+        Err(err) => Err(err),
+    }
+}
+
+/// The forward inputs for one package, built fresh from live
+/// OBS reads, without a request record: the same reads the
+/// submitter builds its candidate input from, minus the original
+/// request. `package` is the Factory name and `devel_package`
+/// the mapped devel name: the devel-side reads use the mapped
+/// name, the Factory-side reads the Factory name. No request is
+/// submitted, none declined, and no review record holds the
+/// forward — the three request-scoped legs read false, so a
+/// package with no request in flight never reads NOT-LANDED or
+/// DEVEL-DECLINED, and a FIXABLE hold on a review record is not
+/// reflected here (the submitter's verdict is HOLD there; see
+/// `forward-check` in docs/runbook.md). `Ok(None)` when the state
+/// is genuinely undecidable, `Err` when a read failed — the
+/// caller fails closed on both instead of stamping UNKNOWN over a
+/// verdict it never judged.
+pub fn forward_input_for_package(
+    gateway: &dyn ObsGateway,
+    devel_project: &str,
+    devel_package: &str,
+    package: &str,
+    acting_login: &str,
+) -> Result<Option<ForwardInputs>, GeectlError> {
+    forward_input_for_project(
+        gateway,
+        devel_project,
+        devel_package,
+        package,
+        acting_login,
+        false,
+        false,
+        false,
+    )
+}
+
+/// The shared core of [`build_forward_input`] and
+/// [`forward_input_for_package`]: the package-level reads plus
+/// the role-dependent second half, with the request-scoped legs
+/// as parameters so both callers judge the same state.
+#[allow(clippy::too_many_arguments)]
+fn forward_input_for_project(
+    gateway: &dyn ObsGateway,
+    devel_project: &str,
+    devel_package: &str,
+    package: &str,
+    acting_login: &str,
+    submitted_not_landed: bool,
+    devel_declined: bool,
+    fixable_hold: bool,
+) -> Result<Option<ForwardInputs>, GeectlError> {
     // The devel package as it stands: gone, linked, and the Factory
     // state all come from fresh listings, never from the record.
-    let (devel_exists, devel_files) =
-        match gateway.source_files(&candidate.devel_project, &candidate.package) {
-            Ok(files) => (true, files),
-            Err(err) if err.kind() == ErrorKind::NotFound => (false, BTreeMap::new()),
-            Err(err) => return Err(err),
-        };
+    let (devel_exists, devel_files) = match gateway.source_files(devel_project, devel_package) {
+        Ok(files) => (true, files),
+        Err(err) if err.kind() == ErrorKind::NotFound => (false, BTreeMap::new()),
+        Err(err) => return Err(err),
+    };
     let link_exception = devel_files.contains_key("_link");
-    let (in_factory, _) = match gateway.source_files(FACTORY_PROJECT, &candidate.package) {
+    let (in_factory, _) = match gateway.source_files(FACTORY_PROJECT, package) {
         Ok(files) => (true, files),
         Err(err) if err.kind() == ErrorKind::NotFound => (false, BTreeMap::new()),
         Err(err) => return Err(err),
@@ -2567,26 +2767,34 @@ fn build_forward_input(
     // the candidate and the recorded verdict stands, so a missing
     // spec or a missing `Version:` line can never wipe a DUE.
     let factory_files_older = if in_factory && devel_exists {
-        let Some(factory_version) = spec_version_on(gateway, FACTORY_PROJECT, &candidate.package)?
-        else {
-            return Err(unreadable_spec_version(FACTORY_PROJECT, &candidate.package));
+        let Some(factory_version) = spec_version_on(gateway, FACTORY_PROJECT, package)? else {
+            return Err(unreadable_spec_version(FACTORY_PROJECT, package));
         };
-        let Some(devel_version) =
-            spec_version_on(gateway, &candidate.devel_project, &candidate.package)?
-        else {
-            return Err(unreadable_spec_version(
-                &candidate.devel_project,
-                &candidate.package,
-            ));
+        let Some(devel_version) = spec_version_on(gateway, devel_project, devel_package)? else {
+            return Err(unreadable_spec_version(devel_project, devel_package));
         };
         is_newer(&devel_version, &factory_version)
     } else {
         false
     };
-    // The devel relation: the lookup says which project is
-    // Factory's devel project for the package.
-    let devel = match gateway.devel_project(FACTORY_PROJECT, &candidate.package) {
-        Ok(Some((project, _))) if project == candidate.devel_project => DevelRelation::FactoryDevel,
+    // The devel relation: the lookup says which project and
+    // package are Factory's devel pair for the package. The full
+    // pair is compared here: a submitter candidate may predate a
+    // rename (Factory/foo moving from P/bar to P/baz), so a
+    // project match alone does not make this candidate Factory's
+    // devel package — the mapped package must match too, or the
+    // candidate reads NotFactoryDevel and the gate refuses with
+    // WrongDevel instead of filing the wrong source. The live
+    // filing path never re-reads the mapping, so the check must
+    // live here; `forward_check::check_forward` additionally
+    // re-reads the mapping after its inputs to catch a change
+    // mid-check.
+    let devel = match gateway.devel_project(FACTORY_PROJECT, package) {
+        Ok(Some((project, mapped_package)))
+            if project == devel_project && mapped_package == devel_package =>
+        {
+            DevelRelation::FactoryDevel
+        }
         Ok(Some(_)) => DevelRelation::NotFactoryDevel,
         Ok(None) => DevelRelation::NoContradiction,
         Err(err) => return Err(err),
@@ -2594,10 +2802,7 @@ fn build_forward_input(
     // The owners, group-expanded: a group reviewer counts for every
     // member, never for the group id itself (the group-id==login
     // collision grants nothing).
-    let owners = expand_owners(
-        gateway,
-        gateway.owners(&candidate.devel_project, &candidate.package)?,
-    )?;
+    let owners = expand_owners(gateway, gateway.owners(devel_project, devel_package)?)?;
     // The OBS project maintainers: the project-level maintainer
     // persons of the devel project and its ancestors. The owner
     // search walks the ancestry, so an ancestor project's
@@ -2617,7 +2822,7 @@ fn build_forward_input(
     // package, alongside the OBS package-scoped owners. A missing
     // file abstains; a failed read fails the gate.
     let mut git_package_maintainers = Vec::new();
-    if let Some(url) = gateway.package_scmsync(&candidate.devel_project, &candidate.package)? {
+    if let Some(url) = gateway.package_scmsync(devel_project, devel_package)? {
         // The endpoint binds before any coordinate is read: a
         // malformed explicit host abstains here, so no
         // maintainership read can occur for it — the coordinate
@@ -2637,7 +2842,7 @@ fn build_forward_input(
             crate::obs_gateway::ScmsyncEndpoint::Malformed => {
                 eprintln!(
                     "warning: scmsync URL has a malformed endpoint for {}/{}; git leg abstains",
-                    candidate.devel_project, candidate.package
+                    devel_project, devel_package
                 );
                 return Ok(None);
             }
@@ -2653,14 +2858,14 @@ fn build_forward_input(
                     crate::obs_gateway::ScmsyncBinding::Mismatch(gateway_endpoint) => {
                         eprintln!(
                             "warning: scmsync URL endpoint {url_endpoint} does not match Gitea endpoint {gateway_endpoint} for {}/{}; git leg abstains",
-                            candidate.devel_project, candidate.package
+                            devel_project, devel_package
                         );
                         return Ok(None);
                     }
                     crate::obs_gateway::ScmsyncBinding::Unproven => {
                         eprintln!(
                             "warning: no provable Gitea endpoint to match scmsync URL endpoint {url_endpoint} for {}/{}; git leg abstains",
-                            candidate.devel_project, candidate.package
+                            devel_project, devel_package
                         );
                         return Ok(None);
                     }
@@ -2677,12 +2882,11 @@ fn build_forward_input(
                     gateway,
                     &maintainership.project_maintainers(),
                 )?);
-                git_package_maintainers =
-                    match maintainership.package_maintainers(&candidate.package) {
-                        Ok(names) => expand_maintainers(gateway, &names)?,
-                        Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
-                        Err(err) => return Err(err),
-                    };
+                git_package_maintainers = match maintainership.package_maintainers(devel_package) {
+                    Ok(names) => expand_maintainers(gateway, &names)?,
+                    Err(err) if err.kind() == ErrorKind::NotFound => Vec::new(),
+                    Err(err) => return Err(err),
+                };
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => return Err(err),
@@ -2693,13 +2897,17 @@ fn build_forward_input(
         let reviewer_role = if !workflow_reviewers.is_empty() {
             ReviewerRole::ScmsyncWorkflow
         } else {
-            gateway.reviewer_role(&candidate.devel_project, &candidate.package)?
+            gateway.reviewer_role(devel_project, devel_package)?
         };
         return build_forward_input_with_role(
             gateway,
-            candidate,
+            devel_project,
+            devel_package,
+            package,
             acting_login,
-            original,
+            submitted_not_landed,
+            devel_declined,
+            fixable_hold,
             devel_exists,
             in_factory,
             factory_files_older,
@@ -2711,12 +2919,16 @@ fn build_forward_input(
             reviewer_role,
         );
     }
-    let reviewer_role = gateway.reviewer_role(&candidate.devel_project, &candidate.package)?;
+    let reviewer_role = gateway.reviewer_role(devel_project, devel_package)?;
     build_forward_input_with_role(
         gateway,
-        candidate,
+        devel_project,
+        devel_package,
+        package,
         acting_login,
-        original,
+        submitted_not_landed,
+        devel_declined,
+        fixable_hold,
         devel_exists,
         in_factory,
         factory_files_older,
@@ -2732,9 +2944,13 @@ fn build_forward_input(
 #[allow(clippy::too_many_arguments)]
 fn build_forward_input_with_role(
     gateway: &dyn ObsGateway,
-    candidate: &ForwardCandidate,
+    devel_project: &str,
+    devel_package: &str,
+    factory_package: &str,
     acting_login: &str,
-    original: Request,
+    submitted_not_landed: bool,
+    devel_declined: bool,
+    fixable_hold: bool,
     devel_exists: bool,
     in_factory: bool,
     factory_files_older: bool,
@@ -2744,14 +2960,14 @@ fn build_forward_input_with_role(
     project_maintainers: Vec<String>,
     git_package_maintainers: Vec<String>,
     reviewer_role: ReviewerRole,
-) -> Result<Option<ForwardRead>, GeectlError> {
+) -> Result<Option<ForwardInputs>, GeectlError> {
     let project_maintainers: std::collections::BTreeSet<String> =
         project_maintainers.into_iter().collect();
     let git_package_maintainers: std::collections::BTreeSet<String> =
         git_package_maintainers.into_iter().collect();
     let gate_input = gate_input_from_authority(
-        &candidate.devel_project,
-        &candidate.package,
+        devel_project,
+        devel_package,
         true,
         devel,
         link_exception,
@@ -2764,8 +2980,7 @@ fn build_forward_input_with_role(
     let gate = autoforward_gate(&gate_input);
     // The open forwards: the record's own open forward, and any
     // foreign one (which blocks with a maintainer decision).
-    let open_ids =
-        gateway.open_requests_for_package(&candidate.devel_project, &candidate.package)?;
+    let open_ids = gateway.open_requests_for_package(devel_project, devel_package)?;
     if open_ids.len() > 50 {
         // Too many open requests to judge: undecidable — the
         // caller defers the candidate instead of stamping UNKNOWN.
@@ -2775,7 +2990,7 @@ fn build_forward_input_with_role(
     let mut open_foreign = false;
     for open_id in &open_ids {
         let request = gateway.show_request(open_id)?;
-        if !is_forward_to_factory(&request, &candidate.devel_project, &candidate.package) {
+        if !is_forward_to_factory(&request, devel_project, devel_package, factory_package) {
             continue;
         }
         if request.creator == acting_login {
@@ -2794,8 +3009,8 @@ fn build_forward_input_with_role(
     // stamping UNKNOWN.
     let (declined, declined_truncated) = search_requests(
         gateway,
-        &candidate.devel_project,
-        &candidate.package,
+        devel_project,
+        devel_package,
         &[RequestState::Declined],
     )?;
     if declined_truncated {
@@ -2804,7 +3019,7 @@ fn build_forward_input_with_role(
     let mut declined_own = false;
     let mut declined_foreign = false;
     for request in &declined {
-        if !is_forward_to_factory(request, &candidate.devel_project, &candidate.package) {
+        if !is_forward_to_factory(request, devel_project, devel_package, factory_package) {
             continue;
         }
         if request.creator == acting_login {
@@ -2820,8 +3035,9 @@ fn build_forward_input_with_role(
     // shadow a newer one.
     let declined_own_source_rev = newest_declined_own_source_rev(
         &declined,
-        &candidate.devel_project,
-        &candidate.package,
+        devel_project,
+        devel_package,
+        factory_package,
         acting_login,
     );
     // The accepted forwards: one accepted forward to Factory means
@@ -2831,14 +3047,28 @@ fn build_forward_input_with_role(
     // counts.
     let (accepted, accepted_truncated) = search_requests(
         gateway,
-        &candidate.devel_project,
-        &candidate.package,
+        devel_project,
+        devel_package,
         &[RequestState::Accepted],
     )?;
     let accepted_forward = accepted.iter().any(|request| {
-        is_forward_to_factory(request, &candidate.devel_project, &candidate.package)
+        is_forward_to_factory(request, devel_project, devel_package, factory_package)
     });
-    let factory_ever_held = if accepted_truncated {
+    // The ever-held evidence is package-level, not name-level: an
+    // accepted forward to Factory under another name, confirmed by
+    // the mapping, proves Factory held this package — the judged
+    // name is unheld, but the package is not new to Factory, so a
+    // first revision of yours no longer reads DUE under it.
+    let held_under_other_name = factory_held_under_other_name(
+        gateway,
+        devel_project,
+        devel_package,
+        &accepted,
+        factory_package,
+    )?;
+    let factory_ever_held = if held_under_other_name {
+        Some(true)
+    } else if accepted_truncated {
         None
     } else {
         Some(accepted_forward)
@@ -2846,7 +3076,8 @@ fn build_forward_input_with_role(
     let declined_fixed = if declined_own && !accepted_forward && !open_own {
         declined_own_fixed(
             gateway,
-            candidate,
+            devel_project,
+            devel_package,
             declined_own_source_rev.as_deref(),
             devel_exists,
         )
@@ -2866,47 +3097,53 @@ fn build_forward_input_with_role(
     } else {
         ForwardState::None
     };
-    // Landed is exactly Accepted: a terminal Superseded, Revoked,
-    // or Deleted request never landed, so it reads not-landed like
-    // a New or Review one — never as landed.
-    let landed = original.state.name == RequestState::Accepted;
-    let devel_declined = original.state.name == RequestState::Declined;
-    let submitted_not_landed = !landed && !devel_declined;
     let input = ForwardInput {
         package_exists: devel_exists,
         in_factory,
         factory_files_older,
         // The first devel revision's source history, for
-        // new-to-Factory forwards: an unreadable history reads
-        // UNKNOWN, never a guess.
+        // new-to-Factory forwards: a failed log or show read is
+        // an error, never UNKNOWN and never a guess. A gone devel
+        // package skips the lookup entirely — there is no log to
+        // read, and a NotFound must not preempt the GONE verdict
+        // the absence decides.
         first_revision_by_own_accepted: first_revision_by_own_accepted(
             gateway,
-            &candidate.devel_project,
-            &candidate.package,
+            devel_project,
+            devel_package,
+            devel_exists,
             in_factory,
             acting_login,
-        ),
+        )?,
         factory_ever_held,
         forward,
         devel_declined,
         submitted_not_landed,
         maintainer_decision_needed: open_foreign,
         gate,
-        fixable_hold: candidate.hold,
+        fixable_hold,
     };
-    Ok(Some(ForwardRead { input, original }))
+    Ok(Some(ForwardInputs {
+        gate: gate_input,
+        forward: input,
+    }))
 }
 
 /// The source revision a forward's Submit action pins, if any:
 /// the revision the decline judged. The package, the project,
 /// and the Factory target match together on the same action: a
 /// multi-action request can carry another package's forward, and
-/// its revision is not this package's decline. A forward with no
-/// pinned revision carries none, and the decline never reads fixed.
+/// its revision is not this package's decline. The Factory
+/// package is the action's target package, the source name when
+/// the action names none: a decline for the other alias sharing
+/// this devel source must not supply this package's revision. A
+/// forward with no pinned revision carries none, and the decline
+/// never reads fixed.
 fn forward_submit_source_rev(
     request: &Request,
     devel_project: &str,
-    package: &str,
+    devel_package: &str,
+    factory_package: &str,
 ) -> Option<String> {
     request.actions.iter().find_map(|action| match action {
         RequestAction::Submit {
@@ -2914,10 +3151,12 @@ fn forward_submit_source_rev(
             source_package,
             source_rev,
             target_project: Some(target),
+            target_package,
             ..
         } if target == FACTORY_PROJECT
-            && source_package == package
-            && is_branch_of(source_project, devel_project) =>
+            && source_package == devel_package
+            && is_branch_of(source_project, devel_project)
+            && target_package.as_deref().unwrap_or(source_package) == factory_package =>
         {
             source_rev.clone()
         }
@@ -2931,22 +3170,26 @@ fn forward_submit_source_rev(
 /// number — request numbers grow with creation, so the highest
 /// number is the newest decline. An older own decline listed
 /// first must not shadow a newer one. The newest is picked among
-/// the requests that forward this package: a newer decline for
-/// another package never supplies this package's pin.
+/// the requests that forward this Factory package: a newer
+/// decline for another package — or for the other alias sharing
+/// this devel source — never supplies this package's pin.
 fn newest_declined_own_source_rev(
     declined: &[Request],
     devel_project: &str,
-    package: &str,
+    devel_package: &str,
+    factory_package: &str,
     acting_login: &str,
 ) -> Option<String> {
     declined
         .iter()
         .filter(|request| {
-            is_forward_to_factory(request, devel_project, package)
+            is_forward_to_factory(request, devel_project, devel_package, factory_package)
                 && request.creator == acting_login
         })
         .max_by_key(|request| request.id)
-        .and_then(|request| forward_submit_source_rev(request, devel_project, package))
+        .and_then(|request| {
+            forward_submit_source_rev(request, devel_project, devel_package, factory_package)
+        })
 }
 
 /// Whether the newest declined own forward's revision still
@@ -2959,7 +3202,8 @@ fn newest_declined_own_source_rev(
 /// the caller already established decides it.
 fn declined_own_fixed(
     gateway: &dyn ObsGateway,
-    candidate: &ForwardCandidate,
+    devel_project: &str,
+    package: &str,
     declined_own_source_rev: Option<&str>,
     devel_exists: bool,
 ) -> bool {
@@ -2968,11 +3212,7 @@ fn declined_own_fixed(
     }
     match declined_own_source_rev {
         Some(rev) => matches!(
-            gateway.source_revision_carries_current(
-                &candidate.devel_project,
-                &candidate.package,
-                Some(rev),
-            ),
+            gateway.source_revision_carries_current(devel_project, package, Some(rev),),
             Ok(false)
         ),
         None => false,
@@ -2983,28 +3223,78 @@ fn declined_own_fixed(
 /// accepted request of yours: the devel package log's oldest
 /// entry names the request that filed it, and the request's
 /// state and creator settle it. Only for packages Factory does
-/// not hold yet. The Factory log cannot answer this: a package
-/// Factory does not hold has no Factory history to read. A
-/// failed log or show read fails closed to None (UNKNOWN), never
-/// to a guess; no request id, or a request that is not accepted
+/// not hold yet that still exist in devel. The Factory log cannot
+/// answer this: a package Factory does not hold has no Factory
+/// history to read; a gone devel package has no log to read, and
+/// the GONE verdict decides on its absence instead. A failed log
+/// or show read is an error, never a guess — the caller fails
+/// closed on it instead of stamping UNKNOWN over a verdict it
+/// never judged. None when the check does not apply (Factory
+/// holds the package, or the devel package is gone) or the devel
+/// log is empty; no request id, or a request that is not accepted
 /// or not yours, is Some(false).
 fn first_revision_by_own_accepted(
     gateway: &dyn ObsGateway,
     devel_project: &str,
     package: &str,
+    devel_exists: bool,
     in_factory: bool,
     acting_login: &str,
-) -> Option<bool> {
-    if in_factory {
-        return None;
+) -> Result<Option<bool>, GeectlError> {
+    if in_factory || !devel_exists {
+        return Ok(None);
     }
-    let log = gateway.package_log(devel_project, package).ok()?;
-    let first = log.last()?;
-    let Some(request_id) = first.request_id.as_deref() else {
-        return Some(false);
+    let log = gateway.package_log(devel_project, package)?;
+    let Some(first) = log.last() else {
+        return Ok(None);
     };
-    let request = gateway.show_request(request_id).ok()?;
-    Some(request.state.name == RequestState::Accepted && request.creator == acting_login)
+    let Some(request_id) = first.request_id.as_deref() else {
+        return Ok(Some(false));
+    };
+    let request = gateway.show_request(request_id)?;
+    Ok(Some(
+        request.state.name == RequestState::Accepted && request.creator == acting_login,
+    ))
+}
+
+/// Whether Factory holds this devel source under another Factory
+/// name: an accepted forward to that name, confirmed by the
+/// mapping answering back this devel pair. The accepted leg
+/// matches forwards by the judged Factory name, so a rename —
+/// Factory/foo from this source, judged under the unheld name bar
+/// — would otherwise read `factory_ever_held` as `Some(false)`
+/// while the first revision reads `Some(true)`, and the decision
+/// would file a duplicate under bar. The mapping confirmation is
+/// the reverse lookup the alias resolver cannot do on its own: a
+/// target whose mapping is silent, gone, or remapped is stale
+/// rename history, never held evidence — so a legitimate rename
+/// re-filing under a new name still reads never-held. A confirmed
+/// target is affirmative held evidence even on a truncated page:
+/// truncation threatens only the negative claim, never a found
+/// forward.
+fn factory_held_under_other_name(
+    gateway: &dyn ObsGateway,
+    devel_project: &str,
+    devel_package: &str,
+    accepted: &[Request],
+    factory_package: &str,
+) -> Result<bool, GeectlError> {
+    let mut targets: Vec<String> = Vec::new();
+    for request in accepted {
+        for target in forward_target_packages(request, devel_project, devel_package) {
+            if target != factory_package && !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+    }
+    for target in targets {
+        if gateway.devel_project(FACTORY_PROJECT, &target)?
+            == Some((devel_project.to_string(), devel_package.to_string()))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The forward state of one request: a submit action targeting
@@ -3014,10 +3304,21 @@ fn first_revision_by_own_accepted(
 /// project is not this package's forward, and a multi-action
 /// request's forward for another package is not this package's
 /// forward either — the package, the project, and the Factory
-/// target match together on the same action.
-fn is_forward_to_factory(request: &Request, devel_project: &str, package: &str) -> bool {
+/// target match together on the same action. The Factory package
+/// is the action's target package: two Factory packages sharing
+/// one devel source (aliases) are distinct forwards, so a
+/// request forwarding the source to the other alias is not this
+/// package's forward. An action naming no target package
+/// forwards under the source name, so the omitted target reads
+/// as the source package.
+fn is_forward_to_factory(
+    request: &Request,
+    devel_project: &str,
+    devel_package: &str,
+    factory_package: &str,
+) -> bool {
     request.actions.iter().any(|action| {
-        matches!(action, RequestAction::Submit { target_project: Some(target), source_project, source_package, .. } if target == FACTORY_PROJECT && source_package == package && is_branch_of(source_project, devel_project))
+        matches!(action, RequestAction::Submit { target_project: Some(target), source_project, source_package, target_package, .. } if target == FACTORY_PROJECT && source_package == devel_package && is_branch_of(source_project, devel_project) && target_package.as_deref().unwrap_or(source_package) == factory_package)
     })
 }
 
@@ -3159,6 +3460,7 @@ fn file_forward(
     config: &Config,
     candidate: &ForwardCandidate,
     original: &Request,
+    factory_package: &str,
     dry_run: &DryRun,
 ) -> Result<ForwardOutcome, GeectlError> {
     // The daily SR cap bounds the run: forwards stop when the cap
@@ -3169,7 +3471,10 @@ fn file_forward(
             crate::queue::DAILY_SR_CAP_REASON.to_string(),
         ));
     }
-    let payload = match build_forward_payload(gateway, candidate, original) {
+    // The payload files under the Factory name the live decision
+    // judged — a renamed devel package submits under the Factory
+    // name, never under the devel name the verdict never checked.
+    let payload = match build_forward_payload(gateway, candidate, original, factory_package) {
         Ok(payload) => payload,
         Err(ForwardBuildError::Retryable(reason)) => {
             set_submitter_retry(queue, candidate, &reason, dry_run)?;
@@ -3357,6 +3662,7 @@ fn build_forward_payload(
     gateway: &dyn ObsGateway,
     candidate: &ForwardCandidate,
     original: &Request,
+    factory_package: &str,
 ) -> Result<SrPayload, ForwardBuildError> {
     // The changes entry comes from the devel `.changes` file at the
     // binding revision, and the tree check below refuses when the
@@ -3477,11 +3783,15 @@ fn build_forward_payload(
     let cves = cves_in_changes_entry(&entry);
     let description =
         ForwardLine::for_request(original.id, &original.creator).with_body(&original.description);
+    // The target is the judged Factory name: the source stays the
+    // devel package, the target the name the forward-check legs
+    // matched — filing bar to Factory/bar after judging
+    // Factory/foo would submit a package nobody checked.
     SrPayload::new_forward(
         &candidate.devel_project,
         &candidate.package,
         FACTORY_PROJECT,
-        &candidate.package,
+        factory_package,
         &description,
         &entry,
         &cves,
@@ -4747,6 +5057,7 @@ mod tests {
             &config(Some(10)),
             &candidate,
             &original,
+            &candidate.package,
             &dry,
         )
         .expect("forward call");
@@ -4826,20 +5137,20 @@ mod tests {
     fn forward_submit_source_rev_reads_the_pinned_revision() {
         let request = parse_request(declined_request_xml()).expect("parse request");
         assert_eq!(
-            forward_submit_source_rev(&request, "devel:languages:python", "foo").as_deref(),
+            forward_submit_source_rev(&request, "devel:languages:python", "foo", "foo").as_deref(),
             Some("abc123")
         );
         // A submit to the devel project is not a forward.
         let accepted = parse_request(accepted_request_xml()).expect("parse request");
         assert_eq!(
-            forward_submit_source_rev(&accepted, "devel:languages:python", "foo"),
+            forward_submit_source_rev(&accepted, "devel:languages:python", "foo", "foo"),
             None
         );
         // A forward with no pinned revision carries none.
         let unpinned = parse_request(&declined_request_xml().replace(" rev=\"abc123\"", ""))
             .expect("parse request");
         assert_eq!(
-            forward_submit_source_rev(&unpinned, "devel:languages:python", "foo"),
+            forward_submit_source_rev(&unpinned, "devel:languages:python", "foo", "foo"),
             None
         );
     }
@@ -4866,11 +5177,11 @@ mod tests {
         )
         .expect("parse request");
         assert_eq!(
-            forward_submit_source_rev(&multi, "devel:languages:python", "foo").as_deref(),
+            forward_submit_source_rev(&multi, "devel:languages:python", "foo", "foo").as_deref(),
             Some("abc123")
         );
         assert_eq!(
-            forward_submit_source_rev(&multi, "devel:languages:python", "bar").as_deref(),
+            forward_submit_source_rev(&multi, "devel:languages:python", "bar", "bar").as_deref(),
             Some("xyz999")
         );
         // The other package's forward alone is not this
@@ -4893,15 +5204,17 @@ mod tests {
         assert!(!is_forward_to_factory(
             &foreign,
             "devel:languages:python",
+            "foo",
             "foo"
         ));
         assert!(is_forward_to_factory(
             &foreign,
             "devel:languages:python",
+            "bar",
             "bar"
         ));
         assert_eq!(
-            forward_submit_source_rev(&foreign, "devel:languages:python", "foo"),
+            forward_submit_source_rev(&foreign, "devel:languages:python", "foo", "foo"),
             None
         );
     }
@@ -4924,6 +5237,7 @@ mod tests {
             newest_declined_own_source_rev(
                 &[older, newer_other],
                 "devel:languages:python",
+                "foo",
                 "foo",
                 "alice"
             )
@@ -4950,6 +5264,7 @@ mod tests {
                 &[older, newer],
                 "devel:languages:python",
                 "foo",
+                "foo",
                 "alice"
             )
             .as_deref(),
@@ -4958,25 +5273,183 @@ mod tests {
     }
 
     #[test]
+    fn forward_to_factory_ignores_the_other_alias() {
+        // Two Factory packages share one devel source: a request
+        // forwarding the source to the other alias is not this
+        // package's forward, and a decline for the other alias
+        // must not supply this package's revision.
+        let open_other = parse_request(
+            r#"<request id="2001" creator="alice">
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="bar" />
+    <target project="openSUSE:Factory" package="bar" />
+  </action>
+  <state name="review" who="alice" when="2026-12-01T00:00:00" />
+  <description>Forward bar to Factory as bar</description>
+</request>"#,
+        )
+        .expect("parse request");
+        assert!(!is_forward_to_factory(
+            &open_other,
+            "devel:languages:python",
+            "bar",
+            "foo"
+        ));
+        assert!(is_forward_to_factory(
+            &open_other,
+            "devel:languages:python",
+            "bar",
+            "bar"
+        ));
+        let declined_other = parse_request(
+            r#"<request id="2002" creator="alice">
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="bar" rev="revbar" />
+    <target project="openSUSE:Factory" package="bar" />
+  </action>
+  <state name="declined" who="bob" when="2026-12-01T00:00:00" />
+  <description>Forward bar to Factory as bar</description>
+</request>"#,
+        )
+        .expect("parse request");
+        assert_eq!(
+            forward_submit_source_rev(&declined_other, "devel:languages:python", "bar", "foo"),
+            None
+        );
+        assert_eq!(
+            forward_submit_source_rev(&declined_other, "devel:languages:python", "bar", "bar")
+                .as_deref(),
+            Some("revbar")
+        );
+        assert_eq!(
+            newest_declined_own_source_rev(
+                std::slice::from_ref(&declined_other),
+                "devel:languages:python",
+                "bar",
+                "foo",
+                "alice"
+            ),
+            None
+        );
+        assert_eq!(
+            newest_declined_own_source_rev(
+                std::slice::from_ref(&declined_other),
+                "devel:languages:python",
+                "bar",
+                "bar",
+                "alice"
+            )
+            .as_deref(),
+            Some("revbar")
+        );
+    }
+
+    #[test]
+    fn forward_to_factory_uses_the_source_name_for_an_omitted_target() {
+        // An action naming no target package forwards under the
+        // source name: it counts for the Factory package of the
+        // same name, and for no alias.
+        let request = parse_request(
+            r#"<request id="2003" creator="alice">
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="bar" rev="revbar" />
+    <target project="openSUSE:Factory" />
+  </action>
+  <state name="declined" who="bob" when="2026-12-01T00:00:00" />
+  <description>Forward bar to Factory</description>
+</request>"#,
+        )
+        .expect("parse request");
+        assert!(is_forward_to_factory(
+            &request,
+            "devel:languages:python",
+            "bar",
+            "bar"
+        ));
+        assert!(!is_forward_to_factory(
+            &request,
+            "devel:languages:python",
+            "bar",
+            "foo"
+        ));
+        assert_eq!(
+            forward_submit_source_rev(&request, "devel:languages:python", "bar", "bar").as_deref(),
+            Some("revbar")
+        );
+        assert_eq!(
+            forward_submit_source_rev(&request, "devel:languages:python", "bar", "foo"),
+            None
+        );
+    }
+
+    #[test]
+    fn forward_input_ignores_the_other_alias_requests() {
+        // Two Factory packages share devel source bar: an open
+        // forward of bar to bar and a declined one must not make
+        // foo look forwarded or declined — while bar itself still
+        // reads open.
+        let open_other = parse_request(
+            r#"<request id="2001" creator="alice">
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="bar" />
+    <target project="openSUSE:Factory" package="bar" />
+  </action>
+  <state name="review" who="alice" when="2026-12-01T00:00:00" />
+  <description>Forward bar to Factory as bar</description>
+</request>"#,
+        )
+        .expect("parse request");
+        let declined_other = parse_request(
+            r#"<request id="2002" creator="alice">
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="bar" rev="revbar" />
+    <target project="openSUSE:Factory" package="bar" />
+  </action>
+  <state name="declined" who="bob" when="2026-12-01T00:00:00" />
+  <description>Forward bar to Factory as bar</description>
+</request>"#,
+        )
+        .expect("parse request");
+        let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("alice".to_string());
+        gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "bar".to_string(),
+        )));
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "foo".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "bar".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        gateway.open_requests_for_package = Ok(vec!["2001".to_string()]);
+        gateway.show_request = Ok(open_other);
+        gateway.search_requests = Ok(vec![declined_other]);
+        let inputs =
+            forward_input_for_package(&gateway, "devel:languages:python", "bar", "foo", "alice")
+                .expect("forward input")
+                .expect("judgeable");
+        assert!(matches!(inputs.forward.forward, ForwardState::None));
+        // Bar itself still reads open on the same requests, with
+        // no declined page in play.
+        gateway.search_requests = Ok(Vec::new());
+        let inputs =
+            forward_input_for_package(&gateway, "devel:languages:python", "bar", "bar", "alice")
+                .expect("forward input")
+                .expect("judgeable");
+        assert!(matches!(inputs.forward.forward, ForwardState::OpenOwn));
+    }
+
+    #[test]
     fn declined_own_fixed_reads_the_carries_answer() {
-        let candidate = ForwardCandidate {
-            instance: "default".to_string(),
-            reference: "obs:1001".to_string(),
-            package: "foo".to_string(),
-            devel_project: "devel:languages:python".to_string(),
-            binding_head: None,
-            fingerprint: "test".to_string(),
-            hold: false,
-            approver: None,
-            review_id: None,
-            snapshot: None,
-            head: None,
-        };
         let mut gateway = FakeObsGateway::new();
         gateway.source_revision_carries_current = Ok(false);
         assert!(declined_own_fixed(
             &gateway,
-            &candidate,
+            "devel:languages:python",
+            "foo",
             Some("abc123"),
             true
         ));
@@ -4985,7 +5458,8 @@ mod tests {
         // which is not a change — the decline stands.
         assert!(!declined_own_fixed(
             &gateway,
-            &candidate,
+            "devel:languages:python",
+            "foo",
             Some("abc123"),
             false
         ));
@@ -4993,7 +5467,8 @@ mod tests {
         gateway.source_revision_carries_current = Ok(true);
         assert!(!declined_own_fixed(
             &gateway,
-            &candidate,
+            "devel:languages:python",
+            "foo",
             Some("abc123"),
             true
         ));
@@ -5002,12 +5477,19 @@ mod tests {
             Err(GeectlError::new(ErrorKind::ServerError, "boom"));
         assert!(!declined_own_fixed(
             &gateway,
-            &candidate,
+            "devel:languages:python",
+            "foo",
             Some("abc123"),
             true
         ));
         // No pinned revision: unfixed without asking.
-        assert!(!declined_own_fixed(&gateway, &candidate, None, true));
+        assert!(!declined_own_fixed(
+            &gateway,
+            "devel:languages:python",
+            "foo",
+            None,
+            true
+        ));
     }
 
     #[test]
@@ -5036,9 +5518,11 @@ mod tests {
                 &gateway,
                 "devel:languages:python",
                 "foo",
+                true,
                 false,
                 "alice"
-            ),
+            )
+            .expect("the read succeeds"),
             Some(true)
         );
         assert_eq!(
@@ -5053,21 +5537,25 @@ mod tests {
                 "devel:languages:python",
                 "foo",
                 true,
+                true,
                 "alice"
-            ),
+            )
+            .expect("the read succeeds"),
             None
         );
-        // A failed log read fails closed to UNKNOWN.
+        // A failed log read is an error, never UNKNOWN.
         gateway.package_log = Err(GeectlError::new(ErrorKind::NotFound, "gone"));
-        assert_eq!(
+        assert!(
             first_revision_by_own_accepted(
                 &gateway,
                 "devel:languages:python",
                 "foo",
+                true,
                 false,
                 "alice"
-            ),
-            None
+            )
+            .is_err(),
+            "a failed log read is an error, never UNKNOWN"
         );
         // No request id on the first entry: not yours.
         gateway.package_log = Ok(vec![history_entry(None)]);
@@ -5076,9 +5564,11 @@ mod tests {
                 &gateway,
                 "devel:languages:python",
                 "foo",
+                true,
                 false,
                 "alice"
-            ),
+            )
+            .expect("the read succeeds"),
             Some(false)
         );
         // A first revision filed by someone else: not yours.
@@ -5092,9 +5582,11 @@ mod tests {
                 &gateway,
                 "devel:languages:python",
                 "foo",
+                true,
                 false,
                 "alice"
-            ),
+            )
+            .expect("the read succeeds"),
             Some(false)
         );
         // A first revision that was declined, not accepted: not yours.
@@ -5104,11 +5596,598 @@ mod tests {
                 &gateway,
                 "devel:languages:python",
                 "foo",
+                true,
                 false,
                 "alice"
-            ),
+            )
+            .expect("the read succeeds"),
             Some(false)
         );
+        // A failed show read is an error too.
+        gateway.package_log = Ok(vec![history_entry(Some("1001"))]);
+        gateway.show_request = Err(GeectlError::new(ErrorKind::ServerError, "boom"));
+        assert!(
+            first_revision_by_own_accepted(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                true,
+                false,
+                "alice"
+            )
+            .is_err(),
+            "a failed show read is an error, never UNKNOWN"
+        );
+        // A gone devel package never reads the log: the GONE
+        // verdict decides on the absence, not on a failed read.
+        let log_calls_before = gateway.package_log_calls().len();
+        assert_eq!(
+            first_revision_by_own_accepted(
+                &gateway,
+                "devel:languages:python",
+                "foo",
+                false,
+                false,
+                "alice"
+            )
+            .expect("the read succeeds"),
+            None
+        );
+        assert_eq!(
+            gateway.package_log_calls().len(),
+            log_calls_before,
+            "no log is read for a gone devel package"
+        );
+    }
+
+    fn forward_to_factory_request_xml() -> &'static str {
+        r#"<request id="1001" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="bar" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="new" who="alice" when="2026-12-01T00:00:00" />
+  <description>Forward bar to Factory as foo</description>
+</request>"#
+    }
+
+    #[test]
+    fn forward_target_packages_reads_the_factory_name_off_the_submit_action() {
+        let request = parse_request(forward_to_factory_request_xml()).expect("parse request");
+        assert_eq!(
+            forward_target_packages(&request, "devel:languages:python", "bar"),
+            vec!["foo".to_string()]
+        );
+        // No submit action forwards this package to Factory:
+        // the caller falls back to the devel name.
+        assert_eq!(
+            forward_target_packages(&request, "devel:languages:python", "other"),
+            Vec::<String>::new()
+        );
+        // A submit to another target is not a Factory forward.
+        let request = parse_request(accepted_request_xml()).expect("parse request");
+        assert_eq!(
+            forward_target_packages(&request, "devel:languages:python", "foo"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// An original forwarding devel `bar` to Factory under two
+    /// different names: no single alias binds it.
+    fn forward_to_factory_ambiguous_request_xml() -> &'static str {
+        r#"<request id="1001" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="bar" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <action type="submit">
+    <source project="devel:languages:python" package="bar" />
+    <target project="openSUSE:Factory" package="baz" />
+  </action>
+  <state name="accepted" who="alice" when="2026-12-01T00:00:00" />
+  <description>Forward bar to Factory</description>
+</request>"#
+    }
+
+    #[test]
+    fn forward_target_packages_reports_each_distinct_factory_name() {
+        let request =
+            parse_request(forward_to_factory_ambiguous_request_xml()).expect("parse request");
+        assert_eq!(
+            forward_target_packages(&request, "devel:languages:python", "bar"),
+            vec!["foo".to_string(), "baz".to_string()]
+        );
+        // The same target twice is one binding, not ambiguity.
+        let request = parse_request(
+            r#"<request id="1001" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="bar" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <action type="submit">
+    <source project="devel:languages:python" package="bar" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="accepted" who="alice" when="2026-12-01T00:00:00" />
+  <description>Forward bar to Factory as foo</description>
+</request>"#,
+        )
+        .expect("parse request");
+        assert_eq!(
+            forward_target_packages(&request, "devel:languages:python", "bar"),
+            vec!["foo".to_string()]
+        );
+        // An action naming no target package forwards under the
+        // source name.
+        let request = parse_request(
+            r#"<request id="1001" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="bar" />
+    <target project="openSUSE:Factory" />
+  </action>
+  <state name="accepted" who="alice" when="2026-12-01T00:00:00" />
+  <description>Forward bar to Factory</description>
+</request>"#,
+        )
+        .expect("parse request");
+        assert_eq!(
+            forward_target_packages(&request, "devel:languages:python", "bar"),
+            vec!["bar".to_string()]
+        );
+        // No action forwards this package to Factory.
+        assert_eq!(
+            forward_target_packages(&request, "devel:languages:python", "other"),
+            Vec::<String>::new()
+        );
+    }
+
+    /// A branch-to-devel original for devel `bar`: the request a
+    /// real accepted branch-to-devel SR carries — its source is the
+    /// branch project, its target the devel package, and it has no
+    /// Factory action at all. The binding and the original agree on
+    /// that target, so the two pieces of evidence are compatible.
+    fn accepted_branch_to_devel_bar_request_xml() -> &'static str {
+        r#"<request id="1001" creator="alice">
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="bar" />
+    <target project="devel:languages:python" package="bar" />
+  </action>
+  <state name="accepted" who="alice" when="2026-12-01T00:00:00" />
+  <description>Update bar to 2.0</description>
+</request>"#
+    }
+
+    /// The `bar` forward candidate on a gateway staged for the
+    /// alias tests: the record is bound to an incoming SR targeting
+    /// devel:languages:python/bar, the owners name alice as the
+    /// bar maintainer, and the devel spec names 2.0 — so a Factory
+    /// 1.9 reads older wherever the candidate is judged. The caller
+    /// stages the mapping, the original, and the Factory files.
+    fn bar_forward_setup() -> (Queue, FakeObsGateway) {
+        use crate::review_queue::ReviewBinding;
+
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.binding = Some(ReviewBinding {
+            source_repository: "home:alice:branches:devel:languages:python/bar".to_string(),
+            source_commit: Some("1".to_string()),
+            target_repository: "devel:languages:python/bar".to_string(),
+            target_commit: None,
+        });
+        queue.reviews_mut().push(record);
+        let mut gateway = forward_gateway();
+        gateway.owners = Ok(vec![Owner {
+            root_project: "devel:languages:python".to_string(),
+            project: "devel:languages:python".to_string(),
+            package: Some("bar".to_string()),
+            persons: vec![NamedRole {
+                name: "alice".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+            groups: Vec::new(),
+        }]);
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "bar".to_string(),
+                "bar.spec".to_string(),
+            ),
+            "Name: bar\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "bar".to_string(),
+                "bar.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        (queue, gateway)
+    }
+
+    /// An unconfirmed alias over a Factory package that exists
+    /// defers: the original is a branch-to-devel request, so it
+    /// names no Factory target; Factory/bar exists with older
+    /// files, and the mapping records no devel for bar — so `bar`
+    /// is unestablished as the Factory name, and the candidate
+    /// defers instead of filing under a name the verdict never
+    /// judged. The end-to-end assertion is on the filing, not the
+    /// canned filed id: nothing is submitted at all.
+    #[test]
+    fn forward_unconfirmed_alias_over_existing_factory_package_defers() {
+        let dry = live();
+        let (mut queue, mut gateway) = bar_forward_setup();
+        // The mapping is silent for bar: Factory/bar records no
+        // devel for this pair. (The rename to Factory/foo is live,
+        // but the mapping answers Factory-to-devel only, so it
+        // cannot name foo from the devel side.)
+        gateway.devel_project = Ok(None);
+        gateway.show_request =
+            Ok(parse_request(accepted_branch_to_devel_bar_request_xml()).expect("parse request"));
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "bar".to_string(),
+                "bar.spec".to_string(),
+            ),
+            "Name: bar\nVersion: 1.9\n".to_string(),
+        );
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        let outcome = &report.outcomes[0];
+        assert_eq!(outcome.package, "bar");
+        assert_eq!(outcome.outcome, "skipped");
+        assert!(outcome.forward);
+        assert!(
+            gateway.file_forward_payloads().is_empty(),
+            "nothing files under an unconfirmed alias"
+        );
+    }
+
+    /// A mapping-confirmed alias files under the devel name: the
+    /// original is a branch-to-devel request, but the mapping
+    /// records Factory/bar's devel as this pair, so `bar` is
+    /// established as the Factory name and the forward files under
+    /// it — the end-to-end fake gateway assertion on the submitted
+    /// source and target, not the canned filed id.
+    #[test]
+    fn forward_confirmed_alias_files_under_the_devel_name() {
+        let dry = live();
+        let (mut queue, mut gateway) = bar_forward_setup();
+        gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "bar".to_string(),
+        )));
+        gateway.show_request =
+            Ok(parse_request(accepted_branch_to_devel_bar_request_xml()).expect("parse request"));
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "bar".to_string(),
+                "bar.spec".to_string(),
+            ),
+            "Name: bar\nVersion: 1.9\n".to_string(),
+        );
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        let outcome = &report.outcomes[0];
+        assert_eq!(outcome.package, "bar");
+        assert_eq!(outcome.outcome, "filed");
+        assert_eq!(outcome.sr_id.as_deref(), Some("1400001"));
+        assert!(outcome.forward);
+        let payloads = gateway.file_forward_payloads();
+        assert_eq!(payloads.len(), 1);
+        let payload = &payloads[0];
+        assert_eq!(payload.source_project(), "devel:languages:python");
+        assert_eq!(payload.source_package(), "bar");
+        assert_eq!(payload.target_project(), "openSUSE:Factory");
+        assert_eq!(payload.target_package(), "bar");
+    }
+
+    /// A renamed package with no same-name Factory package files
+    /// nothing under the devel name: the binding and the original
+    /// agree on the branch-to-devel target, the mapping is silent
+    /// for bar, and Factory holds no bar — so nothing is submitted
+    /// against Factory/bar. The candidate waits for proof under the
+    /// judged name instead of filing: no filing, no payload.
+    #[test]
+    fn forward_rename_without_factory_namesake_files_nothing() {
+        let dry = live();
+        let (mut queue, mut gateway) = bar_forward_setup();
+        gateway.devel_project = Ok(None);
+        gateway.show_request =
+            Ok(parse_request(accepted_branch_to_devel_bar_request_xml()).expect("parse request"));
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "bar".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        // The first devel revision came from the accepted
+        // branch-to-devel request, so the candidate reads DUE and
+        // waits for proof — it still files nothing.
+        gateway.package_log = Ok(vec![geectl::obs::HistoryEntry {
+            rev: 1,
+            vrev: 1,
+            srcmd5: Some("abc".to_string()),
+            version: Some("2.0".to_string()),
+            time: Some(1_700_000_000),
+            user: Some("alice".to_string()),
+            comment: Some("Update".to_string()),
+            request_id: Some("1001".to_string()),
+        }]);
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 0);
+        assert!(
+            report
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.outcome != "filed"),
+            "nothing files against Factory/bar: {report:?}"
+        );
+        assert!(
+            gateway.file_forward_payloads().is_empty(),
+            "nothing files under the devel name"
+        );
+    }
+
+    /// An accepted forward of devel `bar` to Factory under the
+    /// renamed name `foo`: the request the accepted search returns
+    /// for the rename case — its source is this devel package, its
+    /// target the Factory name the package already lives under.
+    fn accepted_forward_bar_to_factory_foo_request_xml() -> &'static str {
+        r#"<request id="1002" creator="alice">
+  <action type="submit">
+    <source project="devel:languages:python" package="bar" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="accepted" who="alice" when="2026-12-01T00:00:00" />
+  <description>Forward bar to Factory as foo</description>
+</request>"#
+    }
+
+    /// A renamed package already in Factory under another name
+    /// files nothing under the devel name: Factory/foo maps to
+    /// P/bar, Factory/bar is absent, and the first P/bar revision
+    /// came from an accepted request of yours — but an accepted
+    /// forward of bar to Factory/foo proves Factory held the
+    /// package, so the candidate reads NEW-IN-FACTORY (ask) instead
+    /// of DUE, and nothing is submitted against Factory/bar.
+    #[test]
+    fn forward_rename_already_in_factory_under_other_name_asks() {
+        let dry = live();
+        let (mut queue, mut gateway) = bar_forward_setup();
+        gateway.devel_project = Ok(None);
+        gateway.show_request =
+            Ok(parse_request(accepted_branch_to_devel_bar_request_xml()).expect("parse request"));
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "bar".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        // The first devel revision came from the accepted
+        // branch-to-devel request, so the candidate reads DUE
+        // without the other-name evidence.
+        gateway.package_log = Ok(vec![geectl::obs::HistoryEntry {
+            rev: 1,
+            vrev: 1,
+            srcmd5: Some("abc".to_string()),
+            version: Some("2.0".to_string()),
+            time: Some(1_700_000_000),
+            user: Some("alice".to_string()),
+            comment: Some("Update".to_string()),
+            request_id: Some("1001".to_string()),
+        }]);
+        // The accepted history forwards this source to Factory/foo,
+        // and the mapping confirms foo is this package's Factory
+        // name: Factory held it, so it is not new to Factory.
+        gateway.search_requests = Ok(vec![parse_request(
+            accepted_forward_bar_to_factory_foo_request_xml(),
+        )
+        .expect("parse request")]);
+        gateway.devel_project_by_key.insert(
+            "foo".to_string(),
+            ("devel:languages:python".to_string(), "bar".to_string()),
+        );
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        let outcome = &report.outcomes[0];
+        assert_eq!(outcome.package, "bar");
+        assert_eq!(outcome.outcome, "escalated");
+        assert!(
+            gateway.file_forward_payloads().is_empty(),
+            "nothing files under the devel name"
+        );
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), Some("NEW-IN-FACTORY"));
+    }
+
+    /// A stale accepted forward under another name does not block
+    /// the rename re-filing: the old forward to Factory/foo is in
+    /// the accepted history, but the mapping no longer answers foo
+    /// back to this pair — foo is gone or remapped — so the
+    /// candidate still reads DUE under the devel name and waits
+    /// for proof instead of filing.
+    #[test]
+    fn forward_stale_other_name_forward_still_reads_due() {
+        let dry = live();
+        let (mut queue, mut gateway) = bar_forward_setup();
+        gateway.devel_project = Ok(None);
+        gateway.show_request =
+            Ok(parse_request(accepted_branch_to_devel_bar_request_xml()).expect("parse request"));
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "bar".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        gateway.package_log = Ok(vec![geectl::obs::HistoryEntry {
+            rev: 1,
+            vrev: 1,
+            srcmd5: Some("abc".to_string()),
+            version: Some("2.0".to_string()),
+            time: Some(1_700_000_000),
+            user: Some("alice".to_string()),
+            comment: Some("Update".to_string()),
+            request_id: Some("1001".to_string()),
+        }]);
+        // The accepted history holds the old forward to foo, but
+        // the mapping is silent for foo: unconfirmed, so the
+        // forward is stale rename history, never held evidence.
+        gateway.search_requests = Ok(vec![parse_request(
+            accepted_forward_bar_to_factory_foo_request_xml(),
+        )
+        .expect("parse request")]);
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 0);
+        assert!(
+            gateway.file_forward_payloads().is_empty(),
+            "nothing files under the devel name"
+        );
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), Some("DUE"));
+    }
+
+    #[test]
+    fn forward_ambiguous_multi_action_original_defers() {
+        // An original forwarding devel `bar` to Factory under two
+        // names binds no single alias: the candidate defers with
+        // its verdict untouched instead of filing under a name
+        // the verdict never judged — and nothing is submitted.
+        use crate::review_queue::ReviewBinding;
+
+        let dry = live();
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.binding = Some(ReviewBinding {
+            source_repository: "home:alice:branches:devel:languages:python/bar".to_string(),
+            source_commit: Some("1".to_string()),
+            target_repository: "devel:languages:python/bar".to_string(),
+            target_commit: None,
+        });
+        queue.reviews_mut().push(record);
+        let mut gateway = forward_gateway();
+        gateway.show_request =
+            Ok(parse_request(forward_to_factory_ambiguous_request_xml()).expect("parse request"));
+        // The full DUE setup, like the alias test: without the
+        // ambiguity deferral this candidate would file, so the
+        // deferral below pins the check itself and not a missing
+        // read or a blocked gate.
+        gateway.owners = Ok(vec![Owner {
+            root_project: "devel:languages:python".to_string(),
+            project: "devel:languages:python".to_string(),
+            package: Some("bar".to_string()),
+            persons: vec![NamedRole {
+                name: "alice".to_string(),
+                role: "maintainer".to_string(),
+                email: None,
+                realname: None,
+            }],
+            groups: Vec::new(),
+        }]);
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "bar".to_string(),
+                "bar.spec".to_string(),
+            ),
+            "Name: bar\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "bar".to_string(),
+                "bar.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 0);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].package, "bar");
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(gateway.file_forward_payloads().is_empty());
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), None);
+        assert!(record.submitter_retry_after.is_some());
     }
 
     /// A gateway whose submit always refuses with the geectl
@@ -5519,6 +6598,7 @@ mod tests {
             &config(Some(10)),
             &candidate,
             &original,
+            &candidate.package,
             &dry,
         )
         .expect("forward call");
@@ -5536,6 +6616,7 @@ mod tests {
             &config(Some(10)),
             &candidate,
             &original,
+            &candidate.package,
             &dry,
         )
         .expect("forward call");
@@ -5553,6 +6634,7 @@ mod tests {
             &config(Some(10)),
             &candidate,
             &original,
+            &candidate.package,
             &dry,
         )
         .expect("forward call");
@@ -5580,6 +6662,7 @@ mod tests {
             &config(Some(10)),
             &candidate,
             &original,
+            &candidate.package,
             &dry,
         )
         .expect("forward call");
@@ -5610,6 +6693,7 @@ mod tests {
                 &config(Some(10)),
                 &candidate,
                 &original,
+                &candidate.package,
                 &dry,
             )
             .expect("forward call");
@@ -5647,6 +6731,7 @@ mod tests {
                 &config(Some(10)),
                 &candidate,
                 &original,
+                &candidate.package,
                 &dry,
             )
             .expect("forward call");
@@ -5673,6 +6758,7 @@ mod tests {
                 &config(Some(10)),
                 &candidate,
                 &original,
+                &candidate.package,
                 &dry,
             )
             .expect("forward call");
@@ -5689,6 +6775,7 @@ mod tests {
             &config(Some(10)),
             &candidate,
             &original,
+            &candidate.package,
             &dry,
         )
         .expect("forward call");
@@ -9504,6 +10591,90 @@ mod tests {
     }
 
     #[test]
+    fn forward_moved_devel_package_is_wrong_devel_and_files_nothing() {
+        // Factory/foo's devel package moved from foo to bar in the
+        // same project: the stale candidate for devel foo still
+        // passes the project check, but the mapped package no
+        // longer matches — the gate refuses WrongDevel and no
+        // payload is filed, instead of filing foo's content under
+        // a mapping that now names bar.
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_filing_gateway();
+        gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "bar".to_string(),
+        )));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 0);
+        assert!(
+            gateway.file_forward_payloads().is_empty(),
+            "no payload is sent for a stale devel package"
+        );
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), Some("WRONG-DEVEL"));
+    }
+
+    #[test]
+    fn forward_gone_devel_with_factory_absent_is_gone_without_a_log_read() {
+        // The devel package is gone and Factory does not hold it
+        // either: the GONE verdict decides on the absence, and the
+        // first-revision log lookup is skipped — a NotFound from
+        // the log must not preempt GONE by failing the input build
+        // and leaving the recorded DUE standing.
+        let dry = live();
+        let mut queue = test_queue();
+        let mut record = forward_record();
+        record.forward_verdict = Some("DUE".to_string());
+        queue.reviews_mut().push(record);
+        let mut gateway = forward_gateway();
+        gateway.source_files_err_by_key.insert(
+            ("devel:languages:python".to_string(), "foo".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "foo".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        gateway.package_log = Err(GeectlError::new(ErrorKind::NotFound, "no such package"));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_evaluated, 1);
+        assert_eq!(report.forwards_filed, 0);
+        assert!(
+            gateway.package_log_calls().is_empty(),
+            "no log is read for a gone devel package"
+        );
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), Some("GONE"));
+    }
+
+    #[test]
     fn forward_missing_spec_version_keeps_due_verdict_and_defers() {
         // The devel spec names no Version: on an existing package:
         // the input cannot be built, so the candidate defers like
@@ -10303,6 +11474,7 @@ mod tests {
             &config(Some(1)),
             &candidate,
             &original,
+            &candidate.package,
             &dry,
         )
         .expect("forward filing");
@@ -10344,7 +11516,7 @@ mod tests {
         };
         let original = parse_request(accepted_request_xml()).expect("parse request");
         assert!(
-            build_forward_payload(&gateway, &candidate, &original).is_ok(),
+            build_forward_payload(&gateway, &candidate, &original, &candidate.package).is_ok(),
             "payload builds after one flaky changes read"
         );
         // The injected failure was consumed: the read ran twice.
@@ -10726,9 +11898,10 @@ mod tests {
     fn direct_blocked_when_renamed_devel_forward_is_due_beside_factory_name_candidate() {
         // The devel package is renamed (bar for Factory foo) and a
         // Factory-name candidate coexists: the renamed forward is
-        // DUE while the Factory-name candidate is IN-FACTORY, so
-        // the stranded re-check must judge both and block the
-        // direct filing on the renamed one.
+        // DUE while the Factory-name candidate is stale — the live
+        // mapping names bar, so it reads WRONG-DEVEL, never
+        // IN-FACTORY — and the stranded re-check must judge both
+        // and block the direct filing on the renamed one.
         let dry = live();
         let mut queue = test_queue();
         let tree = add_stamped_entry(&mut queue);
@@ -10859,7 +12032,7 @@ mod tests {
             .iter()
             .find(|record| record.reference == "obs:1001")
             .expect("record");
-        assert_eq!(record.forward_verdict.as_deref(), Some("IN-FACTORY"));
+        assert_eq!(record.forward_verdict.as_deref(), Some("WRONG-DEVEL"));
     }
 
     #[test]

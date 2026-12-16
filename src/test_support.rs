@@ -2137,6 +2137,12 @@ pub struct FakeObsGateway {
     /// the queried package pin it here instead of the single
     /// canned answer.
     pub devel_project_by_key: BTreeMap<String, (String, String)>,
+    /// Staged `devel_project` answers, consumed in call order
+    /// before the canned answer: a test that needs the mapping to
+    /// change mid-check stages the pre-change answers first and
+    /// the changed mapping last.
+    pub devel_project_staged:
+        std::cell::RefCell<std::collections::VecDeque<Option<(String, String)>>>,
     pub devel_version: Result<Option<String>, GeectlError>,
     /// The canned resolve_changelog_target_server answer: the
     /// server-side changelog target, or the canned error. The
@@ -2235,6 +2241,10 @@ pub struct FakeObsGateway {
     /// The validator refusal rule a canned `file_forward` error
     /// carries, if any — see `file_submit_refusal_rule`.
     pub file_forward_refusal_rule: Option<String>,
+    /// Payloads `file_forward` was called with, in call order:
+    /// the end-to-end forward tests assert the submitted source
+    /// and target off these instead of the canned filed id.
+    pub file_forward_payloads: std::cell::RefCell<Vec<SrPayload>>,
     pub file_maintenance_update: Result<Option<Submitted>, GeectlError>,
     pub maintenance_pool: Result<PoolResolution, GeectlError>,
     pub gitea_login: Result<String, GeectlError>,
@@ -2269,12 +2279,13 @@ pub struct FakeObsGateway {
     /// pin: the dispatcher must stop at the first auth rejection,
     /// so a later package is never checked).
     pub has_open_sr_calls: std::cell::RefCell<Vec<String>>,
-    /// (owner, repo) pairs `maintainership` was called for, in call
+    /// (scmsync URL, owner, repo) triples `maintainership` was called for, in call
     /// order (test pin: the scmsync owner/repo must reach the
     /// gateway verbatim — a parser that flattens the OBS project
-    /// colon must fail the test, not pass on a canned answer).
+    /// colon must fail the test, not pass on a canned answer —
+    /// and the URL is the endpoint the read was bound to).
     pub maintainership_calls: std::cell::RefCell<Vec<(String, String)>>,
-    /// (owner, repo) pairs `workflow_reviewers` was called for, in
+    /// (scmsync URL, owner, repo) triples `workflow_reviewers` was called for, in
     /// call order (same pin as `maintainership_calls`).
     pub workflow_reviewers_calls: std::cell::RefCell<Vec<(String, String)>>,
     /// The acting login this fake authenticates as: the Basic
@@ -2314,6 +2325,7 @@ impl FakeObsGateway {
         FakeObsGateway {
             devel_project: Ok(None),
             devel_project_by_key: BTreeMap::new(),
+            devel_project_staged: std::cell::RefCell::new(std::collections::VecDeque::new()),
             devel_version: Ok(None),
             resolve_changelog_target_server: Ok(None),
             resolve_changelog_target_server_calls: std::cell::RefCell::new(Vec::new()),
@@ -2354,6 +2366,7 @@ impl FakeObsGateway {
             file_submit_refusal_rule: None,
             file_submit_hook: std::cell::RefCell::new(None),
             file_forward: Ok(None),
+            file_forward_payloads: std::cell::RefCell::new(Vec::new()),
             file_forward_refusal_rule: None,
             file_maintenance_update: Ok(None),
             maintenance_pool: Err(crate::obs_gateway::missing_gitea_arm()),
@@ -2419,12 +2432,12 @@ impl FakeObsGateway {
         self.resolve_changelog_target_server_calls.borrow().clone()
     }
 
-    /// (owner, repo) pairs `maintainership` was called for, in call order.
+    /// (scmsync URL, owner, repo) triples `maintainership` was called for, in call order.
     pub fn maintainership_calls(&self) -> Vec<(String, String)> {
         self.maintainership_calls.borrow().clone()
     }
 
-    /// (owner, repo) pairs `workflow_reviewers` was called for, in call order.
+    /// (scmsync URL, owner, repo) triples `workflow_reviewers` was called for, in call order.
     pub fn workflow_reviewers_calls(&self) -> Vec<(String, String)> {
         self.workflow_reviewers_calls.borrow().clone()
     }
@@ -2436,6 +2449,11 @@ impl FakeObsGateway {
 
     pub fn package_log_calls(&self) -> Vec<(String, String)> {
         self.package_log_calls.borrow().clone()
+    }
+
+    /// Payloads `file_forward` received, in call order.
+    pub fn file_forward_payloads(&self) -> Vec<SrPayload> {
+        self.file_forward_payloads.borrow().clone()
     }
 
     /// Packages `maintenance_branch` was called for, in call order.
@@ -2602,6 +2620,9 @@ impl ObsGateway for FakeObsGateway {
         _project: &str,
         package: &str,
     ) -> Result<Option<(String, String)>, GeectlError> {
+        if let Some(staged) = self.devel_project_staged.borrow_mut().pop_front() {
+            return Ok(staged);
+        }
         if let Some(pair) = self.devel_project_by_key.get(package) {
             return Ok(Some(pair.clone()));
         }
@@ -2838,9 +2859,12 @@ impl ObsGateway for FakeObsGateway {
 
     fn file_forward(
         &self,
-        _payload: &SrPayload,
+        payload: &SrPayload,
         _dry_run: &DryRun,
     ) -> Result<Option<FiledRequest>, crate::obs_gateway::FilingError> {
+        self.file_forward_payloads
+            .borrow_mut()
+            .push(payload.clone());
         Self::canned_filed(&self.file_forward, self.file_forward_refusal_rule.clone())
     }
 

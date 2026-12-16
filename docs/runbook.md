@@ -912,6 +912,63 @@ reporting an unchecked result.
   Factory, the failing repositories with their codes, and the last
   successful build time (or none).
 
+## Check a forward with `freshcrab forward-check`
+
+`freshcrab forward-check <package> [--instance <i>] [--json]`
+prints the autoforward gate verdict and the forward verdict for
+one package, from live OBS reads — the same reads the submitter
+judges its candidates by, without a request record — and exits
+with the gate verdict's code. It is read-only: it files nothing
+and writes nothing, reads no freshcrab config, no queue store,
+and no ruleset, and the kill switch never blocks it. The project
+is discovered from Factory's own devel lookup, so it is the
+devel project by construction.
+
+```sh
+freshcrab forward-check tmux
+# package: tmux
+# project: utilities
+# instance: default
+# gate: NOT_YOURS (the caller holds no maintainership the gate accepts)
+# forward: FORWARDED (already forwarded)
+```
+
+Exit codes are the skill's `autoforward-gate.sh` mapping, one per
+gate verdict:
+
+| code | gate verdict | meaning |
+| --- | --- | --- |
+| 0 | ELIGIBLE | unattended accept + forward of an own request may proceed |
+| 3 | BLOCKED | an explicit reviewer role is set |
+| 4 | NOT_YOURS | the caller holds no maintainership the gate accepts |
+| 5 | UNREADABLE | the project or package could not be read |
+| 6 | WRONG-DEVEL | the project is not Factory's devel project for the package |
+| 2 | USAGE | the gate was called wrong, or the CLI usage was wrong |
+
+`--json` prints the same fields as JSON (`package`, `project`,
+`instance`, `gate`, `gate_reason`, `forward`,
+`forward_reason`); `project` is null when no devel project could
+be found. `--instance` names a geectl instance alias; an unknown
+alias is a usage error (exit 2), an unscannable one or one
+without OBS credentials is exit 1.
+
+A failed read is UNREADABLE, never ELIGIBLE: a failed meta read,
+an undecidable state (over-limit open requests, a truncated
+declined page), no acting login (the instance carries no Basic
+credentials, so maintainership cannot be judged), or no devel
+project for the package all read UNREADABLE with exit 5, and the
+forward reads UNKNOWN. WRONG-DEVEL cannot arise here: the
+project comes from Factory's own devel lookup. The check does
+not consult the review queue, so a FIXABLE hold on a review
+record is not reflected — the submitter's verdict is HOLD there.
+
+The check needs OBS credentials
+(`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD` or
+`GEECTL_OBS_APIKEY`): without any credentials the OBS client
+cannot be built and the run exits 1. An API key authenticates
+but carries no login, so the check reads UNREADABLE — the gate
+cannot judge maintainership for an unknown caller.
+
 ## Read the queue
 
 The watcher prints the feed as JSON — the versioned envelope

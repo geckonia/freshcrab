@@ -1,0 +1,31 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH freshcrab-forward-check 1  "freshcrab-forward-check 0.1.4" 
+.SH NAME
+freshcrab\-forward\-check \- print the autoforward gate verdict and the forward verdict for one package, from live OBS reads, and exit with the gate verdict\*(Aqs code (0 ELIGIBLE, 3 BLOCKED, 4 NOT_YOURS, 5 UNREADABLE, 6 WRONG\-DEVEL, 2 usage); read\-only, it files nothing and writes nothing
+.SH SYNOPSIS
+\fBfreshcrab forward\-check\fR [\fB\-\-instance\fR] [\fB\-\-json\fR] [\fB\-\-packages\fR] [\fB\-\-packages\-file\fR] [\fB\-\-maintainer\fR] [\fB\-h\fR|\fB\-\-help\fR] <\fIpackage\fR> 
+.SH DESCRIPTION
+print the autoforward gate verdict and the forward verdict for one package, from live OBS reads, and exit with the gate verdict\*(Aqs code (0 ELIGIBLE, 3 BLOCKED, 4 NOT_YOURS, 5 UNREADABLE, 6 WRONG\-DEVEL, 2 usage); read\-only, it files nothing and writes nothing
+.SH OPTIONS
+.TP
+\fB\-\-instance\fR \fI<instance>\fR
+the OBS instance to check on (default: the default instance)
+.TP
+\fB\-\-json\fR
+print the verdicts as JSON instead of text
+.TP
+\fB\-\-packages\fR \fI<pkg>\fR
+check only these packages (overrides the config list). Repeatable; each use takes one package. Global: available after a subcommand too (`status \-\-packages foo`)
+.TP
+\fB\-\-packages\-file\fR \fI<path>\fR
+check only the packages listed in the file (one per line, `#` comments, blank lines skipped). Combines with \-\-packages; conflicts with \-\-maintainer. Global: available after a subcommand too
+.TP
+\fB\-\-maintainer\fR \fI<login>\fR
+check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with \-\-packages and \-\-packages\-file. Global: available after a subcommand too
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.TP
+<\fIpackage\fR>
+the package to check

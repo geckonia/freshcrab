@@ -29,6 +29,7 @@ pub mod factory;
 pub mod feed;
 mod filing_diff;
 pub mod forward;
+pub mod forward_check;
 pub mod gates;
 pub mod handover;
 pub mod http;

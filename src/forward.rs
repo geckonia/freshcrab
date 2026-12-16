@@ -230,6 +230,22 @@ impl AutoforwardVerdict {
             AutoforwardVerdict::UsageError => "USAGE",
         }
     }
+
+    /// The skill's exit code for the verdict: the
+    /// `autoforward-gate.sh` mapping — 0 ELIGIBLE, 3 BLOCKED, 4
+    /// NOT_YOURS, 5 UNREADABLE, 6 WRONG-DEVEL, 2 usage. One exit
+    /// code per gate verdict, so a caller scripts on the exit code
+    /// alone: `forward-check` exits with this code.
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            AutoforwardVerdict::Eligible => 0,
+            AutoforwardVerdict::Blocked => 3,
+            AutoforwardVerdict::NotYours => 4,
+            AutoforwardVerdict::Unreadable => 5,
+            AutoforwardVerdict::WrongDevel => 6,
+            AutoforwardVerdict::UsageError => 2,
+        }
+    }
 }
 
 /// Whether the project is Factory's devel project for the
@@ -440,12 +456,15 @@ pub struct ForwardInput {
     /// The first-revision check for a new-to-Factory package:
     /// Some(true) when the first revision was created by an
     /// accepted request of yours, Some(false) when it was not,
-    /// None when the check could not be read.
+    /// None when the check does not apply (Factory holds the
+    /// package) or the devel log is empty. A failed log or show
+    /// read is an error before this struct is built, never None.
     pub first_revision_by_own_accepted: Option<bool>,
     /// Whether openSUSE:Factory ever held the package: Some(false)
     /// when it never did, Some(true) when it held it before (the
-    /// package was deleted from Factory: ask before submitting it
-    /// again), None when the check could not be read. None fails
+    /// package was deleted from Factory, or it lives there under
+    /// another name: ask before submitting it again), None when
+    /// the check could not be read. None fails
     /// the new-to-Factory DUE path closed to UNKNOWN, like the
     /// skill's `yours_new()`, which raises Lookup whenever it
     /// cannot tell whether Factory ever held the package.
@@ -471,6 +490,20 @@ pub struct ForwardInput {
     /// but never consulted in production — without the feed, DUE
     /// would file past a FIXABLE verdict.
     pub fixable_hold: bool,
+}
+
+/// The inputs the forward decision judges from, built together
+/// from the same live reads: the gate's input and the forward
+/// decision's input. The gate reason needs the gate input, not
+/// just its verdict, so the two travel together — a caller that
+/// recomputed the gate input from the verdict alone would be
+/// guessing at the deciding leg.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardInputs {
+    /// The autoforward gate's input.
+    pub gate: AutoforwardInput,
+    /// The forward decision's input, carrying the gate's verdict.
+    pub forward: ForwardInput,
 }
 
 /// Decide the forward verdict for one package. Pure: the same
@@ -733,6 +766,146 @@ pub fn evaluate_forward(
         | ForwardVerdict::Unknown => ForwardFiling::Nothing,
     };
     ForwardDecision { verdict, filing }
+}
+
+/// The reason the gate reached its verdict, naming the deciding
+/// fact: the reviewer role that blocks, the maintainership leg
+/// that grants, or the read that failed. Mirrors
+/// [`autoforward_gate`]'s order branch for branch — a reason
+/// that names another branch than the verdict's is a bug, pinned
+/// by the tests beside the gate's own. The verdict itself comes
+/// from [`autoforward_gate`]; this only explains it.
+pub fn gate_reason(input: &AutoforwardInput) -> String {
+    if input.project.trim().is_empty() || input.package.trim().is_empty() {
+        return "the gate was called with an empty project or package".to_string();
+    }
+    if !input.readable {
+        return "the project or package could not be read".to_string();
+    }
+    if input.devel == DevelRelation::NotFactoryDevel && !input.link_exception {
+        return format!(
+            "{} is not Factory's devel project for {}",
+            input.project, input.package
+        );
+    }
+    if input.reviewer_role != ReviewerRole::None {
+        let level = match input.reviewer_role {
+            ReviewerRole::Package => "the package",
+            ReviewerRole::Project => "the project",
+            ReviewerRole::Group => "a group",
+            ReviewerRole::ScmsyncWorkflow => "the scmsync workflow",
+            ReviewerRole::None => unreachable!(),
+        };
+        return format!("an explicit reviewer role is set on {level}");
+    }
+    if input.caller_package_maintainer {
+        return "the caller holds maintainer on the package".to_string();
+    }
+    if !input.package_has_any_maintainer && input.caller_project_maintainer {
+        return "the package has no maintainer and the caller holds maintainer on the project"
+            .to_string();
+    }
+    "the caller holds no maintainership the gate accepts".to_string()
+}
+
+/// The reason the forward decision reached its verdict, naming
+/// the deciding fact. Mirrors [`decide_forward`]'s precedence
+/// branch for branch — a reason that names another branch than
+/// the verdict's is a bug, pinned by the tests beside the
+/// decision's own. The verdict itself comes from
+/// [`decide_forward`]; this only explains it.
+pub fn forward_reason(input: &ForwardInput) -> String {
+    if input.submitted_not_landed {
+        return "the request was submitted but has not landed".to_string();
+    }
+    if input.devel_declined {
+        return "the devel project declined the request".to_string();
+    }
+    if input.gate == AutoforwardVerdict::WrongDevel {
+        return "the project is not Factory's devel project for the package".to_string();
+    }
+    if !input.package_exists {
+        return "the package is gone from the devel project".to_string();
+    }
+    match input.forward {
+        ForwardState::Forwarded => return "already forwarded".to_string(),
+        ForwardState::OpenOwn => return "one of your forwards is open".to_string(),
+        ForwardState::DeclinedForeignCurrent
+        | ForwardState::DeclinedOwn { fixed: false }
+        | ForwardState::DeclinedOwn { fixed: true }
+        | ForwardState::DeclinedForeign
+        | ForwardState::None => {}
+    }
+    if input.in_factory && !input.factory_files_older {
+        return "Factory already holds the package with current files".to_string();
+    }
+    match input.forward {
+        ForwardState::DeclinedForeignCurrent => {
+            return "a forward by someone else was declined and it carries the current revision: ask, never supersede"
+                .to_string();
+        }
+        ForwardState::DeclinedOwn { fixed: false } => {
+            return "your forward was declined and the decline is not fixed".to_string();
+        }
+        _ => {}
+    }
+    if input.maintainer_decision_needed {
+        return "a maintainer decision is needed".to_string();
+    }
+    match input.gate {
+        AutoforwardVerdict::Blocked => {
+            return "the gate is BLOCKED: a reviewer role is set".to_string();
+        }
+        AutoforwardVerdict::NotYours => {
+            return "the gate is NOT_YOURS: the caller holds no maintainership the gate accepts"
+                .to_string();
+        }
+        AutoforwardVerdict::Unreadable => {
+            return "the gate is UNREADABLE: the forward state could not be read".to_string();
+        }
+        AutoforwardVerdict::UsageError => {
+            return "the gate was called with an empty project or package".to_string();
+        }
+        AutoforwardVerdict::WrongDevel | AutoforwardVerdict::Eligible => {}
+    }
+    if !input.in_factory {
+        match input.first_revision_by_own_accepted {
+            Some(true) => match input.factory_ever_held {
+                Some(false) => {}
+                Some(true) => {
+                    return "the package is new to Factory and Factory held it before: ask before submitting"
+                        .to_string();
+                }
+                None => {
+                    return "whether Factory ever held the package could not be read".to_string();
+                }
+            },
+            Some(false) => {
+                return "the package is new to Factory and its first revision was not an accepted request of yours: ask before submitting"
+                    .to_string();
+            }
+            None => {
+                return "the first revision could not be read".to_string();
+            }
+        }
+    }
+    if matches!(input.forward, ForwardState::DeclinedOwn { fixed: true }) {
+        if input.fixable_hold {
+            return "a FIXABLE review verdict holds the forward".to_string();
+        }
+        return "your forward was declined and the decline is fixed: file the forward".to_string();
+    }
+    if matches!(input.forward, ForwardState::DeclinedForeign) {
+        return "an older forward by someone else was declined: ask, never supersede".to_string();
+    }
+    if input.fixable_hold {
+        return "a FIXABLE review verdict holds the forward".to_string();
+    }
+    if input.in_factory && input.factory_files_older {
+        return "Factory holds older files and the gate is eligible: file the forward".to_string();
+    }
+    "the package is new to Factory, its first revision came from an accepted request of yours, and Factory never held it: file the forward"
+        .to_string()
 }
 
 #[cfg(test)]
@@ -1586,6 +1759,347 @@ mod tests {
                 role,
             );
             assert_eq!(autoforward_gate(&input), AutoforwardVerdict::Blocked);
+        }
+    }
+    #[test]
+    fn gate_exit_codes_are_the_skill_mapping() {
+        assert_eq!(AutoforwardVerdict::Eligible.exit_code(), 0);
+        assert_eq!(AutoforwardVerdict::Blocked.exit_code(), 3);
+        assert_eq!(AutoforwardVerdict::NotYours.exit_code(), 4);
+        assert_eq!(AutoforwardVerdict::Unreadable.exit_code(), 5);
+        assert_eq!(AutoforwardVerdict::WrongDevel.exit_code(), 6);
+        assert_eq!(AutoforwardVerdict::UsageError.exit_code(), 2);
+    }
+
+    #[test]
+    fn gate_reason_names_the_deciding_branch() {
+        // Every gate branch, with the verdict beside the reason:
+        // a reason naming another branch than the verdict's fails
+        // here, not in a caller's output.
+        let cases: Vec<(AutoforwardInput, AutoforwardVerdict, &str)> = vec![
+            (
+                gate_input(),
+                AutoforwardVerdict::Eligible,
+                "caller holds maintainer",
+            ),
+            (
+                {
+                    let mut input = gate_input();
+                    input.caller_package_maintainer = false;
+                    input.package_has_any_maintainer = false;
+                    input.caller_project_maintainer = true;
+                    input
+                },
+                AutoforwardVerdict::Eligible,
+                "no maintainer and the caller holds maintainer on the project",
+            ),
+            (
+                {
+                    let mut input = gate_input();
+                    input.caller_package_maintainer = false;
+                    input.caller_project_maintainer = false;
+                    input
+                },
+                AutoforwardVerdict::NotYours,
+                "no maintainership the gate accepts",
+            ),
+            (
+                {
+                    let mut input = gate_input();
+                    input.reviewer_role = ReviewerRole::Package;
+                    input
+                },
+                AutoforwardVerdict::Blocked,
+                "reviewer role is set on the package",
+            ),
+            (
+                {
+                    let mut input = gate_input();
+                    input.reviewer_role = ReviewerRole::ScmsyncWorkflow;
+                    input
+                },
+                AutoforwardVerdict::Blocked,
+                "reviewer role is set on the scmsync workflow",
+            ),
+            (
+                {
+                    let mut input = gate_input();
+                    input.reviewer_role = ReviewerRole::Project;
+                    input
+                },
+                AutoforwardVerdict::Blocked,
+                "reviewer role is set on the project",
+            ),
+            (
+                {
+                    let mut input = gate_input();
+                    input.reviewer_role = ReviewerRole::Group;
+                    input
+                },
+                AutoforwardVerdict::Blocked,
+                "reviewer role is set on a group",
+            ),
+            (
+                {
+                    let mut input = gate_input();
+                    input.devel = DevelRelation::NotFactoryDevel;
+                    input
+                },
+                AutoforwardVerdict::WrongDevel,
+                "is not Factory's devel project",
+            ),
+            (
+                {
+                    let mut input = gate_input();
+                    input.devel = DevelRelation::NotFactoryDevel;
+                    input.link_exception = true;
+                    input
+                },
+                AutoforwardVerdict::Eligible,
+                "caller holds maintainer",
+            ),
+            (
+                {
+                    let mut input = gate_input();
+                    input.readable = false;
+                    input
+                },
+                AutoforwardVerdict::Unreadable,
+                "could not be read",
+            ),
+            (
+                {
+                    let mut input = gate_input();
+                    input.package = String::new();
+                    input
+                },
+                AutoforwardVerdict::UsageError,
+                "empty project or package",
+            ),
+        ];
+        for (input, verdict, reason_part) in cases {
+            assert_eq!(autoforward_gate(&input), verdict);
+            assert!(
+                gate_reason(&input).contains(reason_part),
+                "reason for {verdict:?} must contain {reason_part:?}: {}",
+                gate_reason(&input)
+            );
+        }
+    }
+
+    #[test]
+    fn forward_reason_names_the_deciding_branch() {
+        // Every decide branch, with the verdict beside the reason.
+        let cases: Vec<(ForwardInput, ForwardVerdict, &str)> = vec![
+            (forward_input(), ForwardVerdict::Due, "new to Factory"),
+            (
+                {
+                    let mut input = forward_input();
+                    input.in_factory = true;
+                    input.factory_files_older = true;
+                    input.first_revision_by_own_accepted = None;
+                    input
+                },
+                ForwardVerdict::Due,
+                "older files",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.submitted_not_landed = true;
+                    input
+                },
+                ForwardVerdict::NotLanded,
+                "has not landed",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.devel_declined = true;
+                    input
+                },
+                ForwardVerdict::DevelDeclined,
+                "declined the request",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.gate = AutoforwardVerdict::WrongDevel;
+                    input
+                },
+                ForwardVerdict::WrongDevel,
+                "not Factory's devel project",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.package_exists = false;
+                    input
+                },
+                ForwardVerdict::Gone,
+                "gone from the devel project",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.forward = ForwardState::Forwarded;
+                    input
+                },
+                ForwardVerdict::Forwarded,
+                "already forwarded",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.forward = ForwardState::OpenOwn;
+                    input
+                },
+                ForwardVerdict::MineOpen,
+                "forwards is open",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.in_factory = true;
+                    input
+                },
+                ForwardVerdict::InFactory,
+                "holds the package with current files",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.forward = ForwardState::DeclinedForeignCurrent;
+                    input
+                },
+                ForwardVerdict::Declined,
+                "carries the current revision",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.forward = ForwardState::DeclinedOwn { fixed: false };
+                    input
+                },
+                ForwardVerdict::MineDeclined,
+                "decline is not fixed",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.maintainer_decision_needed = true;
+                    input
+                },
+                ForwardVerdict::Maintainers,
+                "maintainer decision is needed",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.gate = AutoforwardVerdict::Blocked;
+                    input
+                },
+                ForwardVerdict::Maintainers,
+                "gate is BLOCKED",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.gate = AutoforwardVerdict::NotYours;
+                    input
+                },
+                ForwardVerdict::Maintainers,
+                "gate is NOT_YOURS",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.gate = AutoforwardVerdict::Unreadable;
+                    input
+                },
+                ForwardVerdict::Unknown,
+                "gate is UNREADABLE",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.gate = AutoforwardVerdict::UsageError;
+                    input
+                },
+                ForwardVerdict::Unknown,
+                "empty project or package",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.first_revision_by_own_accepted = Some(false);
+                    input
+                },
+                ForwardVerdict::NewInFactory,
+                "first revision was not an accepted request",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.first_revision_by_own_accepted = None;
+                    input
+                },
+                ForwardVerdict::Unknown,
+                "first revision could not be read",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.factory_ever_held = Some(true);
+                    input
+                },
+                ForwardVerdict::NewInFactory,
+                "Factory held it before",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.factory_ever_held = None;
+                    input
+                },
+                ForwardVerdict::Unknown,
+                "whether Factory ever held",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.forward = ForwardState::DeclinedOwn { fixed: true };
+                    input
+                },
+                ForwardVerdict::Due,
+                "decline is fixed",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.forward = ForwardState::DeclinedForeign;
+                    input
+                },
+                ForwardVerdict::ForeignDeclined,
+                "ask, never supersede",
+            ),
+            (
+                {
+                    let mut input = forward_input();
+                    input.fixable_hold = true;
+                    input
+                },
+                ForwardVerdict::Hold,
+                "FIXABLE review verdict holds",
+            ),
+        ];
+        for (input, verdict, reason_part) in cases {
+            assert_eq!(decide_forward(&input), verdict);
+            assert!(
+                forward_reason(&input).contains(reason_part),
+                "reason for {verdict:?} must contain {reason_part:?}: {}",
+                forward_reason(&input)
+            );
         }
     }
 }
