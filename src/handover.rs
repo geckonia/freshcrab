@@ -308,19 +308,34 @@ const EXTERNAL_COMPLETION_HEADING: &str = "### Completion file (External)";
 /// so an inline mention (`see ## External variant below`) or a
 /// deeper heading (`### External variant ...`, whose `## ` prefix
 /// starts one character into the line) never matches. The heading
-/// is a prefix — the variant headings carry a parenthetical
-/// suffix (`## Muse variant (Muse backend only)`) — so the rest
-/// of the line is not constrained.
+/// is a complete title: the rest of the line must be empty or a
+/// parenthetical suffix — the variant headings carry one
+/// (`## Muse variant (Muse backend only)`) — so a longer-titled
+/// section (`## External variant notes`) never matches a search
+/// for the shorter title, and the search continues past it.
 fn find_heading_line(text: &str, heading: &str) -> Option<usize> {
     let mut from = 0;
     while from <= text.len() {
         let pos = from + text[from..].find(heading)?;
-        if pos == 0 || text.as_bytes()[pos - 1] == b'\n' {
+        if (pos == 0 || text.as_bytes()[pos - 1] == b'\n')
+            && heading_ends_line(text, pos + heading.len())
+        {
             return Some(pos);
         }
         from = pos + heading.len();
     }
     None
+}
+
+/// The rest of the line after a heading title: empty, or a
+/// parenthetical suffix (` (Muse backend only)`). Anything else
+/// after the title — ` notes`, an unclosed ` (notes`, text after
+/// a closing paren — is a different, longer-titled section, not
+/// this heading.
+fn heading_ends_line(text: &str, after: usize) -> bool {
+    let rest = text[after..].split('\n').next().unwrap_or("");
+    let trimmed = rest.trim();
+    trimmed.is_empty() || (trimmed.starts_with('(') && trimmed.ends_with(')'))
 }
 
 /// The splice ranges resolved on the pristine brief must be
@@ -3868,6 +3883,101 @@ mod tests {
         .unwrap();
         assert!(rendered.contains("Hand the filing over — you never file in this run"));
         assert!(rendered.contains("1. **Branch from the devel project.**"));
+    }
+
+    #[test]
+    fn find_heading_line_matches_complete_titles_only() {
+        // #737: the heading is a complete title - a longer-titled
+        // section (`## External variant notes`) must not match a
+        // search for `## External variant`, and the search must
+        // continue to the complete title below it. The variant
+        // headings carry a parenthetical suffix, so that shape
+        // still matches.
+        let text = "## External variant notes\n\nnotes.\n\n## External variant (external backend only)\n\nreal.\n";
+        assert_eq!(
+            find_heading_line(text, "## External variant"),
+            Some(
+                text.find("## External variant (external backend only)")
+                    .unwrap()
+            )
+        );
+        // Exact title, no suffix, at the end of the text.
+        assert_eq!(
+            find_heading_line("## Tools in the container", "## Tools in the container"),
+            Some(0)
+        );
+        // A parenthetical suffix that never closes is not a
+        // complete title.
+        assert_eq!(
+            find_heading_line("## External variant (notes\n", "## External variant"),
+            None
+        );
+        // A longer title with no complete title below it.
+        assert_eq!(
+            find_heading_line("## External variant notes\n", "## External variant"),
+            None
+        );
+        // Text after the closing paren is not a complete title.
+        assert_eq!(
+            find_heading_line(
+                "## External variant (external backend only) notes\n",
+                "## External variant"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn render_muse_brief_skips_a_similarly_named_section_before_the_appendix() {
+        // #737: a `## Muse variant notes` section before the real
+        // `## Muse variant (Muse backend only)` appendix must not
+        // be mistaken for the appendix - the old prefix match
+        // resolved the notes section as the appendix and failed
+        // closed on the missing Tools subsection.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## Muse variant (Muse backend only)\n",
+            "## Muse variant notes\n\nThese notes are not the appendix.\n\n## Muse variant (Muse backend only)\n",
+            1,
+        );
+        let rendered = render_muse_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools via SSH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        assert!(rendered.contains("## Muse variant notes"));
+        assert!(!rendered.contains("## Muse variant (Muse backend only)"));
+    }
+
+    #[test]
+    fn render_external_brief_skips_a_similarly_named_section_before_the_appendix() {
+        // #737, symmetric: a `## External variant notes` section
+        // before the real `## External variant (external backend
+        // only)` appendix must not be mistaken for the appendix.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## External variant (external backend only)\n",
+            "## External variant notes\n\nThese notes are not the appendix.\n\n## External variant (external backend only)\n",
+            1,
+        );
+        let rendered = render_external_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools on PATH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        assert!(rendered.contains("## External variant notes"));
+        assert!(!rendered.contains("## External variant (external backend only)"));
     }
 
     #[test]
