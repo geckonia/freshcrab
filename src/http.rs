@@ -27,8 +27,11 @@ pub const USER_AGENT: &str = "freshcrab/0.1 (https://github.com/scarabeusiv/fres
 /// it, so a mapping matches a missing resource only by its status.
 /// A 429 is a distinct variant as well ([`HttpError::RateLimited`]):
 /// rate-limit detection keys on the variant, never on the error
-/// text, so a reworded message cannot silently break it. Any other
-/// failure is [`HttpError::Other`].
+/// text, so a reworded message cannot silently break it. A timeout
+/// is a distinct variant as well ([`HttpError::Timeout`]): a timeout
+/// is transient and worth retrying, so the retry decision keys on
+/// the variant, never on the error text. Any other failure is
+/// [`HttpError::Other`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpError {
     /// The server rejected the credentials (HTTP 401/403). Carries
@@ -2343,8 +2346,19 @@ mod tests {
             assert!(!err.is_rate_limited());
             assert!(!err.is_auth_rejected());
             assert!(!err.is_not_found());
-            assert!(!err.to_string().contains("SECRET-TOKEN"));
         }
+        // The webhook arm scrubs the URL out of the message like
+        // the other arms; the timeout text itself never carries
+        // the URL, so the pin is the exact message form, not the
+        // absence of the secret (which would pass vacuously).
+        let webhook = map_ureq_webhook_error(
+            "https://discord.example/hook/SECRET-TOKEN",
+            ureq::Error::Timeout(ureq::Timeout::Global),
+        );
+        assert_eq!(
+            webhook.to_string(),
+            "http error (timed out): timeout: global"
+        );
     }
 
     #[test]
@@ -2384,7 +2398,8 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let mut stream = accept_with_deadline(&listener);
             // Bound the capture read like the scripted server:
             // a peer that stalls mid-headers must time out, not
             // block the join forever — and the deadline bounds
@@ -2427,22 +2442,24 @@ mod tests {
             let mut body = vec![0u8; len];
             reader.read_exact(&mut body).unwrap();
             tx.send(text).unwrap();
-            stream
-                .write_all(
-                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
-                )
-                .unwrap();
-            stream.flush().unwrap();
+            // Best-effort: the client may have gone away (same as
+            // the scripted helpers' reply writes).
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+            );
+            let _ = stream.flush();
         });
         let client = UreqClient::new();
         let body = client
             .post_json(&format!("http://{addr}/hook"), "{}")
             .unwrap();
         assert_eq!(body, "{}");
-        // The join is bounded: every I/O on the server thread
-        // carries a finite timeout (the DeadlineReader for the
-        // head/body reads, the write timeout for the reply), so
-        // the thread always terminates and the join returns.
+        // The join is bounded: the accept carries the
+        // missing-request deadline, and every later I/O on the
+        // server thread carries a finite timeout (the
+        // DeadlineReader for the head/body reads, the write
+        // timeout for the reply), so the thread always terminates
+        // and the join returns.
         server.join().unwrap();
         let headers = rx.recv().unwrap();
         let content_type = headers.lines().find_map(|line| {
