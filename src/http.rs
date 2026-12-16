@@ -1555,7 +1555,7 @@ mod tests {
             replies.push("304 Not Modified\r\nETag: \"old\"\r\n\r\n".to_string());
         }
         let refs: Vec<&str> = replies.iter().map(String::as_str).collect();
-        scripted_gets(&refs, |client, url| {
+        let requests = scripted_gets(&refs, |client, url| {
             for i in 0..128 {
                 client.remember(
                     &format!("{url}/{i}"),
@@ -1606,6 +1606,38 @@ mod tests {
             assert_eq!(stats.hit_rate(), 0.5);
             assert_eq!(client.pypi.lock().unwrap().len(), 128);
         });
+
+        // Replies are positional: the server answers in order
+        // regardless of what the client asked, so the counters
+        // alone cannot prove the client asked for the right thing.
+        // Assert the request targets and conditional headers on
+        // every pass: both churn passes fetch the new URLs
+        // unconditionally (the full cache refused to store them,
+        // so there is no validator to send), and the retained
+        // pass revalidates each entry.
+        assert_eq!(requests.len(), 256);
+        for i in 0..64 {
+            assert!(
+                requests[i].starts_with(&format!("get /pkg/new-{i} ")),
+                "churn pass 1 request {i}: {}",
+                requests[i]
+            );
+            assert!(!requests[i].contains("if-"));
+            assert!(
+                requests[64 + i].starts_with(&format!("get /pkg/new-{i} ")),
+                "churn pass 2 request {i}: {}",
+                requests[64 + i]
+            );
+            assert!(!requests[64 + i].contains("if-"));
+        }
+        for i in 0..128 {
+            assert!(
+                requests[128 + i].starts_with(&format!("get /pkg/{i} ")),
+                "retained request {i}: {}",
+                requests[128 + i]
+            );
+            assert!(requests[128 + i].contains("if-none-match: \"old\""));
+        }
     }
 
     #[test]
@@ -1652,12 +1684,16 @@ mod tests {
         // the conditional leg has already consumed most of one. The
         // proof is a success, not an error classification: the
         // conditional leg answers 412 after 200ms and the retry leg
-        // answers 200 after a further 300ms, so the second call
-        // takes ~500ms and still succeeds — past a hypothetical
+        // answers 200 after a further 250ms, so the second call
+        // takes ~450ms and still succeeds — past a hypothetical
         // combined 400ms deadline — because each leg gets its own
-        // 400ms timeout. The timer starts immediately before the
-        // second call, so listener setup and the warm-up GET cannot
-        // pad it, and no error variant is read as a timeout.
+        // 400ms timeout. The retry leg keeps 150ms of margin
+        // against its fresh timeout (its reply arrives 250ms in),
+        // and the ~450ms total stays past the 400ms single-leg
+        // deadline, so the proof still holds. The timer starts
+        // immediately before the second call, so listener setup
+        // and the warm-up GET cannot pad it, and no error variant
+        // is read as a timeout.
         let timeout = std::time::Duration::from_millis(400);
         let requests = scripted_gets_timed(
             &[
@@ -1671,7 +1707,7 @@ mod tests {
                 ),
                 (
                     "200 OK\r\nETag: \"a\"\r\n\r\none",
-                    std::time::Duration::from_millis(300),
+                    std::time::Duration::from_millis(250),
                 ),
             ],
             Some(timeout),
@@ -1679,7 +1715,7 @@ mod tests {
                 assert_eq!(client.get_pypi(url).unwrap(), "one");
                 let start = std::time::Instant::now();
                 assert_eq!(client.get_pypi(url).unwrap(), "one");
-                assert!(start.elapsed() >= std::time::Duration::from_millis(500));
+                assert!(start.elapsed() >= std::time::Duration::from_millis(450));
                 let stats = client.pypi_cache_stats();
                 assert_eq!(stats.requests, 2);
                 assert_eq!(stats.retries, 1);
