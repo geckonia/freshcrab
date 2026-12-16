@@ -1949,24 +1949,27 @@ pub fn set_priority_override(
                 "cannot read config file {path:?}: no such file"
             )));
         };
-        let expected = (
-            Some(revision.as_system_time()),
-            Some(revision.content_hash),
-        );
-        match crate::atomic::guarded_edit(path, Some(expected), None, |text| {
+        let expected = (Some(revision.as_system_time()), Some(revision.content_hash));
+        let outcome = match crate::atomic::guarded_edit(path, Some(expected), None, |text| {
             let updated = upsert_priority_override(text, handle, priority);
-            let config = load_config_text(&updated).map_err(|e| {
-                format!("prioritize would leave the config invalid: {e}")
-            })?;
+            let config = load_config_text(&updated)
+                .map_err(|e| format!("prioritize would leave the config invalid: {e}"))?;
             if config.priority_override(handle) != Some(priority) {
                 return Err(format!(
                     "prioritize would leave {handle} at another priority: refusing to write"
                 ));
             }
             Ok(updated)
-        })
-        .map_err(|e| ConfigError(e))?
-        {
+        }) {
+            Ok(outcome) => outcome,
+            // A guard-lock timeout means the lock never cleared
+            // inside the retry window, not that the file changed:
+            // re-read and retry like a stale revision instead of
+            // failing the write.
+            Err(e) if crate::atomic::is_guard_lock_timeout(&e) => continue,
+            Err(e) => return Err(ConfigError(e)),
+        };
+        match outcome {
             crate::atomic::GuardedEdit::Applied => return Ok(priority),
             crate::atomic::GuardedEdit::Stale => continue,
         }
@@ -2002,8 +2005,15 @@ impl ConfigRevision {
     }
 
     fn as_system_time(&self) -> std::time::SystemTime {
-        std::time::UNIX_EPOCH
-            + std::time::Duration::new(self.mtime_secs, self.mtime_nanos)
+        std::time::UNIX_EPOCH + std::time::Duration::new(self.mtime_secs, self.mtime_nanos)
+    }
+
+    /// Mint a revision from bytes already read plus their mtime —
+    /// the same revision `config_revision` would mint for the same
+    /// read, so a preview computed from those bytes carries the
+    /// revision of exactly that read (no second read to race with).
+    pub fn from_read(mtime: std::time::SystemTime, bytes: &[u8]) -> Self {
+        Self::from_parts(mtime, crate::atomic::hash_bytes(bytes))
     }
 
     /// The revision as one fingerprint string for logs and the API.
@@ -2017,9 +2027,7 @@ impl ConfigRevision {
 
 /// Read the revision of the config file at `path`: `None` when the
 /// file is missing, an error when it cannot be read.
-pub fn config_revision(
-    path: &std::path::Path,
-) -> Result<Option<ConfigRevision>, ConfigError> {
+pub fn config_revision(path: &std::path::Path) -> Result<Option<ConfigRevision>, ConfigError> {
     let Some((bytes, mtime)) =
         crate::atomic::read_guarded_version(path, None).map_err(ConfigError)?
     else {
@@ -2269,16 +2277,14 @@ pub fn scope_preview(
             if proposed_watch_all { "true" } else { "false" },
         );
     }
-    let proposed = load_config_text(&proposed_text).map_err(|e| {
-        ConfigError(format!("scope edit would leave the config invalid: {e}"))
-    })?;
+    let proposed = load_config_text(&proposed_text)
+        .map_err(|e| ConfigError(format!("scope edit would leave the config invalid: {e}")))?;
     if proposed.packages != proposed_packages
         || proposed.exclusions != proposed_exclusions
         || proposed.watch_all_packages != proposed_watch_all
     {
         return Err(ConfigError(
-            "scope edit would not read back at the proposed scope: refusing to write"
-                .to_string(),
+            "scope edit would not read back at the proposed scope: refusing to write".to_string(),
         ));
     }
     let current_mode = ScopeMode::of(&current);
@@ -2307,8 +2313,7 @@ pub fn scope_preview(
         .collect();
     let expands_scope = (current_mode != ScopeMode::WatchAll
         && proposed_mode == ScopeMode::WatchAll)
-        || (current_mode == ScopeMode::Explicit
-            && proposed_mode == ScopeMode::MaintainedOnly);
+        || (current_mode == ScopeMode::Explicit && proposed_mode == ScopeMode::MaintainedOnly);
     Ok(ScopePreview {
         revision,
         current_mode,
@@ -2364,51 +2369,65 @@ pub fn apply_scope_edit(
     token: &str,
     edit: &ScopeEdit,
 ) -> Result<ScopeApplyOutcome, ConfigError> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| ConfigError(format!("cannot read config file {path:?}: {e}")))?;
-    let preview = scope_preview(&text, *expected, edit)?;
-    let expected_pair = (
-        Some(expected.as_system_time()),
-        Some(expected.content_hash),
-    );
-    let outcome = crate::atomic::guarded_edit(path, Some(expected_pair), None, |text| {
-        let guarded = scope_preview(text, *expected, edit)
-            .map_err(|e| e.to_string())?;
-        if guarded.preview_token != token {
-            return Err(
-                "preview token does not match the current config: re-preview before applying"
-                    .to_string(),
-            );
-        }
-        Ok(guarded.proposed_text)
-    })
-    .map_err(ConfigError)?;
-    match outcome {
-        crate::atomic::GuardedEdit::Stale => Ok(ScopeApplyOutcome::Stale),
-        crate::atomic::GuardedEdit::Applied => {
-            let config = load_config(path.to_str().unwrap())?;
-            if config.packages != preview.proposed_packages
-                || config.exclusions != preview.proposed_exclusions
-                || config.watch_all_packages != preview.proposed_watch_all
-            {
-                return Err(ConfigError(
-                    "scope edit did not read back at the proposed scope: refusing to confirm"
+    // A guard-lock timeout means the lock never cleared inside the
+    // retry window, not that the file changed: re-read, re-preview
+    // and retry like the priority writer does, instead of failing
+    // the apply. The revision check inside the guard still reports
+    // Stale when the file actually changed, so a retry never writes
+    // over a newer revision.
+    let mut last_timeout: Option<ConfigError> = None;
+    for _ in 0..GUARDED_EDIT_RETRIES {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| ConfigError(format!("cannot read config file {path:?}: {e}")))?;
+        let preview = scope_preview(&text, *expected, edit)?;
+        let expected_pair = (Some(expected.as_system_time()), Some(expected.content_hash));
+        let outcome = match crate::atomic::guarded_edit(path, Some(expected_pair), None, |text| {
+            let guarded = scope_preview(text, *expected, edit).map_err(|e| e.to_string())?;
+            if guarded.preview_token != token {
+                return Err(
+                    "preview token does not match the current config: re-preview before applying"
                         .to_string(),
-                ));
+                );
             }
-            let revision = config_revision(path)?.ok_or_else(|| {
-                ConfigError(format!("cannot read config file {path:?} after apply"))
-            })?;
-            let mode = ScopeMode::of(&config);
-            Ok(ScopeApplyOutcome::Applied(ScopeApplied {
-                revision,
-                packages: config.packages,
-                exclusions: config.exclusions,
-                watch_all_packages: config.watch_all_packages,
-                mode,
-            }))
+            Ok(guarded.proposed_text)
+        }) {
+            Ok(outcome) => outcome,
+            Err(e) if crate::atomic::is_guard_lock_timeout(&e) => {
+                last_timeout = Some(ConfigError(e));
+                continue;
+            }
+            Err(e) => return Err(ConfigError(e)),
+        };
+        match outcome {
+            crate::atomic::GuardedEdit::Stale => return Ok(ScopeApplyOutcome::Stale),
+            crate::atomic::GuardedEdit::Applied => {
+                let config = load_config(path.to_str().unwrap())?;
+                if config.packages != preview.proposed_packages
+                    || config.exclusions != preview.proposed_exclusions
+                    || config.watch_all_packages != preview.proposed_watch_all
+                {
+                    return Err(ConfigError(
+                        "scope edit did not read back at the proposed scope: refusing to confirm"
+                            .to_string(),
+                    ));
+                }
+                let revision = config_revision(path)?.ok_or_else(|| {
+                    ConfigError(format!("cannot read config file {path:?} after apply"))
+                })?;
+                let mode = ScopeMode::of(&config);
+                return Ok(ScopeApplyOutcome::Applied(ScopeApplied {
+                    revision,
+                    packages: config.packages,
+                    exclusions: config.exclusions,
+                    watch_all_packages: config.watch_all_packages,
+                    mode,
+                }));
+            }
         }
     }
+    Err(last_timeout.unwrap_or_else(|| {
+        ConfigError("scope apply retries exhausted without a guard-lock timeout".to_string())
+    }))
 }
 
 /// Join config lines back into file text. The output always
@@ -5217,7 +5236,10 @@ mod tests {
         assert_eq!(out, "packages:\n  - curl\n");
         assert!(load_config_text(&out).is_ok());
         // An absent key with no items adds nothing.
-        assert_eq!(upsert_scope_list("concurrency: 3\n", "packages", &[]), "concurrency: 3\n");
+        assert_eq!(
+            upsert_scope_list("concurrency: 3\n", "packages", &[]),
+            "concurrency: 3\n"
+        );
         // A surviving item keeps its line — trailing comment included
         // — a removed item is dropped, and additions append.
         let out = upsert_scope_list(
@@ -5231,11 +5253,7 @@ mod tests {
         );
         assert!(load_config_text(&out).is_ok());
         // Emptying the list keeps a bare header; the next key is untouched.
-        let out = upsert_scope_list(
-            "packages:\n  - curl\nconcurrency: 3\n",
-            "packages",
-            &[],
-        );
+        let out = upsert_scope_list("packages:\n  - curl\nconcurrency: 3\n", "packages", &[]);
         assert_eq!(out, "packages:\nconcurrency: 3\n");
         assert!(load_config_text(&out).is_ok());
         // A comment-only line inside the block survives the replacement.
@@ -5250,7 +5268,11 @@ mod tests {
 
     #[test]
     fn scope_preview_modes_and_expansion() {
-        let revision = ConfigRevision { mtime_secs: 1, mtime_nanos: 0, content_hash: 2 };
+        let revision = ConfigRevision {
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            content_hash: 2,
+        };
         // Explicit to watch-all broadens: the list is emptied and the
         // broad default switched on. (A non-empty list stays explicit
         // even with watch-all on — the flag only matters for an empty
@@ -5274,7 +5296,10 @@ mod tests {
         let preview = scope_preview(
             "packages:\n  - curl\n",
             revision,
-            &ScopeEdit { remove_packages: vec!["curl".to_string()], ..Default::default() },
+            &ScopeEdit {
+                remove_packages: vec!["curl".to_string()],
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(preview.proposed_mode, ScopeMode::MaintainedOnly);
@@ -5284,7 +5309,10 @@ mod tests {
         let preview = scope_preview(
             "",
             revision,
-            &ScopeEdit { add_packages: vec!["curl".to_string()], ..Default::default() },
+            &ScopeEdit {
+                add_packages: vec!["curl".to_string()],
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(preview.current_mode, ScopeMode::MaintainedOnly);
@@ -5294,7 +5322,10 @@ mod tests {
         let preview = scope_preview(
             "watch_all_packages: true\n",
             revision,
-            &ScopeEdit { add_packages: vec!["curl".to_string()], ..Default::default() },
+            &ScopeEdit {
+                add_packages: vec!["curl".to_string()],
+                ..Default::default()
+            },
         )
         .unwrap();
         assert_eq!(preview.current_mode, ScopeMode::WatchAll);
@@ -5304,11 +5335,18 @@ mod tests {
 
     #[test]
     fn scope_preview_last_package_removed() {
-        let revision = ConfigRevision { mtime_secs: 1, mtime_nanos: 0, content_hash: 2 };
+        let revision = ConfigRevision {
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            content_hash: 2,
+        };
         let preview = scope_preview(
             "packages:\n  - curl\n",
             revision,
-            &ScopeEdit { remove_packages: vec!["curl".to_string()], ..Default::default() },
+            &ScopeEdit {
+                remove_packages: vec!["curl".to_string()],
+                ..Default::default()
+            },
         )
         .unwrap();
         assert!(preview.proposed_packages.is_empty());
@@ -5319,11 +5357,18 @@ mod tests {
 
     #[test]
     fn scope_preview_rejects_invalid_names() {
-        let revision = ConfigRevision { mtime_secs: 1, mtime_nanos: 0, content_hash: 2 };
+        let revision = ConfigRevision {
+            mtime_secs: 1,
+            mtime_nanos: 0,
+            content_hash: 2,
+        };
         let err = scope_preview(
             "",
             revision,
-            &ScopeEdit { add_packages: vec!["foo bar".to_string()], ..Default::default() },
+            &ScopeEdit {
+                add_packages: vec!["foo bar".to_string()],
+                ..Default::default()
+            },
         )
         .unwrap_err();
         assert!(err.to_string().contains("foo bar"), "got: {err}");
@@ -5331,6 +5376,21 @@ mod tests {
 
     fn scope_revision_of(path: &std::path::Path) -> ConfigRevision {
         config_revision(path).unwrap().unwrap()
+    }
+
+    #[test]
+    fn config_revision_from_read_matches_config_revision() {
+        // `from_read` must mint the same revision `config_revision`
+        // mints for the same bytes and mtime, so a preview computed
+        // from those bytes binds to the revision of exactly that
+        // read — no second read to race with.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let bytes = b"packages:\n  - curl\n";
+        std::fs::write(&path, bytes).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let from_file = config_revision(&path).unwrap().unwrap();
+        assert_eq!(ConfigRevision::from_read(mtime, bytes), from_file);
     }
 
     #[test]
@@ -5354,12 +5414,18 @@ mod tests {
         let ScopeApplyOutcome::Applied(applied) = outcome else {
             panic!("expected Applied, got {outcome:?}");
         };
-        assert_eq!(applied.packages, vec!["curl".to_string(), "vim".to_string()]);
+        assert_eq!(
+            applied.packages,
+            vec!["curl".to_string(), "vim".to_string()]
+        );
         assert_eq!(applied.exclusions, vec!["git".to_string()]);
         assert_eq!(applied.mode, ScopeMode::Explicit);
         // Comments, unrelated keys and the original order survive.
         let after = std::fs::read_to_string(&path).unwrap();
-        assert!(after.starts_with("# operator notes\nconcurrency: 3\n"), "got: {after}");
+        assert!(
+            after.starts_with("# operator notes\nconcurrency: 3\n"),
+            "got: {after}"
+        );
         assert!(after.contains("  - curl\n  - vim\n"), "got: {after}");
         assert_ne!(applied.revision, revision);
     }
@@ -5439,50 +5505,83 @@ mod tests {
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
         let scope_path = path.clone();
         let scope_barrier = barrier.clone();
+        // A worker error must fail the test, never hang the suite:
+        // a thread that panics mid-round never meets the barrier,
+        // and the other thread waits there forever. Both sides
+        // record errors and still meet every barrier, so the join
+        // below always runs and the asserts report the error.
+        let scope_errors = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let scope_errors_thread = scope_errors.clone();
         let scope = std::thread::spawn(move || {
             for round in 0..10u32 {
                 scope_barrier.wait();
-                let revision = scope_revision_of(&scope_path);
-                let edit = ScopeEdit {
-                    add_packages: vec![format!("pkg{round}")],
-                    ..Default::default()
-                };
-                let text = std::fs::read_to_string(&scope_path).unwrap();
-                let preview = scope_preview(&text, revision, &edit).unwrap();
-                match apply_scope_edit(&scope_path, &revision, &preview.preview_token, &edit)
-                    .unwrap()
-                {
-                    ScopeApplyOutcome::Applied(_) => {}
-                    // A racing priority write landed first: re-preview
-                    // against the new revision and retry once.
-                    ScopeApplyOutcome::Stale => {
-                        let revision = scope_revision_of(&scope_path);
-                        let text = std::fs::read_to_string(&scope_path).unwrap();
-                        let preview = scope_preview(&text, revision, &edit).unwrap();
-                        assert!(
-                            matches!(
-                                apply_scope_edit(
-                                    &scope_path,
-                                    &revision,
-                                    &preview.preview_token,
-                                    &edit
-                                )
-                                .unwrap(),
-                                ScopeApplyOutcome::Applied(_)
-                            ),
-                            "scope apply retry must land"
-                        );
+                let round_result = (|| -> Result<(), String> {
+                    let revision = scope_revision_of(&scope_path);
+                    let edit = ScopeEdit {
+                        add_packages: vec![format!("pkg{round}")],
+                        ..Default::default()
+                    };
+                    let text = std::fs::read_to_string(&scope_path).map_err(|e| e.to_string())?;
+                    let preview =
+                        scope_preview(&text, revision, &edit).map_err(|e| e.to_string())?;
+                    match apply_scope_edit(&scope_path, &revision, &preview.preview_token, &edit)
+                        .map_err(|e| e.to_string())?
+                    {
+                        ScopeApplyOutcome::Applied(_) => Ok(()),
+                        // A racing priority write landed first:
+                        // re-preview against the new revision and
+                        // retry once.
+                        ScopeApplyOutcome::Stale => {
+                            let revision = scope_revision_of(&scope_path);
+                            let text =
+                                std::fs::read_to_string(&scope_path).map_err(|e| e.to_string())?;
+                            let preview =
+                                scope_preview(&text, revision, &edit).map_err(|e| e.to_string())?;
+                            match apply_scope_edit(
+                                &scope_path,
+                                &revision,
+                                &preview.preview_token,
+                                &edit,
+                            )
+                            .map_err(|e| e.to_string())?
+                            {
+                                ScopeApplyOutcome::Applied(_) => Ok(()),
+                                ScopeApplyOutcome::Stale => {
+                                    Err("scope apply retry must land".to_string())
+                                }
+                            }
+                        }
                     }
+                })();
+                if let Err(e) = round_result {
+                    scope_errors_thread
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(e);
                 }
                 scope_barrier.wait();
             }
         });
+        let mut priority_errors = Vec::<String>::new();
         for _ in 0..10u32 {
             barrier.wait();
-            set_priority_override(&path, "vim", Priority::Security).unwrap();
+            if let Err(e) = set_priority_override(&path, "vim", Priority::Security) {
+                priority_errors.push(e.to_string());
+            }
             barrier.wait();
         }
         scope.join().unwrap();
+        assert!(
+            priority_errors.is_empty(),
+            "priority rounds failed: {priority_errors:?}"
+        );
+        let scope_errors = scope_errors
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            scope_errors.is_empty(),
+            "scope rounds failed: {scope_errors:?}"
+        );
         let config = load_config(path.to_str().unwrap()).unwrap();
         assert_eq!(config.priority_override("vim"), Some(Priority::Security));
         for round in 0..10u32 {

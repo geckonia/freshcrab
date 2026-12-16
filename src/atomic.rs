@@ -252,6 +252,19 @@ fn read_guarded_bytes(
 /// How long a guarded writer waits for the compare-and-replace lock:
 /// the queue lock's own retry policy (50 attempts, 10 ms apart).
 const GUARD_LOCK_RETRY_ATTEMPTS: usize = 50;
+
+/// Whether a guarded-write error is the guard-lock retry budget
+/// running out: the lock was held for the whole 50 x 10 ms window.
+/// A scheduling delay can hold it that long under load, so a caller
+/// retries on exactly this error instead of treating it as a
+/// failure — the timeout means the lock never cleared inside the
+/// window, not that the file changed, so a retry re-runs the same
+/// check-plus-rename.
+pub(crate) fn is_guard_lock_timeout(error: &str) -> bool {
+    error.ends_with(&format!(
+        "still held after {GUARD_LOCK_RETRY_ATTEMPTS} attempts"
+    ))
+}
 const GUARD_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
 
 /// The sidecar lock serializing compare-and-replace across writers of
@@ -501,17 +514,6 @@ mod tests {
         Err("conflict budget exhausted".into())
     }
 
-    /// Whether a guarded-write error is the guard-lock retry budget
-    /// running out: the lock was held for the whole 50 x 10 ms
-    /// window. A scheduling delay can hold it that long under load,
-    /// so a caller that asserts on the write outcome retries on
-    /// exactly this error instead of treating it as a failure.
-    fn is_guard_lock_timeout(error: &str) -> bool {
-        error.ends_with(&format!(
-            "still held after {GUARD_LOCK_RETRY_ATTEMPTS} attempts"
-        ))
-    }
-
     /// Retries after the first guarded write when it times out on
     /// the guard lock: six guarded writes in total. Each failed
     /// attempt already burned the full 50 x 10 ms window, so a
@@ -746,12 +748,9 @@ mod tests {
         let hash = hash_bytes(&bytes);
         // An external writer lands between the version read and the edit.
         std::fs::write(&path, "packages:\n  - foo\n  - bar\n").unwrap();
-        let outcome = guarded_edit(
-            &path,
-            Some((Some(mtime), Some(hash))),
-            None,
-            |text| Ok(format!("{text}exclusions:\n  - baz\n")),
-        )
+        let outcome = guarded_edit(&path, Some((Some(mtime), Some(hash))), None, |text| {
+            Ok(format!("{text}exclusions:\n  - baz\n"))
+        })
         .unwrap();
         assert_eq!(outcome, GuardedEdit::Stale);
         assert_eq!(
@@ -769,12 +768,9 @@ mod tests {
         let (bytes, mtime) = read_guarded_version(&path, None).unwrap().unwrap();
         let hash = hash_bytes(&bytes);
         std::fs::remove_file(&path).unwrap();
-        let outcome = guarded_edit(
-            &path,
-            Some((Some(mtime), Some(hash))),
-            None,
-            |text| Ok(format!("{text}exclusions:\n  - baz\n")),
-        )
+        let outcome = guarded_edit(&path, Some((Some(mtime), Some(hash))), None, |text| {
+            Ok(format!("{text}exclusions:\n  - baz\n"))
+        })
         .unwrap();
         assert_eq!(outcome, GuardedEdit::Stale);
         assert!(!path.exists());
@@ -785,8 +781,7 @@ mod tests {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, "packages:\n  - foo\n").unwrap();
-        let err = guarded_edit(&path, None, None, |_| Err("invalid edit".to_string()))
-            .unwrap_err();
+        let err = guarded_edit(&path, None, None, |_| Err("invalid edit".to_string())).unwrap_err();
         assert!(err.contains("invalid edit"), "got: {err}");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),

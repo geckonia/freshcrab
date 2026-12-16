@@ -79,6 +79,11 @@ pub const BUDGET_LEDGER_VERSION: u32 = 1;
 /// under them, like the queue heartbeat's save retry.
 pub const OBSERVER_SAVE_ATTEMPTS: u32 = 10;
 
+/// Guard-lock timeout retries inside one ledger save: six guarded
+/// writes in total, matching the atomic module's own retry shape.
+/// Each failed attempt already burned the full 50 x 10 ms window.
+const OBSERVER_GUARD_TIMEOUT_RETRIES: usize = 5;
+
 /// Error raised when the budget cannot be read, enforced, or saved.
 /// Every variant fails closed: the caller stops new mutations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2072,18 +2077,37 @@ impl Observer {
         let text = serde_json::to_string_pretty(&self.ledger)
             .map_err(|e| BudgetError(format!("cannot serialize budget ledger: {e}")))?;
         let written_text = format!("{text}\n");
-        let written = crate::atomic::atomic_write_if_unchanged(
-            &self.ledger_path,
-            &written_text,
-            self.loaded_mtime,
-            self.loaded_hash,
-            None,
-        )
-        .map_err(|error| {
-            let error = BudgetError(error);
-            self.degraded = Some(error.clone());
-            error
-        })?;
+        // A guard-lock timeout means the lock never cleared inside
+        // the retry window, not that the ledger changed: re-run the
+        // same guarded write instead of failing the save — the
+        // expectation still holds, because no write landed while the
+        // lock was held. Only a timeout retries; any other error, or
+        // an exhausted retry budget, degrades the observer as before.
+        let mut timeouts = 0;
+        let written = loop {
+            match crate::atomic::atomic_write_if_unchanged(
+                &self.ledger_path,
+                &written_text,
+                self.loaded_mtime,
+                self.loaded_hash,
+                None,
+            ) {
+                Ok(written) => break written,
+                Err(error) if crate::atomic::is_guard_lock_timeout(&error) => {
+                    timeouts += 1;
+                    if timeouts > OBSERVER_GUARD_TIMEOUT_RETRIES {
+                        let error = BudgetError(error);
+                        self.degraded = Some(error.clone());
+                        return Err(error);
+                    }
+                }
+                Err(error) => {
+                    let error = BudgetError(error);
+                    self.degraded = Some(error.clone());
+                    return Err(error);
+                }
+            }
+        };
         if written {
             self.loaded_mtime = std::fs::metadata(&self.ledger_path)
                 .and_then(|m| m.modified())

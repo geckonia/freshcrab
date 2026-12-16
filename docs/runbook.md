@@ -187,6 +187,42 @@ An invalid config fails fast with an error naming the problem (unknown
 key, wrong type, out-of-range value, tab indentation, inline flow
 syntax).
 
+## Edit the watched scope from the dashboard
+
+`GET /settings` shows the effective updater scope (mode, packages,
+exclusions, `watch_all_packages`, revision fingerprint) and `GET
+/api/scope` the same as JSON. Edits go through the JSON API, like the
+priority mutation: preview first, then apply with the previewed
+revision and token. Both mutations are loopback-only.
+
+```sh
+# Preview adding curl to the watched list (no side effects).
+curl -s -X POST localhost:8080/api/scope/preview \
+  -H 'Content-Type: application/json' \
+  -d '{"add_packages":["curl"]}'
+# Apply the previewed edit: copy expected_revision and preview_token
+# from the preview response. A proposal that broadens the scope needs
+# "confirm_expansion": true.
+curl -s -X POST localhost:8080/api/scope/apply \
+  -H 'Content-Type: application/json' \
+  -d '{"add_packages":["curl"],"expected_revision":{...},"preview_token":"..."}'
+```
+
+The apply stores the edit with compare-and-save against the previewed
+revision: a config that changed since the preview is a 409 (re-preview
+against the new revision), and a scope expansion without explicit
+confirmation is a 400. Comments, permissions and unrelated keys are
+preserved; a failed write reports failure and leaves the file
+untouched. The daemon picks the new scope up at the next cycle — no
+restart needed.
+
+Limitations: running work is never cancelled and queued entries stay
+queued (the next cycle simply does not select entries that fall out of
+scope); pending filings are untouched. Priority overrides travel
+read-only in the scope view; the editor never changes them. The API
+exposes only the editable scope fields — no credentials, no raw YAML,
+no unrelated settings.
+
 ## Configure the daemon sources and cleanup
 
 The daemon polls the forges and runs cleanups on the schedule and

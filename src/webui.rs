@@ -8,10 +8,10 @@
 //! `ui_port`), serving `GET /` (the server-rendered dashboard),
 //! `GET /api/queue` (the same list as JSON), `GET /item?...` and
 //! `GET /api/item?...` (one item as HTML or JSON). There are
-//! three mutations — the priority override below and the two
-//! human-decision endpoints (§2.11) — and no live forge
-//! section: every value is store-read, from the last poll,
-//! labelled as such on every page.
+//! five mutations — the priority override below, the two
+//! human-decision endpoints (§2.11), and the scope preview/apply
+//! pair (§2.12) — and no live forge section: every value is
+//! store-read, from the last poll, labelled as such on every page.
 //!
 //! The budget panel (§2.5) and `GET /api/budget`:
 //! the money control from the daemon's in-memory observer
@@ -26,6 +26,17 @@
 //! auth rule (loopback-only, 403 + log otherwise), the
 //! unknown-handle warning, and one stderr audit line per
 //! adjustment.
+//!
+//! The scope editor (§2.12): `GET /api/scope` shows the effective
+//! updater scope (mode, packages, exclusions, `watch_all_packages`,
+//! revision fingerprint) and `GET /settings` renders it as a page;
+//! `POST /api/scope/preview` computes a typed edit against the
+//! current file with no side effects, and `POST /api/scope/apply`
+//! stores it with compare-and-save against the previewed revision
+//! and token (409 on drift). A proposal that broadens the scope
+//! needs explicit confirmation. Same §2.7 auth rule and stderr
+//! audit lines as the priority mutation; running work is never
+//! cancelled and queued entries stay queued.
 //!
 //! The activity view: `GET /activity` (the
 //! server-rendered page) and `GET /api/activity` (the same stats
@@ -97,7 +108,11 @@ use geectl::config as geectl_config;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Serialize;
 
-use crate::config::{load_config, set_priority_override, valid_override_handle, Config, Priority};
+use crate::config::{
+    apply_scope_edit, config_revision, load_config, load_config_text, scope_preview,
+    set_priority_override, valid_override_handle, Config, ConfigRevision, Priority,
+    ScopeApplyOutcome, ScopeEdit, ScopeMode, ScopePreview,
+};
 use crate::daemon::{effective_dry_run, PollSummary};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
@@ -1381,6 +1396,20 @@ impl Response {
         )
     }
 
+    /// A 409 for a mutation whose revision no longer matches the
+    /// config file: the client re-previews against the new
+    /// revision. The detail goes to stderr, never into the
+    /// response.
+    fn conflict(json: bool) -> Self {
+        Self::error(
+            409,
+            "Conflict",
+            json,
+            &Self::json_error_body("stale revision, re-preview"),
+            "stale revision, re-preview",
+        )
+    }
+
     /// A 500 for a mutation the server could not store: the
     /// detail goes to stderr, never into the response — the store
     /// error can name config content.
@@ -1605,6 +1634,419 @@ fn handle_priority(
         }
     );
     Response::json(&body)
+}
+
+/// The scope view (§2.12): the effective updater scope from one
+/// validated config — the mode, the explicit lists, `watch_all_packages`,
+/// and the revision fingerprint the preview/apply pair binds to.
+/// Only editable fields are exposed: no credentials, no raw YAML,
+/// no unrelated settings. The priority overrides travel read-only
+/// (#729 owns the track/pin/skip model; this view never edits them).
+/// An empty `packages` list means maintained-only unless watch-all
+/// is on; the explanation says so.
+fn scope_json(config: &Config, revision: Option<&ConfigRevision>) -> serde_json::Value {
+    let mode = ScopeMode::of(config);
+    serde_json::json!({
+        "scope_mode": mode.as_str(),
+        "packages": config.packages,
+        "exclusions": config.exclusions,
+        "watch_all_packages": config.watch_all_packages,
+        "revision": revision.map(|r| serde_json::json!({
+            "mtime_secs": r.mtime_secs,
+            "mtime_nanos": r.mtime_nanos,
+            "content_hash": r.content_hash,
+            "fingerprint": r.fingerprint(),
+        })),
+        "config_file_present": revision.is_some(),
+        "explanation": match mode {
+            ScopeMode::Explicit => "only the listed packages are watched, except the exclusions",
+            ScopeMode::MaintainedOnly => "only the packages the acting user maintains are watched, except the exclusions",
+            ScopeMode::WatchAll => "all of Factory is watched, except the exclusions",
+        },
+        "priority_overrides": config
+            .priority_overrides
+            .iter()
+            .map(|o| serde_json::json!({
+                "handle": o.handle,
+                "priority": o.priority.as_str(),
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
+/// `GET /api/scope`: the scope view. A missing config file serves
+/// the defaults with no revision, and edits refuse until a config
+/// file exists — the view never invents a file to edit. A file the
+/// daemon cannot read is a 500, not a silent defaults view.
+fn handle_scope(config: &Config, config_path: &str) -> Response {
+    match config_revision(std::path::Path::new(config_path)) {
+        Ok(revision) => Response::json(&scope_json(config, revision.as_ref())),
+        Err(e) => {
+            eprintln!(
+                "freshcrab-ui: scope view failed: {}",
+                sanitize_for_log(&e.to_string())
+            );
+            Response::internal_error(true)
+        }
+    }
+}
+
+/// The `/settings` page: the scope view as HTML, with the same
+/// values as `GET /api/scope`. The mutations are JSON-only, like
+/// `/api/priority`: the page shows the API shape, it does not
+/// submit a form.
+fn render_settings(config: &Config, revision: Option<&ConfigRevision>) -> String {
+    let mode = ScopeMode::of(config);
+    let list = |items: &[String]| -> String {
+        if items.is_empty() {
+            "<i>none</i>".to_string()
+        } else {
+            items
+                .iter()
+                .map(|item| escape_html(item))
+                .collect::<Vec<_>>()
+                .join(", ")
+        }
+    };
+    let fingerprint = revision
+        .map(|r| escape_html(&r.fingerprint()))
+        .unwrap_or_else(|| "no config file".to_string());
+    format!(
+        r#"<!DOCTYPE html><html><head><meta charset="utf-8"><title>Settings — freshcrab</title><style>{}</style></head><body><h1>Updater scope</h1><p class="store-read">{}</p><p>Scope mode: <b>{}</b></p><p>Packages: {}</p><p>Exclusions: {}</p><p>Watch all packages: {}</p><p>Config revision: <code>{}</code></p><h2>Edit</h2><p>Edits go through the JSON API, like the priority mutation: <code>POST /api/scope/preview</code> then <code>POST /api/scope/apply</code> with the previewed revision and token. A proposal that broadens the scope needs <code>confirm_expansion: true</code>. See <code>GET /api/scope</code> for the current values.</p><p><a href="/">Back to the dashboard</a></p></body></html>"#,
+        PAGE_STYLE,
+        STORE_READ_NOTE,
+        mode.as_str(),
+        list(&config.packages),
+        list(&config.exclusions),
+        config.watch_all_packages,
+        fingerprint,
+    )
+}
+
+/// One typed scope edit from a JSON body: the four list fields and
+/// the optional `watch_all_packages` flag. A field that is present
+/// but mistyped is malformed; a missing field is an empty edit for
+/// that list. Anything else — malformed JSON, a non-object body —
+/// is malformed, never a guess.
+fn parse_scope_edit_body(body: &[u8]) -> Option<ScopeEdit> {
+    fn string_list(
+        object: &serde_json::Map<String, serde_json::Value>,
+        key: &str,
+    ) -> Option<Vec<String>> {
+        match object.get(key) {
+            None => Some(Vec::new()),
+            Some(value) => {
+                let array = value.as_array()?;
+                let mut items = Vec::with_capacity(array.len());
+                for item in array {
+                    items.push(item.as_str()?.to_string());
+                }
+                Some(items)
+            }
+        }
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let object = value.as_object()?;
+    let watch_all_packages = match object.get("watch_all_packages") {
+        None => None,
+        Some(value) => Some(value.as_bool()?),
+    };
+    Some(ScopeEdit {
+        add_packages: string_list(object, "add_packages")?,
+        remove_packages: string_list(object, "remove_packages")?,
+        add_exclusions: string_list(object, "add_exclusions")?,
+        remove_exclusions: string_list(object, "remove_exclusions")?,
+        watch_all_packages,
+    })
+}
+
+/// The `expected_revision` object of an apply body: the exact
+/// revision the preview was computed from.
+fn parse_revision_body(
+    object: &serde_json::Map<String, serde_json::Value>,
+) -> Option<ConfigRevision> {
+    let revision = object.get("expected_revision")?.as_object()?;
+    let mtime_secs = revision.get("mtime_secs")?.as_u64()?;
+    let mtime_nanos = revision.get("mtime_nanos")?.as_u64()?;
+    let content_hash = revision.get("content_hash")?.as_u64()?;
+    if mtime_nanos > u32::MAX as u64 {
+        return None;
+    }
+    Some(ConfigRevision {
+        mtime_secs,
+        mtime_nanos: mtime_nanos as u32,
+        content_hash,
+    })
+}
+
+/// The queued/active impact of a proposed scope: snapshot entries
+/// whose package the proposal adds, removes, excludes or
+/// unexcludes, with the treatment each gets. Queued entries stay
+/// queued — the next cycle simply does not select them while out
+/// of scope; running work is never cancelled and completes
+/// normally; pending filings are untouched. Entries the proposal
+/// does not name are not listed: a mode change is reported as the
+/// mode transition, not as a per-entry guess — the maintained set
+/// needs a live OBS read, which a preview never does.
+fn scope_impact(snapshot: &QueueSnapshot, preview: &ScopePreview) -> Vec<serde_json::Value> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut impact = Vec::new();
+    for entry in &snapshot.entries {
+        if seen.contains(&entry.package.as_str()) {
+            continue;
+        }
+        let mut changes: Vec<&str> = Vec::new();
+        if preview.added_packages.iter().any(|p| p == &entry.package) {
+            changes.push("added to the watched list");
+        }
+        if preview.removed_packages.iter().any(|p| p == &entry.package) {
+            changes.push("removed from the watched list");
+        }
+        if preview.added_exclusions.iter().any(|p| p == &entry.package) {
+            changes.push("excluded");
+        }
+        if preview
+            .removed_exclusions
+            .iter()
+            .any(|p| p == &entry.package)
+        {
+            changes.push("unexcluded");
+        }
+        if changes.is_empty() {
+            continue;
+        }
+        seen.push(entry.package.as_str());
+        let active = entry.status == "in_progress" || entry.lock.is_some();
+        impact.push(serde_json::json!({
+            "package": entry.package,
+            "status": entry.status,
+            "active": active,
+            "changes": changes,
+            "treatment": if active {
+                "running work is not cancelled; it completes normally"
+            } else if entry.status == "pending" {
+                "stays queued; the next cycle does not select it while out of scope"
+            } else {
+                "no change; the entry is not selected while out of scope"
+            },
+        }));
+    }
+    impact
+}
+
+/// One guarded read of the config file: the bytes and the revision
+/// of exactly that read, so a preview computed from the bytes
+/// carries the revision of the same read. A missing file or a
+/// non-UTF-8 file is `None`; anything else that fails the read is
+/// an error the caller reports as a 500.
+fn read_config_guarded(config_path: &str) -> Result<Option<(String, ConfigRevision)>, String> {
+    let path = std::path::Path::new(config_path);
+    let Some((bytes, mtime)) = crate::atomic::read_guarded_version(path, None)? else {
+        return Ok(None);
+    };
+    let text =
+        String::from_utf8(bytes.clone()).map_err(|_| "config file is not UTF-8".to_string())?;
+    Ok(Some((text, ConfigRevision::from_read(mtime, &bytes))))
+}
+
+/// `POST /api/scope/preview`: the typed edit against the current
+/// file, with no side effects — the file is only read, never
+/// written. The response binds the proposal to its revision and
+/// token; apply must present both.
+fn handle_scope_preview(
+    request: &HttpRequest,
+    snapshot: &QueueSnapshot,
+    config_path: &str,
+    remote: Option<SocketAddr>,
+) -> Response {
+    let remote_str = remote.map_or_else(|| "unknown peer".to_string(), |a| a.to_string());
+    if !mutation_authorized(remote) {
+        eprintln!("freshcrab-ui: scope preview from non-loopback {remote_str} refused");
+        return Response::forbidden(true);
+    }
+    if !is_json_content_type(request.content_type.as_deref()) {
+        eprintln!("freshcrab-ui: scope preview without JSON content type refused");
+        return Response::unsupported_media_type(true);
+    }
+    let Some(edit) = parse_scope_edit_body(&request.body) else {
+        eprintln!("freshcrab-ui: scope preview with malformed body refused");
+        return Response::bad_request(true);
+    };
+    let Some((text, revision)) = (match read_config_guarded(config_path) {
+        Ok(read) => read,
+        Err(e) => {
+            eprintln!(
+                "freshcrab-ui: scope preview failed: {}",
+                sanitize_for_log(&e)
+            );
+            return Response::internal_error(true);
+        }
+    }) else {
+        eprintln!("freshcrab-ui: scope preview refused: no config file at {config_path}");
+        return Response::internal_error(true);
+    };
+    if let Err(e) = load_config_text(&text) {
+        eprintln!(
+            "freshcrab-ui: scope preview refused: current config is invalid: {}",
+            sanitize_for_log(&e.to_string())
+        );
+        return Response::internal_error(true);
+    }
+    let preview = match scope_preview(&text, revision, &edit) {
+        Ok(preview) => preview,
+        Err(e) => {
+            eprintln!(
+                "freshcrab-ui: scope preview refused: {}",
+                sanitize_for_log(&e.to_string())
+            );
+            return Response::bad_request(true);
+        }
+    };
+    Response::json(&serde_json::json!({
+        "revision": {
+            "mtime_secs": revision.mtime_secs,
+            "mtime_nanos": revision.mtime_nanos,
+            "content_hash": revision.content_hash,
+            "fingerprint": revision.fingerprint(),
+        },
+        "preview_token": preview.preview_token,
+        "current_mode": preview.current_mode.as_str(),
+        "proposed_mode": preview.proposed_mode.as_str(),
+        "proposed_packages": preview.proposed_packages,
+        "proposed_exclusions": preview.proposed_exclusions,
+        "proposed_watch_all_packages": preview.proposed_watch_all,
+        "added_packages": preview.added_packages,
+        "removed_packages": preview.removed_packages,
+        "added_exclusions": preview.added_exclusions,
+        "removed_exclusions": preview.removed_exclusions,
+        "watch_all_changed": preview.watch_all_changed,
+        "expands_scope": preview.expands_scope,
+        "requires_confirmation": preview.expands_scope,
+        "impacted_entries": scope_impact(snapshot, &preview),
+    }))
+}
+
+/// `POST /api/scope/apply`: the previewed edit, stored with
+/// compare-and-save against the previewed revision and token.
+/// A stale revision or a token for a different proposal is a 409;
+/// a scope expansion without explicit confirmation is a 400; a
+/// failed persistence never reports success. Running work is not
+/// cancelled, queued entries stay queued and are rechecked for
+/// eligibility at the next cycle, pending filings are untouched.
+fn handle_scope_apply(
+    request: &HttpRequest,
+    config: &Config,
+    config_path: &str,
+    remote: Option<SocketAddr>,
+) -> Response {
+    let remote_str = remote.map_or_else(|| "unknown peer".to_string(), |a| a.to_string());
+    if !mutation_authorized(remote) {
+        eprintln!("freshcrab-ui: scope apply from non-loopback {remote_str} refused");
+        return Response::forbidden(true);
+    }
+    if !is_json_content_type(request.content_type.as_deref()) {
+        eprintln!("freshcrab-ui: scope apply without JSON content type refused");
+        return Response::unsupported_media_type(true);
+    }
+    let value: serde_json::Value = match serde_json::from_slice(&request.body) {
+        Ok(value) => value,
+        Err(_) => {
+            eprintln!("freshcrab-ui: scope apply with malformed body refused");
+            return Response::bad_request(true);
+        }
+    };
+    let Some(object) = value.as_object() else {
+        eprintln!("freshcrab-ui: scope apply with malformed body refused");
+        return Response::bad_request(true);
+    };
+    let Some(edit) = parse_scope_edit_body(&request.body) else {
+        eprintln!("freshcrab-ui: scope apply with malformed body refused");
+        return Response::bad_request(true);
+    };
+    let Some(expected) = parse_revision_body(object) else {
+        eprintln!("freshcrab-ui: scope apply without a valid expected_revision refused");
+        return Response::bad_request(true);
+    };
+    let Some(token) = required_body_field(object, "preview_token") else {
+        eprintln!("freshcrab-ui: scope apply without a preview_token refused");
+        return Response::bad_request(true);
+    };
+    let confirm_expansion = match object.get("confirm_expansion") {
+        None => false,
+        Some(value) => match value.as_bool() {
+            Some(flag) => flag,
+            None => {
+                eprintln!("freshcrab-ui: scope apply with malformed confirm_expansion refused");
+                return Response::bad_request(true);
+            }
+        },
+    };
+    let Some((text, _)) = (match read_config_guarded(config_path) {
+        Ok(read) => read,
+        Err(e) => {
+            eprintln!("freshcrab-ui: scope apply failed: {}", sanitize_for_log(&e));
+            return Response::internal_error(true);
+        }
+    }) else {
+        eprintln!("freshcrab-ui: scope apply refused: no config file at {config_path}");
+        return Response::internal_error(true);
+    };
+    let preview = match scope_preview(&text, expected, &edit) {
+        Ok(preview) => preview,
+        Err(e) => {
+            eprintln!(
+                "freshcrab-ui: scope apply refused: {}",
+                sanitize_for_log(&e.to_string())
+            );
+            return Response::bad_request(true);
+        }
+    };
+    if preview.preview_token != token {
+        eprintln!("freshcrab-ui: scope apply refused: preview token does not match the proposal");
+        return Response::conflict(true);
+    }
+    if preview.expands_scope && !confirm_expansion {
+        eprintln!("freshcrab-ui: scope apply refused: scope expansion needs confirm_expansion");
+        return Response::bad_request(true);
+    }
+    match apply_scope_edit(std::path::Path::new(config_path), &expected, &token, &edit) {
+        Ok(ScopeApplyOutcome::Applied(applied)) => {
+            eprintln!(
+                "freshcrab-ui: scope {} -> {} from {remote_str}: +{} -{} packages, +{} -{} exclusions",
+                preview.current_mode.as_str(),
+                applied.mode.as_str(),
+                preview.added_packages.len(),
+                preview.removed_packages.len(),
+                preview.added_exclusions.len(),
+                preview.removed_exclusions.len(),
+            );
+            Response::json(&serde_json::json!({
+                "packages": applied.packages,
+                "exclusions": applied.exclusions,
+                "watch_all_packages": applied.watch_all_packages,
+                "scope_mode": applied.mode.as_str(),
+                "revision": {
+                    "mtime_secs": applied.revision.mtime_secs,
+                    "mtime_nanos": applied.revision.mtime_nanos,
+                    "content_hash": applied.revision.content_hash,
+                    "fingerprint": applied.revision.fingerprint(),
+                },
+                "next_cycle_within_secs": config.planner.poll_interval_seconds,
+                "treatment": "running work is not cancelled; queued entries stay queued and are rechecked for eligibility at the next cycle; pending filings are untouched",
+            }))
+        }
+        Ok(ScopeApplyOutcome::Stale) => {
+            eprintln!("freshcrab-ui: scope apply refused: config changed since the preview");
+            Response::conflict(true)
+        }
+        Err(e) => {
+            eprintln!(
+                "freshcrab-ui: scope apply failed: {}",
+                sanitize_for_log(&e.to_string())
+            );
+            Response::internal_error(true)
+        }
+    }
 }
 
 /// One required body field: a present non-empty string.
@@ -2077,6 +2519,10 @@ fn route(
             | "/api/priority"
             | "/api/decide"
             | "/api/review-decide"
+            | "/api/scope"
+            | "/settings"
+            | "/api/scope/preview"
+            | "/api/scope/apply"
     ) {
         return Response::not_found_route(json);
     }
@@ -2097,6 +2543,18 @@ fn route(
             return Response::method_not_allowed_post(json);
         }
         return handle_review_decide(request, queue, published, config, dry_run_override, remote);
+    }
+    if request.path == "/api/scope/preview" {
+        if request.method != "POST" {
+            return Response::method_not_allowed_post(json);
+        }
+        return handle_scope_preview(request, snapshot, config_path, remote);
+    }
+    if request.path == "/api/scope/apply" {
+        if request.method != "POST" {
+            return Response::method_not_allowed_post(json);
+        }
+        return handle_scope_apply(request, config, config_path, remote);
     }
     if request.method != "GET" {
         return Response::method_not_allowed(json);
@@ -2159,6 +2617,20 @@ fn route(
             Response::json(&body)
         }
         "/api/budget" => Response::json(&budget_json(panel)),
+        "/api/scope" => handle_scope(config, config_path),
+        "/settings" => match config_revision(std::path::Path::new(config_path)) {
+            Ok(revision) => Response::ok(
+                "text/html; charset=utf-8",
+                render_settings(config, revision.as_ref()),
+            ),
+            Err(e) => {
+                eprintln!(
+                    "freshcrab-ui: settings page failed: {}",
+                    sanitize_for_log(&e.to_string())
+                );
+                Response::internal_error(false)
+            }
+        },
         "/activity" => {
             let now = now_unix();
             Response::ok(
@@ -4906,6 +5378,538 @@ mod tests {
         );
         let text = std::fs::read_to_string(&path).unwrap();
         (response, text, dir)
+    }
+
+    /// Build a scope-mutation request in tests: a POST to the
+    /// given scope path with a JSON body (Content-Type:
+    /// `application/json`).
+    fn post_scope(path: &str, body: &str) -> HttpRequest {
+        HttpRequest {
+            method: "POST".to_string(),
+            path: path.to_string(),
+            query: Vec::new(),
+            body: body.as_bytes().to_vec(),
+            content_type: Some("application/json".to_string()),
+        }
+    }
+
+    /// Build a scope-mutation request with an explicit
+    /// `Content-Type` (None = the header is absent).
+    fn post_scope_content_type(path: &str, body: &str, content_type: Option<&str>) -> HttpRequest {
+        HttpRequest {
+            method: "POST".to_string(),
+            path: path.to_string(),
+            query: Vec::new(),
+            body: body.as_bytes().to_vec(),
+            content_type: content_type.map(str::to_string),
+        }
+    }
+
+    /// Route a scope request in tests over an explicit config
+    /// file: the production route with the config path made
+    /// explicit, like `route_priority_test` for the priority
+    /// mutation.
+    fn route_scope_test(
+        request: &HttpRequest,
+        config: &Config,
+        config_path: &str,
+        remote: Option<SocketAddr>,
+    ) -> Response {
+        route_priority_test(request, &canned_snapshot(), config, config_path, remote)
+    }
+
+    /// Write a temp config file for the scope tests and return
+    /// the dir that owns it plus the file path.
+    fn scope_temp_config(initial: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, initial).unwrap();
+        (dir, path)
+    }
+
+    /// Preview an edit over a temp config file and return the
+    /// preview body as JSON, for the apply tests.
+    fn preview_scope_json(config_path: &std::path::Path, body: &str) -> serde_json::Value {
+        let response = route_scope_test(
+            &post_scope("/api/scope/preview", body),
+            &canned_config(),
+            config_path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200, "preview failed: {}", response.body);
+        serde_json::from_str(&response.body).unwrap()
+    }
+
+    /// Apply a previewed edit over a temp config file: the apply
+    /// body carries the edit fields plus the previewed revision,
+    /// token and confirmation flag.
+    fn apply_scope(
+        config_path: &std::path::Path,
+        preview: &serde_json::Value,
+        edit_body: &str,
+        confirm: bool,
+    ) -> Response {
+        let mut object: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(edit_body).unwrap();
+        object.insert("expected_revision".to_string(), preview["revision"].clone());
+        object.insert(
+            "preview_token".to_string(),
+            preview["preview_token"].clone(),
+        );
+        object.insert(
+            "confirm_expansion".to_string(),
+            serde_json::Value::Bool(confirm),
+        );
+        let body = serde_json::to_string(&object).unwrap();
+        route_scope_test(
+            &post_scope("/api/scope/apply", &body),
+            &canned_config(),
+            config_path.to_str().unwrap(),
+            Some(loopback_addr()),
+        )
+    }
+
+    #[test]
+    fn scope_view_shows_effective_scope() {
+        let (_dir, path) =
+            scope_temp_config("packages:\n  - tmux\n  - curl\nexclusions:\n  - nnn\n");
+        let config = load_config(path.to_str().unwrap()).unwrap();
+        let response = route_scope_test(
+            &get("/api/scope"),
+            &config,
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["scope_mode"], "explicit");
+        assert_eq!(body["packages"], serde_json::json!(["tmux", "curl"]));
+        assert_eq!(body["exclusions"], serde_json::json!(["nnn"]));
+        assert_eq!(body["watch_all_packages"], false);
+        assert_eq!(body["config_file_present"], true);
+        assert!(body["revision"]["fingerprint"].is_string());
+        assert!(body["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("only the listed packages"));
+    }
+
+    #[test]
+    fn scope_view_without_config_file_serves_defaults() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let response = route_scope_test(
+            &get("/api/scope"),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["scope_mode"], "maintained-only");
+        assert_eq!(body["packages"], serde_json::json!([]));
+        assert_eq!(body["revision"], serde_json::Value::Null);
+        assert_eq!(body["config_file_present"], false);
+    }
+
+    #[test]
+    fn settings_page_renders_scope_and_escapes_names() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let config = load_config(path.to_str().unwrap()).unwrap();
+        let response = route_scope_test(
+            &get("/settings"),
+            &config,
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("Updater scope"));
+        assert!(response.body.contains("tmux"));
+        assert!(response.body.contains("explicit"));
+        // A package name that is not valid YAML input still
+        // renders escaped: the page never emits raw markup.
+        let mut hostile = canned_config();
+        hostile.packages = vec!["a<b".to_string()];
+        let response = route_scope_test(
+            &get("/settings"),
+            &hostile,
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        assert!(response.body.contains("a&lt;b"));
+        assert!(!response.body.contains("a<b"));
+    }
+
+    #[test]
+    fn scope_preview_adds_package_and_reports_impact() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let response = route_scope_test(
+            &post_scope("/api/scope/preview", r#"{"add_packages":["alpha"]}"#),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(
+            body["proposed_packages"],
+            serde_json::json!(["tmux", "alpha"])
+        );
+        assert_eq!(body["added_packages"], serde_json::json!(["alpha"]));
+        assert_eq!(body["removed_packages"], serde_json::json!([]));
+        assert!(!body["preview_token"].as_str().unwrap().is_empty());
+        assert!(body["revision"]["fingerprint"].is_string());
+        assert_eq!(body["expands_scope"], false);
+        assert_eq!(body["requires_confirmation"], false);
+        // `alpha` is a pending entry in the canned snapshot: it
+        // stays queued and the next cycle skips it while out of
+        // scope — the preview names it with that treatment.
+        let impacted = body["impacted_entries"].as_array().unwrap();
+        assert_eq!(impacted.len(), 1);
+        assert_eq!(impacted[0]["package"], "alpha");
+        assert_eq!(
+            impacted[0]["changes"],
+            serde_json::json!(["added to the watched list"])
+        );
+        assert_eq!(impacted[0]["active"], false);
+        assert!(impacted[0]["treatment"]
+            .as_str()
+            .unwrap()
+            .contains("stays queued"));
+        // The file is untouched by a preview.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - tmux\n"
+        );
+    }
+
+    #[test]
+    fn scope_preview_reports_excluded_and_active_entries() {
+        // The acceptance case: an excluded queued package stays
+        // queued, and an active worker is reported as active and
+        // never cancelled.
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let mut snapshot = canned_snapshot();
+        let alpha = snapshot
+            .entries
+            .iter_mut()
+            .find(|entry| entry.package == "alpha")
+            .unwrap();
+        alpha.status = "in_progress".to_string();
+        let response = route_priority_test(
+            &post_scope(
+                "/api/scope/preview",
+                r#"{"add_packages":["alpha"],"add_exclusions":["beta"]}"#,
+            ),
+            &snapshot,
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        let impacted = body["impacted_entries"].as_array().unwrap();
+        assert_eq!(impacted.len(), 2);
+        let alpha_impact = impacted
+            .iter()
+            .find(|entry| entry["package"] == "alpha")
+            .unwrap();
+        assert_eq!(alpha_impact["active"], true);
+        assert_eq!(
+            alpha_impact["changes"],
+            serde_json::json!(["added to the watched list"])
+        );
+        assert!(alpha_impact["treatment"]
+            .as_str()
+            .unwrap()
+            .contains("running work is not cancelled"));
+        let beta_impact = impacted
+            .iter()
+            .find(|entry| entry["package"] == "beta")
+            .unwrap();
+        assert_eq!(beta_impact["changes"], serde_json::json!(["excluded"]));
+        assert_eq!(beta_impact["active"], false);
+        assert!(beta_impact["treatment"]
+            .as_str()
+            .unwrap()
+            .contains("stays queued"));
+    }
+
+    #[test]
+    fn scope_preview_invalid_current_config_is_500() {
+        // An invalid current config refuses the preview and writes
+        // nothing: the file is preserved exactly.
+        let (_dir, path) = scope_temp_config("packages: not-a-list\n");
+        let response = route_scope_test(
+            &post_scope("/api/scope/preview", r#"{"add_packages":["alpha"]}"#),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 500);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages: not-a-list\n"
+        );
+    }
+
+    #[test]
+    fn scope_preview_expansion_requires_confirmation() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let body = preview_scope_json(&path, r#"{"remove_packages":["tmux"]}"#);
+        assert_eq!(body["current_mode"], "explicit");
+        assert_eq!(body["proposed_mode"], "maintained-only");
+        assert_eq!(body["expands_scope"], true);
+        assert_eq!(body["requires_confirmation"], true);
+    }
+
+    #[test]
+    fn scope_preview_refuses_non_loopback() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let response = route_scope_test(
+            &post_scope("/api/scope/preview", r#"{"add_packages":["alpha"]}"#),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(remote_addr()),
+        );
+        assert_eq!(response.status, 403);
+    }
+
+    #[test]
+    fn scope_preview_refuses_non_json() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let response = route_scope_test(
+            &post_scope_content_type(
+                "/api/scope/preview",
+                r#"{"add_packages":["alpha"]}"#,
+                Some("text/plain"),
+            ),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 415);
+    }
+
+    #[test]
+    fn scope_preview_refuses_malformed_body() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        for body in [
+            "not json",
+            r#"{"add_packages":"tmux"}"#,
+            r#"{"watch_all_packages":"yes"}"#,
+        ] {
+            let response = route_scope_test(
+                &post_scope("/api/scope/preview", body),
+                &canned_config(),
+                path.to_str().unwrap(),
+                Some(loopback_addr()),
+            );
+            assert_eq!(response.status, 400, "body: {body}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn scope_preview_unreadable_config_file_is_500() {
+        // A file that exists but cannot be read is a 500, not a
+        // silent defaults view — and the file is preserved exactly.
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let response = route_scope_test(
+            &post_scope("/api/scope/preview", r#"{"add_packages":["alpha"]}"#),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(response.status, 500);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - tmux\n"
+        );
+    }
+
+    #[test]
+    fn scope_preview_without_config_file_is_500() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        let response = route_scope_test(
+            &post_scope("/api/scope/preview", r#"{"add_packages":["alpha"]}"#),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 500);
+    }
+
+    #[test]
+    fn scope_preview_rejects_invalid_package_name() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let response = route_scope_test(
+            &post_scope("/api/scope/preview", r#"{"add_packages":["foo bar"]}"#),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 400);
+    }
+
+    #[test]
+    fn scope_preview_and_apply_get_is_405() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        for route in ["/api/scope/preview", "/api/scope/apply"] {
+            let response = route_scope_test(
+                &get(route),
+                &canned_config(),
+                path.to_str().unwrap(),
+                Some(loopback_addr()),
+            );
+            assert_eq!(response.status, 405, "route: {route}");
+        }
+    }
+
+    #[test]
+    fn scope_apply_stores_previewed_edit() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let preview = preview_scope_json(&path, r#"{"add_packages":["alpha"]}"#);
+        let response = apply_scope(&path, &preview, r#"{"add_packages":["alpha"]}"#, false);
+        assert_eq!(response.status, 200, "apply failed: {}", response.body);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["packages"], serde_json::json!(["tmux", "alpha"]));
+        assert_eq!(body["scope_mode"], "explicit");
+        assert!(body["revision"]["fingerprint"].is_string());
+        assert!(body["treatment"]
+            .as_str()
+            .unwrap()
+            .contains("running work is not cancelled"));
+        // The file on disk carries the edit and reads back.
+        let stored = load_config(path.to_str().unwrap()).unwrap();
+        assert_eq!(
+            stored.packages,
+            vec!["tmux".to_string(), "alpha".to_string()]
+        );
+    }
+
+    #[test]
+    fn scope_apply_refuses_stale_revision() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let preview = preview_scope_json(&path, r#"{"add_packages":["alpha"]}"#);
+        // The config changes under the preview: the apply must
+        // refuse and write nothing.
+        std::fs::write(&path, "packages:\n  - tmux\n  - curl\n").unwrap();
+        let response = apply_scope(&path, &preview, r#"{"add_packages":["alpha"]}"#, false);
+        assert_eq!(response.status, 409);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - tmux\n  - curl\n"
+        );
+    }
+
+    #[test]
+    fn scope_apply_refuses_wrong_token() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let mut preview = preview_scope_json(&path, r#"{"add_packages":["alpha"]}"#);
+        preview["preview_token"] = serde_json::Value::String("0000000000000000".to_string());
+        let response = apply_scope(&path, &preview, r#"{"add_packages":["alpha"]}"#, false);
+        assert_eq!(response.status, 409);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - tmux\n"
+        );
+    }
+
+    #[test]
+    fn scope_apply_expansion_needs_confirmation() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let preview = preview_scope_json(&path, r#"{"remove_packages":["tmux"]}"#);
+        let refused = apply_scope(&path, &preview, r#"{"remove_packages":["tmux"]}"#, false);
+        assert_eq!(refused.status, 400);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "packages:\n  - tmux\n"
+        );
+        let applied = apply_scope(&path, &preview, r#"{"remove_packages":["tmux"]}"#, true);
+        assert_eq!(applied.status, 200, "apply failed: {}", applied.body);
+        let body: serde_json::Value = serde_json::from_str(&applied.body).unwrap();
+        assert_eq!(body["scope_mode"], "maintained-only");
+        assert_eq!(body["packages"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn scope_apply_refuses_non_loopback() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let preview = preview_scope_json(&path, r#"{"add_packages":["alpha"]}"#);
+        let mut object: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"add_packages":["alpha"]}"#).unwrap();
+        object.insert("expected_revision".to_string(), preview["revision"].clone());
+        object.insert(
+            "preview_token".to_string(),
+            preview["preview_token"].clone(),
+        );
+        let body = serde_json::to_string(&object).unwrap();
+        let response = route_scope_test(
+            &post_scope("/api/scope/apply", &body),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(remote_addr()),
+        );
+        assert_eq!(response.status, 403);
+    }
+
+    #[test]
+    fn scope_apply_refuses_bad_requests() {
+        let (_dir, path) = scope_temp_config("packages:\n  - tmux\n");
+        let preview = preview_scope_json(&path, r#"{"add_packages":["alpha"]}"#);
+        // Non-JSON content type.
+        let response = route_scope_test(
+            &post_scope_content_type(
+                "/api/scope/apply",
+                r#"{"add_packages":["alpha"]}"#,
+                Some("text/plain"),
+            ),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 415);
+        // Malformed JSON.
+        let response = route_scope_test(
+            &post_scope("/api/scope/apply", "not json"),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 400);
+        // Missing expected_revision.
+        let mut object: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"add_packages":["alpha"]}"#).unwrap();
+        object.insert(
+            "preview_token".to_string(),
+            preview["preview_token"].clone(),
+        );
+        let body = serde_json::to_string(&object).unwrap();
+        let response = route_scope_test(
+            &post_scope("/api/scope/apply", &body),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 400);
+        // Missing preview_token.
+        let mut object: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(r#"{"add_packages":["alpha"]}"#).unwrap();
+        object.insert("expected_revision".to_string(), preview["revision"].clone());
+        let body = serde_json::to_string(&object).unwrap();
+        let response = route_scope_test(
+            &post_scope("/api/scope/apply", &body),
+            &canned_config(),
+            path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 400);
     }
 
     /// Route one request in tests, with a fresh scan cache: the
