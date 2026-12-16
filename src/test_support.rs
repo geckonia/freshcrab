@@ -3563,6 +3563,10 @@ mod tests {
         let root = dir.path();
         let dead = root.join(i32::MAX.to_string());
         std::fs::create_dir(&dead).unwrap();
+        // A real unlocked lock: without it the absent-lock guard
+        // alone would make this pass, and the marker check would
+        // never be exercised.
+        std::fs::File::create_new(dead.join(super::TEST_TMP_OWNERSHIP_LOCK)).unwrap();
         let target = root.join("marker-target");
         std::fs::write(&target, "not ours").unwrap();
         std::os::unix::fs::symlink(&target, dead.join(super::TEST_TMP_OWNERSHIP_MARKER)).unwrap();
@@ -3700,6 +3704,7 @@ mod tests {
     /// the owner is gone — is reaped. The lock saves a live owner;
     /// it does not save a dead one.
     #[test]
+    #[cfg(unix)]
     fn sweep_reaps_an_aged_dir_whose_ownership_lock_is_free() {
         let dir = super::test_tempdir().unwrap();
         let root = dir.path();
@@ -4230,6 +4235,325 @@ mod tests {
                 is_default: false,
                 url: "https://api.suse.example".to_string(),
             }
+        );
+    }
+
+    /// A symlink at the lock name must not be swept: the flock
+    /// would land on the linked file's inode, and the acquired
+    /// "ownership" would prove nothing about this directory.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_leaves_a_dir_whose_lock_is_a_symlink() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let dead = root.join(i32::MAX.to_string());
+        std::fs::create_dir(&dead).unwrap();
+        std::fs::File::create_new(dead.join(super::TEST_TMP_OWNERSHIP_MARKER)).unwrap();
+        let target = root.join("lock-target");
+        std::fs::write(&target, "not ours").unwrap();
+        std::os::unix::fs::symlink(&target, dead.join(super::TEST_TMP_OWNERSHIP_LOCK)).unwrap();
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(dead.exists(), "dir with a symlinked lock was reaped");
+    }
+
+    /// The anchored walk refuses a symlinked ancestor, not just a
+    /// symlinked final component: a link anywhere on the path
+    /// refuses the open, so the sweep never lists a linked tree.
+    #[test]
+    #[cfg(unix)]
+    fn open_verified_dir_refuses_a_symlinked_ancestor() {
+        let dir = super::test_tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let holder = super::test_tempdir().unwrap();
+        let link = holder.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let under = link.join("child");
+        std::fs::create_dir(&under).unwrap();
+        assert!(
+            super::open_verified_dir(&under).is_none(),
+            "open_verified_dir accepted a dir under a symlinked ancestor"
+        );
+        assert!(
+            super::open_verified_dir(&real).is_some(),
+            "open_verified_dir refused a real dir"
+        );
+    }
+
+    /// The name-identity check sees a directory swapped in at the
+    /// same name: the handle's inode no longer matches the name,
+    /// so the entry must not be removed by name.
+    #[test]
+    #[cfg(unix)]
+    fn dir_fd_matches_name_at_detects_a_swapped_entry() {
+        let dir = super::test_tempdir().unwrap();
+        let root = super::open_verified_dir(dir.path()).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let fd = super::open_verified_dir(&victim).unwrap();
+        let name = std::ffi::CString::new("victim").unwrap();
+        assert!(super::dir_fd_matches_name_at(&root, &name, &fd));
+        let moved = dir.path().join("victim-moved");
+        std::fs::rename(&victim, &moved).unwrap();
+        std::fs::create_dir(&victim).unwrap();
+        assert!(
+            !super::dir_fd_matches_name_at(&root, &name, &fd),
+            "dir_fd_matches_name_at accepted a swapped-in directory"
+        );
+    }
+
+    /// A failed removal leaves the marker and the lock in place, so
+    /// a later sweep can retry: the entry is not half-removed into
+    /// an unmarked directory the sweep will never touch again.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_leaves_a_dir_with_an_unremovable_child_and_reaps_it_after_repair() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let dead = owned_dir_under(root, &i32::MAX.to_string());
+        let child = dead.join("child");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::write(child.join("file"), "x").unwrap();
+        // Read-only: the file inside cannot be unlinked without
+        // write permission on the child directory.
+        let probe = child.join(".removal-probe");
+        std::fs::write(&probe, "x").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // A privileged container (root / DAC override) can still
+        // remove from a 0555 directory, so a successful probe skips
+        // only this permission-dependent case instead of failing
+        // the suite.
+        if std::fs::remove_file(&probe).is_ok() {
+            eprintln!("skipping: chmod 0555 did not deny removal (running as root?)");
+            std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(dead.exists(), "dir with an unremovable child was reaped");
+        assert!(
+            dead.join(super::TEST_TMP_OWNERSHIP_MARKER).exists(),
+            "failed sweep removed the marker: the dir can never be retried"
+        );
+        assert!(
+            dead.join(super::TEST_TMP_OWNERSHIP_LOCK).exists(),
+            "failed sweep removed the lock: the dir can never be retried"
+        );
+        // Repair the permissions and sweep again: the retry reaps it.
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(!dead.exists(), "repaired dir was not reaped on retry");
+    }
+
+    /// A subdir named with this process's own pid is a recycled pid
+    /// from a previous run, not the current run's dir — the sweep
+    /// holds its lock, which proves the named owner dead — so it is
+    /// reaped; the current run's own dir survives because its lock
+    /// is held, not because of its name (#716).
+    #[test]
+    #[cfg(unix)]
+    fn sweep_reaps_a_recycled_own_pid_subdir_and_keeps_the_current_locked_one() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let pid = std::process::id();
+        let stale = owned_dir_under(root, &format!("{pid}-stale"));
+        let current = owned_dir_under(root, &format!("{pid}-live"));
+        // Hold the lock as the current run would: the sweep opens a
+        // second descriptor and must see the lock taken.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(current.join(super::TEST_TMP_OWNERSHIP_LOCK))
+            .unwrap();
+        {
+            use fs2::FileExt;
+            lock.try_lock_exclusive().unwrap();
+        }
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(!stale.exists(), "recycled own-pid subdir was not reaped");
+        assert!(current.exists(), "current locked own-pid subdir was reaped");
+    }
+
+    /// A creator paused between creating its directory and marking
+    /// it is not swept: the unmarked dir is left alone, and once
+    /// the creator finishes — marker published, lock held — it
+    /// survives while the creator lives, and is reaped only after
+    /// the creator releases the lock.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_leaves_a_paused_creator_dir_alone_until_it_is_marked() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let paused = root.join("paused-creator");
+        std::fs::create_dir(&paused).unwrap();
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(paused.exists(), "unmarked paused-creator dir was reaped");
+        // The creator finishes: lock file, flock held, marker.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(paused.join(super::TEST_TMP_OWNERSHIP_LOCK))
+            .unwrap();
+        {
+            use fs2::FileExt;
+            lock.try_lock_exclusive().unwrap();
+        }
+        std::fs::File::create_new(paused.join(super::TEST_TMP_OWNERSHIP_MARKER)).unwrap();
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(paused.exists(), "marked dir with a live creator was reaped");
+        // The creator releases the lock: the next sweep reaps it.
+        drop(lock);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(!paused.exists(), "released creator dir was not reaped");
+    }
+
+    /// A relative CARGO_TARGET_DIR is resolved against the crate
+    /// root, and an existing dir is canonicalized, so the test-temp
+    /// root is always named by an absolute path with no symlinked
+    /// component.
+    #[test]
+    fn cargo_target_dir_from_absolutizes_a_relative_value() {
+        let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let relative = super::cargo_target_dir_from(Some("target".into()));
+        assert!(
+            relative.is_absolute(),
+            "relative target dir stayed relative"
+        );
+        assert!(relative.ends_with("target"));
+        let absolute = super::cargo_target_dir_from(Some(manifest.to_path_buf().into()));
+        assert_eq!(
+            absolute,
+            std::fs::canonicalize(manifest).unwrap(),
+            "absolute target dir was not canonicalized"
+        );
+        assert_eq!(
+            super::cargo_target_dir_from(None),
+            manifest.join("target"),
+            "missing CARGO_TARGET_DIR did not fall back to target/"
+        );
+        assert_eq!(
+            super::cargo_target_dir_from(Some("".into())),
+            manifest.join("target"),
+            "empty CARGO_TARGET_DIR did not fall back to target/"
+        );
+    }
+
+    /// The worktree root is created through verified handles: a
+    /// symlinked ancestor refuses it, and a real directory is
+    /// usable.
+    #[test]
+    #[cfg(unix)]
+    fn worktree_root_is_usable_refuses_a_symlinked_ancestor() {
+        let dir = super::test_tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        assert!(
+            super::worktree_root_is_usable(&real),
+            "a real worktree root was refused"
+        );
+        let holder = super::test_tempdir().unwrap();
+        let link = holder.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(
+            !super::worktree_root_is_usable(&link),
+            "a worktree root under a symlinked ancestor was usable"
+        );
+    }
+
+    /// A leftover directory — lock file present, marker missing —
+    /// is completed by marking: the marker appears and the lock is
+    /// held, and marking it again is a no-op.
+    #[test]
+    #[cfg(unix)]
+    fn test_tmp_mark_owned_completes_a_leftover() {
+        let dir = super::test_tempdir().unwrap();
+        let leftover = dir.path().join("leftover");
+        std::fs::create_dir(&leftover).unwrap();
+        std::fs::File::create_new(leftover.join(super::TEST_TMP_OWNERSHIP_LOCK)).unwrap();
+        super::test_tmp_mark_owned(&leftover).unwrap();
+        assert!(
+            leftover.join(super::TEST_TMP_OWNERSHIP_MARKER).is_file(),
+            "marking a leftover did not publish the marker"
+        );
+        // The lock is now held: a second flock attempt fails.
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(leftover.join(super::TEST_TMP_OWNERSHIP_LOCK))
+            .unwrap();
+        {
+            use fs2::FileExt;
+            assert!(
+                probe.try_lock_exclusive().is_err(),
+                "marking a leftover did not hold the lock"
+            );
+        }
+        super::test_tmp_mark_owned(&leftover).unwrap();
+    }
+
+    /// A leftover whose lock is held by a live process fails
+    /// closed: the caller never reuses a live directory.
+    #[test]
+    #[cfg(unix)]
+    fn test_tmp_mark_owned_refuses_a_live_directory() {
+        let dir = super::test_tempdir().unwrap();
+        let live = dir.path().join("live");
+        std::fs::create_dir(&live).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(live.join(super::TEST_TMP_OWNERSHIP_LOCK))
+            .unwrap();
+        {
+            use fs2::FileExt;
+            lock.try_lock_exclusive().unwrap();
+        }
+        let err = super::test_tmp_mark_owned(&live).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(
+            !live.join(super::TEST_TMP_OWNERSHIP_MARKER).exists(),
+            "marking a live directory published the marker"
         );
     }
 }
