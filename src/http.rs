@@ -4,8 +4,9 @@
 //! tests can inject a fake that returns canned responses instead of
 //! hitting the live network. The real implementation uses ureq (a small
 //! synchronous HTTP client). Every request identifies itself with a
-//! User-Agent that links to the project repository, as Repology requires
-//! for bulk clients.
+//! User-Agent that links to the project repository, so the client is
+//! identifiable to operators. Repology 403s URL-carrying User-Agents
+//! (see #750); the link is kept anyway, not because Repology requires it.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -13,7 +14,46 @@ use std::sync::Mutex;
 use ureq::http::HeaderMap;
 use ureq::ResponseExt;
 
-pub const USER_AGENT: &str = "freshcrab/0.1 (https://github.com/scarabeusiv/freshcrab)";
+/// The repository URL embedded in [`USER_AGENT`] carries no userinfo:
+/// a credential-bearing manifest value would be broadcast in the
+/// User-Agent header on every request. The build fails here instead
+/// of shipping the secret.
+const fn repository_has_no_userinfo(repository: &str) -> bool {
+    let bytes = repository.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i + 2 < bytes.len() {
+        if bytes[i] == b':' && bytes[i + 1] == b'/' && bytes[i + 2] == b'/' {
+            start = i + 3;
+            break;
+        }
+        i += 1;
+    }
+    // The authority is the part after "://" up to the next '/'; with no
+    // scheme it is the part up to the first '/'. Any '@' there is
+    // userinfo, including scp-like `user@host:path` values.
+    let mut j = start;
+    while j < bytes.len() && bytes[j] != b'/' {
+        if bytes[j] == b'@' {
+            return false;
+        }
+        j += 1;
+    }
+    true
+}
+
+const _: () = assert!(
+    repository_has_no_userinfo(env!("CARGO_PKG_REPOSITORY")),
+    "CARGO_PKG_REPOSITORY must not contain userinfo: it is broadcast in the User-Agent header"
+);
+
+pub const USER_AGENT: &str = concat!(
+    "freshcrab/",
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("CARGO_PKG_REPOSITORY"),
+    ")"
+);
 
 /// Error from an HTTP request.
 ///
@@ -1284,6 +1324,41 @@ mod tests {
     /// included, and checked before each chunk is appended, so
     /// one long line cannot grow the buffer past it.
     const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+    #[test]
+    fn user_agent_carries_version_and_repository() {
+        // #750: the watcher was refused 403 by DistroWatch with a stale
+        // version and the old repository URL. The agent is built from
+        // the manifest, so it cannot go stale again. Both halves are
+        // pinned literally: a version bump or repository change must
+        // update this literal, so the broadcast agent cannot drift
+        // silently.
+        assert_eq!(
+            USER_AGENT,
+            "freshcrab/0.1.4 (https://github.com/geckonia/freshcrab)"
+        );
+    }
+
+    #[test]
+    fn repository_userinfo_guard_accepts_plain_urls_and_rejects_userinfo() {
+        assert!(repository_has_no_userinfo(
+            "https://github.com/geckonia/freshcrab"
+        ));
+        assert!(repository_has_no_userinfo(
+            "https://github.com/geckonia/freshcrab@weird"
+        ));
+        assert!(repository_has_no_userinfo("github.com/geckonia/freshcrab"));
+        assert!(repository_has_no_userinfo(""));
+        assert!(!repository_has_no_userinfo(
+            "https://user:s3cret@github.com/geckonia/freshcrab"
+        ));
+        assert!(!repository_has_no_userinfo(
+            "https://user@github.com/geckonia/freshcrab"
+        ));
+        assert!(!repository_has_no_userinfo(
+            "git@github.com:geckonia/freshcrab.git"
+        ));
+    }
 
     /// Read one request's headers off an accepted socket, bounded
     /// in total by `deadline` and in size by MAX_HEADER_BYTES.
