@@ -80,14 +80,16 @@ podman run --rm \
   -v "$PWD/config.yaml:/app/config.yaml:ro,z" \
   -v "$PWD/review_ruleset.json:/app/review_ruleset.json:ro,z" \
   -v "$PWD/state:/app/state:z" \
-  -p 127.0.0.1:8080:8080 \
+  --network host \
   ghcr.io/geckonia/freshcrab:v0.1.3 \
   --live --testing --config /app/config.yaml --queue /app/state/queue.json daemon
 ```
 
-`--live --testing` does the real work and files nothing. Full detail —
-credentials, mounts, and the observer budget a live run needs — is in
-`docs/runbook.md` (Run the container).
+`--live --testing` does the real work and files nothing. `--network host`
+shares the host's loopback with the container, which is what makes the
+loopback-bound dashboard (`http://127.0.0.1:8080`) reachable from the
+host. Full detail — credentials, mounts, and the observer budget a live
+run needs — is in `docs/runbook.md` (Run the container).
 
 Build the image and run the watcher in report-only mode:
 
