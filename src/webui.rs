@@ -212,22 +212,14 @@ impl QueueSnapshot {
         )
     }
 
-    /// Copy the live queue into a snapshot, stamped with one
-    /// timestamp: the filed-SR count and the stamp derive from
-    /// the same `now`, so the snapshot's day and its count can
-    /// never straddle midnight — the review-action usage reads
-    /// its day off `snapshot_at` (see `BudgetPanel`), and the
-    /// two halves of the budget panel share that one day.
-    pub(crate) fn from_queue(queue: &Queue) -> Self {
-        Self::from_queue_at(queue, now_unix())
-    }
-
     /// Copy the live queue into a snapshot, stamped with the
-    /// caller's `now`: the same one-instant rule as
-    /// `from_queue`, for a caller that already captured the
-    /// instant both halves of a publication share (see
-    /// `publish`) — the count and the stamp derive from the
-    /// passed `now`, never from a fresh clock read.
+    /// caller's `now`: the filed-SR count and the stamp derive
+    /// from the passed `now`, so the snapshot's day and its count
+    /// can never straddle midnight — the review-action usage reads
+    /// its day off `snapshot_at` (see `BudgetPanel`), and the
+    /// two halves of the budget panel share that one day. Callers
+    /// that already captured the instant both halves of a
+    /// publication share pass it here (see `publish`).
     pub(crate) fn from_queue_at(queue: &Queue, now: u64) -> Self {
         Self {
             entries: queue.entries().to_vec(),
@@ -401,13 +393,29 @@ impl UiState {
 /// retries it onto the newer value instead of the refresh being
 /// silently skipped — and the publish's halves survive it. The
 /// caller holds the queue lock across the take and the swap,
-/// like the cycle-end publish, so the stored snapshot is never
-/// older than the decision it carries.
+/// like the cycle-end publish, so the stored snapshot always
+/// carries the decision.
+/// The stamp is the publication's instant, not always now: the
+/// budget half's `at` when the decision crossed midnight UTC
+/// since the last publish, else the captured `now` — so the
+/// refreshed queue half and the budget half stay keyed to one
+/// day, and the budget panel never mixes days until the next
+/// cycle-end publish. The stamp is read off the publication the
+/// swap updates, so a concurrent publish cannot leave the
+/// halves on different days.
 fn refresh_published_snapshot(published: &ArcSwap<PublishedState>, queue: &Queue) {
-    let snapshot = Arc::new(QueueSnapshot::from_queue(queue));
+    let now = now_unix();
     published.rcu(|current| {
+        let stamp = current.budget.as_ref().map_or(now, |budget| {
+            if day_of_epoch(budget.at) == day_of_epoch(now) {
+                now
+            } else {
+                budget.at
+            }
+        });
+        let snapshot = Arc::new(QueueSnapshot::from_queue_at(queue, stamp));
         let mut next = (**current).clone();
-        next.snapshot = Some(Arc::clone(&snapshot));
+        next.snapshot = Some(snapshot);
         Arc::new(next)
     });
 }
@@ -930,12 +938,13 @@ fn budget_take_for_at(
 /// The dashboard request's one take: the queue snapshot and the
 /// budget take acquired together for this request, plus the cycle
 /// status and the last cycle's poll summary from the same
-/// published state. The two halves share one captured instant —
-/// `publish` and the per-request fallback both stamp them from
-/// the same `now` — so a take can never mix days across
-/// midnight. Each half still keeps its own stamp — the queue
-/// snapshot's `snapshot_at` and the budget take's `at` — and the
-/// panel records both.
+/// published state. The two halves are keyed to one day —
+/// `publish` and the per-request fallback stamp them from the
+/// same `now`, and a decision refresh keeps the refreshed
+/// snapshot on the budget half's day — so a take can never mix
+/// days across midnight. Each half still keeps its own stamp —
+/// the queue snapshot's `snapshot_at` and the budget take's
+/// `at` — and the panel records both.
 struct DashboardSnapshot {
     snapshot: Arc<QueueSnapshot>,
     budget: Arc<BudgetTake>,
@@ -2434,7 +2443,9 @@ impl ListQuery {
 /// One row of the dashboard list (§2.3): an updater entry or a
 /// review record, normalized to the same columns. The same struct
 /// feeds the HTML table and the `/api/queue` JSON, so the two
-/// views cannot disagree.
+/// views cannot disagree. The rendered age is the exception: it
+/// is computed from the row builders' one `now` and skipped from
+/// the JSON — an age is a render-time derivation, not store data.
 #[derive(Debug, Clone, Serialize)]
 struct QueueRow {
     /// The handle: a package name for an updater entry, a review
@@ -2479,6 +2490,13 @@ struct QueueRow {
     priority_overridden: bool,
     /// The last-update epoch seconds, as stored.
     updated_at: String,
+    /// The rendered age ("59s ago"): computed by the row
+    /// builders from their one `now`, so the render loop reads
+    /// no clock and a row's age can never straddle a minute
+    /// boundary mid-page. Skipped from the `/api/queue` JSON:
+    /// the age is a render-time derivation, not store data.
+    #[serde(skip)]
+    age: String,
     /// True when the record's cooldown expired (the operator must
     /// act); false for entries, which carry no cooldown.
     cooldown_expired: bool,
@@ -2622,6 +2640,7 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config, now:
         priority,
         priority_overridden: overridden,
         updated_at: entry.updated_at.clone(),
+        age: age_text(&entry.updated_at, now),
         cooldown_expired: false,
         lock_holder: entry.lock.as_ref().map(|lock| lock.locked_by.clone()),
         lock_step: entry.lock.as_ref().and_then(|lock| lock.step.clone()),
@@ -2662,6 +2681,7 @@ fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
         priority,
         priority_overridden: overridden,
         updated_at: record.updated_at.clone(),
+        age: age_text(&record.updated_at, now),
         cooldown_expired: record.cooldown_expired(now),
         lock_holder: record.lock.as_ref().map(|lock| lock.locked_by.clone()),
         lock_step: record.lock.as_ref().and_then(|lock| lock.step.clone()),
@@ -2861,10 +2881,11 @@ fn render_dashboard(
     cycle: &CycleStatus,
     poll: Option<&PollSummary>,
 ) -> String {
-    // One instant for the whole render: the rows and the ages
-    // share the `now` the row builders ran on, so two rows with
-    // the same updated_at can never render different ages across
-    // a minute boundary mid-page.
+    // One instant for the whole render: the rows carry their ages
+    // from the `now` the row builders ran on, and the loop prints
+    // the stored age — it reads no clock, so two rows with the
+    // same updated_at can never render different ages across a
+    // minute boundary mid-page.
     let now = now_unix();
     let rows = filtered_sorted_rows_at(snapshot, config, query, now);
     let total = rows.len();
@@ -3002,7 +3023,7 @@ fn render_dashboard(
             escape_html(row.priority.as_str()),
             if row.priority_overridden { " (override)" } else { "" },
             escape_html(&format_cycle_time(&row.updated_at)),
-            escape_html(&age_text(&row.updated_at, now)),
+            escape_html(&row.age),
             escape_html(&lock_text(row)),
             escape_html(&cooldown_text(row)),
             escape_html(&remaining_text(row.grace_remaining_secs)),
@@ -5488,16 +5509,17 @@ mod tests {
 
     #[test]
     fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
-        // The render's rows and ages share one captured `now`:
-        // two rows with the same updated_at render the same age,
-        // never different ages across a minute boundary
-        // mid-page. The fix is one `now` binding in
-        // `render_dashboard`; this pins the observable outcome
-        // it guarantees.
+        // The rows carry their ages from the row builders' one
+        // `now`, and the render loop prints the stored age — it
+        // reads no clock, so two rows with the same updated_at
+        // can never render different ages across a minute
+        // boundary mid-page. The clock is pinned, so the
+        // expected age is exact, not just equal between rows.
+        let _clock = crate::observer::PinnedToday::pin_at_instant(1_700_000_000);
         let mut one = test_entry("one", UpdateKind::Routine);
-        one.updated_at = "300".to_string();
+        one.updated_at = "1699999941".to_string();
         let mut two = test_entry("two", UpdateKind::Routine);
-        two.updated_at = "300".to_string();
+        two.updated_at = "1699999941".to_string();
         let snapshot = QueueSnapshot {
             entries: vec![one, two],
             reviews: vec![],
@@ -5526,10 +5548,40 @@ mod tests {
             row.split(" ago)")
                 .next()
                 .and_then(|before| before.rsplit('(').next())
+                .map(|duration| format!("{duration} ago"))
                 .unwrap_or_else(|| panic!("no age in row for {handle}"))
-                .to_string()
         };
-        assert_eq!(age_of("one"), age_of("two"));
+        assert_eq!(age_of("one"), "59s ago");
+        assert_eq!(age_of("two"), "59s ago");
+    }
+
+    #[test]
+    fn row_ages_come_from_the_passed_now() {
+        // The row builders derive the age from the `now` they
+        // are passed, never from a fresh clock read: the same
+        // rows built a minute-boundary apart render "59s ago"
+        // then "1m ago". This is the discriminating test for the
+        // one-now render — the dashboard test above pins the
+        // rendered outcome, this one pins the seam.
+        let mut entry = test_entry("one", UpdateKind::Routine);
+        entry.updated_at = "1000".to_string();
+        let snapshot = QueueSnapshot {
+            entries: vec![entry],
+            reviews: vec![],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            reserved_sr_slots: 0,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: 1_700_000_000,
+        };
+        let config = canned_config();
+        let query = ListQuery::default();
+        let rows = filtered_sorted_rows_at(&snapshot, &config, &query, 1059);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].age, "59s ago");
+        let rows = filtered_sorted_rows_at(&snapshot, &config, &query, 1061);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].age, "1m ago");
     }
 
     #[test]
@@ -6231,7 +6283,7 @@ mod tests {
         // queue and render the entry — the recorded decision is
         // in the full-record dump.
         let locked = lock_queue(&queue);
-        let snapshot = QueueSnapshot::from_queue(&locked);
+        let snapshot = QueueSnapshot::from_queue_at(&locked, now_unix());
         let entry = locked.find("esc-pkg").unwrap();
         let page = render_item(&snapshot, &live_config(), Item::Updater(entry));
         assert!(page.contains("retry"), "page was: {page}");
@@ -7060,7 +7112,7 @@ mod tests {
         queue
             .mark_filed("foo", "1400001", &DryRun::new(false))
             .unwrap();
-        let snapshot = QueueSnapshot::from_queue(&queue);
+        let snapshot = QueueSnapshot::from_queue_at(&queue, now_unix());
         assert_eq!(snapshot.srs_filed_today, 1);
         assert_eq!(
             day_of_epoch(snapshot.snapshot_at),
@@ -7091,6 +7143,49 @@ mod tests {
             day_of_epoch(published.budget.at),
             day_of_epoch(1_797_465_599)
         );
+    }
+
+    #[test]
+    fn refresh_published_snapshot_keeps_both_halves_on_one_day() {
+        // A decision landing across midnight UTC refreshes only
+        // the queue half: the refreshed snapshot is stamped with
+        // the budget half's instant when the days differ, so the
+        // panel's SR count and spend stay keyed to one day —
+        // stamping it with now would mix days until the next
+        // cycle-end publish. The same-day arm keeps the fresh
+        // stamp.
+        let (state, _dir, _path) = decide_test_state();
+        // The published budget is stamped a second before
+        // midnight; the clock is pinned just past it.
+        let budget = BudgetTake {
+            at: 1_797_465_599,
+            ..canned_budget()
+        };
+        state.published.rcu(|current| {
+            let mut next = (**current).clone();
+            next.budget = Some(Arc::new(budget.clone()));
+            Arc::new(next)
+        });
+        let _clock = crate::observer::PinnedToday::pin_at_instant(1_797_465_630);
+        {
+            let queue_guard = state.queue.lock().unwrap();
+            refresh_published_snapshot(&state.published, &queue_guard);
+        }
+        let published = state.read_published().expect("published state");
+        assert_eq!(published.snapshot.snapshot_at, 1_797_465_599);
+        assert_eq!(
+            day_of_epoch(published.snapshot.snapshot_at),
+            day_of_epoch(published.budget.at)
+        );
+        // Same day as the budget half: the refresh stamps with
+        // the captured now.
+        let _clock = crate::observer::PinnedToday::pin_at_instant(1_797_422_400);
+        {
+            let queue_guard = state.queue.lock().unwrap();
+            refresh_published_snapshot(&state.published, &queue_guard);
+        }
+        let published = state.read_published().expect("published state");
+        assert_eq!(published.snapshot.snapshot_at, 1_797_422_400);
     }
 
     #[test]
