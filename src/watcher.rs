@@ -350,11 +350,17 @@ impl<'a> Watcher<'a> {
                 crate::collectors::collect_outcomes(package, &collectors)
             }
         };
-        // A registry track keeps only that collector's candidates:
-        // the rest are not candidates for this package. A dropped
-        // candidate newer than Factory is noted below — never
-        // silently dropped — but only when nothing queues: an entry
-        // means the track did not suppress the outcome.
+        // A registry track selects the candidate: only that
+        // collector's candidate may queue. The other collectors
+        // still corroborate it — a same-version agreement confirms
+        // the tracked candidate (see `confirmed_candidate`), so a
+        // single-source registry track is not unconfirmable. The
+        // dropped candidates never queue: the tracked candidate
+        // stays primary, and with no tracked candidate nothing
+        // confirms. A dropped candidate newer than Factory is noted
+        // below — never silently dropped — but only when nothing
+        // queues: an entry means the track did not suppress the
+        // outcome.
         let mut dropped: Vec<Candidate> = Vec::new();
         let mut candidates = candidates;
         if let Some(registry) = track.and_then(|track| track.registry.as_ref()) {
@@ -364,12 +370,20 @@ impl<'a> Watcher<'a> {
             candidates = kept;
             dropped = cut;
         }
-        let registry_note = dropped
-            .iter()
-            .find(|candidate| {
-                self.policy
-                    .needs_update(&factory_version, &candidate.version)
-            })
+        // A dropped candidate that agrees with the tracked version
+        // corroborated it — it was not ignored, so it is never the
+        // note. Only a dropped candidate the track actually passed
+        // over is named.
+        let corroborated = |version: &str| {
+            candidates
+                .first()
+                .is_some_and(|tracked| rpmvercmp(&tracked.version, version) == Ordering::Equal)
+        };
+        let registry_note = dropped.iter().find(|candidate| {
+            self.policy
+                .needs_update(&factory_version, &candidate.version)
+                && !corroborated(&candidate.version)
+        })
             .map(|candidate| {
                 let registry = track
                     .and_then(|track| track.registry.as_ref())
@@ -387,58 +401,77 @@ impl<'a> Watcher<'a> {
         // An upstream confirm that errors fails the confirmation:
         // the candidate stays unconfirmed (never queued on a garbage
         // upstream response), and the failure is logged.
-        let candidate =
-            match confirmed_candidate(&candidates, upstream_ref, package, tag_filter.as_ref()) {
-                Ok(Some(candidate)) => candidate,
-                Ok(None) => {
-                    let mut notes = Vec::new();
-                    if let Some(filter) = &tag_filter {
-                        // The filter rejected the primary candidate (or
-                        // there was no checker to ask): the candidate is
-                        // newer than Factory, so the track suppressed an
-                        // entry worth naming.
-                        if let Some(primary) = candidates.first() {
-                            if self.policy.needs_update(&factory_version, &primary.version) {
-                                notes.push(tag_rejection_note(
-                                    package,
-                                    &primary.version,
-                                    filter,
-                                    upstream_ref.is_some(),
-                                ));
-                            }
+        // The confirmation input is the tracked candidate plus the
+        // dropped ones as corroboration only: they can agree with
+        // the tracked version, never queue in its place. With no
+        // tracked candidate there is nothing to corroborate, so the
+        // list stays empty and nothing confirms. Without a track the
+        // dropped list is empty, so this is the same list.
+        let confirm_candidates: Vec<Candidate> = if candidates.is_empty() {
+            Vec::new()
+        } else {
+            candidates
+                .iter()
+                .cloned()
+                .chain(dropped.iter().cloned())
+                .collect()
+        };
+        let candidate = match confirmed_candidate(
+            &confirm_candidates,
+            upstream_ref,
+            package,
+            tag_filter.as_ref(),
+        ) {
+            Ok(Some(candidate)) => candidate,
+            Ok(None) => {
+                let mut notes = Vec::new();
+                if let Some(filter) = &tag_filter {
+                    // The filter rejected the primary candidate (or
+                    // there was no checker to ask): the candidate is
+                    // newer than Factory, so the track suppressed an
+                    // entry worth naming.
+                    if let Some(primary) = candidates.first() {
+                        if self.policy.needs_update(&factory_version, &primary.version) {
+                            notes.push(tag_rejection_note(
+                                package,
+                                &primary.version,
+                                filter,
+                                upstream_ref.is_some(),
+                            ));
                         }
                     }
-                    if let Some(note) = registry_note {
-                        notes.push(note);
-                    }
-                    for note in &notes {
-                        dry_note(note);
-                    }
-                    return Ok(PackageCheck {
-                        entry: None,
-                        outcomes,
-                        probed: true,
-                        confirm_error: None,
-                        notes,
-                    });
                 }
-                Err(e) => {
-                    eprintln!(
+                if let Some(note) = registry_note {
+                    notes.push(note);
+                }
+                for note in &notes {
+                    dry_note(note);
+                }
+                return Ok(PackageCheck {
+                    entry: None,
+                    outcomes,
+                    probed: true,
+                    confirm_error: None,
+                    notes,
+                });
+            }
+            Err(e) => {
+                eprintln!(
                     "warning: upstream confirm failed for {package}: {e}; treating as unconfirmed"
                 );
-                    let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
-                    for note in &notes {
-                        dry_note(note);
-                    }
-                    return Ok(PackageCheck {
-                        entry: None,
-                        outcomes,
-                        probed: true,
-                        confirm_error: Some(e.to_string()),
-                        notes,
-                    });
+                let notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                for note in &notes {
+                    dry_note(note);
                 }
-            };
+                return Ok(PackageCheck {
+                    entry: None,
+                    outcomes,
+                    probed: true,
+                    confirm_error: Some(e.to_string()),
+                    notes,
+                });
+            }
+        };
         let upstream_version = candidate.version.clone();
 
         if self
@@ -2102,6 +2135,77 @@ mod tests {
         let (entries, coverage) = watcher.check_packages(&["foo"], &overrides);
         assert_eq!(entries.len(), 1);
         assert!(coverage.notes.is_empty());
+    }
+
+    #[test]
+    fn registry_track_keeps_other_collectors_for_confirmation() {
+        // Plusky CR on #775: a registry-only track used to discard
+        // every other collector, so a single-source PyPI candidate
+        // could never confirm — PyPI has no upstream checker and
+        // nothing left to agree with it. The track selects the
+        // candidate; the other collectors still corroborate it.
+        let http = sweep_http(&[("python3-requests", "1.9", "2.0")]).with(
+            "https://pypi.org/pypi/requests/json",
+            r#"{"info": {"version": "2.0"}}"#,
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  python3-requests:\n    track:\n      registry: pypi\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["python3-requests"], &overrides);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].upstream_version, "2.0");
+        assert_eq!(entries[0].source, "pypi");
+        assert!(coverage.notes.is_empty());
+    }
+
+    #[test]
+    fn registry_track_disagreeing_collectors_do_not_confirm() {
+        // The disagreeing control: PyPI says 2.0, Repology says
+        // 2.1 — no same-version agreement and no upstream checker,
+        // so nothing queues; the dropped Repology candidate is
+        // noted, never silent.
+        let http = sweep_http(&[("python3-requests", "1.9", "2.1")]).with(
+            "https://pypi.org/pypi/requests/json",
+            r#"{"info": {"version": "2.0"}}"#,
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  python3-requests:\n    track:\n      registry: pypi\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["python3-requests"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Track);
+        assert!(
+            coverage.notes[0].reason.contains("repology")
+                && coverage.notes[0].reason.contains("2.1"),
+            "note names the ignored candidate: {}",
+            coverage.notes[0].reason
+        );
+    }
+
+    #[test]
+    fn registry_track_corroborating_candidate_is_not_noted_as_ignored() {
+        // The corroborating Repology candidate confirmed the
+        // tracked PyPI version; the pin suppresses the entry, so
+        // only the pin note appears — the registry note must not
+        // claim the corroborator was ignored.
+        let http = sweep_http(&[("python3-requests", "1.9", "2.0")]).with(
+            "https://pypi.org/pypi/requests/json",
+            r#"{"info": {"version": "2.0"}}"#,
+        );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let watcher = watcher_with_http(http, live());
+        let overrides = overrides_for(
+            "package_overrides:\n  python3-requests:\n    track:\n      registry: pypi\n    pin: 1.9\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["python3-requests"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 1);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Pin);
     }
 
     #[test]

@@ -149,6 +149,8 @@ exclusions:
 # suppresses shows up as a note in the report-only feed, with the reason.
 package_overrides:
   # Never bump past 4.7.1: a newer candidate notes, never queues.
+  # A bare pin is a YAML number: `4.70` reads as `4.7` — quote pins
+  # with trailing zeros.
   ffmpeg-4:
     pin: 4.7.1
   # Only the `rust-v*` tags of the monorepo count for this package;
@@ -158,7 +160,8 @@ package_overrides:
       forge: github
       repo: rust-lang/rust
       tag_prefix: rust-v
-  # Only PyPI's version counts for this package.
+  # Only PyPI's version counts for this package; the other
+  # collectors only corroborate that version, never supply one.
   python3-requests:
     track:
       registry: pypi
