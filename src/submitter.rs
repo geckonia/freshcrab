@@ -3889,34 +3889,6 @@ pub fn latest_changes_entry(changes: &str) -> Option<String> {
     }
 }
 
-/// The semantic body of a `.changes` entry: the lines after the
-/// separator and the date/author header, trimmed. The header
-/// carries no content about the change itself — the date is
-/// stamped when the entry is written — so the body is what an
-/// entry-match compares.
-fn changes_entry_body(entry: &str) -> &str {
-    let mut parts = entry.splitn(3, '\n');
-    match parts.next() {
-        Some(first) if first.starts_with("---") => {
-            // Skip the date/author header line: the body is the
-            // remainder, trimmed.
-            let _ = parts.next();
-            parts.next().unwrap_or("").trim()
-        }
-        _ => entry.trim(),
-    }
-}
-
-/// True when two `.changes` entries carry the same change: their
-/// semantic bodies match, ignoring the date and author header.
-/// The plan entry is dated at plan-build time with second
-/// precision while the executor generates the branch entry, so
-/// an exact match can never hold for a generated entry — the
-/// bodies are the comparable content.
-pub fn changes_entries_match(plan: &str, branch: &str) -> bool {
-    changes_entry_body(plan) == changes_entry_body(branch)
-}
-
 /// The CVE ids named in a `.changes` entry, in order, deduplicated.
 pub fn cves_in_changes_entry(entry: &str) -> Vec<CveId> {
     let mut cves = Vec::new();
@@ -9402,28 +9374,6 @@ mod tests {
         assert!(entry.contains("Update to 2.0"), "{entry}");
         assert!(!entry.contains("Update to 1.9"), "{entry}");
         assert!(latest_changes_entry("no entries here").is_none());
-    }
-
-    #[test]
-    fn changes_entries_match_ignores_date_and_author() {
-        // The plan entry is dated at plan-build time and the
-        // executor generates the branch entry, so the same change
-        // carries different dates and authors: the bodies match.
-        let plan = "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n";
-        let branch = "-------------------------------------------------------------------\nWed Dec 2 07:00:05 UTC 2026 - bob@example.com\n\n- Update to 2.0\n";
-        assert!(changes_entries_match(plan, branch));
-        // A different body is a different change, whatever the
-        // header says.
-        let other = "-------------------------------------------------------------------\nWed Dec 2 07:00:05 UTC 2026 - bob@example.com\n\n- Update to 2.1\n";
-        assert!(!changes_entries_match(plan, other));
-        // Trailing whitespace and a trailing blank line do not
-        // change the body.
-        let padded = "-------------------------------------------------------------------\nWed Dec 2 07:00:05 UTC 2026 - bob@example.com\n\n- Update to 2.0  \n\n";
-        assert!(changes_entries_match(plan, padded));
-        // Without a separator there is no header to ignore: the
-        // whole text compares.
-        assert!(changes_entries_match("- Update to 2.0", "- Update to 2.0"));
-        assert!(!changes_entries_match("- Update to 2.0", "- Update to 2.1"));
     }
 
     #[test]

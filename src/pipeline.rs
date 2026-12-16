@@ -10214,16 +10214,20 @@ mod delta_watch_tests {
     }
 
     /// The two-file tree the gate stamps read (mirrors the
-    /// dispatcher's own fixture).
+    /// dispatcher's own fixture): the md5s of the 2.0 branch bytes
+    /// `pin_changelog` pins, never empty-file hashes — the changelog
+    /// gate verifies the validated bytes against the stamped hashes
+    /// (`snapshot_mismatch`), so an empty hash reads as a moved
+    /// branch and the gate never proves.
     fn gate_tree_files(package: &str) -> std::collections::BTreeMap<String, String> {
         std::collections::BTreeMap::from([
             (
                 format!("{package}.spec"),
-                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+                crate::worker::obs_content_md5(&changelog_spec(package, "2.0")),
             ),
             (
                 format!("{package}.changes"),
-                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+                crate::worker::obs_content_md5(&changelog_branch_changes()),
             ),
         ])
     }
@@ -19280,27 +19284,25 @@ pub(crate) mod tests {
         "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Backport the upstream fix (Release bump, no version change).\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n".to_string()
     }
 
-    fn gate_tree_files() -> BTreeMap<String, String> {
-        BTreeMap::from([
-            (
-                "foo.spec".to_string(),
-                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
-            ),
-            (
-                "foo.changes".to_string(),
-                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
-            ),
-        ])
-    }
-
     fn can_leap_branch_files(gateway: &mut FakeObsGateway) {
         gateway.source_files = Err(GeectlError::new(ErrorKind::NotFound, "no listing canned"));
+        let branch_spec = changelog_spec("1.9");
+        let branch_changes = changelog_branch_changes_backport();
         gateway.source_files_by_key.insert(
             (
                 "home:scarabeus_iv:branches:OBS_Maintained:foo".to_string(),
                 "foo.openSUSE_Leap_15.6_Update".to_string(),
             ),
-            gate_tree_files(),
+            std::collections::BTreeMap::from([
+                (
+                    "foo.spec".to_string(),
+                    crate::worker::obs_content_md5(&branch_spec),
+                ),
+                (
+                    "foo.changes".to_string(),
+                    crate::worker::obs_content_md5(&branch_changes),
+                ),
+            ]),
         );
         gateway.source_file_by_key.insert(
             (
@@ -19308,7 +19310,7 @@ pub(crate) mod tests {
                 "foo.openSUSE_Leap_15.6_Update".to_string(),
                 "foo.spec".to_string(),
             ),
-            changelog_spec("1.9"),
+            branch_spec,
         );
         gateway.source_file_by_key.insert(
             (
@@ -19316,7 +19318,7 @@ pub(crate) mod tests {
                 "foo.openSUSE_Leap_15.6_Update".to_string(),
                 "foo.changes".to_string(),
             ),
-            changelog_branch_changes_backport(),
+            branch_changes,
         );
         gateway.source_file_by_key.insert(
             (

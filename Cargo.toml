@@ -52,7 +52,14 @@ sandogasa-rpmvercmp = "0.29"
 # SHA-256 for the review stamp keys and the gate tree key (sha2 0.11
 # is already in the lock via geectl; the direct dependency pins it).
 sha2 = "0.11"
+# MD5 for the gate tree-vs-validation check: the OBS listing carries
+# per-file md5s, so the branch snapshot bytes are verified against
+# them (md5 0.8 is already in the lock via geectl).
 md5 = "0.8"
+# SHA-1 for the same check on the Gitea arm: the branch listing
+# carries git blob SHAs (sha1 0.10 is already in the lock via
+# geectl).
+sha1 = "0.10"
 # Base64 for the HTTP Basic auth header.
 base64 = "0.23"
 # zstd streaming decompression for the Repology database dump fallback
@@ -113,9 +120,9 @@ regex = "1"
 arc-swap = "1"
 # The OBS library: the Factory reads, the devel lookup, the open-SR
 # check, and SR filing all come from geectl.
-# Dependabot's weekly cargo updates propose each new geectl release
-# as its own PR — bump by changing the version in a reviewed PR.
-geectl = "0.4.0"
+# Tracks geectl main, not a release: the changelog expected-refs API
+# (validate_with_expected_refs) the daemon wires here is unreleased
+geectl = { git = "https://github.com/geckonia/geectl", branch = "main" }
 # CLI parsing (derive): the flags, --help and --version.
 clap = { version = "4", features = ["derive"] }
 # Generator-only: man pages and shell completions (feature gen).
