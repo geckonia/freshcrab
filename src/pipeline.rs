@@ -20,6 +20,8 @@
 //! exits 1. The pipeline's own progress logging stays on stderr
 //! in both paths, so stdout stays machine-readable JSON.
 
+use std::collections::BTreeSet;
+
 use crate::config::{AgentBackend, AgentSettings, Config, DEFAULT_AGENT_MAX_RUN_SECS};
 use crate::discovery::{
     classify_github, classify_gitlab, discover_leg, fetch_final_states, reviewer_discovery_split,
@@ -2248,6 +2250,12 @@ pub fn run_pipeline_once(
     mut observer: Option<&mut Observer>,
     down_set: DownSet,
 ) -> Result<PipelineReport, String> {
+    // The maintained-only default resolves once per pass, before
+    // any candidate list is built: one membership list, never one
+    // read per package. `None` keeps the explicit scopes and the
+    // broad default exactly as they were.
+    let maintained = resolve_poll_maintained_packages_for_obs(obs, config, packages)?;
+
     let (entries, coverage) = match packages {
         Some(list) => {
             let in_scope: Vec<&str> = list
@@ -2267,25 +2275,31 @@ pub fn run_pipeline_once(
                     .collect();
                 watcher.check_packages(&in_scope)
             } else {
-                // Broad default: all of Factory except the exclusions.
+                // Maintained-only default: the packages the acting
+                // user maintains, intersected with Factory — or all
+                // of Factory except the exclusions when
+                // `watch_all_packages` restores the broad default
+                // (then `maintained` is `None` and the filter is a
+                // no-op). The Factory list still decides the order.
                 let all = match factory.list_packages() {
                     Ok(all) => all,
                     Err(e) => return Err(format!("cannot list Factory packages: {e}")),
                 };
-                let in_scope: Vec<&str> = all
-                    .iter()
-                    .map(|s| s.as_str())
-                    .filter(|p| config.watched(p))
-                    .collect();
+                let candidates: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
+                let in_scope = poll_in_scope(&candidates, config, maintained.as_ref());
                 watcher.check_packages(&in_scope)
             }
         }
     };
 
-    // The exclusions apply even to the full-Factory list.
+    // The exclusions apply even to the full-Factory list, and the
+    // maintained-only default applies to the entries too: the
+    // watcher must not hand the queue a package the scope pass
+    // did not admit.
     let entries: Vec<_> = entries
         .into_iter()
         .filter(|e| config.watched(&e.package))
+        .filter(|e| maintained.as_ref().is_none_or(|m| m.contains(&e.package)))
         .collect();
 
     // Feed the watcher entries into the queue. In dry-run the queue
@@ -5372,6 +5386,92 @@ fn username_of_obs_client(client: &geectl::obs::ObsClient<'_>) -> Option<String>
         geectl::auth::Credentials::Basic { username, .. } => Some(username.clone()),
         _ => None,
     }
+}
+
+/// The maintained-packages lookup failed: a static message, so
+/// the lookup's own error — which can name the login through the
+/// OBS search URL it carries — never surfaces in a log.
+const MAINTAINED_PACKAGES_LOOKUP_FAILED: &str = "cannot list maintained packages";
+
+/// The maintained-only poll scope for one pass: `Some` set of
+/// package names the acting user maintains, or `None` when the
+/// pass is not maintained-scoped. The explicit scopes win: a
+/// CLI package list, a non-empty configured `packages` list,
+/// and `watch_all_packages` (the broad Factory default) all
+/// resolve to `None` without touching OBS. Otherwise the set
+/// comes from `lookup` once — one membership list per pass,
+/// never one read per package — and a failed lookup fails the
+/// pass: a failed scope read must not scope the poll to
+/// nothing or to everything. `login` is the acting OBS
+/// username (`None` when the client carries no Basic
+/// credentials); it is validated against the server login
+/// shape and never goes into an error — a credential, and
+/// the error is logged.
+fn resolve_poll_maintained_packages(
+    config: &Config,
+    packages: Option<&[String]>,
+    login: Option<&str>,
+    lookup: &dyn Fn(&str) -> Result<Vec<String>, String>,
+) -> Result<Option<BTreeSet<String>>, String> {
+    if packages.is_some() || !config.packages.is_empty() || config.watch_all_packages {
+        return Ok(None);
+    }
+    let Some(login) = login.filter(|v| !v.trim().is_empty()) else {
+        return Err(
+            "missing OBS credentials for the maintained-only poll default: set watch_all_packages: true to scan all of Factory, or run with OBS Basic credentials"
+                .to_string(),
+        );
+    };
+    let login = login.trim();
+    if !geectl::obs_name::valid_obs_login(login) {
+        return Err("invalid GEECTL_OBS_USERNAME: expected a valid OBS username".to_string());
+    }
+    let maintained = lookup(login)?;
+    Ok(Some(maintained.into_iter().collect()))
+}
+
+/// The same resolution with the maintained packages listed from
+/// OBS for the authenticated user: the login comes from the OBS
+/// client's credentials, never from the environment, so the
+/// resolution stays hermetic — the daemon and the CLI commands
+/// pass the client they already built. A lookup failure resolves
+/// to the static [`MAINTAINED_PACKAGES_LOOKUP_FAILED`]: the
+/// lookup's own error can name the login (the OBS search URL
+/// carries it) and the error is logged, so it never surfaces.
+fn resolve_poll_maintained_packages_for_obs(
+    obs: &geectl::obs::ObsClient<'_>,
+    config: &Config,
+    packages: Option<&[String]>,
+) -> Result<Option<BTreeSet<String>>, String> {
+    resolve_poll_maintained_packages(
+        config,
+        packages,
+        username_of_obs_client(obs).as_deref(),
+        &|login| {
+            crate::hygiene::lookup_maintained_packages(obs, login)
+                .map_err(|_| MAINTAINED_PACKAGES_LOOKUP_FAILED.to_string())
+        },
+    )
+}
+
+/// The candidate packages for one poll pass, in list order:
+/// the configured scope (`Config::watched`, so the exclusions
+/// always win) plus the maintained-only default when
+/// `maintained` is `Some` (an empty `packages` list with
+/// `watch_all_packages` off). `None` leaves the candidate
+/// list as the configured scope alone: an explicit list, or
+/// the broad default.
+fn poll_in_scope<'a>(
+    candidates: &[&'a str],
+    config: &Config,
+    maintained: Option<&BTreeSet<String>>,
+) -> Vec<&'a str> {
+    candidates
+        .iter()
+        .copied()
+        .filter(|&p| config.watched(p))
+        .filter(|&p| maintained.is_none_or(|m| m.contains(p)))
+        .collect()
 }
 
 impl<'h, 'o> PipelineGateSource<'h, 'o> {
@@ -13627,7 +13727,7 @@ mod tests {
         UpdateExecutor, UpdatePlan,
     };
     use geectl::error::{ErrorKind, GeectlError};
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::{BTreeMap, BTreeSet, HashMap};
     use std::sync::atomic::{AtomicU64, Ordering};
 
     // A unique temp dir per test: the process id, a counter, and
@@ -17843,5 +17943,140 @@ mod tests {
         fold_collect_report(&mut report, collect);
         assert!(report.save_failed);
         assert_eq!(report.cap_stopped, 1);
+    }
+
+    fn never_called_lookup(_: &str) -> Result<Vec<String>, String> {
+        Err("lookup must not run".to_string())
+    }
+
+    #[test]
+    fn poll_maintained_scope_explicit_cli_list_needs_no_lookup() {
+        let config = Config::default();
+        assert_eq!(
+            resolve_poll_maintained_packages(
+                &config,
+                Some(&["foo".to_string()]),
+                Some("alice"),
+                &never_called_lookup
+            )
+            .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn poll_maintained_scope_configured_list_needs_no_lookup() {
+        let config = Config {
+            packages: vec!["foo".to_string()],
+            ..Config::default()
+        };
+        assert_eq!(
+            resolve_poll_maintained_packages(&config, None, Some("alice"), &never_called_lookup)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn poll_maintained_scope_broad_flag_needs_no_lookup() {
+        let config = Config {
+            watch_all_packages: true,
+            ..Config::default()
+        };
+        assert_eq!(
+            resolve_poll_maintained_packages(&config, None, Some("alice"), &never_called_lookup)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn poll_maintained_scope_resolves_once_for_the_default() {
+        let config = Config::default();
+        let lookup = |login: &str| {
+            assert_eq!(login, "alice");
+            Ok(vec!["foo".to_string(), "bar".to_string()])
+        };
+        assert_eq!(
+            resolve_poll_maintained_packages(&config, None, Some("alice"), &lookup).unwrap(),
+            Some(BTreeSet::from(["bar".to_string(), "foo".to_string()]))
+        );
+    }
+
+    #[test]
+    fn poll_maintained_scope_missing_login_fails_closed() {
+        let config = Config::default();
+        let err = resolve_poll_maintained_packages(&config, None, None, &never_called_lookup)
+            .unwrap_err();
+        assert!(err.contains("missing OBS credentials"), "{err}");
+        assert!(err.contains("watch_all_packages"), "{err}");
+        let err =
+            resolve_poll_maintained_packages(&config, None, Some("   "), &never_called_lookup)
+                .unwrap_err();
+        assert!(err.contains("missing OBS credentials"), "{err}");
+    }
+
+    #[test]
+    fn poll_maintained_scope_rejects_an_invalid_login_without_leaking_it() {
+        let config = Config::default();
+        for bad in ["foo/bar", "foo:bar"] {
+            let err =
+                resolve_poll_maintained_packages(&config, None, Some(bad), &never_called_lookup)
+                    .unwrap_err();
+            assert_eq!(
+                err,
+                "invalid GEECTL_OBS_USERNAME: expected a valid OBS username"
+            );
+            assert!(!err.contains(bad), "error leaks the invalid login");
+        }
+    }
+
+    #[test]
+    fn poll_maintained_scope_lookup_failure_fails_the_pass() {
+        let config = Config::default();
+        let lookup = |_: &str| -> Result<Vec<String>, String> { Err("lookup failed".to_string()) };
+        // The injected lookup's own error passes through here; the
+        // OBS-backed wrapper maps it to the static
+        // MAINTAINED_PACKAGES_LOOKUP_FAILED instead, so the login
+        // never reaches a log (pinned by
+        // `poll_maintained_scope_for_obs_maps_a_failed_lookup_to_the_static_failure`).
+        let err =
+            resolve_poll_maintained_packages(&config, None, Some("alice"), &lookup).unwrap_err();
+        assert_eq!(err, "lookup failed");
+    }
+
+    #[test]
+    fn poll_maintained_scope_for_obs_maps_a_failed_lookup_to_the_static_failure() {
+        let http = crate::http::FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&http);
+        let config = Config::default();
+        let err = resolve_poll_maintained_packages_for_obs(&obs, &config, None).unwrap_err();
+        assert_eq!(err, MAINTAINED_PACKAGES_LOOKUP_FAILED);
+    }
+
+    #[test]
+    fn poll_in_scope_applies_exclusions_and_the_maintained_set() {
+        let config = Config {
+            exclusions: vec!["gcc".to_string()],
+            ..Config::default()
+        };
+        let candidates = ["foo", "bar", "gcc", "qux"];
+        let maintained: BTreeSet<String> =
+            BTreeSet::from(["foo".to_string(), "bar".to_string(), "gcc".to_string()]);
+        // Maintained but excluded stays out: the exclusions win.
+        assert_eq!(
+            poll_in_scope(&candidates, &config, Some(&maintained)),
+            vec!["foo", "bar"]
+        );
+        // No maintained set: the configured scope alone.
+        assert_eq!(
+            poll_in_scope(&candidates, &config, None),
+            vec!["foo", "bar", "qux"]
+        );
+        // A maintained set that names nothing admits nothing.
+        assert_eq!(
+            poll_in_scope(&candidates, &config, Some(&BTreeSet::new())),
+            Vec::<&str>::new()
+        );
     }
 }

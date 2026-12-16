@@ -1,9 +1,10 @@
 # freshcrab configuration.
 #
-# Broad defaults: watch all Factory packages except the exclusions.
-# A package is watched unless it is listed in `exclusions`.
-# To watch only a specific set, list packages under `packages` (empty
-# means: all of Factory except the exclusions).
+# Defaults: with an empty `packages` list the poll watches only the
+# packages the acting user maintains on OBS (direct or through a
+# group), except the exclusions. Set `watch_all_packages: true` to
+# restore the old default of all of Factory except the exclusions.
+# To watch only a specific set, list packages under `packages`.
 
 # Distributions to watch. Only `factory` is implemented. A Leap target
 # (e.g. `leap-16.0`) parses but the pipeline refuses to run it: the
@@ -14,7 +15,8 @@
 targets:
   - factory
 
-# Packages to monitor. Empty = all of Factory except the exclusions.
+# Packages to monitor. Empty = only the packages the acting user maintains
+# (unless watch_all_packages is true).
 packages:
 
 # Packages that are never auto-updated (hand-maintained or special).

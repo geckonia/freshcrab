@@ -1438,6 +1438,57 @@ mod tests {
     }
 
     #[test]
+    fn lookup_maintained_packages_admits_direct_and_group_grants() {
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory count=\"2\"><entry name=\"factory-maintainers\"/><entry name=\"python-maintainers\"/></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/group/factory-maintainers",
+                "<group><title>Factory maintainers</title><person userid=\"alice\"/><person userid=\"carol\"/></group>",
+            )
+            .with(
+                "https://api.opensuse.org/group/python-maintainers",
+                "<group><title>Python maintainers</title><person userid=\"bob\"/></group>",
+            )
+            .with(
+                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27alice%27%20or%20group%2F%40groupid%3D%27factory-maintainers%27&limit=1000&offset=0",
+                "<collection matches=\"3\"><package name=\"howdy\" project=\"hardware\"><title>Howdy</title></package><package name=\"qux\" project=\"devel:foo\"><title>Qux</title></package><package name=\"nope\" project=\"devel:bar\"><title>Nope</title></package></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/source/hardware/howdy/_meta",
+                "<package name=\"howdy\" project=\"hardware\"><person userid=\"alice\" role=\"maintainer\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:foo/qux/_meta",
+                "<package name=\"qux\" project=\"devel:foo\"><group groupid=\"factory-maintainers\" role=\"maintainer\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/nope/_meta",
+                "<package name=\"nope\" project=\"devel:bar\"><person userid=\"alice\" role=\"reviewer\"/></package>",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "alice".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        // howdy: a direct maintainer grant. qux: the grant sits
+        // on factory-maintainers, a group alice belongs to.
+        // nope: the search names it but its meta gives alice
+        // only a reviewer role, so the role filter drops it. The
+        // list sorts by project/name, not bare name, so qux
+        // (devel:foo) precedes howdy (hardware).
+        assert_eq!(
+            lookup_maintained_packages(&obs, "alice").unwrap(),
+            vec!["qux".to_string(), "howdy".to_string()]
+        );
+    }
+
+    #[test]
     fn resolve_projects_rejects_an_invalid_login() {
         use crate::config::load_config_text;
         let cfg = load_config_text("").unwrap();
