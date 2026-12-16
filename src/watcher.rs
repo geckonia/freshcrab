@@ -261,6 +261,16 @@ impl<'a> Watcher<'a> {
         self
     }
 
+    /// Point the Repology limiter and dump fallback at a state dir
+    /// (beside the queue file): the daily count and the dump cache
+    /// live there, so both survive restarts. Without it the
+    /// limiter counts in memory only and the dump fallback is
+    /// disabled.
+    pub fn with_repology_state_dir(mut self, dir: std::path::PathBuf) -> Self {
+        self.repology.with_state_dir(dir);
+        self
+    }
+
     /// Check one package. Returns a QueueEntry, or None when it is up to
     /// date, unconfirmed, or when a version is unavailable. In dry-run,
     /// prints what it WOULD queue and returns the entry (the caller
@@ -346,6 +356,7 @@ impl<'a> Watcher<'a> {
                     self.http,
                     package,
                     DistrowatchCollector::for_sweep(self.http, sweep),
+                    &self.repology,
                 );
                 crate::collectors::collect_outcomes(package, &collectors)
             }
@@ -904,8 +915,9 @@ fn tag_rejection_note(
     }
 }
 
-// At most three workers plus the caller. Keep Repology's pacing Cell on
-// the caller across packages and join in priority order, never finish order.
+// At most three workers plus the caller. Repology is probed on the
+// caller thread through the shared limiter, and the workers join in
+// priority order, never finish order.
 fn collect_parallel(
     http: &(dyn HttpClient + Sync),
     repology: &RepologyCollector<'_>,
@@ -943,19 +955,18 @@ fn collect_parallel(
     })
 }
 
-/// Build the collector list for one package, in priority order. The PyPI
-/// collector is only included for Python packages, with the PyPI name.
-pub fn collectors_for<'a>(http: &'a dyn HttpClient, package: &str) -> Vec<Box<dyn Collector + 'a>> {
-    collectors_with_distrowatch(http, package, DistrowatchCollector::new(http))
-}
-
 fn collectors_with_distrowatch<'a>(
     http: &'a dyn HttpClient,
     package: &str,
     distrowatch: DistrowatchCollector<'a>,
+    repology: &RepologyCollector<'a>,
 ) -> Vec<Box<dyn Collector + 'a>> {
+    // The per-package Repology collector shares the template's
+    // limiter and dump cache: a fresh collector per package would
+    // pace around the limiter and scan the dump once per package.
+    let (limiter, dump) = repology.shared();
     let mut collectors: Vec<Box<dyn Collector + 'a>> = vec![
-        Box::new(RepologyCollector::new(http)),
+        Box::new(RepologyCollector::with_shared(http, limiter, dump)),
         Box::new(AnityaCollector::new(http)),
     ];
     if let Some(pypi) = pypi_name(package) {

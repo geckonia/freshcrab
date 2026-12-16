@@ -17,18 +17,35 @@
 //! `outdated`, `legacy`, `rolling`). Development, incorrect, untrusted,
 //! and ignored entries stay out.
 //!
-//! Rate limit: 1 request per second. Every request identifies itself with
-//! a User-Agent linking to the project repository (see `crate::http`).
+//! Rate limit: 1 request per second, a daily cap well under the
+//! ~1000/day block threshold, and a 429 block for the rest of the
+//! day — enforced by a shared limiter in the client
+//! (`RepologyClient`), never by callers, so no collection path can
+//! pace around it. When the API is unavailable, capped, or
+//! blocked, the daily database dump answers instead
+//! (`RepologyDump`): the dump is streamed and parsed, never
+//! restored to PostgreSQL. Every request identifies itself with a
+//! User-Agent linking to the project repository (see `crate::http`).
+//!
+//! Repology currently refuses that agent: any `User-Agent`
+//! containing the lowercase client name `freshcrab`, or a
+//! parenthesised URL, answers 403, while `outdated-check/1.0` and
+//! a Mozilla agent answer 200 from the same hosts. The agent is
+//! kept as-is — DistroWatch requires the corrected form, and
+//! Repology's own terms require a descriptive agent — so the API
+//! path is expected to 403 (which reads as [`HttpError::Other`]
+//! and falls back to the dump) and the dump is the live path
+//! until Repology unblocks the client name. Do not rename or
+//! re-case the client to dodge the block.
 
+use crate::collectors::repology_dump::RepologyDump;
+use crate::collectors::repology_limiter::{RepologyLimiter, DAILY_CAP, MIN_INTERVAL};
 use crate::collectors::{encode_path, Candidate, Collector};
 use crate::http::{HttpClient, HttpError};
 use crate::version::rpmvercmp;
 use serde::Deserialize;
-use std::cell::Cell;
-use std::time::{Duration, Instant};
-
-/// The Repology rate limit: 1 request per second.
-pub const MIN_INTERVAL: Duration = Duration::from_secs(1);
+use std::path::PathBuf;
+use std::time::Duration;
 
 pub const REPOLOGY_API: &str = "https://repology.org/api/v1";
 
@@ -138,42 +155,112 @@ fn max_version(packages: &[&RepologyPackage]) -> Option<String> {
         .max_by(|a, b| rpmvercmp(a, b))
 }
 
-pub struct RepologyCollector<'a> {
+/// The Repology API client: every request goes through the shared
+/// limiter, so no caller can bypass pacing by constructing a fresh
+/// collector — the old per-instance `Cell<Instant>` pace never
+/// engaged on the sequential path, which builds a collector per
+/// package. The limiter enforces the terms (1 request/second, a
+/// daily cap well under the ~1000/day block threshold) and marks
+/// the API blocked for the rest of the day after a 429.
+pub struct RepologyClient<'a> {
     http: &'a dyn HttpClient,
-    min_interval: Duration,
-    last_request: Cell<Option<Instant>>,
+    limiter: RepologyLimiter,
+}
+
+impl<'a> RepologyClient<'a> {
+    pub fn new(http: &'a dyn HttpClient) -> Self {
+        RepologyClient {
+            http,
+            limiter: RepologyLimiter::new(MIN_INTERVAL, DAILY_CAP, None),
+        }
+    }
+
+    pub fn with_limiter(http: &'a dyn HttpClient, limiter: RepologyLimiter) -> Self {
+        RepologyClient { http, limiter }
+    }
+
+    pub fn http(&self) -> &'a dyn HttpClient {
+        self.http
+    }
+
+    pub fn limiter(&self) -> &RepologyLimiter {
+        &self.limiter
+    }
+
+    pub fn get_project(&self, package: &str) -> Result<String, HttpError> {
+        // The permit is held across the GET and its response
+        // handling: a second request cannot start — and so cannot
+        // overlap the first — before the first's 429 is recorded.
+        let _permit = self.limiter.acquire()?;
+        let url = format!("{REPOLOGY_API}/project/{}", encode_path(package));
+        match self.http.get(&url) {
+            Ok(body) => Ok(body),
+            Err(error) if error.is_rate_limited() => {
+                self.limiter.record_rate_limited();
+                Err(error)
+            }
+            Err(error) => Err(error),
+        }
+    }
+}
+
+pub struct RepologyCollector<'a> {
+    client: RepologyClient<'a>,
+    dump: RepologyDump<'a>,
 }
 
 impl<'a> RepologyCollector<'a> {
-    /// A collector that paces requests to the Repology rate limit
-    /// (1 request per second).
+    /// A collector with its own limiter and a disabled dump
+    /// fallback (no state dir): the shape one-shot reads and
+    /// tests use.
     pub fn new(http: &'a dyn HttpClient) -> Self {
         RepologyCollector {
-            http,
-            min_interval: MIN_INTERVAL,
-            last_request: Cell::new(None),
+            client: RepologyClient::new(http),
+            dump: RepologyDump::new(http, None),
         }
     }
 
-    /// A collector with a custom minimum interval between requests (used
-    /// by the tests to disable pacing).
+    /// A collector with a custom minimum interval between requests
+    /// (used by the tests to disable pacing).
     pub fn with_interval(http: &'a dyn HttpClient, min_interval: Duration) -> Self {
         RepologyCollector {
-            http,
-            min_interval,
-            last_request: Cell::new(None),
+            client: RepologyClient::with_limiter(
+                http,
+                RepologyLimiter::new(min_interval, DAILY_CAP, None),
+            ),
+            dump: RepologyDump::new(http, None),
         }
     }
 
-    /// Sleep until `min_interval` has passed since the last request.
-    fn pace(&self) {
-        if let Some(last) = self.last_request.get() {
-            let elapsed = last.elapsed();
-            if elapsed < self.min_interval {
-                std::thread::sleep(self.min_interval - elapsed);
-            }
+    /// Share one limiter and one dump cache across collectors: the
+    /// sequential path builds a collector per package, and the
+    /// per-package collectors must pace and fall back through the
+    /// same handles as the template they came from.
+    pub fn with_shared(
+        http: &'a dyn HttpClient,
+        limiter: RepologyLimiter,
+        dump: RepologyDump<'a>,
+    ) -> Self {
+        RepologyCollector {
+            client: RepologyClient::with_limiter(http, limiter),
+            dump,
         }
-        self.last_request.set(Some(Instant::now()));
+    }
+
+    /// The shared handles, for the per-package collectors the
+    /// sequential path builds.
+    pub fn shared(&self) -> (RepologyLimiter, RepologyDump<'a>) {
+        (self.client.limiter.clone(), self.dump.clone())
+    }
+
+    /// Point this collector's limiter and dump fallback at a state
+    /// dir (beside the queue file): the daily count and the dump
+    /// cache live there, so both survive restarts.
+    pub fn with_state_dir(&mut self, dir: PathBuf) {
+        let http = self.client.http();
+        self.client =
+            RepologyClient::with_limiter(http, RepologyLimiter::production(Some(dir.clone())));
+        self.dump = RepologyDump::new(http, Some(dir));
     }
 }
 
@@ -183,17 +270,33 @@ impl<'a> Collector for RepologyCollector<'a> {
     }
 
     fn latest_version(&self, package: &str) -> Result<Option<Candidate>, HttpError> {
-        self.pace();
-        let url = format!("{REPOLOGY_API}/project/{}", encode_path(package));
-        // A 404 is a fact about Repology, not a loss: the project
-        // is unknown there. Only Repology and PyPI map a 404 to
-        // None — a 404 on Anitya or Distrowatch means the endpoint
-        // or table is gone, so it reads Lost (see
-        // `collect_outcomes`).
-        match self.http.get(&url) {
+        match self.client.get_project(package) {
             Ok(body) => parse_repology_response(&body),
-            Err(e) if e.is_not_found() => Ok(None),
-            Err(e) => Err(e),
+            // A 404 is a fact about Repology, not a loss: the project
+            // is unknown there. Only Repology and PyPI map a 404 to
+            // None — a 404 on Anitya or Distrowatch means the endpoint
+            // or table is gone, so it reads Lost (see
+            // `collect_outcomes`).
+            Err(error) if error.is_not_found() => Ok(None),
+            // The API failed after a real attempt (rate-limited,
+            // timed out, or otherwise unreadable): the daily dump
+            // is the fallback. A dump hit answers, a dump miss
+            // reads None, and a dump that cannot be used leaves
+            // the original API error standing — the dump never
+            // converts a failed read into a wrong answer. A 404
+            // above and a parse error (after a successful GET)
+            // never fall back.
+            Err(error)
+                if error.is_rate_limited()
+                    || error.is_timeout()
+                    || matches!(error, HttpError::Other(_)) =>
+            {
+                match self.dump.lookup(package) {
+                    Ok(candidate) => Ok(candidate),
+                    Err(_) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
         }
     }
 }
@@ -201,6 +304,7 @@ impl<'a> Collector for RepologyCollector<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     const FIXTURE: &str = r#"[
         {"repo": "opensuse_tumbleweed", "version": "1.9", "status": "outdated"},
@@ -425,5 +529,194 @@ mod tests {
         collector.latest_version("foo").unwrap();
         collector.latest_version("foo").unwrap();
         assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    #[test]
+    fn shared_handles_pace_across_collectors() {
+        // The sequential path builds a collector per package: two
+        // collectors from one template must pace through the same
+        // limiter, or the pace never engages across packages.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with(
+            "https://repology.org/api/v1/project/foo",
+            r#"[{"repo": "fedora_41", "version": "2.0", "status": "newest"}]"#,
+        );
+        let template = RepologyCollector::with_interval(&http, Duration::from_millis(100));
+        let (limiter, dump) = template.shared();
+        let second = RepologyCollector::with_shared(&http, limiter, dump);
+        let start = Instant::now();
+        template.latest_version("foo").unwrap();
+        second.latest_version("foo").unwrap();
+        // The second collector waits on the first's request.
+        assert!(start.elapsed() >= Duration::from_millis(90));
+    }
+
+    #[test]
+    fn rate_limited_api_falls_back_to_dump() {
+        // Seed today's dump so no download is needed: the API
+        // answer is irrelevant once it 429s.
+        use crate::collectors::repology_limiter::utc_today;
+        use crate::http::FakeHttpClient;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let sql = "COPY public.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
+        let compressed = zstd::stream::encode_all(sql.as_bytes(), 3).unwrap();
+        std::fs::write(dir.path().join("repology-dump.sql.zst"), &compressed).unwrap();
+        let meta = serde_json::json!({
+            "date": utc_today(),
+            "size": compressed.len(),
+        });
+        std::fs::write(
+            dir.path().join("repology-dump.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let http = FakeHttpClient::new().with_status(
+            "https://repology.org/api/v1/project/tmux",
+            429,
+            "slow down",
+        );
+        let mut collector = RepologyCollector::with_interval(&http, Duration::ZERO);
+        collector.with_state_dir(dir.path().to_path_buf());
+        let candidate = collector.latest_version("tmux").unwrap().unwrap();
+        assert_eq!(candidate.version, "3.8a");
+        assert!(candidate.multi_source);
+        // The seeded dump is the file used, not a re-download:
+        // the API 429 is the only GET.
+        assert_eq!(http.gets().len(), 1);
+    }
+
+    #[test]
+    fn forbidden_api_falls_back_to_dump() {
+        // Repology refuses the freshcrab User-Agent (403, measured
+        // live 2026-12-16 from two hosts): the API path is dead
+        // until the client name is unblocked, so a 403 must answer
+        // from the seeded dump, not fail the package.
+        use crate::collectors::repology_limiter::utc_today;
+        use crate::http::FakeHttpClient;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let sql = "COPY public.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
+        let compressed = zstd::stream::encode_all(sql.as_bytes(), 3).unwrap();
+        std::fs::write(dir.path().join("repology-dump.sql.zst"), &compressed).unwrap();
+        let meta = serde_json::json!({
+            "date": utc_today(),
+            "size": compressed.len(),
+        });
+        std::fs::write(
+            dir.path().join("repology-dump.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let http = FakeHttpClient::new().with_status(
+            "https://repology.org/api/v1/project/tmux",
+            403,
+            "forbidden",
+        );
+        let mut collector = RepologyCollector::with_interval(&http, Duration::ZERO);
+        collector.with_state_dir(dir.path().to_path_buf());
+        let candidate = collector.latest_version("tmux").unwrap().unwrap();
+        assert_eq!(candidate.version, "3.8a");
+        assert!(candidate.multi_source);
+        // The seeded dump is the file used, not a re-download:
+        // the API 403 is the only GET.
+        assert_eq!(http.gets().len(), 1);
+    }
+
+    #[test]
+    fn server_error_without_dump_returns_the_api_error_and_404_is_none() {
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new()
+            .with_status("https://repology.org/api/v1/project/tmux", 500, "boom")
+            .with_status("https://repology.org/api/v1/project/ghost", 404, "nope");
+        let collector = RepologyCollector::with_interval(&http, Duration::ZERO);
+        // No state dir, so the dump fallback is disabled: the 500
+        // surfaces as the original API error, and the 404 is a
+        // fact, not a loss.
+        assert!(collector.latest_version("tmux").is_err());
+        assert_eq!(collector.latest_version("ghost").unwrap(), None);
+    }
+
+    /// A client whose first GET waits for the test to release it:
+    /// the stalled first request the concurrency permit must hold
+    /// the second request behind.
+    struct GatedClient {
+        started: std::sync::atomic::AtomicUsize,
+        gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        body: String,
+    }
+
+    impl GatedClient {
+        fn new(gate: std::sync::mpsc::Receiver<()>, body: &str) -> Self {
+            GatedClient {
+                started: std::sync::atomic::AtomicUsize::new(0),
+                gate: std::sync::Mutex::new(Some(gate)),
+                body: body.to_string(),
+            }
+        }
+
+        fn started(&self) -> usize {
+            self.started.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl HttpClient for GatedClient {
+        fn get(&self, _url: &str) -> Result<String, HttpError> {
+            let n = self
+                .started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if n == 1 {
+                // The first GET stalls until the test releases it;
+                // the gate is taken out of the mutex first, so a
+                // second GET is never blocked on this lock — only on
+                // the limiter's permit.
+                if let Some(rx) = self.gate.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            Ok(self.body.clone())
+        }
+
+        fn post(
+            &self,
+            _url: &str,
+            _body: &str,
+            _auth: Option<(&str, &str)>,
+        ) -> Result<String, HttpError> {
+            Err(HttpError::Other("unused".to_string()))
+        }
+    }
+
+    #[test]
+    fn second_request_waits_for_stalled_first() {
+        // The CR: a request lasting over a second overlapped another
+        // before its 429 was recorded, because the limiter released
+        // its mutex before the GET. A stalled first request must hold
+        // the second behind it until the first finishes.
+        use std::sync::mpsc;
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let http = GatedClient::new(release_rx, "[]");
+        let limiter = RepologyLimiter::new(Duration::ZERO, 500, None);
+        std::thread::scope(|s| {
+            let first =
+                s.spawn(|| RepologyClient::with_limiter(&http, limiter.clone()).get_project("foo"));
+            // Wait until the first GET started: a test that passes
+            // over a GET that never stalled proves nothing.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while http.started() == 0 {
+                assert!(Instant::now() < deadline, "first GET never started");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let second =
+                s.spawn(|| RepologyClient::with_limiter(&http, limiter.clone()).get_project("bar"));
+            std::thread::sleep(Duration::from_millis(300));
+            // The second request never reached the client while the
+            // first was stalled: concurrency one holds.
+            assert_eq!(http.started(), 1);
+            assert!(!second.is_finished());
+            drop(release_tx);
+            assert!(first.join().unwrap().is_ok());
+            assert!(second.join().unwrap().is_ok());
+            assert_eq!(http.started(), 2);
+        });
     }
 }

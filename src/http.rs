@@ -9,11 +9,18 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io::Read;
 use std::sync::Mutex;
 use ureq::http::HeaderMap;
 use ureq::ResponseExt;
 
-pub const USER_AGENT: &str = "freshcrab/0.1 (https://github.com/scarabeusiv/freshcrab)";
+pub const USER_AGENT: &str = concat!(
+    "freshcrab/",
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("CARGO_PKG_REPOSITORY"),
+    ")"
+);
 
 /// Error from an HTTP request.
 ///
@@ -121,6 +128,55 @@ impl fmt::Display for HttpError {
 }
 
 impl std::error::Error for HttpError {}
+
+/// Total body size for a streamed download, from `Content-Range`
+/// (`bytes a-b/total`) when the server answered a range, else from
+/// `Content-Length` on a full response. None when neither header
+/// parses: on a range without `Content-Range`, `Content-Length` is
+/// the remaining length, not the total, so it must not be reported
+/// as one — the downloader treats the size as unknown instead.
+fn total_size(headers: &HeaderMap, ranged: bool) -> Option<u64> {
+    if ranged {
+        return headers
+            .get("content-range")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit('/').next())
+            .and_then(|total| total.trim().parse::<u64>().ok());
+    }
+    headers
+        .get("content-length")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+/// The served identity of a streamed download: the `ETag` when the
+/// server sends one, else `Last-Modified`, else the final URI after
+/// redirects when it differs from the requested URL (the dump's
+/// `latest` file redirects to a dated file, so the URI changes at
+/// the rollover too). The dump downloader records this with its
+/// partial file and restarts from zero when it changes, instead of
+/// splicing two different dumps together.
+fn stream_identity(response: &ureq::http::Response<ureq::Body>, url: &str) -> Option<String> {
+    let headers = response.headers();
+    headers
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get("last-modified")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_string)
+        })
+        .or_else(|| {
+            let uri = response.get_uri().to_string();
+            if uri != url {
+                Some(uri)
+            } else {
+                None
+            }
+        })
+}
 
 /// Map a ureq error to [`HttpError`] for an unauthenticated read:
 /// every failure is a plain failure, 401/403 included. A 429 is
@@ -524,6 +580,16 @@ pub fn bearer_auth_header(token: &str) -> String {
     format!("Bearer {token}")
 }
 
+/// A streamed GET: the body reader, the status, the total size
+/// when the server states it (`Content-Range` on a 206,
+/// `Content-Length` on a 200), and the served identity when the
+/// server states one (`ETag`, else `Last-Modified`, else the final
+/// URI after redirects). The dump download reads ~2.6 GB through
+/// this shape instead of loading the body into a String; the
+/// identity lets a resume tell today's dump from yesterday's
+/// after the 04:00 UTC rollover.
+pub type StreamedGet = (Box<dyn Read>, u16, Option<u64>, Option<String>);
+
 /// A synchronous HTTP client. Returns response bodies as strings.
 ///
 /// `get` is the unauthenticated read (collectors, the OBS public API).
@@ -540,6 +606,23 @@ pub trait HttpClient {
     }
 
     fn get(&self, url: &str) -> Result<String, HttpError>;
+
+    /// Stream a GET body without loading it into memory: the
+    /// Repology database dump is ~2.6 GB compressed and is parsed
+    /// in a stream, so it must never pass through `get` (which
+    /// reads the whole body into a String). `range_from` resumes a
+    /// partial download: `Some(offset)` sends `Range: bytes=offset-`
+    /// and the server answers 206, or 200 when it ignores ranges.
+    /// Returns the reader, the status, and the total size when the
+    /// server states it (`Content-Range` on a 206, `Content-Length`
+    /// on a 200). The default implementation refuses: a client
+    /// that cannot stream must say so instead of loading the body.
+    fn get_stream(&self, url: &str, range_from: Option<u64>) -> Result<StreamedGet, HttpError> {
+        let _ = (url, range_from);
+        Err(HttpError::Other(
+            "streaming reads are not supported by this client".to_string(),
+        ))
+    }
 
     /// A GET with HTTP Basic auth. The default implementation ignores
     /// the credentials and calls `get` (for fakes without an auth model);
@@ -695,12 +778,31 @@ impl PypiCacheStats {
     }
 }
 
+/// Total budget for one streamed transfer: the Repology dump is
+/// ~2.6 GB, so a healthy slower transfer runs far past the agent's
+/// 30 s global deadline. Six hours admits a sustained ~120 KB/s
+/// while still bounding a transfer that drips forever; a stall
+/// with no progress at all is bounded separately by
+/// [`STREAM_STALL_CAP`].
+const STREAM_TRANSFER_BUDGET: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Longest a streamed transfer may go without a single transport
+/// read completing: past this the read fails as a timeout instead
+/// of hanging the sweep on a stalled peer.
+const STREAM_STALL_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The real client, backed by ureq. Holds one agent (built once, with a
 /// 30s global timeout) so connections are reused across requests.
 pub struct UreqClient {
     agent: ureq::Agent,
     pypi: Mutex<HashMap<String, ValidatedBody>>,
     stats: Mutex<PypiCacheStats>,
+    /// Total budget for one streamed transfer (see
+    /// [`STREAM_TRANSFER_BUDGET`]).
+    stream_transfer_budget: std::time::Duration,
+    /// Longest a streamed transfer may go without progress (see
+    /// [`STREAM_STALL_CAP`]).
+    stream_stall_cap: std::time::Duration,
 }
 
 impl UreqClient {
@@ -708,6 +810,8 @@ impl UreqClient {
         UreqClient {
             pypi: Mutex::default(),
             stats: Mutex::default(),
+            stream_transfer_budget: STREAM_TRANSFER_BUDGET,
+            stream_stall_cap: STREAM_STALL_CAP,
             agent: ureq::Agent::config_builder()
                 .timeout_global(Some(std::time::Duration::from_secs(30)))
                 .build()
@@ -834,6 +938,31 @@ impl HttpClient for UreqClient {
             .map_err(map_body_read_error)
     }
 
+    fn get_stream(&self, url: &str, range_from: Option<u64>) -> Result<StreamedGet, HttpError> {
+        let mut request = self.agent.get(url).header("User-Agent", USER_AGENT);
+        if let Some(from) = range_from {
+            request = request.header("Range", format!("bytes={from}-"));
+        }
+        // Streams carry their own timeouts, not the agent's 30 s
+        // global deadline: a multi-GB dump transfer runs far past
+        // it, so this request replaces it with the stream transfer
+        // budget, and each transport read is bounded by the stall
+        // cap — a slow progressing body completes, a stalled one
+        // fails as a timeout instead of hanging the sweep.
+        let response = request
+            .config()
+            .timeout_global(Some(self.stream_transfer_budget))
+            .timeout_per_read(Some(self.stream_stall_cap))
+            .build()
+            .call()
+            .map_err(map_ureq_error)?;
+        let status = response.status().as_u16();
+        let total = total_size(response.headers(), range_from.is_some());
+        let identity = stream_identity(&response, url);
+        let reader = response.into_body().into_reader();
+        Ok((Box::new(reader), status, total, identity))
+    }
+
     fn get_auth(&self, url: &str, username: &str, password: &str) -> Result<String, HttpError> {
         let resp = self
             .agent
@@ -918,6 +1047,14 @@ impl HttpClient for UreqClient {
 #[derive(Default)]
 pub struct FakeHttpClient {
     responses: HashMap<String, (u16, String)>,
+    /// Byte bodies for `get_stream` tests: a zstd dump fixture is
+    /// not valid UTF-8, so it cannot live in `responses` (String).
+    bytes_responses: HashMap<String, (u16, Vec<u8>)>,
+    /// Served identities for `get_stream` tests (`ETag` /
+    /// `Last-Modified` / final URI): the dump downloader records
+    /// the identity with its partial file and restarts when it
+    /// changes.
+    stream_identities: HashMap<String, String>,
     post_responses: HashMap<String, (u16, String)>,
     put_responses: HashMap<String, (u16, String)>,
     delete_responses: HashMap<String, (u16, String)>,
@@ -963,6 +1100,24 @@ impl FakeHttpClient {
     pub fn with_status(mut self, url: &str, status: u16, body: &str) -> Self {
         self.responses
             .insert(url.to_string(), (status, body.to_string()));
+        self
+    }
+
+    /// Add a canned byte response for `get_stream` to `url`: the
+    /// dump download serves bytes, and a zstd fixture is not valid
+    /// UTF-8, so it cannot be canned with `with` / `with_status`.
+    pub fn with_bytes(mut self, url: &str, status: u16, body: Vec<u8>) -> Self {
+        self.bytes_responses.insert(url.to_string(), (status, body));
+        self
+    }
+
+    /// Serve an identity with a streamed response for `get_stream`
+    /// to `url`: the dump downloader records it with the partial
+    /// file, so a test can serve a different dump under a different
+    /// identity and pin the rollover restart.
+    pub fn with_stream_identity(mut self, url: &str, identity: &str) -> Self {
+        self.stream_identities
+            .insert(url.to_string(), identity.to_string());
         self
     }
 
@@ -1215,6 +1370,50 @@ impl HttpClient for FakeHttpClient {
         self.stall_if_stalled(url);
         self.gets.lock().unwrap().push(url.to_string());
         canned(&self.responses, url, "no canned response", false)
+    }
+
+    fn get_stream(&self, url: &str, range_from: Option<u64>) -> Result<StreamedGet, HttpError> {
+        self.stall_if_stalled(url);
+        self.gets.lock().unwrap().push(url.to_string());
+        // The status mapping mirrors `canned`, so a test that cans a
+        // 429 exercises the same variant production reads — but the
+        // body stays bytes: a dump fixture is not UTF-8 text.
+        let (status, bytes): (u16, &[u8]) =
+            if let Some((status, body)) = self.bytes_responses.get(url) {
+                (*status, body)
+            } else if let Some((status, body)) = self.responses.get(url) {
+                (*status, body.as_bytes())
+            } else {
+                return Err(HttpError::Other(format!("no canned response for {url}")));
+            };
+        match status {
+            200..=299 => {
+                let total = bytes.len() as u64;
+                let identity = self.stream_identities.get(url).cloned();
+                match range_from {
+                    None => Ok((
+                        Box::new(std::io::Cursor::new(bytes.to_vec())),
+                        status,
+                        Some(total),
+                        identity,
+                    )),
+                    Some(from) if from < total => Ok((
+                        Box::new(std::io::Cursor::new(bytes[from as usize..].to_vec())),
+                        206,
+                        Some(total),
+                        identity,
+                    )),
+                    Some(_) => Err(HttpError::Other(format!("http status: 416 for {url}"))),
+                }
+            }
+            404 => Err(HttpError::NotFound(format!(
+                "http status: {status} for {url}"
+            ))),
+            429 => Err(HttpError::RateLimited(format!(
+                "http status: {status} for {url}"
+            ))),
+            _ => Err(HttpError::Other(format!("http status: {status} for {url}"))),
+        }
     }
 
     fn get_auth(&self, url: &str, username: &str, password: &str) -> Result<String, HttpError> {
@@ -1476,6 +1675,23 @@ impl geectl::http::HttpClient for FakeHttpClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn user_agent_carries_version_and_repository() {
+        // #750: the watcher was refused 403 by DistroWatch with a stale
+        // version and the old repository URL — and the same stale
+        // agent went to Repology, whose terms require a descriptive
+        // agent naming the client. The agent is built from the
+        // manifest, so it cannot go stale again.
+        assert_eq!(
+            USER_AGENT,
+            format!(
+                "freshcrab/{} (https://github.com/geckonia/freshcrab)",
+                env!("CARGO_PKG_VERSION")
+            )
+        );
+        assert!(!USER_AGENT.contains("scarabeusiv"));
+    }
 
     /// Bound for I/O on a socket a scripted test server accepted:
     /// the 10 s matches the accept loop's missing-request guard.
@@ -1912,6 +2128,175 @@ mod tests {
         assert!(requests[3].contains("if-modified-since: sun, 06 nov 1994 08:49:37 gmt"));
         assert!(!requests[4].contains("if-"));
         assert!(!requests[5].contains("if-"));
+    }
+
+    #[test]
+    fn get_stream_reads_total_and_identity_from_headers() {
+        // The real client's header plumbing: a 206 carries the
+        // total in Content-Range and the identity in ETag; a 200
+        // carries the total in Content-Length and the identity
+        // falls back to Last-Modified. The dump downloader trusts
+        // both, so they are pinned against a live local server,
+        // not just through the Fake.
+        use std::io::Read;
+        scripted_gets(
+            &[
+                "206 Partial Content\r\nContent-Range: bytes 10-19/100\r\nETag: \"dump-a\"\r\n\r\n0123456789",
+                "200 OK\r\nContent-Length: 5\r\nLast-Modified: Wed, 16 Dec 2026 04:10:20 GMT\r\n\r\nhello",
+            ],
+            |client, url| {
+                let (mut reader, status, total, identity) =
+                    client.get_stream(url, Some(10)).unwrap();
+                assert_eq!(status, 206);
+                assert_eq!(total, Some(100));
+                assert_eq!(identity.as_deref(), Some("\"dump-a\""));
+                let mut body = String::new();
+                reader.read_to_string(&mut body).unwrap();
+                assert_eq!(body, "0123456789");
+                let (mut reader, status, total, identity) =
+                    client.get_stream(url, None).unwrap();
+                assert_eq!(status, 200);
+                assert_eq!(total, Some(5));
+                assert_eq!(
+                    identity.as_deref(),
+                    Some("Wed, 16 Dec 2026 04:10:20 GMT")
+                );
+                let mut body = String::new();
+                reader.read_to_string(&mut body).unwrap();
+                assert_eq!(body, "hello");
+            },
+        );
+    }
+
+    /// Like [`scripted_gets_timed`], but the server drips one body
+    /// in chunks with a delay before each chunk, so a slow
+    /// progressing transfer (or a stalled one) can be pinned
+    /// against the real client: the agent carries `agent_timeout`
+    /// as its global timeout, the stream path carries
+    /// `stream_budget` as its total budget and `stall_cap` as its
+    /// per-read stall bound.
+    fn scripted_drip_get(
+        head: &str,
+        chunks: &[(&[u8], std::time::Duration)],
+        agent_timeout: Option<std::time::Duration>,
+        stream_budget: std::time::Duration,
+        stall_cap: std::time::Duration,
+        run: impl FnOnce(&UreqClient, &str),
+    ) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/pkg", listener.local_addr().unwrap());
+        std::thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                listener.set_nonblocking(true).unwrap();
+                let start = std::time::Instant::now();
+                let deadline = start + ACCEPTED_SOCKET_TIMEOUT;
+                let mut socket = accept_with_deadline(&listener);
+                let _request = read_request_headers(&socket, deadline, ACCEPTED_SOCKET_TIMEOUT);
+                let _ = socket.write_all(head.as_bytes());
+                let _ = socket.flush();
+                for (chunk, delay) in chunks {
+                    std::thread::sleep(*delay);
+                    let _ = socket.write_all(chunk);
+                    let _ = socket.flush();
+                }
+            });
+            let client = UreqClient {
+                agent: ureq::Agent::config_builder()
+                    .proxy(None)
+                    .timeout_global(agent_timeout)
+                    .build()
+                    .into(),
+                stream_transfer_budget: stream_budget,
+                stream_stall_cap: stall_cap,
+                ..UreqClient::new()
+            };
+            run(&client, &url);
+            server.join().unwrap();
+        });
+    }
+
+    #[test]
+    fn get_stream_slow_progressing_body_survives_agent_global_timeout() {
+        // The CR: the dump's multi-GB body shared the agent's 30 s
+        // global deadline, so a healthy slower transfer timed out
+        // inside io::copy. The stream path carries its own total
+        // budget: a body that keeps progressing — each chunk inside
+        // the stall cap — completes even past the agent's deadline.
+        // The agent timeout is 1 s here so the test need not wait
+        // out the production 30 s; the drip takes ~2 s.
+        use std::io::Read;
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n";
+        let chunks: &[(&[u8], std::time::Duration)] = &[
+            (b"aa", std::time::Duration::from_millis(0)),
+            (b"bb", std::time::Duration::from_millis(350)),
+            (b"cc", std::time::Duration::from_millis(350)),
+            (b"dd", std::time::Duration::from_millis(350)),
+            (b"ee", std::time::Duration::from_millis(350)),
+            (b"ff", std::time::Duration::from_millis(350)),
+        ];
+        scripted_drip_get(
+            head,
+            chunks,
+            Some(std::time::Duration::from_secs(1)),
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(1),
+            |client, url| {
+                let (mut reader, status, total, _) = client.get_stream(url, None).unwrap();
+                assert_eq!(status, 200);
+                assert_eq!(total, Some(12));
+                let mut body = String::new();
+                reader.read_to_string(&mut body).unwrap();
+                assert_eq!(body, "aabbccddeeff");
+            },
+        );
+    }
+
+    #[test]
+    fn get_stream_stalled_body_times_out() {
+        // The control: a body that stops progressing fails on the
+        // stall cap instead of hanging the sweep — or, on the old
+        // code, succeeding once the peer resumes. The agent carries
+        // no global timeout here, so only the stall cap can fail
+        // the read; the gap (3 s) is past it (1 s) and the read
+        // must fail well before the peer resumes.
+        use std::io::Read;
+        let head = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\n";
+        let chunks: &[(&[u8], std::time::Duration)] = &[
+            (b"aa", std::time::Duration::from_millis(0)),
+            (b"bb", std::time::Duration::from_secs(3)),
+        ];
+        scripted_drip_get(
+            head,
+            chunks,
+            None,
+            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(1),
+            |client, url| {
+                let (mut reader, status, _, _) = client.get_stream(url, None).unwrap();
+                assert_eq!(status, 200);
+                let start = std::time::Instant::now();
+                let mut body = String::new();
+                let error = reader.read_to_string(&mut body).unwrap_err();
+                // The body reader wraps the ureq error in an io
+                // error with kind Other, so the timeout is read off
+                // the inner error, not the kind.
+                let is_timeout = error.get_ref().is_some_and(|inner| {
+                    inner
+                        .downcast_ref::<ureq::Error>()
+                        .is_some_and(|e| matches!(e, ureq::Error::Timeout(_)))
+                });
+                assert!(
+                    is_timeout,
+                    "stalled read failed with {error:?}, not a timeout"
+                );
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(2),
+                    "stalled read took {:?}, past the 1 s stall cap",
+                    start.elapsed()
+                );
+            },
+        );
     }
 
     #[test]

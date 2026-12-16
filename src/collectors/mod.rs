@@ -45,6 +45,8 @@ pub mod anitya;
 pub mod distrowatch;
 pub mod pypi;
 pub mod repology;
+pub mod repology_dump;
+pub mod repology_limiter;
 pub mod upstream;
 
 /// A candidate version from one collector.
