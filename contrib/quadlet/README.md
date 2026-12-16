@@ -69,8 +69,10 @@ systemctl --user enable --now freshcrab-update.timer
 The dashboard is at `http://127.0.0.1:8080` on the host: the unit
 runs on the host network, which is what makes the loopback-bound
 dashboard reachable. That address assumes the default loopback
-`ui_bind` — a configured `ui_bind` moves the dashboard to that
-address instead — and the network is the unit's choice, not the
+`ui_bind` — a configured `ui_bind` moves the dashboard: a specific
+address is reachable at that address, while a wildcard (`0.0.0.0` or
+`::`) listens on all interfaces and is reached at a host address
+with the configured `ui_port` — and the network is the unit's choice, not the
 image's: the image alone runs on its own loopback.
 
 The timer is enabled deliberately: unlike the skill's timer, which

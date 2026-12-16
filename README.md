@@ -92,8 +92,10 @@ host. The image alone does not choose the network: run without
 `--network host` (or the shipped Quadlet unit's `Network=host`) and the
 dashboard stays on the container's own loopback. The
 `http://127.0.0.1:8080` address also assumes the default loopback
-`ui_bind` — a configured `ui_bind` moves the dashboard to that address
-instead. Full detail — credentials, mounts, and the observer budget a
+`ui_bind` — a configured `ui_bind` moves the dashboard: a specific
+address is reachable at that address, while a wildcard (`0.0.0.0` or
+`::`) listens on all interfaces and is reached at a host address
+with the configured `ui_port`. Full detail — credentials, mounts, and the observer budget a
 live run needs — is in `docs/runbook.md` (Run the container).
 
 Build the image and run the watcher in report-only mode:

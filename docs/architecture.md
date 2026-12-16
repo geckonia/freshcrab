@@ -1041,8 +1041,10 @@ every value is labelled store-read.
   (`--network host`, or `Network=host` in the shipped Quadlet
   unit), so the host's loopback reaches the daemon's
   loopback-bound server — with the default loopback `ui_bind`;
-  a configured `ui_bind` moves the server to that address
-  instead. A published port (`-p`) cannot reach it: the forward
+  a configured `ui_bind` moves the server: a specific address is
+  reachable at that address, while a wildcard (`0.0.0.0` or `::`)
+  listens on all interfaces and is reached at a host address with
+  the configured `ui_port`. A published port (`-p`) cannot reach it: the forward
   lands on the container's own address, where nothing listens.
 - Routes: `GET /` (the dashboard page), `GET /api/queue` (the same
   list as JSON), `GET /item?...` and `GET /api/item?...` (one item
