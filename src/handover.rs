@@ -470,18 +470,20 @@ fn substitute_brief_tokens_once(text: &str, values: &[(&str, &str)]) -> String {
         let after_open = &rest[start + 1..];
         // A `<` before the next `>` is literal text, not the start
         // of a token: resume scanning at the nested delimiter so
-        // a literal `<` cannot swallow the token after it.
-        if let (Some(nested), Some(close)) = (after_open.find('<'), after_open.find('>')) {
-            if nested < close {
-                out.push_str(&rest[..=start]);
-                rest = after_open;
-                continue;
-            }
-        }
-        let Some(end) = after_open.find('>') else {
+        // a literal `<` cannot swallow the token after it. Scan
+        // once for the next delimiter of either kind: for a run of
+        // openers the scan stops at the immediately following `<`,
+        // so the run costs one short scan per opener instead of a
+        // full scan to the `>` each time (quadratic).
+        let Some(delim) = after_open.bytes().position(|b| b == b'<' || b == b'>') else {
             break;
         };
-        let name = &after_open[..end];
+        if after_open.as_bytes()[delim] == b'<' {
+            out.push_str(&rest[..=start]);
+            rest = after_open;
+            continue;
+        }
+        let name = &after_open[..delim];
         out.push_str(&rest[..start]);
         if let Some((_, value)) = values.iter().find(|(n, _)| *n == name) {
             out.push_str(value);
@@ -490,7 +492,7 @@ fn substitute_brief_tokens_once(text: &str, values: &[(&str, &str)]) -> String {
             out.push_str(name);
             out.push('>');
         }
-        rest = &after_open[end + 1..];
+        rest = &after_open[delim + 1..];
     }
     out.push_str(rest);
     out
@@ -2828,6 +2830,7 @@ mod tests {
             "/srv/freshcrab/queue ## Steps (in order).json",
             "/srv/freshcrab/queue ## Muse variant.json",
             "/srv/freshcrab/queue ## External variant.json",
+            "/srv/freshcrab/queue o'brien.json",
         ] {
             let brief = render_muse_brief(
                 WORKER_BRIEF_MD,
@@ -2838,8 +2841,15 @@ mod tests {
                 queue_path,
             )
             .unwrap();
+            // The heartbeat command carries the queue path
+            // escaped for the shell, never raw: an apostrophe in
+            // the path must stay one argument (same pattern as the
+            // external renderer's section-resolution test).
             assert!(
-                brief.contains(&format!("--queue '{queue_path}' --live heartbeat")),
+                brief.contains(&format!(
+                    "--queue '{}' --live heartbeat",
+                    escape_shell_single_quotes(queue_path),
+                )),
                 "{brief}"
             );
             assert!(brief.contains("Hand the filing over — you never file in this run"));
@@ -2900,6 +2910,14 @@ mod tests {
             "a <step> b"
         );
         assert_eq!(substitute_brief_tokens_once("a < b", &values), "a < b");
+        // A run of openers is all literal: every opener in the
+        // run precedes the token, so only the final `<worktree>`
+        // substitutes.
+        let run = "<".repeat(64);
+        assert_eq!(
+            substitute_brief_tokens_once(&format!("{run}<worktree>"), &values),
+            format!("{run}/srv/wt")
+        );
         assert_eq!(
             substitute_brief_tokens_once("<worktree>", &[("worktree", "<queue-path>")]),
             "<queue-path>"
@@ -3721,13 +3739,17 @@ always `null`
         let cwd = std::env::current_dir().unwrap();
         assert_eq!(back.config_path, cwd.join("config.yaml").to_str().unwrap());
         assert_eq!(back.queue_path, cwd.join("queue.json").to_str().unwrap());
-        // The heartbeat line carries the absolute paths: the
-        // relative CLI defaults were absolutized to the daemon's
-        // cwd. The quoting itself is pinned through the renderer
-        // tests, not the escaping helper.
+        // The heartbeat line carries the absolute paths,
+        // escaped for the shell: the relative CLI defaults were
+        // absolutized to the daemon's cwd. The raw field
+        // assertions above pin the literal paths; the command
+        // expectation uses the escaped form. Apostrophe coverage
+        // lives in the renderer's quoting tests, not here: these
+        // paths come from the daemon cwd.
         assert!(back.brief_text.contains(&format!(
             "freshcrab --config '{}' --queue '{}' --live heartbeat",
-            back.config_path, back.queue_path,
+            escape_shell_single_quotes(&back.config_path),
+            escape_shell_single_quotes(&back.queue_path),
         )));
     }
 
@@ -3887,6 +3909,10 @@ always `null`
                 "/srv/freshcrab/config.yaml",
                 "/srv/freshcrab/queue ## Muse variant.json",
             ),
+            (
+                "/srv/freshcrab/config.yaml",
+                "/srv/freshcrab/queue o'brien.json",
+            ),
         ] {
             let brief = render_external_brief(
                 WORKER_BRIEF_MD,
@@ -3898,9 +3924,15 @@ always `null`
                 queue_path,
             )
             .unwrap();
+            // The heartbeat command carries the paths escaped
+            // for the shell, never raw: an apostrophe in either
+            // path must stay one argument (same pattern as the
+            // absolutize test above).
             assert!(
                 brief.contains(&format!(
-                    "--config '{config_path}' --queue '{queue_path}' --live heartbeat"
+                    "--config '{}' --queue '{}' --live heartbeat",
+                    escape_shell_single_quotes(config_path),
+                    escape_shell_single_quotes(queue_path),
                 )),
                 "{brief}"
             );
