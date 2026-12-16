@@ -2107,40 +2107,19 @@ fn route(
         if request.method != "POST" {
             return Response::method_not_allowed_post(json);
         }
-        return handle_priority(
-            request,
-            snapshot,
-            queue,
-            config,
-            config_path,
-            remote,
-        );
+        return handle_priority(request, snapshot, queue, config, config_path, remote);
     }
     if request.path == "/api/decide" {
         if request.method != "POST" {
             return Response::method_not_allowed_post(json);
         }
-        return handle_decide(
-            request,
-            queue,
-            published,
-            config,
-            dry_run_override,
-            remote,
-        );
+        return handle_decide(request, queue, published, config, dry_run_override, remote);
     }
     if request.path == "/api/review-decide" {
         if request.method != "POST" {
             return Response::method_not_allowed_post(json);
         }
-        return handle_review_decide(
-            request,
-            queue,
-            published,
-            config,
-            dry_run_override,
-            remote,
-        );
+        return handle_review_decide(request, queue, published, config, dry_run_override, remote);
     }
     if request.method != "GET" {
         return Response::method_not_allowed(json);
@@ -4850,14 +4829,8 @@ mod tests {
         remote: Option<SocketAddr>,
     ) -> Response {
         let (queue, dir) = live_queue_for(live_entries, live_records);
-        let response = route_priority_on_queue(
-            request,
-            snapshot,
-            &queue,
-            config,
-            config_path,
-            remote,
-        );
+        let response =
+            route_priority_on_queue(request, snapshot, &queue, config, config_path, remote);
         drop(queue);
         drop(dir);
         response
