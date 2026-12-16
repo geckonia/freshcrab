@@ -7379,7 +7379,7 @@ mod tests {
         Observer::initialize(&settings, queue.to_str().unwrap(), &DryRun::new(false)).unwrap()
     }
 
-    fn observer_dir() -> tempfile::TempDir {
+    fn observer_dir() -> crate::test_support::TestTempDir {
         crate::test_support::test_tempdir().unwrap()
     }
 

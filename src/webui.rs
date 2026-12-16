@@ -4811,7 +4811,7 @@ mod tests {
     fn live_queue_for(
         entries: &[QueueEntry],
         records: &[ReviewRecord],
-    ) -> (Mutex<Queue>, tempfile::TempDir) {
+    ) -> (Mutex<Queue>, crate::test_support::TestTempDir) {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
@@ -4868,7 +4868,7 @@ mod tests {
         body: &str,
         initial: &str,
         remote: Option<SocketAddr>,
-    ) -> (Response, String, tempfile::TempDir) {
+    ) -> (Response, String, crate::test_support::TestTempDir) {
         let snapshot = canned_snapshot();
         post_priority_on_temp_config_with_live(
             body,
@@ -4891,7 +4891,7 @@ mod tests {
         live_entries: &[QueueEntry],
         live_records: &[ReviewRecord],
         remote: Option<SocketAddr>,
-    ) -> (Response, String, tempfile::TempDir) {
+    ) -> (Response, String, crate::test_support::TestTempDir) {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, initial).unwrap();
@@ -6138,7 +6138,11 @@ mod tests {
     /// on `default`) — plus the temp dir that owns the queue
     /// file, so the tests can re-read it and prove the decision
     /// persisted.
-    fn decide_test_queue() -> (Mutex<Queue>, tempfile::TempDir, std::path::PathBuf) {
+    fn decide_test_queue() -> (
+        Mutex<Queue>,
+        crate::test_support::TestTempDir,
+        std::path::PathBuf,
+    ) {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
@@ -6637,7 +6641,11 @@ mod tests {
     /// A UiState around the decide-test queue, seeded from the
     /// live queue and observer like the daemon seeds at startup:
     /// the publication the decide-refresh tests read back.
-    fn decide_test_state() -> (Arc<UiState>, tempfile::TempDir, std::path::PathBuf) {
+    fn decide_test_state() -> (
+        Arc<UiState>,
+        crate::test_support::TestTempDir,
+        std::path::PathBuf,
+    ) {
         let (queue, dir, path) = decide_test_queue();
         let observer = test_observer(path.to_str().unwrap());
         let state = Arc::new(UiState {
