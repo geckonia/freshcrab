@@ -79,8 +79,10 @@ libc = "0.2"
 # (src/handover.rs): the crate forbids `unsafe` code, so the raw
 # libc calls are out and rustix is what buys `openat`/`O_NOFOLLOW`
 # without them. Already in the lock via tempfile, so this adds no
-# new transitive dependency; only the `fs` feature is enabled.
-rustix = { version = "1", features = ["fs"] }
+# new transitive dependency. The `process` feature buys the
+# pid-existence probe for the test-temp sweep (src/test_support.rs);
+# it adds no new crate (linux-raw-sys is already in the lock).
+rustix = { version = "1", features = ["fs", "process"] }
 # RFC 3339 timestamps (GitHub `published_at`): time's parser replaces
 # the hand-rolled parser in src/version.rs, and the status view
 # formats cycle times with it. Default features are off; only

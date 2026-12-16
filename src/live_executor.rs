@@ -2057,7 +2057,11 @@ mod tests {
             .unwrap();
         assert_eq!(execution, Execution::Planned);
         assert!(spawned.borrow().is_empty());
-        assert!(dir.path().read_dir().unwrap().next().is_none());
+        assert!(
+            crate::test_support::test_tempdir_unowned_entry_names(dir.path())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2073,7 +2077,11 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("not configured"), "{err}");
         assert!(spawned.borrow().is_empty());
-        assert!(dir.path().read_dir().unwrap().next().is_none());
+        assert!(
+            crate::test_support::test_tempdir_unowned_entry_names(dir.path())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2099,7 +2107,11 @@ mod tests {
                 .unwrap_err();
             assert!(err.contains("backend opencode"), "{err}");
             assert!(spawned.borrow().is_empty());
-            assert!(dir.path().read_dir().unwrap().next().is_none());
+            assert!(
+                crate::test_support::test_tempdir_unowned_entry_names(dir.path())
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
@@ -2130,7 +2142,11 @@ mod tests {
                 "{field}: {err}"
             );
             assert!(spawned.borrow().is_empty());
-            assert!(dir.path().read_dir().unwrap().next().is_none());
+            assert!(
+                crate::test_support::test_tempdir_unowned_entry_names(dir.path())
+                    .unwrap()
+                    .is_empty()
+            );
         }
     }
 
@@ -2151,7 +2167,11 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("must be absolute"), "{err}");
         assert!(spawned.borrow().is_empty());
-        assert!(dir.path().read_dir().unwrap().next().is_none());
+        assert!(
+            crate::test_support::test_tempdir_unowned_entry_names(dir.path())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2171,7 +2191,11 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("must not contain ':'"), "{err}");
         assert!(spawned.borrow().is_empty());
-        assert!(dir.path().read_dir().unwrap().next().is_none());
+        assert!(
+            crate::test_support::test_tempdir_unowned_entry_names(dir.path())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2524,7 +2548,11 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("lock gone"), "{err}");
         assert!(spawned.borrow().is_empty());
-        assert!(dir.path().read_dir().unwrap().next().is_none());
+        assert!(
+            crate::test_support::test_tempdir_unowned_entry_names(dir.path())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -2551,12 +2579,8 @@ mod tests {
         // The brief and context stay behind: inert files, the
         // dispatcher escalates the item and a later leaf
         // reclaims the workdir.
-        let mut entries: Vec<_> = dir
-            .path()
-            .read_dir()
-            .unwrap()
-            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-            .collect();
+        let mut entries =
+            crate::test_support::test_tempdir_unowned_entry_names(dir.path()).unwrap();
         entries.sort();
         assert_eq!(entries.len(), 1);
         let workdir = dir.path().join(&entries[0]);

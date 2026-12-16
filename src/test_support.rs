@@ -9,6 +9,7 @@ use crate::obs_gateway::ObsGateway;
 use crate::queue::Queue;
 #[cfg(test)]
 use crate::sources::HostTokens;
+use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::{GiteaMaintenanceBranchOptions, GiteaMaintenanceBranchResult, PoolResolution};
 use geectl::maintainership::Maintainership;
@@ -100,27 +101,766 @@ pub(crate) fn token_map(host: &str, token: &str) -> HostTokens {
 /// process: the shared path helpers embed the pid, a counter, the
 /// clock, and the thread id, and the tempdir helper gets a fresh
 /// random name from tempfile, so parallel test binaries sharing this
-/// root cannot collide. Falls back to the system temp dir when the
-/// target dir cannot hold new files, so a read-only checkout still
-/// runs; panics when neither dir can hold new files.
+/// root cannot collide. The first use in a process sweeps the root
+/// (`sweep_stale_test_tmp`): subdirs whose owner is proven gone are
+/// removed — the ownership lock held for the run
+/// (`TEST_TMP_OWNERSHIP_LOCK`) is acquirable and the age rules are
+/// met — so one run's files do not pile up across runs. Only the
+/// verified worktree root is swept — never the shared system-temp
+/// fallback, and never a root with a symlinked component. The sweep
+/// only ever removes a directory freshcrab itself marked when it
+/// created it (see `TEST_TMP_OWNERSHIP_MARKER`), and never one whose
+/// lock is still held, however old it is: a marked directory with no
+/// lock file is never reaped either — the lock is created before the
+/// marker is published, so a visible marker without a lock means a
+/// creator that has not finished, or a planted entry. An unknown
+/// entry — a legacy file, a foreign directory, a bare numeric
+/// prefix — is left alone, however old it is. Falls back to the
+/// system temp dir when the target dir cannot hold new files, so a
+/// read-only checkout still runs; panics when neither dir can hold
+/// new files.
 pub fn test_tmp_root() -> std::path::PathBuf {
     static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
-        let root = cargo_target_dir().join("test-tmp");
-        if dir_is_writable(&root) {
-            return root;
+        let (root, trusted) = resolve_test_tmp_root();
+        if trusted {
+            sweep_stale_test_tmp(&root);
         }
-        let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
-        if dir_is_writable(&fallback) {
-            return fallback;
-        }
-        panic!(
-            "test temp root cannot be created: neither {} nor {} holds new files",
-            root.display(),
-            fallback.display()
-        );
+        root
     })
     .clone()
+}
+
+/// Pick the test-temp root: the worktree target dir when it can hold
+/// new files and is a real directory at every component, else the
+/// shared system-temp fallback. The flag says whether the root is
+/// trusted enough to sweep: only the verified worktree root is
+/// swept, never the shared fallback — a shared, predictable
+/// directory may hold entries that are not ours. Ancestors are
+/// checked before anything is created: `create_dir_all` follows an
+/// existing symlinked parent, so creating first and checking trust
+/// after would already have made a directory inside the linked
+/// tree. The writability probe (`dir_is_writable`) is what refuses
+/// a pre-existing read-only dir — `create_dir_all` alone succeeds
+/// for one — so a read-only checkout falls back instead of caching
+/// a root nothing can be written under.
+fn resolve_test_tmp_root() -> (std::path::PathBuf, bool) {
+    resolve_test_tmp_root_for(&cargo_target_dir().join("test-tmp"))
+}
+
+/// The root selection with an explicit worktree root, so tests can
+/// pin the trust and fallback rules without pointing
+/// `CARGO_TARGET_DIR` at a fixture.
+fn resolve_test_tmp_root_for(worktree: &Path) -> (std::path::PathBuf, bool) {
+    if existing_ancestors_are_real_dirs(worktree)
+        && dir_is_writable(worktree)
+        && is_trusted_test_tmp_root(worktree)
+    {
+        return (worktree.to_path_buf(), true);
+    }
+    let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
+    let base = test_tmp_fallback_base(&fallback);
+    if dir_is_writable(&base) {
+        return (base, false);
+    }
+    panic!(
+        "test temp root cannot be created: neither {} nor {} holds new files",
+        worktree.display(),
+        fallback.display()
+    );
+}
+
+/// The shared system-temp fallback base: the fallback dir when its
+/// ancestors are real directories, else the system temp dir itself.
+/// The ancestor check gates creating the fallback dir, but an
+/// already-existing fallback through a symlinked parent would still
+/// be used as the base — and the own dir created inside the linked
+/// tree — so a refused fallback falls through to the system temp dir
+/// instead.
+fn test_tmp_fallback_base(fallback: &Path) -> std::path::PathBuf {
+    let system_temp = std::env::temp_dir();
+    if existing_ancestors_are_real_dirs(fallback) {
+        let _ = std::fs::create_dir_all(fallback);
+        fallback.to_path_buf()
+    } else {
+        system_temp
+    }
+}
+
+/// Whether every component of `path` that already exists is a real
+/// directory: a symlinked component anywhere on the path refuses the
+/// path, while a component that does not exist yet is fine —
+/// creating it makes a real directory. This only stops
+/// `create_dir_all` from creating through a pre-existing link; the
+/// caller still verifies the whole path after creation
+/// (`is_trusted_test_tmp_root`), which gates use against a component
+/// swapped in between the check and the creation.
+fn existing_ancestors_are_real_dirs(path: &Path) -> bool {
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if !meta.is_dir() {
+                    return false;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Whether `path` is a trusted test-temp root: a real directory at
+/// every component, not a symlink anywhere on the path. Checking
+/// only the last component cannot see a symlinked parent: with
+/// `target` pointing at a shared build directory, `test-tmp` is a
+/// real directory under it, yet the sweep would list — and remove
+/// from — another tree. A root with a symlinked component is never
+/// swept and never used as a base.
+fn is_trusted_test_tmp_root(path: &Path) -> bool {
+    // symlink_metadata does not follow links, so is_dir() is true
+    // only for a real directory — never for a symlink to one.
+    // Every ancestor is checked, not just the path itself: the
+    // empty ancestor terminating a relative path carries no
+    // component and is skipped.
+    for ancestor in path.ancestors() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        if !std::fs::symlink_metadata(ancestor)
+            .map(|meta| meta.is_dir())
+            .unwrap_or(false)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// The marker file freshcrab writes inside every test-temp dir it
+/// creates (`test_tempdir`): the sweep only ever removes a directory
+/// carrying this marker, so a name or an age alone never qualifies a
+/// directory for removal. The marker is a plain empty file, never a
+/// symlink — a link wearing the name proves nothing. The marker is
+/// published only after the ownership lock is taken (see
+/// `mark_test_tmp_dir_owned_locked`): a visible marker without a
+/// lock file means a creator that has not finished, and the sweep
+/// never reaps such a directory.
+const TEST_TMP_OWNERSHIP_MARKER: &str = ".freshcrab-owned";
+
+/// The lock file freshcrab holds inside every test-temp dir it
+/// creates: an exclusive flock held for the run, so the sweep can
+/// prove the owner is gone before reaping. A pid probe cannot prove
+/// that — a process sharing a checkout across PID namespaces sees
+/// ESRCH for a live peer — and age must never override a live
+/// owner, so the lock, not the pid, is the ownership boundary. The
+/// lock file is created with `create_new`, like the marker: a
+/// pre-existing file wearing the name fails creation and the dir is
+/// dropped, never handed out.
+const TEST_TMP_OWNERSHIP_LOCK: &str = ".freshcrab-lock";
+
+/// Locks held for this process's own test-temp dirs, with the dir
+/// they belong to: the files stay open — and the locks held — while
+/// the dir exists, so a sweep in another process can never acquire
+/// one while this run lives. Entries whose dir is gone are pruned on
+/// insert, so a test binary creating many temp dirs does not hold a
+/// descriptor per dir until it exits.
+static HELD_TEST_TMP_LOCKS: std::sync::Mutex<Vec<(std::path::PathBuf, std::fs::File)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Mark `dir` as a freshcrab-owned test-temp dir, holding its
+/// ownership lock for the run. The lock is taken BEFORE the marker
+/// is published: a sweep seeing the marker can always open the lock
+/// file, and a directory with a marker but no lock file is a creator
+/// paused mid-creation — never reaped. Fails when the lock file
+/// already exists, the lock cannot be taken, or the marker cannot
+/// be created; the caller drops the dir instead of handing out one
+/// the sweep cannot prove dead.
+fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<()> {
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dir.join(TEST_TMP_OWNERSHIP_LOCK))?;
+    file.try_lock_exclusive()?;
+    match HELD_TEST_TMP_LOCKS.lock() {
+        Ok(mut held) => {
+            // Prune locks for dirs that are gone: the dir was
+            // removed on drop, so nothing can reap it and the
+            // descriptor is dead weight.
+            held.retain(|(path, _)| path.exists());
+            held.push((dir.to_path_buf(), file));
+        }
+        Err(_) => {
+            return Err(std::io::Error::other(
+                "test temp ownership lock registry is poisoned",
+            ));
+        }
+    }
+    std::fs::File::create_new(dir.join(TEST_TMP_OWNERSHIP_MARKER)).map(|_| ())
+}
+
+/// Whether `dir` carries the ownership marker as a regular file:
+/// a missing marker, or a symlink wearing the name, is not
+/// ownership — the directory is left alone.
+#[cfg(not(unix))]
+fn dir_is_freshcrab_owned(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_MARKER))
+        .map(|meta| meta.is_file())
+        .unwrap_or(false)
+}
+
+/// Outcome of trying to take the ownership lock on a swept dir.
+enum TestTmpLock {
+    /// Lock taken: the owner is gone. The file stays open until the
+    /// caller drops it, covering the removal that follows.
+    Acquired(std::fs::File),
+    /// Lock held by a live owner, or unprovable: never reap.
+    Held,
+    /// No lock file: the directory predates locks, or its creator
+    /// has not finished — the lock is created before the marker is
+    /// published, so a marked directory without one is never
+    /// reaped.
+    Absent,
+}
+
+/// Try to take the ownership lock on `dir`: exclusive acquisition
+/// proves the owner is gone, a held lock proves it lives. Anything
+/// unprovable fails closed to `Held` — and a missing lock file
+/// fails closed too: the lock is created before the marker is
+/// published, so a marked directory without one is a creator that
+/// has not finished, never a legacy dir.
+#[cfg(not(unix))]
+fn acquire_test_tmp_ownership_lock(dir: &Path) -> TestTmpLock {
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join(TEST_TMP_OWNERSHIP_LOCK))
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TestTmpLock::Absent,
+        Err(_) => return TestTmpLock::Held,
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => TestTmpLock::Acquired(file),
+        Err(_) => TestTmpLock::Held,
+    }
+}
+
+/// Try to take the ownership lock on the directory `dirfd` names,
+/// through the handle: exclusive acquisition proves the owner is
+/// gone, a held lock proves it lives. Anything unprovable fails
+/// closed to `Held` — and a missing lock file fails closed too, for
+/// the same reason as the path version.
+#[cfg(unix)]
+fn acquire_test_tmp_ownership_lock_at(dirfd: &rustix::fd::OwnedFd) -> TestTmpLock {
+    let file = match rustix::fs::openat(
+        dirfd,
+        TEST_TMP_OWNERSHIP_LOCK,
+        rustix::fs::OFlags::RDWR,
+        rustix::fs::Mode::empty(),
+    ) {
+        Ok(fd) => std::fs::File::from(fd),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TestTmpLock::Absent,
+        Err(_) => return TestTmpLock::Held,
+    };
+    match file.try_lock_exclusive() {
+        Ok(()) => TestTmpLock::Acquired(file),
+        Err(_) => TestTmpLock::Held,
+    }
+}
+
+/// Open `root` as a verified directory handle: the final component
+/// is opened without following a link, and the handle is proven to
+/// be the directory the path names — the path is re-statted after
+/// the open and must name the same inode. The caller checks the
+/// whole path for symlinked components first
+/// (`is_trusted_test_tmp_root`); this closes the window between
+/// that check and the open for the final component, and every later
+/// step works through the handle, so an ancestor replaced after the
+/// open cannot redirect the listing or the removal.
+#[cfg(unix)]
+fn open_verified_dir(root: &Path) -> Option<rustix::fd::OwnedFd> {
+    let fd = rustix::fs::openat(
+        rustix::fs::CWD,
+        root,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::DIRECTORY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    if !dir_fd_matches_path(&fd, root) {
+        return None;
+    }
+    if !is_trusted_test_tmp_root(root) {
+        return None;
+    }
+    Some(fd)
+}
+
+/// Whether the open directory `fd` is the directory `path` names:
+/// the device and inode must match, so a path swapped after the
+/// open — the old directory renamed away, a new one created at the
+/// same path — is seen, not swept.
+#[cfg(unix)]
+fn dir_fd_matches_path(fd: &rustix::fd::OwnedFd, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(clone) = fd.try_clone() else {
+        return false;
+    };
+    let Ok(fmeta) = std::fs::File::from(clone).metadata() else {
+        return false;
+    };
+    let Ok(pmeta) = std::fs::metadata(path) else {
+        return false;
+    };
+    fmeta.dev() == pmeta.dev() && fmeta.ino() == pmeta.ino()
+}
+
+/// How long a test temp subdir may sit untouched before the sweep
+/// removes it once its owner is proven gone: no test process runs
+/// this long, so an older mtime means the pid was recycled. The
+/// lock proves the creator dead, so a live pid with the same number
+/// is a different process. Untouched means no entry added or
+/// removed under it — in-place rewrites of an existing file do not
+/// refresh it — so the bound is a backstop against pid recycling,
+/// not a liveness signal. Own subdirs are created fresh, so their
+/// mtime starts at creation and the bound can only fire on a dir
+/// older than its owner could live.
+const TEST_TMP_PID_DIR_MAX_AGE: std::time::Duration =
+    std::time::Duration::from_secs(7 * 24 * 60 * 60);
+
+/// Grace period after a process's last write before its subdir is
+/// reaped: a just-finished run waits one more sweep. The liveness
+/// probe runs again immediately before removal, so a pid recycled in
+/// between is seen, and the ownership lock is held across the
+/// removal; the grace only bounds how stale a reaped dir must be, it
+/// does not close the probe-then-remove instant.
+const TEST_TMP_REAP_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Remove stale test-temp subdirs from the test temp root: only
+/// directories freshcrab itself marked at creation are ever removed,
+/// and only once their owner is proven gone — the ownership lock is
+/// acquirable — and the age bound is met. An aged directory whose
+/// lock is still held stays: age never overrides a live owner. A
+/// marked directory with no lock file stays: the lock is created
+/// before the marker is published, so there is no legacy case to
+/// fall back to. An unknown entry — a legacy file, a foreign
+/// directory, a bare numeric prefix — is left alone, however old it
+/// is. Only a trusted root is swept — a symlinked component anywhere
+/// on the path would make `read_dir` list another tree, so an
+/// unverified root is left alone — and the listing and the removal
+/// go through a verified directory handle, never a re-resolved
+/// path, so an ancestor replaced after the check cannot redirect
+/// either. Best-effort: every failure is ignored, so a sweep can
+/// never fail a test run.
+fn sweep_stale_test_tmp(root: &Path) {
+    sweep_stale_test_tmp_at(
+        root,
+        SystemTime::now(),
+        TEST_TMP_REAP_GRACE,
+        TEST_TMP_PID_DIR_MAX_AGE,
+    );
+}
+
+/// The sweep with an explicit clock and thresholds, so tests can pin
+/// the rules without waiting out the grace or aging entries.
+#[cfg(unix)]
+fn sweep_stale_test_tmp_at(
+    root: &Path,
+    now: SystemTime,
+    reap_grace: std::time::Duration,
+    pid_dir_max_age: std::time::Duration,
+) {
+    // The root itself is the ownership boundary: a symlinked
+    // component anywhere on its path would make read_dir list
+    // another tree, so refuse an unverified root outright.
+    if !is_trusted_test_tmp_root(root) {
+        return;
+    }
+    let Some(root_fd) = open_verified_dir(root) else {
+        return;
+    };
+    let Ok(mut dir) = rustix::fs::Dir::read_from(&root_fd) else {
+        return;
+    };
+    // Collect the names first: entries are removed as they are
+    // processed, and removing during a directory read can skip
+    // entries the cursor has not reached yet.
+    let mut names: Vec<std::ffi::CString> = Vec::new();
+    while let Some(entry) = dir.read() {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    drop(dir);
+    let our_pid = std::process::id();
+    for name in &names {
+        // Only real directories are ever removed: a file, or a
+        // symlink to a directory, is left alone — the sweep never
+        // follows a link.
+        let Ok(meta) = rustix::fs::statat(
+            &root_fd,
+            name.as_c_str(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) else {
+            continue;
+        };
+        if !matches!(
+            rustix::fs::FileType::from_raw_mode(meta.st_mode),
+            rustix::fs::FileType::Directory
+        ) {
+            continue;
+        }
+        // Open the entry through the verified root handle: from
+        // here on, nothing is re-resolved by path.
+        let Ok(entry_fd) = rustix::fs::openat(
+            &root_fd,
+            name.as_c_str(),
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) else {
+            continue;
+        };
+        // Positive ownership first: a name or an age alone never
+        // qualifies a directory — only the marker freshcrab wrote
+        // at creation proves it is ours. A numeric prefix, a legacy
+        // name, a foreign dir: all left alone.
+        if !marker_is_regular_file_at(&entry_fd) {
+            continue;
+        }
+        // The ownership lock is the liveness proof, and exclusive
+        // acquisition is required before reaping: a live owner holds
+        // it for the run, so a held lock vetoes the reap whatever
+        // the pid probe or the age says — a process sharing a
+        // checkout across PID namespaces can see ESRCH for a live
+        // peer after just 60s. A marked directory with no lock file
+        // is not a legacy dir — the lock is created before the
+        // marker is published — so it is left alone too. The
+        // acquired lock stays open until after the removal below.
+        let _lock = match acquire_test_tmp_ownership_lock_at(&entry_fd) {
+            TestTmpLock::Acquired(file) => Some(file),
+            TestTmpLock::Held | TestTmpLock::Absent => continue,
+        };
+        // A test temp dir is named by tempfile (`tmp` plus random
+        // characters) and carries no pid, so the pid rules below
+        // only fire for a dir whose name happens to start with a
+        // pid: the pid is parsed from the name head, and a marked
+        // dir whose name carries no pid has no owner to probe — only
+        // the age backstop reaps it.
+        let pid = name
+            .to_str()
+            .ok()
+            .and_then(|n| n.split('-').next())
+            .and_then(|head| head.parse::<u32>().ok());
+        // Two evaluations: the first decides, the second —
+        // immediately before removal — re-probes liveness and
+        // re-stats the mtime, so a pid recycled, or a live owner
+        // writing, in between is seen, not swept.
+        let reapable = entry_is_reapable(&entry_fd, pid, our_pid, now, reap_grace, pid_dir_max_age)
+            && entry_is_reapable(&entry_fd, pid, our_pid, now, reap_grace, pid_dir_max_age);
+        if reapable {
+            // Re-verify ownership immediately before removal, so a
+            // marker swapped in between is seen, not swept.
+            if marker_is_regular_file_at(&entry_fd) {
+                remove_tree_contents_at(&entry_fd);
+                let _ =
+                    rustix::fs::unlinkat(&root_fd, name.as_c_str(), rustix::fs::AtFlags::REMOVEDIR);
+            }
+        }
+    }
+}
+
+/// Whether the directory `dirfd` names carries the ownership marker
+/// as a regular file, checked through the handle: a missing marker,
+/// or a symlink wearing the name, is not ownership.
+#[cfg(unix)]
+fn marker_is_regular_file_at(dirfd: &rustix::fd::OwnedFd) -> bool {
+    rustix::fs::statat(
+        dirfd,
+        TEST_TMP_OWNERSHIP_MARKER,
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    )
+    .map(|meta| {
+        matches!(
+            rustix::fs::FileType::from_raw_mode(meta.st_mode),
+            rustix::fs::FileType::RegularFile
+        )
+    })
+    .unwrap_or(false)
+}
+
+/// Whether the directory `dirfd` names is reapable right now, once
+/// the caller has taken its ownership lock: past the recycling
+/// grace with a dead pid, or older than any test process can live,
+/// pid or no pid. The lock already proves the creator dead, so a
+/// live pid here is a recycled one; the pid probe and the grace are
+/// the backstop, re-evaluated immediately before removal. A
+/// directory whose name carries no pid has no owner to probe: only
+/// the age backstop reaps it. The caller evaluates this twice —
+/// once to decide, once immediately before removal — so a pid
+/// recycled, or a live owner writing, between the two is seen, not
+/// swept.
+#[cfg(unix)]
+fn entry_is_reapable(
+    dirfd: &rustix::fd::OwnedFd,
+    pid: Option<u32>,
+    our_pid: u32,
+    now: SystemTime,
+    reap_grace: std::time::Duration,
+    pid_dir_max_age: std::time::Duration,
+) -> bool {
+    if pid == Some(our_pid) {
+        return false;
+    }
+    let Ok(clone) = dirfd.try_clone() else {
+        return false;
+    };
+    let Ok(modified) = std::fs::File::from(clone)
+        .metadata()
+        .and_then(|meta| meta.modified())
+    else {
+        return false;
+    };
+    let Ok(age) = now.duration_since(modified) else {
+        return false;
+    };
+    match pid {
+        Some(pid) => (!pid_is_alive(pid) && age > reap_grace) || age > pid_dir_max_age,
+        None => age > pid_dir_max_age,
+    }
+}
+
+/// Remove every entry inside the directory `dirfd` names, through
+/// the handle: subdirectories are opened without following links
+/// and emptied first, files and links are unlinked by name from
+/// their parent handle. The caller only ever passes a real
+/// directory it positively identified as ours, so this never
+/// follows a link. Best-effort: failures are ignored, so a partial
+/// removal leaves the rest for a later sweep.
+#[cfg(unix)]
+fn remove_tree_contents_at(dirfd: &rustix::fd::OwnedFd) {
+    let Ok(mut dir) = rustix::fs::Dir::read_from(dirfd) else {
+        return;
+    };
+    // Collect the names first: entries are removed as they are
+    // processed, and removing during a directory read can skip
+    // entries the cursor has not reached yet.
+    let mut names: Vec<std::ffi::CString> = Vec::new();
+    while let Some(entry) = dir.read() {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let name = entry.file_name();
+        if name.to_bytes() == b"." || name.to_bytes() == b".." {
+            continue;
+        }
+        names.push(name.to_owned());
+    }
+    drop(dir);
+    for name in &names {
+        let Ok(meta) = rustix::fs::statat(
+            dirfd,
+            name.as_c_str(),
+            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+        ) else {
+            continue;
+        };
+        if matches!(
+            rustix::fs::FileType::from_raw_mode(meta.st_mode),
+            rustix::fs::FileType::Directory
+        ) {
+            if let Ok(child) = rustix::fs::openat(
+                dirfd,
+                name.as_c_str(),
+                rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            ) {
+                remove_tree_contents_at(&child);
+                let _ =
+                    rustix::fs::unlinkat(dirfd, name.as_c_str(), rustix::fs::AtFlags::REMOVEDIR);
+            }
+        } else {
+            let _ = rustix::fs::unlinkat(dirfd, name.as_c_str(), rustix::fs::AtFlags::empty());
+        }
+    }
+}
+
+/// The sweep with an explicit clock and thresholds, so tests can pin
+/// the rules without waiting out the grace or aging entries.
+/// Non-Unix: directory handles are unavailable, so the listing and
+/// the removal re-resolve the path — the same marker, lock, pid and
+/// age rules apply, but an ancestor replaced mid-sweep is not
+/// anchored out the way the Unix handle version anchors it.
+#[cfg(not(unix))]
+fn sweep_stale_test_tmp_at(
+    root: &Path,
+    now: SystemTime,
+    reap_grace: std::time::Duration,
+    pid_dir_max_age: std::time::Duration,
+) {
+    // The root itself is the ownership boundary: a symlinked
+    // component anywhere on its path would make read_dir list
+    // another tree, so refuse an unverified root outright.
+    if !is_trusted_test_tmp_root(root) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let our_pid = std::process::id();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // Only real directories are ever removed: a file, or a
+        // symlink to a directory, is left alone — the sweep never
+        // follows a link.
+        if !meta.is_dir() {
+            continue;
+        }
+        // Positive ownership first: a name or an age alone never
+        // qualifies a directory — only the marker freshcrab wrote
+        // at creation proves it is ours. A numeric prefix, a legacy
+        // name, a foreign dir: all left alone.
+        if !dir_is_freshcrab_owned(&path) {
+            continue;
+        }
+        // The ownership lock is the liveness proof, and exclusive
+        // acquisition is required before reaping: a live owner holds
+        // it for the run, so a held lock vetoes the reap whatever
+        // the pid probe or the age says. A marked directory with no
+        // lock file is left alone too. The acquired lock stays open
+        // until after the removal below.
+        let _lock = match acquire_test_tmp_ownership_lock(&path) {
+            TestTmpLock::Acquired(file) => Some(file),
+            TestTmpLock::Held | TestTmpLock::Absent => continue,
+        };
+        // A test temp dir is named by tempfile (`tmp` plus random
+        // characters) and carries no pid, so the pid rules below
+        // only fire for a dir whose name happens to start with a
+        // pid: the pid is parsed from the name head, and a marked
+        // dir whose name carries no pid has no owner to probe — only
+        // the age backstop reaps it.
+        let pid = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.split('-').next())
+            .and_then(|head| head.parse::<u32>().ok());
+        let reapable = match pid {
+            Some(pid) => {
+                // Two evaluations: the first decides, the second —
+                // immediately before removal — re-probes liveness
+                // and re-stats the mtime, so a pid recycled, or a
+                // live owner writing, in between is seen, not swept.
+                pid_subdir_is_reapable(&path, pid, our_pid, now, reap_grace, pid_dir_max_age)
+                    && pid_subdir_is_reapable(&path, pid, our_pid, now, reap_grace, pid_dir_max_age)
+            }
+            None => dir_is_older_than(&path, now, pid_dir_max_age),
+        };
+        if reapable {
+            // Re-verify ownership immediately before removal, so a
+            // marker swapped in between is seen, not swept.
+            if dir_is_freshcrab_owned(&path) {
+                let _ = remove_test_tmp_entry(&path);
+            }
+        }
+    }
+}
+
+/// Whether `dir`'s mtime is older than `max_age` at `now`: a fresh
+/// stat, so the age is read at decision time, not listing time. A
+/// future mtime reads as fresh: the dir is kept, never reaped on a
+/// clock the sweep cannot trust.
+#[cfg(not(unix))]
+fn dir_is_older_than(dir: &Path, now: SystemTime, max_age: std::time::Duration) -> bool {
+    std::fs::symlink_metadata(dir)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+        .is_some_and(|age| age > max_age)
+}
+
+/// Whether a pid subdir is reapable right now, once the caller has
+/// taken its ownership lock: past the recycling grace with a dead
+/// pid, or older than any test process can live, pid or no pid. The
+/// lock already proves the creator dead, so a live pid here is a
+/// recycled one. The caller evaluates this twice — once to decide,
+/// once immediately before removal — so a pid recycled, or a live
+/// owner writing, between the two is seen, not swept.
+#[cfg(not(unix))]
+fn pid_subdir_is_reapable(
+    path: &Path,
+    pid: u32,
+    our_pid: u32,
+    now: SystemTime,
+    reap_grace: std::time::Duration,
+    pid_dir_max_age: std::time::Duration,
+) -> bool {
+    if pid == our_pid {
+        return false;
+    }
+    let Some(age) = std::fs::symlink_metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| now.duration_since(modified).ok())
+    else {
+        return false;
+    };
+    (!pid_is_alive(pid) && age > reap_grace) || age > pid_dir_max_age
+}
+
+/// Remove one swept entry: a directory tree. The caller only ever
+/// passes a real directory it positively identified as ours, so this
+/// never follows a link.
+#[cfg(not(unix))]
+fn remove_test_tmp_entry(path: &Path) -> std::io::Result<()> {
+    std::fs::remove_dir_all(path)
+}
+
+/// Whether a pid names a live process. Unix only: the existence
+/// probe (`kill(pid, 0)` via rustix), where "no such process" is
+/// dead and anything else — including "no permission" — is alive.
+/// Anywhere else, or on any unexpected error, assume alive: the
+/// sweep then only reaps a subdir by pid when the pid is gone. The
+/// 7-day age rule can still reap one whose pid answers (a recycled
+/// pid).
+#[cfg(unix)]
+fn pid_is_alive(pid: u32) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return true;
+    };
+    let Some(pid) = rustix::process::Pid::from_raw(pid) else {
+        return true;
+    };
+    // `std` maps ESRCH to `Uncategorized`, not `NotFound`, so compare
+    // the raw errno: "no such process" is dead, anything else is alive.
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(e) => std::io::Error::from(e).raw_os_error() != Some(libc::ESRCH),
+    }
+}
+
+#[cfg(not(unix))]
+fn pid_is_alive(_pid: u32) -> bool {
+    true
 }
 
 /// The cargo target dir for this checkout: `CARGO_TARGET_DIR` when
@@ -208,9 +948,33 @@ pub(crate) fn run_child_test(test: &str) -> std::process::Output {
 /// the `tempfile::TempDir` family defaults to the system temp dir, so
 /// tests use this instead of `TempDir::new()` / `tempfile::tempdir()`.
 /// The dir is removed on drop; anything surviving a kill lives under
-/// target/test-tmp with the worktree.
+/// target/test-tmp with the worktree, in the killed process's dir,
+/// until the next run's sweep reaps it. The dir is marked at creation
+/// and its ownership lock is held for the run — lock first, then
+/// marker — so the sweep can prove a surviving dir's owner is gone
+/// before reaping it.
 pub fn test_tempdir() -> std::io::Result<tempfile::TempDir> {
-    tempfile::TempDir::new_in(test_tmp_root())
+    let dir = tempfile::TempDir::new_in(test_tmp_root())?;
+    mark_test_tmp_dir_owned_locked(dir.path())?;
+    Ok(dir)
+}
+
+/// Names of the entries in a test temp dir besides the harness-owned
+/// marker and lock files: what the operation under test left behind.
+/// Tests asserting an operation wrote nothing use this instead of
+/// listing the dir raw — every `test_tempdir()` carries the marker
+/// and the lock, so a bare listing is never empty.
+#[cfg(test)]
+pub(crate) fn test_tempdir_unowned_entry_names(dir: &Path) -> std::io::Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name != TEST_TMP_OWNERSHIP_MARKER && name != TEST_TMP_OWNERSHIP_LOCK {
+            names.push(name);
+        }
+    }
+    Ok(names)
 }
 
 /// A queue store in `dir`, for tests.
@@ -2075,9 +2839,12 @@ mod tests {
         let root = super::test_tmp_root();
         let worktree = super::cargo_target_dir().join("test-tmp");
         let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
+        // Last resort: the system temp dir itself, when the
+        // fallback's ancestors are symlinked (macOS /var).
+        let system_temp = std::env::temp_dir();
         assert!(
-            root == worktree || root == fallback,
-            "test temp root is neither the target dir nor the fallback: {}",
+            root == worktree || root == fallback || root == system_temp,
+            "test temp root is neither the target dir, the fallback, nor the system temp dir: {}",
             root.display()
         );
         assert!(root.is_dir(), "test temp root was not created");
@@ -2096,10 +2863,12 @@ mod tests {
         // it pins the same root the lives-under-target test pins.
         let root = super::test_tmp_root();
         let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
+        // Last resort: the system temp dir itself, when the
+        // fallback's ancestors are symlinked (macOS /var).
+        let system_temp = std::env::temp_dir();
         if std::env::var_os(FALLBACK_PROBE_ENV).is_some() {
-            assert_eq!(
-                root,
-                fallback,
+            assert!(
+                root == fallback || root == system_temp,
                 "read-only target root was cached instead of the fallback: {}",
                 root.display()
             );
@@ -2107,8 +2876,8 @@ mod tests {
         }
         let worktree = super::cargo_target_dir().join("test-tmp");
         assert!(
-            root == worktree || root == fallback,
-            "test temp root is neither the target dir nor the fallback: {}",
+            root == worktree || root == fallback || root == system_temp,
+            "test temp root is neither the target dir, the fallback, nor the system temp dir: {}",
             root.display()
         );
     }
@@ -2188,6 +2957,540 @@ mod tests {
         );
     }
 
+    /// The sweep reaps a dead process's subdir and keeps the live
+    /// ones. The dead pid is the largest pid value, which no process
+    /// holds; the live ones are this process and pid 1. Unix only:
+    /// pid liveness is a Unix probe, so anywhere else every pid
+    /// reads alive and nothing is reaped by pid.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_reaps_dead_pid_subdirs_and_keeps_live_ones() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let dead = owned_dir_under(root, &i32::MAX.to_string());
+        std::fs::write(dead.join("queue.json"), "{}").unwrap();
+        let live = owned_dir_under(root, &std::process::id().to_string());
+        std::fs::write(live.join("queue.json"), "{}").unwrap();
+        let init = owned_dir_under(root, "1");
+        super::sweep_stale_test_tmp_at(
+            root,
+            SystemTime::now(),
+            std::time::Duration::ZERO,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(!dead.exists(), "dead pid subdir was not reaped");
+        assert!(live.exists(), "own pid subdir was reaped");
+        assert!(init.exists(), "live pid 1 subdir was reaped");
+    }
+
+    /// A dead process's subdir is not reaped inside the grace: the
+    /// grace bounds how stale a reaped dir must be, so a just-finished
+    /// run waits one more sweep.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_honours_the_reap_grace_for_dead_pid_subdirs() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        // Marked, so the grace — not the missing marker — is what
+        // keeps it: without the marker the test would pass vacuously.
+        let dead = owned_dir_under(root, &i32::MAX.to_string());
+        super::sweep_stale_test_tmp_at(
+            root,
+            SystemTime::now(),
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(
+            dead.exists(),
+            "fresh dead pid subdir was reaped inside the grace"
+        );
+    }
+
+    /// Age alone reaps a marked pid subdir older than any test
+    /// process can live, even when its pid still answers (a recycled
+    /// pid) — but only for a directory from before ownership locks:
+    /// a locked dir whose owner still holds the lock is never reaped
+    /// by age (see `sweep_keeps_an_aged_dir_whose_ownership_lock_is_held`).
+    /// The sweep never reaps its own subdir, however old its mtime
+    /// reads, and a legacy entry past its rotation stays: without the
+    /// marker it is not positively ours.
+    #[test]
+    fn sweep_reaps_by_age() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let old_pid = owned_dir_under(root, "1");
+        let own = owned_dir_under(root, &std::process::id().to_string());
+        let old_legacy = root.join("freshcrab-test-review-1-ThreadId(1)-old-0-1.json");
+        std::fs::write(&old_legacy, "{}").unwrap();
+        let eight_days = SystemTime::now() + std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            eight_days,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(!old_pid.exists(), "ancient pid subdir was not reaped");
+        assert!(
+            old_legacy.exists(),
+            "ancient legacy entry was reaped without the ownership marker"
+        );
+        assert!(own.exists(), "own pid subdir was reaped");
+    }
+
+    /// At the real now, the same entries are all fresh and stay.
+    #[test]
+    fn sweep_keeps_fresh_entries() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let own = owned_dir_under(root, &std::process::id().to_string());
+        let legacy = root.join("freshcrab-test-review-1-ThreadId(1)-new-0-1.json");
+        std::fs::write(&legacy, "{}").unwrap();
+        super::sweep_stale_test_tmp_at(
+            root,
+            SystemTime::now(),
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(own.exists(), "fresh own pid subdir was reaped");
+        assert!(legacy.exists(), "fresh legacy entry was reaped");
+    }
+
+    /// The sentinel regression: a symlink at the root must not be
+    /// swept. Without the trust check, read_dir follows the link and
+    /// the sweep lists the linked tree — and would remove a marked
+    /// directory there.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_refuses_a_symlinked_root() {
+        let victim = super::test_tempdir().unwrap();
+        let sentinel = victim.path().join("unrelated-old-file");
+        std::fs::write(&sentinel, "not ours").unwrap();
+        // A marked stale directory is the real regression: a regular
+        // file survives the sweep even without the guard — only real
+        // directories are ever removed — so the file alone cannot
+        // prove the trust check refused the root. This dir would
+        // otherwise qualify: marked, dead pid, far past every
+        // threshold.
+        let marked = owned_dir_under(victim.path(), &i32::MAX.to_string());
+        let holder = super::test_tempdir().unwrap();
+        let link = holder.path().join("test-tmp");
+        std::os::unix::fs::symlink(victim.path(), &link).unwrap();
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            &link,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(
+            sentinel.exists(),
+            "sweep followed a symlinked root and removed an unrelated entry"
+        );
+        assert!(
+            marked.exists(),
+            "sweep followed a symlinked root and removed a marked dir"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false),
+            "sweep removed the symlinked root itself"
+        );
+    }
+
+    /// A test temp dir the sweep may reap: a directory carrying the
+    /// ownership marker, as `test_tempdir` creates it — lock file
+    /// first, then marker, the lock left free so the owner reads gone.
+    fn owned_dir_under(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+        let dir = root.join(name);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::File::create_new(dir.join(super::TEST_TMP_OWNERSHIP_LOCK)).unwrap();
+        std::fs::File::create_new(dir.join(super::TEST_TMP_OWNERSHIP_MARKER)).unwrap();
+        dir
+    }
+
+    /// The ownership rule: inside a real root, an unrelated old
+    /// sentinel stays — a dead-pid dir without the marker, a dir
+    /// wearing only a numeric prefix, an old legacy dir and file —
+    /// while a marked dead-pid dir in the same root is reaped. A
+    /// name or an age alone never qualifies a directory.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_leaves_unmarked_entries_alone() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let marked = owned_dir_under(root, &i32::MAX.to_string());
+        let unmarked_dead = root.join((i32::MAX - 1).to_string());
+        std::fs::create_dir(&unmarked_dead).unwrap();
+        let numeric_prefix = root.join("12345-build-output");
+        std::fs::create_dir(&numeric_prefix).unwrap();
+        let old_dir = root.join("unrelated-old-dir");
+        std::fs::create_dir(&old_dir).unwrap();
+        let old_file = root.join("unrelated-old-file");
+        std::fs::write(&old_file, "not ours").unwrap();
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(!marked.exists(), "marked dead pid subdir was not reaped");
+        assert!(
+            unmarked_dead.exists(),
+            "unmarked dead pid subdir was reaped"
+        );
+        assert!(
+            numeric_prefix.exists(),
+            "numeric-prefixed dir was reaped on its prefix alone"
+        );
+        assert!(old_dir.exists(), "unrelated old dir was reaped");
+        assert!(old_file.exists(), "unrelated old file was reaped");
+    }
+
+    /// A symlink wearing the marker name proves nothing: the sweep
+    /// only reaps a directory whose marker is a regular file. The
+    /// dead-pid dir here would otherwise qualify — dead owner, far
+    /// past every threshold — but its marker is a link, so it stays.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_leaves_a_dir_whose_marker_is_a_symlink() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let dead = root.join(i32::MAX.to_string());
+        std::fs::create_dir(&dead).unwrap();
+        let target = root.join("marker-target");
+        std::fs::write(&target, "not ours").unwrap();
+        std::os::unix::fs::symlink(&target, dead.join(super::TEST_TMP_OWNERSHIP_MARKER)).unwrap();
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(dead.exists(), "dir with a symlinked marker was reaped");
+    }
+
+    /// The symlinked-parent regression: `target` points at a shared
+    /// build directory and `test-tmp` is a real directory under it,
+    /// so the last-component check accepts the root — but a component
+    /// on the path is a symlink, so the sweep must refuse the root
+    /// outright and leave the unrelated old sentinel inside it alone.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_refuses_a_symlinked_parent() {
+        let shared = super::test_tempdir().unwrap();
+        let holder = super::test_tempdir().unwrap();
+        let link = holder.path().join("target");
+        std::os::unix::fs::symlink(shared.path(), &link).unwrap();
+        let root = link.join("test-tmp");
+        std::fs::create_dir(&root).unwrap();
+        let sentinel = root.join("unrelated-old-dir");
+        std::fs::create_dir(&sentinel).unwrap();
+        // Marked and dead, so the trust check is the only thing
+        // keeping it: without the check the sweep would list the
+        // linked tree and reap it.
+        let marked = owned_dir_under(&root, &i32::MAX.to_string());
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            &root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(
+            sentinel.exists(),
+            "sweep followed a symlinked parent and removed an unrelated entry"
+        );
+        assert!(
+            marked.exists(),
+            "sweep followed a symlinked parent and removed a marked dir"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .map(|meta| meta.file_type().is_symlink())
+                .unwrap_or(false),
+            "sweep removed the symlinked parent itself"
+        );
+    }
+
+    /// A real directory is a trusted root; a missing path and a plain
+    /// file are not.
+    #[test]
+    fn trusted_root_accepts_only_real_directories() {
+        let dir = super::test_tempdir().unwrap();
+        assert!(super::is_trusted_test_tmp_root(dir.path()));
+        assert!(!super::is_trusted_test_tmp_root(
+            &dir.path().join("missing")
+        ));
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(!super::is_trusted_test_tmp_root(&file));
+    }
+
+    /// A symlink to a directory is not a trusted root, however
+    /// plausible its target looks.
+    #[test]
+    #[cfg(unix)]
+    fn trusted_root_rejects_a_symlink() {
+        let dir = super::test_tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(!super::is_trusted_test_tmp_root(&link));
+    }
+
+    /// A symlinked parent is not a trusted root, even when the root
+    /// itself is a real directory: the last component alone cannot
+    /// see the link above it.
+    #[test]
+    #[cfg(unix)]
+    fn trusted_root_rejects_a_symlinked_parent() {
+        let dir = super::test_tempdir().unwrap();
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let root = link.join("test-tmp");
+        std::fs::create_dir(&root).unwrap();
+        assert!(!super::is_trusted_test_tmp_root(&root));
+    }
+
+    /// The ownership lock is the liveness proof: an aged, marked
+    /// directory whose lock is held by a live owner stays, however
+    /// old it reads — age never overrides a live owner, and a pid
+    /// probe reporting ESRCH for a live peer across PID namespaces
+    /// cannot reap it either.
+    #[test]
+    fn sweep_keeps_an_aged_dir_whose_ownership_lock_is_held() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let aged = owned_dir_under(root, &i32::MAX.to_string());
+        // Hold the lock as a live owner would: the sweep opens a
+        // second descriptor and must see the lock taken.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(aged.join(super::TEST_TMP_OWNERSHIP_LOCK))
+            .unwrap();
+        {
+            use fs2::FileExt;
+            lock.try_lock_exclusive().unwrap();
+        }
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(
+            aged.exists(),
+            "aged dir with a live owner was reaped: the lock did not veto the sweep"
+        );
+    }
+
+    /// The converse: an aged, marked directory whose lock is free —
+    /// the owner is gone — is reaped. The lock saves a live owner;
+    /// it does not save a dead one.
+    #[test]
+    fn sweep_reaps_an_aged_dir_whose_ownership_lock_is_free() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let aged = owned_dir_under(root, &i32::MAX.to_string());
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(!aged.exists(), "aged dir with a free lock was not reaped");
+    }
+
+    /// A half-created directory is never reaped: a marker visible
+    /// before the lock file exists is a creator paused between
+    /// publishing the marker and taking the lock, and a lock file
+    /// without a marker is the other half of the same creation — a
+    /// name alone never qualifies it either. Both would otherwise
+    /// qualify: dead pid, far past every threshold.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_leaves_a_half_created_dir_alone() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        let no_lock = root.join(i32::MAX.to_string());
+        std::fs::create_dir(&no_lock).unwrap();
+        std::fs::File::create_new(no_lock.join(super::TEST_TMP_OWNERSHIP_MARKER)).unwrap();
+        let no_marker = root.join((i32::MAX - 1).to_string());
+        std::fs::create_dir(&no_marker).unwrap();
+        std::fs::File::create_new(no_marker.join(super::TEST_TMP_OWNERSHIP_LOCK)).unwrap();
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(30 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            root,
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(
+            no_lock.exists(),
+            "marked dir without a lock file was reaped"
+        );
+        assert!(
+            no_marker.exists(),
+            "lock-only dir without a marker was reaped"
+        );
+    }
+
+    /// The own dir carries the ownership marker as a regular file and
+    /// its lock is held for the run: a second descriptor in this
+    /// process cannot take it while the run lives, so no other
+    /// process's sweep can reap the own dir either. Two calls make
+    /// two different directories.
+    #[test]
+    fn test_tempdir_marks_and_locks_its_dir() {
+        let dir = super::test_tempdir().unwrap();
+        let marker = dir.path().join(super::TEST_TMP_OWNERSHIP_MARKER);
+        assert!(
+            std::fs::symlink_metadata(&marker)
+                .map(|meta| meta.is_file())
+                .unwrap_or(false),
+            "test_tempdir dir carries no ownership marker as a regular file: {}",
+            dir.path().display()
+        );
+        let lock_path = dir.path().join(super::TEST_TMP_OWNERSHIP_LOCK);
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        use fs2::FileExt;
+        assert!(
+            probe.try_lock_exclusive().is_err(),
+            "own dir lock was acquirable while the run holds it"
+        );
+        let dir2 = super::test_tempdir().unwrap();
+        assert_ne!(dir.path(), dir2.path(), "test_tempdir reused a dir");
+    }
+
+    /// The ancestor check runs before any creation: with `target` a
+    /// symlink at a shared build directory, resolving the root must
+    /// not create `test-tmp` inside the linked tree — the trust check
+    /// after creation can only refuse to use the dir, it cannot undo
+    /// the creation.
+    #[test]
+    #[cfg(unix)]
+    fn resolve_test_tmp_root_creates_nothing_through_a_symlinked_parent() {
+        let shared = super::test_tempdir().unwrap();
+        let holder = super::test_tempdir().unwrap();
+        let link = holder.path().join("target");
+        std::os::unix::fs::symlink(shared.path(), &link).unwrap();
+        let worktree = link.join("test-tmp");
+        let (base, trusted) = super::resolve_test_tmp_root_for(&worktree);
+        assert_ne!(base, worktree, "a symlinked parent was used as the base");
+        assert!(!trusted, "the shared fallback is trusted for sweeping");
+        assert!(
+            !shared.path().join("test-tmp").exists(),
+            "resolving the base created a dir inside the linked tree"
+        );
+    }
+
+    /// The fallback base never leads through a symlinked parent:
+    /// with the fallback dir already existing through a link, the base
+    /// is the system temp dir itself, so the own dir is created there
+    /// and not inside the linked tree. A real fallback dir is used as
+    /// the base and created.
+    #[test]
+    #[cfg(unix)]
+    fn fallback_base_falls_through_a_symlinked_parent() {
+        let shared = super::test_tempdir().unwrap();
+        let holder = super::test_tempdir().unwrap();
+        let link = holder.path().join("freshcrab-test-tmp");
+        std::os::unix::fs::symlink(shared.path(), &link).unwrap();
+        let system_temp = std::env::temp_dir();
+        assert_eq!(super::test_tmp_fallback_base(&link), system_temp);
+        let real = holder.path().join("real-fallback");
+        assert_eq!(
+            super::test_tmp_fallback_base(&real),
+            real,
+            "a real fallback dir was not used as the base"
+        );
+        assert!(real.is_dir(), "real fallback dir was not created");
+    }
+
+    /// The ancestor check tolerates components that do not exist yet
+    /// and refuses a file component: creation makes the missing ones
+    /// real directories.
+    #[test]
+    fn existing_ancestors_check_tolerates_missing_components() {
+        let dir = super::test_tempdir().unwrap();
+        let missing = dir.path().join("not-yet").join("test-tmp");
+        assert!(super::existing_ancestors_are_real_dirs(&missing));
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(!super::existing_ancestors_are_real_dirs(
+            &file.join("test-tmp")
+        ));
+    }
+
+    /// Root selection: a real worktree dir is trusted and swept; a
+    /// symlinked worktree falls through to the shared fallback, which
+    /// is never swept.
+    #[test]
+    #[cfg(unix)]
+    fn resolve_test_tmp_root_trusts_only_a_real_worktree_dir() {
+        let dir = super::test_tempdir().unwrap();
+        let real = dir.path().join("real");
+        let (base, trusted) = super::resolve_test_tmp_root_for(&real);
+        assert_eq!(base, real);
+        assert!(trusted, "a real worktree dir is not trusted");
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (base, trusted) = super::resolve_test_tmp_root_for(&link);
+        assert_ne!(base, link, "a symlinked worktree was used as the base");
+        assert!(!trusted, "the shared fallback is trusted for sweeping");
+    }
+
+    /// A verified directory handle names a real directory and refuses
+    /// a symlink or a plain file: the handle is what the sweep lists
+    /// and removes through, never a re-resolved path.
+    #[test]
+    #[cfg(unix)]
+    fn open_verified_dir_accepts_a_real_dir_and_rejects_a_symlink() {
+        let dir = super::test_tempdir().unwrap();
+        assert!(super::open_verified_dir(dir.path()).is_some());
+        let target = dir.path().join("target");
+        std::fs::create_dir(&target).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(super::open_verified_dir(&link).is_none());
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, "x").unwrap();
+        assert!(super::open_verified_dir(&file).is_none());
+    }
+
+    /// The handle verification sees a path swapped after the open:
+    /// the old directory is renamed away and a new one created at
+    /// the same path, so the handle's inode no longer matches the
+    /// path and the sweep must not trust it.
+    #[test]
+    #[cfg(unix)]
+    fn dir_fd_matches_path_detects_a_path_swapped_after_open() {
+        let dir = super::test_tempdir().unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::create_dir(&victim).unwrap();
+        let fd = super::open_verified_dir(&victim).unwrap();
+        assert!(super::dir_fd_matches_path(&fd, &victim));
+        let moved = dir.path().join("victim-moved");
+        std::fs::rename(&victim, &moved).unwrap();
+        std::fs::create_dir(&victim).unwrap();
+        assert!(!super::dir_fd_matches_path(&fd, &victim));
+    }
+
     /// The driver helper refuses a vacuous run: a filter
     /// matching nothing exits 0, so the helper must fail when
     /// the child runs zero tests.
@@ -2202,8 +3505,9 @@ mod tests {
     /// `test_tempdir()` (self-cleaning dirs), so the files live under
     /// target/test-tmp with the worktree. The sanctioned direct uses
     /// are matched by line shape below (the fallback line, the
-    /// helper's own construction, and the production checkout scratch
-    /// dir), so a new direct use anywhere else still fails the scan.
+    /// last-resort system-temp line, the helper's own construction,
+    /// and the production checkout scratch dir), so a new direct use
+    /// anywhere else still fails the scan.
     #[test]
     fn no_unsanctioned_system_temp_dir_use() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -2233,13 +3537,17 @@ mod tests {
                 // Sanctioned direct uses, matched by line shape so
                 // the matchers themselves spell no forbidden token:
                 // the fallback line in `test_tmp_root()` (and the
-                // pinning test's identical line), the helper's own
-                // construction, and the production checkout scratch
-                // dir in `follow_up_write_obs` (a runtime dir,
+                // pinning test's identical line), the last-resort
+                // system-temp line in `test_tmp_fallback_base()` (and
+                // the pinning test's), the helper's own construction,
+                // and the production checkout scratch dir in
+                // `follow_up_write_obs` (a runtime dir,
                 // auto-deleted on drop).
                 let sanctioned = (file.ends_with("test_support.rs")
                     && trimmed.starts_with("let fallback = ")
                     && trimmed.contains("freshcrab-test-tmp"))
+                    || (file.ends_with("test_support.rs")
+                        && trimmed.starts_with("let system_temp = "))
                     || (file.ends_with("test_support.rs")
                         && trimmed.contains("new_in(test_tmp_root())"))
                     || (file.ends_with("review_queue.rs")
