@@ -465,12 +465,55 @@ pub fn render_muse_brief(
             .ok_or_else(|| "Muse variant appendix has no Step 7 subsection".to_string())?;
         let completion = variant_subsection(&appendix, MUSE_COMPLETION_HEADING)
             .ok_or_else(|| "Muse variant appendix has no Completion file subsection".to_string())?;
+        // Resolve every section range on the pristine brief,
+        // BEFORE interpolating filesystem paths: a path holding
+        // heading-like text (a queue named `queue ## Steps
+        // (in order).json`) would otherwise match the bare
+        // find() and splice into the tools section instead of
+        // the real section — the step 7 lookup fails, or the
+        // appendix drop deletes the tools section. The splices
+        // below run in reverse document order, so no splice
+        // shifts a range that is still to be applied.
         // Tools: replace "## Tools in the container" with the
         // variant tools, promoted to a top-level section.
         let tools_start = brief
             .find("## Tools in the container")
             .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
         let tools_end = section_end(&brief, tools_start);
+        // Step 7: replace from the "7. " line to the next section,
+        // whatever shape step 7 has in the base brief.
+        let steps_start = brief
+            .find("## Steps (in order)")
+            .ok_or_else(|| "brief has no Steps section".to_string())?;
+        // Bound the step-7 search to the Steps section: the
+        // appendix's own step 7 ("7. **Hand the filing over...")
+        // sits after it, and an unscoped search would splice into
+        // the appendix instead of failing closed when the base
+        // step 7 is absent or misshaped.
+        let steps_end = section_end(&brief, steps_start);
+        let step_start = brief[steps_start..steps_end]
+            .find("\n7. ")
+            .map(|i| steps_start + i + 1)
+            .ok_or_else(|| "brief step 7 has an unknown shape".to_string())?;
+        let step_end = section_end(&brief, step_start);
+        // Completion file: replace the whole section.
+        // Anchored to a top-level heading: the appendix's own
+        // "### Completion file (Muse)" contains "## Completion
+        // file" as a substring, so a bare find() would splice
+        // into the appendix when the base section is absent.
+        // (Same class as the "\n## Tools via SSH\n" guard above.)
+        let completion_start = brief
+            .find("\n## Completion file\n")
+            .map(|i| i + 1)
+            .ok_or_else(|| "brief has no Completion file section to replace".to_string())?;
+        let completion_end = section_end(&brief, completion_start);
+        // The external appendix is dropped too, so a Muse brief
+        // never carries the other variant's source — its range
+        // is resolved here, on the pristine brief, for the same
+        // reason. An absent appendix is left alone, as before.
+        let external_appendix = brief
+            .find(EXTERNAL_VARIANT_HEADING)
+            .map(|start| (start, section_end(&brief, start)));
         // The worktree lives under the daemon's data dir, beside
         // the handover dir — never a hardcoded host path: the
         // worker clones fresh into it on the configured worker host.
@@ -501,46 +544,24 @@ pub fn render_muse_brief(
                 ("queue-path-quoted", queue_path_quoted.as_str()),
             ],
         );
-        brief.replace_range(tools_start..tools_end, &tools);
-        // Step 7: replace from the "7. " line to the next section,
-        // whatever shape step 7 has in the base brief.
-        let steps_start = brief
-            .find("## Steps (in order)")
-            .ok_or_else(|| "brief has no Steps section".to_string())?;
-        // Bound the step-7 search to the Steps section: the
-        // appendix's own step 7 ("7. **Hand the filing over...")
-        // sits after it, and an unscoped search would splice into
-        // the appendix instead of failing closed when the base
-        // step 7 is absent or misshaped.
-        let steps_end = section_end(&brief, steps_start);
-        let step_start = brief[steps_start..steps_end]
-            .find("\n7. ")
-            .map(|i| steps_start + i + 1)
-            .ok_or_else(|| "brief step 7 has an unknown shape".to_string())?;
-        let step_end = section_end(&brief, step_start);
-        brief.replace_range(step_start..step_end, step_7.trim_matches('\n'));
-        // Completion file: replace the whole section.
-        // Anchored to a top-level heading: the appendix's own
-        // "### Completion file (Muse)" contains "## Completion
-        // file" as a substring, so a bare find() would splice
-        // into the appendix when the base section is absent.
-        // (Same class as the "\n## Tools via SSH\n" guard above.)
-        let completion_start = brief
-            .find("\n## Completion file\n")
-            .map(|i| i + 1)
-            .ok_or_else(|| "brief has no Completion file section to replace".to_string())?;
-        let completion_end = section_end(&brief, completion_start);
         let completion = format!("## Completion file\n\n{completion}");
-        brief.replace_range(completion_start..completion_end, &completion);
-        // Drop the appendix itself: it was the source — and
-        // the external appendix too, so a Muse brief never
-        // carries the other variant's source.
-        let appendix_start = brief
-            .find(MUSE_VARIANT_HEADING)
-            .ok_or_else(|| "brief lost its Muse variant appendix during render".to_string())?;
-        let appendix_end = section_end(&brief, appendix_start);
-        brief.replace_range(appendix_start..appendix_end, "");
-        brief = strip_external_variant_appendix(&brief);
+        // Splice in reverse document order: the appendices,
+        // then completion, step 7, tools. Each splice only
+        // touches text at or after its own range, so a range
+        // resolved earlier in the document stays valid.
+        let mut splices: Vec<(usize, usize, String)> = vec![
+            (appendix_start, appendix_end, String::new()),
+            (completion_start, completion_end, completion),
+            (step_start, step_end, step_7.trim_matches('\n').to_string()),
+            (tools_start, tools_end, tools),
+        ];
+        if let Some((start, end)) = external_appendix {
+            splices.push((start, end, String::new()));
+        }
+        splices.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+        for (start, end, replacement) in splices {
+            brief.replace_range(start..end, &replacement);
+        }
     }
     // Assignment block: the concrete item, up front.
     Ok(format!(
@@ -610,12 +631,43 @@ pub fn render_external_brief(
             variant_subsection(&appendix, EXTERNAL_COMPLETION_HEADING).ok_or_else(|| {
                 "External variant appendix has no Completion file subsection".to_string()
             })?;
+        // Resolve every section range on the pristine brief,
+        // BEFORE interpolating filesystem paths — see the Muse
+        // render: a path holding heading-like text would
+        // otherwise match the bare find() and splice into the
+        // tools section instead of the real section.
         // Tools: replace "## Tools in the container" with the
         // variant tools, promoted to a top-level section.
         let tools_start = brief
             .find("## Tools in the container")
             .ok_or_else(|| "brief has no Tools section to replace".to_string())?;
         let tools_end = section_end(&brief, tools_start);
+        // Step 7: replace from the "7. " line to the next section,
+        // whatever shape step 7 has in the base brief — bounded
+        // to the Steps section, as in the Muse render.
+        let steps_start = brief
+            .find("## Steps (in order)")
+            .ok_or_else(|| "brief has no Steps section".to_string())?;
+        let steps_end = section_end(&brief, steps_start);
+        let step_start = brief[steps_start..steps_end]
+            .find("\n7. ")
+            .map(|i| steps_start + i + 1)
+            .ok_or_else(|| "brief step 7 has an unknown shape".to_string())?;
+        let step_end = section_end(&brief, step_start);
+        // Completion file: replace the whole section, anchored
+        // to a top-level heading as in the Muse render.
+        let completion_start = brief
+            .find("\n## Completion file\n")
+            .map(|i| i + 1)
+            .ok_or_else(|| "brief has no Completion file section to replace".to_string())?;
+        let completion_end = section_end(&brief, completion_start);
+        // The Muse appendix is dropped too, so an external brief
+        // never carries the other variant's source — its range
+        // is resolved here, on the pristine brief, for the same
+        // reason. An absent appendix is left alone, as before.
+        let muse_appendix = brief
+            .find(MUSE_VARIANT_HEADING)
+            .map(|start| (start, section_end(&brief, start)));
         // Single pass, one token per context, as in the Muse
         // render: the plain tokens carry the raw paths, the
         // `-quoted` tokens carry the single-quote escaping for
@@ -636,36 +688,24 @@ pub fn render_external_brief(
                 ("queue-path-quoted", queue_path_quoted.as_str()),
             ],
         );
-        brief.replace_range(tools_start..tools_end, &tools);
-        // Step 7: replace from the "7. " line to the next section,
-        // whatever shape step 7 has in the base brief — bounded
-        // to the Steps section, as in the Muse render.
-        let steps_start = brief
-            .find("## Steps (in order)")
-            .ok_or_else(|| "brief has no Steps section".to_string())?;
-        let steps_end = section_end(&brief, steps_start);
-        let step_start = brief[steps_start..steps_end]
-            .find("\n7. ")
-            .map(|i| steps_start + i + 1)
-            .ok_or_else(|| "brief step 7 has an unknown shape".to_string())?;
-        let step_end = section_end(&brief, step_start);
-        brief.replace_range(step_start..step_end, step_7.trim_matches('\n'));
-        // Completion file: replace the whole section, anchored
-        // to a top-level heading as in the Muse render.
-        let completion_start = brief
-            .find("\n## Completion file\n")
-            .map(|i| i + 1)
-            .ok_or_else(|| "brief has no Completion file section to replace".to_string())?;
-        let completion_end = section_end(&brief, completion_start);
         let completion = format!("## Completion file\n\n{completion}");
-        brief.replace_range(completion_start..completion_end, &completion);
-        // Drop both appendices: they were the source.
-        let appendix_start = brief
-            .find(EXTERNAL_VARIANT_HEADING)
-            .ok_or_else(|| "brief lost its External variant appendix during render".to_string())?;
-        let appendix_end = section_end(&brief, appendix_start);
-        brief.replace_range(appendix_start..appendix_end, "");
-        brief = strip_muse_variant_appendix(&brief);
+        // Splice in reverse document order, as in the Muse
+        // render: each splice only touches text at or after its
+        // own range, so a range resolved earlier in the document
+        // stays valid.
+        let mut splices: Vec<(usize, usize, String)> = vec![
+            (appendix_start, appendix_end, String::new()),
+            (completion_start, completion_end, completion),
+            (step_start, step_end, step_7.trim_matches('\n').to_string()),
+            (tools_start, tools_end, tools),
+        ];
+        if let Some((start, end)) = muse_appendix {
+            splices.push((start, end, String::new()));
+        }
+        splices.sort_by_key(|(start, _, _)| std::cmp::Reverse(*start));
+        for (start, end, replacement) in splices {
+            brief.replace_range(start..end, &replacement);
+        }
     }
     Ok(format!(
         "{}{brief}",
@@ -2664,6 +2704,67 @@ mod tests {
         assert!(!brief.contains("<data-dir>"));
     }
 
+    #[test]
+    fn render_muse_brief_resolves_sections_before_interpolating_paths() {
+        // #714: a queue named `queue ## Steps (in order).json`
+        // carries the Steps heading into the tools section when
+        // the paths are interpolated — the section lookup must
+        // run on the pristine brief, so the heading-like filename
+        // can never match first and break the step 7 lookup.
+        // The same holds for a queue named after either variant
+        // appendix: the appendix drop must not splice into the
+        // tools section.
+        for queue_path in [
+            "/srv/freshcrab/queue ## Steps (in order).json",
+            "/srv/freshcrab/queue ## Muse variant.json",
+            "/srv/freshcrab/queue ## External variant.json",
+        ] {
+            let brief = render_muse_brief(
+                WORKER_BRIEF_MD,
+                &factory_plan(),
+                "run-1",
+                "default",
+                Path::new("/srv/freshcrab"),
+                queue_path,
+            )
+            .unwrap();
+            assert!(
+                brief.contains(&format!("--queue '{queue_path}' --live heartbeat")),
+                "{brief}"
+            );
+            assert!(brief.contains("Hand the filing over — you never file in this run"));
+            assert!(!brief.contains("ocr review --format json"));
+            assert!(brief.contains("1. **Branch from the devel project.**"));
+            assert!(brief.contains("6. **Adversarial audit.**"));
+            assert!(!brief.contains("## Muse variant (Muse backend only)"));
+            assert!(!brief.contains("The daemon renders the Muse worker's brief from this file"));
+            assert!(!brief.contains("## External variant (external backend only)"));
+            assert!(
+                !brief.contains("The daemon renders the external watcher's brief from this file")
+            );
+        }
+    }
+
+    #[test]
+    fn render_muse_brief_resolves_sections_before_interpolating_data_dir() {
+        // #714, same class via the data dir: a directory named
+        // after the Steps heading carries it into the worktree
+        // paths in the tools section.
+        let brief = render_muse_brief(
+            WORKER_BRIEF_MD,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/fresh ## Steps (in order)"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(brief.contains("Hand the filing over — you never file in this run"));
+        assert!(!brief.contains("ocr review --format json"));
+        assert!(brief.contains("1. **Branch from the devel project.**"));
+        assert!(brief.contains("6. **Adversarial audit.**"));
+    }
+
     fn spawn_fixture() -> HandoverFile {
         let brief = render_muse_brief(
             WORKER_BRIEF_MD,
@@ -3496,6 +3597,59 @@ mod tests {
         assert!(!brief.contains("<config-path-quoted>"));
         assert!(!brief.contains("<queue-path>"));
         assert!(!brief.contains("<queue-path-quoted>"));
+    }
+
+    #[test]
+    fn render_external_brief_resolves_sections_before_interpolating_paths() {
+        // #714, external variant: the same heading-like
+        // filenames, in the queue path and in the config path —
+        // both are interpolated into the tools section, so the
+        // section lookup must run on the pristine brief.
+        for (config_path, queue_path) in [
+            (
+                "/srv/freshcrab/config.yaml",
+                "/srv/freshcrab/queue ## Steps (in order).json",
+            ),
+            (
+                "/srv/freshcrab/config ## Steps (in order).yaml",
+                "/srv/freshcrab/queue.json",
+            ),
+            (
+                "/srv/freshcrab/config.yaml",
+                "/srv/freshcrab/queue ## External variant.json",
+            ),
+            (
+                "/srv/freshcrab/config.yaml",
+                "/srv/freshcrab/queue ## Muse variant.json",
+            ),
+        ] {
+            let brief = render_external_brief(
+                WORKER_BRIEF_MD,
+                &factory_plan(),
+                "run-1",
+                "default",
+                Path::new("/srv/freshcrab"),
+                config_path,
+                queue_path,
+            )
+            .unwrap();
+            assert!(
+                brief.contains(&format!(
+                    "--config '{config_path}' --queue '{queue_path}' --live heartbeat"
+                )),
+                "{brief}"
+            );
+            assert!(brief.contains("Hand the filing over — you never file in this run"));
+            assert!(!brief.contains("ocr review --format json"));
+            assert!(brief.contains("1. **Branch from the devel project.**"));
+            assert!(brief.contains("6. **Adversarial audit.**"));
+            assert!(!brief.contains("## Muse variant (Muse backend only)"));
+            assert!(!brief.contains("The daemon renders the Muse worker's brief from this file"));
+            assert!(!brief.contains("## External variant (external backend only)"));
+            assert!(
+                !brief.contains("The daemon renders the external watcher's brief from this file")
+            );
+        }
     }
 
     #[test]
