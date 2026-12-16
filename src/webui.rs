@@ -1143,7 +1143,6 @@ fn parse_request(bytes: &[u8]) -> Result<HttpRequest, ParseError> {
 /// `Content-Type`, a non-numeric Content-Length, a bad version,
 /// or a malformed line is a 400, never a guess: an ambiguous
 /// header must not be resolved by picking one.
-#[allow(clippy::type_complexity)]
 fn parse_head(bytes: &[u8]) -> Result<(String, String, usize, Option<String>), ParseError> {
     let text = std::str::from_utf8(bytes).map_err(|_| ParseError::Malformed(None))?;
     let mut lines = text.lines();
@@ -7294,6 +7293,26 @@ mod tests {
     }
 
     #[test]
+    fn review_decide_auth_refuses_a_remote_client() {
+        // The third mutation handler has the same loopback-only
+        // rule: a bearer <redacted> from a remote peer is refused
+        // like any other non-loopback request. The header arrives
+        // through the real parser, so the test pins the whole path,
+        // not just the rule fn.
+        let (queue, _dir, _path) = decide_test_queue();
+        let body = r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#;
+        let raw = format!(
+            "POST /api/review-decide HTTP/1.1\r\nAuthorization: Bearer <redacted>\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let request = parse_request(raw.as_bytes()).unwrap();
+        let response =
+            route_decide_test(&request, &queue, &live_config(), None, Some(remote_addr()));
+        assert_eq!(response.status, 403);
+    }
+
+    #[test]
     fn decide_auth_refuses_a_remote_client_even_with_a_token() {
         // There is no token: a bearer header from a remote peer is
         // refused like any other non-loopback request. The header
@@ -7309,6 +7328,30 @@ mod tests {
         let request = parse_request(raw.as_bytes()).unwrap();
         let response =
             route_decide_test(&request, &queue, &live_config(), None, Some(remote_addr()));
+        assert_eq!(response.status, 403);
+    }
+
+    #[test]
+    fn decide_auth_refuses_a_remote_client_with_stale_token_env() {
+        // The token is dropped: a stale FRESHCRAB_UI_TOKEN in the
+        // environment grants nothing. The bearer matches the env
+        // var exactly, so a restored bearer-equals-env check would
+        // grant it — the 403 pins the loopback-only rule, not a
+        // bearer mismatch. The header arrives through the real
+        // parser, so the test pins the whole path, not just the
+        // rule fn.
+        std::env::set_var("FRESHCRAB_UI_TOKEN", "stale-token");
+        let (queue, _dir, _path) = decide_test_queue();
+        let body = r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#;
+        let raw = format!(
+            "POST /api/decide HTTP/1.1\r\nAuthorization: Bearer stale-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let request = parse_request(raw.as_bytes()).unwrap();
+        let response =
+            route_decide_test(&request, &queue, &live_config(), None, Some(remote_addr()));
+        std::env::remove_var("FRESHCRAB_UI_TOKEN");
         assert_eq!(response.status, 403);
     }
 
