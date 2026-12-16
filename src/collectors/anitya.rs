@@ -5,7 +5,7 @@
 //! `items` array; each item has a `version` field holding the latest known
 //! version. No authentication is needed for these read-only queries.
 
-use crate::collectors::{encode_query, Candidate, Collector};
+use crate::collectors::{encode_query, Candidate, Collector, VersionOutcome};
 use crate::http::{HttpClient, HttpError};
 use serde::Deserialize;
 
@@ -65,13 +65,19 @@ impl<'a> Collector for AnityaCollector<'a> {
         "anitya"
     }
 
-    fn latest_version(&self, package: &str) -> Result<Option<Candidate>, HttpError> {
+    fn latest_version(&self, package: &str) -> Result<VersionOutcome, HttpError> {
         // The name goes into a query value (`?name=`), where `+`
         // decodes as a space — so it uses the query encoder, not the
         // path encoder (which keeps `+` raw).
         let url = format!("{ANITYA_API}/projects/?name={}", encode_query(package));
         let body = self.http.get(&url)?;
-        parse_anitya_response(&body)
+        // Anitya tracks releases, it has no stable-release concept:
+        // no items means untracked, which reads `NotFound`. The
+        // parse keeps its `Option` shape.
+        parse_anitya_response(&body).map(|outcome| match outcome {
+            Some(candidate) => VersionOutcome::Found(candidate),
+            None => VersionOutcome::NotFound,
+        })
     }
 }
 
@@ -130,7 +136,11 @@ mod tests {
             r#"{"items": [{"name": "gcc-c++", "version": "14.2"}]}"#,
         );
         let collector = AnityaCollector::new(&http);
-        let candidate = collector.latest_version("gcc-c++").unwrap().unwrap();
+        let candidate = collector
+            .latest_version("gcc-c++")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "14.2");
     }
 }

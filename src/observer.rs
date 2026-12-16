@@ -49,7 +49,7 @@
 //! Spend is recorded per client (`record_spend`): the forge clients
 //! (OBS and Gitea through geectl's library, GitHub and GitLab as
 //! separate forges, each with its own token and budget) and the
-//! collectors (Repology, Anitya, PyPI, Distrowatch). Credentials
+//! collectors (Repology, Anitya, PyPI, npm, crates.io, Distrowatch). Credentials
 //! live outside the repo (environment variables / mounted secrets):
 //! the ledger names the credential source, never secret material.
 //!

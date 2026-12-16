@@ -30,6 +30,7 @@
 //! reads and returns a verdict the core applies.
 
 use crate::collectors::Collector;
+use crate::collectors::VersionOutcome;
 use crate::ident::{package_of_target, split_repository};
 use crate::review_queue::PullRequestSource;
 use crate::sources::github::GitHubSource;
@@ -1943,7 +1944,9 @@ pub trait SourceProbe {
 }
 
 /// A `SourceProbe` over an existing version collector: an error is
-/// a lost source, `None` is a 404 fact, a candidate is `Ok`.
+/// a lost source, `NotFound` is a 404 fact, a candidate is `Ok`, and
+/// `NoStable` reads like `NotFound` here — the reviewer-discovery
+/// sweep only needs answered vs lost, and the source did answer.
 pub struct CollectorProbe<C> {
     collector: C,
 }
@@ -1961,8 +1964,11 @@ impl<C: Collector> SourceProbe for CollectorProbe<C> {
 
     fn probe(&self, package: &str) -> SourceRead {
         match self.collector.latest_version(package) {
-            Ok(Some(_)) => SourceRead::Ok,
-            Ok(None) => SourceRead::NotFound,
+            Ok(VersionOutcome::Found(_)) => SourceRead::Ok,
+            Ok(VersionOutcome::NotFound) => SourceRead::NotFound,
+            // Present but no stable release: the source answered, so
+            // the read is a fact, not a loss — and not a version.
+            Ok(VersionOutcome::NoStable) => SourceRead::NotFound,
             Err(error) => SourceRead::Lost(error.to_string()),
         }
     }

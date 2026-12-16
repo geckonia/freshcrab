@@ -40,7 +40,7 @@
 
 use crate::collectors::repology_dump::RepologyDump;
 use crate::collectors::repology_limiter::{RepologyLimiter, DAILY_CAP, MIN_INTERVAL};
-use crate::collectors::{encode_path, Candidate, Collector};
+use crate::collectors::{encode_path, Candidate, Collector, VersionOutcome};
 use crate::http::{HttpClient, HttpError};
 use crate::version::rpmvercmp;
 use serde::Deserialize;
@@ -269,15 +269,23 @@ impl<'a> Collector for RepologyCollector<'a> {
         "repology"
     }
 
-    fn latest_version(&self, package: &str) -> Result<Option<Candidate>, HttpError> {
+    fn latest_version(&self, package: &str) -> Result<VersionOutcome, HttpError> {
         match self.client.get_project(package) {
-            Ok(body) => parse_repology_response(&body),
+            // Repology has no stable-release concept: a response
+            // with no usable release entry reads as an unknown
+            // project (`NotFound`), never `NoStable` — Repology is
+            // never the deciding registry, so its miss cannot veto
+            // anything; the parse keeps its `Option` shape.
+            Ok(body) => parse_repology_response(&body).map(|outcome| match outcome {
+                Some(candidate) => VersionOutcome::Found(candidate),
+                None => VersionOutcome::NotFound,
+            }),
             // A 404 is a fact about Repology, not a loss: the project
-            // is unknown there. Only Repology and PyPI map a 404 to
-            // None — a 404 on Anitya or Distrowatch means the endpoint
-            // or table is gone, so it reads Lost (see
+            // is unknown there. Only Repology, PyPI, npm and crates.io map
+            // a 404 to `NotFound` — a 404 on Anitya or Distrowatch means the
+            // endpoint or table is gone, so it reads Lost (see
             // `collect_outcomes`).
-            Err(error) if error.is_not_found() => Ok(None),
+            Err(error) if error.is_not_found() => Ok(VersionOutcome::NotFound),
             // A 400 is a fact about the request, not about Repology:
             // the server read the request and refused it, so the
             // request itself is bad — a malformed package name,
@@ -302,7 +310,12 @@ impl<'a> Collector for RepologyCollector<'a> {
                     || matches!(error, HttpError::Other(_)) =>
             {
                 match self.dump.lookup(package) {
-                    Ok(candidate) => Ok(candidate),
+                    Ok(candidate) => Ok(match candidate {
+                        Some(candidate) => VersionOutcome::Found(candidate),
+                        // A dump miss reads `NotFound`, like the API
+                        // 404 above — never a silent `Ok(None)`.
+                        None => VersionOutcome::NotFound,
+                    }),
                     Err(_) => Err(error),
                 }
             }
@@ -587,7 +600,11 @@ mod tests {
         );
         let mut collector = RepologyCollector::with_interval(&http, Duration::ZERO);
         collector.with_state_dir(dir.path().to_path_buf());
-        let candidate = collector.latest_version("tmux").unwrap().unwrap();
+        let candidate = collector
+            .latest_version("tmux")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "3.8a");
         assert!(candidate.multi_source);
         // The seeded dump is the file used, not a re-download:
@@ -623,7 +640,11 @@ mod tests {
         );
         let mut collector = RepologyCollector::with_interval(&http, Duration::ZERO);
         collector.with_state_dir(dir.path().to_path_buf());
-        let candidate = collector.latest_version("tmux").unwrap().unwrap();
+        let candidate = collector
+            .latest_version("tmux")
+            .unwrap()
+            .candidate()
+            .unwrap();
         assert_eq!(candidate.version, "3.8a");
         assert!(candidate.multi_source);
         // The seeded dump is the file used, not a re-download:
@@ -678,7 +699,10 @@ mod tests {
         // surfaces as the original API error, and the 404 is a
         // fact, not a loss.
         assert!(collector.latest_version("tmux").is_err());
-        assert_eq!(collector.latest_version("ghost").unwrap(), None);
+        assert_eq!(
+            collector.latest_version("ghost").unwrap(),
+            VersionOutcome::NotFound
+        );
     }
 
     /// A client whose first GET waits for the test to release it:

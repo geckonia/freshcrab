@@ -6,7 +6,11 @@
 //!    GitLab, PyPI, ...), JSON API.
 //! 3. PyPI JSON API — for Python packages only (name starts with
 //!    `python3-` or `python-`; the prefix is stripped for the PyPI name).
-//! 4. Distrowatch — secondary signal only (HTML table).
+//! 4. npm registry — where `Source0` serves the package from npm
+//!    (`registry.npmjs.org`), the name comes from the `Source0` URL.
+//! 5. crates.io — where `Source0` serves the package from crates.io,
+//!    the name comes from the `Source0` URL.
+//! 6. Distrowatch — secondary signal only (HTML table).
 //!
 //! Freshmeat is defunct and is not used.
 //!
@@ -16,6 +20,12 @@
 //! so it does not confirm on its own), at least two collectors agree on
 //! the same version, or the direct upstream check confirms it. A
 //! Distrowatch-only candidate is never confirmed on its own.
+//!
+//! When `Source0` is served by a package registry (PyPI, npm,
+//! crates.io), that registry decides: its latest stable is the
+//! candidate, no second source is needed, and a lost registry leaves
+//! the package undetermined instead of falling back to a forge tag
+//! (see `crate::collectors::source0` and the watcher).
 
 use crate::http::HttpError;
 use crate::version::rpmvercmp;
@@ -42,11 +52,14 @@ const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~');
 
 pub mod anitya;
+pub mod crates;
 pub mod distrowatch;
+pub mod npm;
 pub mod pypi;
 pub mod repology;
 pub mod repology_dump;
 pub mod repology_limiter;
+pub mod source0;
 pub mod upstream;
 
 /// A candidate version from one collector.
@@ -79,11 +92,53 @@ pub(crate) fn encode_query(value: &str) -> String {
     utf8_percent_encode(value, QUERY_ENCODE_SET).to_string()
 }
 
-/// A version collector. `latest_version` returns the newest version the
-/// collector knows for `package`, or None for an unknown package.
+/// What one collector found for a package. The three outcomes are
+/// distinct on purpose: a package the source never heard of
+/// (`NotFound`) and a package the source knows but has no stable
+/// release for (`NoStable`) must never collapse into one answer —
+/// the first lets the normal confirmation flow run, the second
+/// vetoes it for the deciding registry, because a newer version
+/// elsewhere is not a release this package can consume (see the
+/// watcher). A 200 that answers neither way is an error, never a
+/// miss: a 200-with-garbage must read Lost, not `NotFound`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VersionOutcome {
+    /// The collector returned a version.
+    Found(Candidate),
+    /// The source answered: no such package here (a 404, an empty
+    /// Anitya list, a Distrowatch miss).
+    NotFound,
+    /// The source answered and the package exists, but it has no
+    /// stable release to download (a prerelease-only npm packument,
+    /// a fully-yanked PyPI release set, a crates.io crate with no
+    /// live stable version).
+    NoStable,
+}
+
+impl VersionOutcome {
+    /// The candidate, when the collector found a version.
+    pub fn candidate(self) -> Option<Candidate> {
+        match self {
+            VersionOutcome::Found(candidate) => Some(candidate),
+            _ => None,
+        }
+    }
+
+    /// The candidate, by reference, when the collector found one.
+    pub fn as_candidate(&self) -> Option<&Candidate> {
+        match self {
+            VersionOutcome::Found(candidate) => Some(candidate),
+            _ => None,
+        }
+    }
+}
+
+/// A version collector. `latest_version` returns what the collector
+/// found for `package`: a version, an unknown package, or a package
+/// with no stable release.
 pub trait Collector {
     fn name(&self) -> &'static str;
-    fn latest_version(&self, package: &str) -> Result<Option<Candidate>, HttpError>;
+    fn latest_version(&self, package: &str) -> Result<VersionOutcome, HttpError>;
 }
 
 /// Query all collectors in priority order and return the candidates found.
@@ -93,10 +148,13 @@ pub trait Collector {
 /// one warning line per package.
 /// One source's read outcome for a package: the
 /// per-source state the daemon records on queue items, never
-/// text-only. `NotFound` is an answer with no version (a Repology
-/// or PyPI 404, an empty Anitya list, a Distrowatch miss). Only a
-/// failed read is `Lost`, with the reason — a 404 from any other
-/// collector is a failed read, not a fact about the package.
+/// text-only. `NotFound` is an answer with no version (a Repology,
+/// PyPI, npm or crates.io 404, an empty Anitya list, a Distrowatch
+/// miss). `NoStable` is an answer with no version either, but the
+/// package exists — the two must never collapse (see
+/// `VersionOutcome`). Only a failed read is `Lost`, with the reason
+/// — a 404 from Anitya or Distrowatch is a failed read, not a fact
+/// about the package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CollectorOutcome {
     pub name: &'static str,
@@ -105,15 +163,24 @@ pub struct CollectorOutcome {
 
 /// Whether one source answered for a package. `NotFound` means
 /// the source answered with no version for this package (an empty
-/// Anitya items list, a Distrowatch miss, a Repology or PyPI
-/// 404 — the two map their own 404 to `Ok(None)`); it is not a
-/// version: only `Ok` (a version returned) determines the package.
+/// Anitya items list, a Distrowatch miss, a Repology, PyPI, npm or
+/// crates.io 404 — the four map their own 404 to
+/// `VersionOutcome::NotFound`); it is not a version: only `Ok` (a
+/// version returned) determines the package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CollectorRead {
     /// The source returned a version.
     Ok,
     /// The source answered with no version.
     NotFound,
+    /// The source answered and the package exists, but it has no
+    /// stable release to download. It is not a version and not a
+    /// loss: it records Ok without determining the package, like
+    /// `NotFound` — but a deciding registry answering `NoStable`
+    /// vetoes the fallback to other collectors' candidates (see
+    /// the watcher), where `NotFound` lets the normal
+    /// confirmation flow run.
+    NoStable,
     /// The source did not answer: the item degrades, never silently.
     /// Carries the HTTP error, variant and all: a 404 stays
     /// `NotFound`, so downstream can tell a miss from an outage
@@ -133,7 +200,7 @@ pub fn collect_outcomes(
     summarize(collectors.iter().map(|c| probe(c.as_ref(), package)))
 }
 
-type Probe = (&'static str, Result<Option<Candidate>, HttpError>);
+type Probe = (&'static str, Result<VersionOutcome, HttpError>);
 
 pub(crate) fn probe(collector: &dyn Collector, package: &str) -> Probe {
     let result = collector.latest_version(package);
@@ -147,17 +214,19 @@ pub(crate) fn summarize(
     let mut outcomes = Vec::new();
     for (name, result) in results {
         let read = match result {
-            Ok(Some(candidate)) => {
+            Ok(VersionOutcome::Found(candidate)) => {
                 out.push(candidate);
                 CollectorRead::Ok
             }
-            Ok(None) => CollectorRead::NotFound,
+            Ok(VersionOutcome::NotFound) => CollectorRead::NotFound,
+            Ok(VersionOutcome::NoStable) => CollectorRead::NoStable,
             // Every error reads Lost — including a 404. A 404 is a
             // fact about the source only where the collector says
-            // so: Repology and PyPI map their own 404 to `Ok(None)`
-            // above, so a 404 reaching here (Anitya, Distrowatch)
-            // means the endpoint or table is gone, and the sweep
-            // must read Partial, never Complete.
+            // so: Repology, PyPI, npm and crates.io map their own 404
+            // to `VersionOutcome::NotFound` above, so a 404 reaching
+            // here (Anitya, Distrowatch) means the endpoint or table
+            // is gone, and the sweep must read Partial, never
+            // Complete.
             // No warning line here: the caller reports lost sources
             // once per source (the watcher's deduped WARNING), so N
             // packages with one source down emit one line, not N+1.
@@ -248,6 +317,103 @@ pub fn pypi_name(package: &str) -> Option<String> {
     } else {
         Some(rest.to_string())
     }
+}
+
+/// True when `version` is a pre-release under PEP 440: a semver `-`
+/// after the numeric core (`2.0.0-beta.1`, `1.0.0-rc.1`), a
+/// separator-delimited pre-release keyword (`1.0.rc1`, `1.0_beta`,
+/// `2.0~dev`), or a PEP 440 `aN` / `bN` / `cN` suffix, attached
+/// (`1.2a1`, `2.0b3`) or separator-delimited (`1.0.a1`,
+/// `1.0.preview1`). A `-` followed by digits only is a PEP 440
+/// post-release (`1.0-1` is newer than `1.0`), not a pre-release.
+/// Build metadata after `+` is ignored: `1.0.0+beta.1` is a stable
+/// release with metadata, not a beta.
+/// PyPI uses this check to pick the latest *stable* version; a
+/// stable-looking version is never excluded by it, so a miss here
+/// only ever costs a queued pre-release, never a lost update.
+/// npm and crates.io use `is_semver_prerelease_version` instead:
+/// SemVer has no post-release exception, so `2.0.0-1` is a
+/// pre-release there.
+pub fn is_prerelease_version(version: &str) -> bool {
+    is_prerelease_version_inner(version, true)
+}
+
+/// True when `version` is a pre-release under SemVer: any `-` after
+/// the numeric core is a pre-release (`2.0.0-1` included — SemVer
+/// has no PEP 440 post-release exception). The keyword/token scan
+/// is the same as `is_prerelease_version`. npm and crates.io use
+/// this on both the preferred and dated paths; PyPI keeps the
+/// PEP 440 check.
+pub fn is_semver_prerelease_version(version: &str) -> bool {
+    is_prerelease_version_inner(version, false)
+}
+
+fn is_prerelease_version_inner(version: &str, numeric_dash_is_post_release: bool) -> bool {
+    let version = version.trim();
+    if version.is_empty() {
+        return false;
+    }
+    // Build metadata (`+...`, SemVer) and the local segment
+    // (`+...`, PEP 440) are not part of the release: a keyword
+    // there (`1.0.0+beta.1`) must not read as a pre-release.
+    let version = version.split('+').next().unwrap_or("");
+    // A `-` after the leading numeric core is a pre-release — unless
+    // the caller keeps the PEP 440 post-release exception and what
+    // follows is digits only (`1.0-1` is newer than `1.0` there, so
+    // it falls through to the token scan instead of returning here).
+    let core_end = version
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(version.len());
+    if version[core_end..].starts_with('-') {
+        let after_dash = &version[core_end + 1..];
+        let first_segment = after_dash.split(['.', '-', '_', '~']).next().unwrap_or("");
+        if first_segment.is_empty()
+            || !first_segment.bytes().all(|b| b.is_ascii_digit())
+            || !numeric_dash_is_post_release
+        {
+            return true;
+        }
+    }
+    const KEYWORDS: [&str; 6] = ["rc", "alpha", "beta", "dev", "pre", "preview"];
+    for token in version.split(['.', '-', '_', '~']) {
+        let lower = token.to_ascii_lowercase();
+        if lower.is_empty() {
+            continue;
+        }
+        for keyword in KEYWORDS {
+            // `rc1`, `beta2`, `2rc1`: the keyword at the start, or
+            // after a digit, with only digits after it.
+            if let Some(at) = lower.find(keyword) {
+                let before_ok = at == 0 || lower.as_bytes()[at - 1].is_ascii_digit();
+                let after = &lower[at + keyword.len()..];
+                if before_ok && (after.is_empty() || after.bytes().all(|b| b.is_ascii_digit())) {
+                    return true;
+                }
+            }
+        }
+        // `a1`, `b3`, `c1` as a whole token: a separator-delimited
+        // PEP 440 pre-release (`1.0.a1`, `1.0_b3`).
+        if lower.len() >= 2 {
+            let first = lower.as_bytes()[0];
+            if (first == b'a' || first == b'b' || first == b'c')
+                && lower[1..].bytes().all(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+        // `2a1`, `2b3`, `0c1`: digits, then `a` / `b` / `c`, then digits to the end.
+        let bytes = lower.as_bytes();
+        for i in 1..bytes.len() {
+            if (bytes[i] == b'a' || bytes[i] == b'b' || bytes[i] == b'c')
+                && bytes[..i].iter().all(|b| b.is_ascii_digit())
+                && !bytes[i + 1..].is_empty()
+                && bytes[i + 1..].iter().all(|b| b.is_ascii_digit())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -438,6 +604,70 @@ mod tests {
         assert_eq!(pypi_name("python3-"), None);
     }
 
+    #[test]
+    fn prerelease_versions_detected() {
+        // Semver dash pre-releases.
+        assert!(is_prerelease_version("2.0.0-beta.1"));
+        assert!(is_prerelease_version("1.0.0-rc.1"));
+        assert!(is_prerelease_version("3.0.0-alpha"));
+        assert!(is_prerelease_version("1.0.0-next.0"));
+        // Separator-delimited keywords and PEP 440 suffixes.
+        assert!(is_prerelease_version("1.0.rc1"));
+        assert!(is_prerelease_version("1.0_beta"));
+        assert!(is_prerelease_version("2.0~dev"));
+        assert!(is_prerelease_version("1.2rc1"));
+        assert!(is_prerelease_version("1.2a1"));
+        assert!(is_prerelease_version("2.0b3"));
+        // Separator-delimited PEP 440 pre-release forms.
+        assert!(is_prerelease_version("1.0.a1"));
+        assert!(is_prerelease_version("1.0_a1"));
+        assert!(is_prerelease_version("1.0.b3"));
+        assert!(is_prerelease_version("1.0.preview1"));
+        assert!(is_prerelease_version("1.0c1"));
+        // A PEP 440 post-release (`-` + digits) is newer than the
+        // base version, not a pre-release.
+        assert!(!is_prerelease_version("1.0-1"));
+        // Build metadata is not a pre-release: `+beta.1` is a
+        // stable release with metadata, not a beta — and a real
+        // pre-release before the `+` still counts.
+        assert!(!is_prerelease_version("1.0.0+beta.1"));
+        assert!(!is_prerelease_version("1.0.0+rc.1"));
+        // The strip itself needs a dotted keyword in the
+        // metadata: `+beta.1` reads stable either way (the `+`
+        // joins the token), but `+build.rc1` only reads stable
+        // with the strip — without it the token scan sees `rc1`.
+        assert!(!is_prerelease_version("1.0.0+build.rc1"));
+        assert!(!is_prerelease_version("1.0.0+build.beta.2"));
+        assert!(is_prerelease_version("1.0.0-alpha.1+build"));
+        // Stable versions stay stable.
+        assert!(!is_prerelease_version("1.0"));
+        assert!(!is_prerelease_version("2.0.1"));
+        assert!(!is_prerelease_version("0.12"));
+        assert!(!is_prerelease_version("1.0.0"));
+        assert!(!is_prerelease_version("1.0+build"));
+        assert!(!is_prerelease_version(""));
+    }
+
+    #[test]
+    fn semver_numeric_post_release_is_prerelease() {
+        // SemVer has no post-release exception: `2.0.0-1` is a
+        // pre-release there, while PEP 440 still treats `1.0-1`
+        // as a post-release (see `prerelease_versions_detected`).
+        assert!(is_semver_prerelease_version("2.0.0-1"));
+        assert!(is_semver_prerelease_version("1.0-1"));
+        assert!(is_semver_prerelease_version("2.0.0-beta.1"));
+        // Build metadata is not a pre-release under SemVer
+        // either; a real pre-release before the `+` still counts.
+        assert!(!is_semver_prerelease_version("2.0.0+beta.1"));
+        // Same strip pin as the PEP 440 test above: a dotted
+        // keyword in the metadata must not read as a pre-release.
+        assert!(!is_semver_prerelease_version("2.0.0+build.rc1"));
+        assert!(is_semver_prerelease_version("2.0.0-beta.1+build"));
+        assert!(!is_semver_prerelease_version("2.0.0"));
+        assert!(!is_semver_prerelease_version("1.0"));
+        assert!(!is_semver_prerelease_version(""));
+    }
+
     // A fake collector that fails with a canned HTTP error, so
     // collect_outcomes' error mapping is pinned without network.
     struct FailingCollector {
@@ -450,7 +680,7 @@ mod tests {
             self.name
         }
 
-        fn latest_version(&self, _package: &str) -> Result<Option<Candidate>, HttpError> {
+        fn latest_version(&self, _package: &str) -> Result<VersionOutcome, HttpError> {
             if self.not_found {
                 Err(HttpError::NotFound("http status: 404".to_string()))
             } else {
@@ -499,7 +729,7 @@ mod tests {
     #[test]
     fn collect_outcomes_maps_404_to_lost_for_other_collectors() {
         // A 404 is a fact only where the collector says so
-        // (Repology, PyPI): a 404 from Anitya means its endpoint
+        // (Repology, PyPI, npm, crates.io): a 404 from Anitya means its endpoint
         // is gone, so the sweep reads Partial, never Complete.
         let failing: Vec<Box<dyn Collector + '_>> = vec![Box::new(FailingCollector {
             name: "anitya",
@@ -517,7 +747,7 @@ mod tests {
 
     #[test]
     fn collect_outcomes_maps_pypi_404_to_not_found() {
-        // PyPI maps its own 404 to None, like Repology: an
+        // PyPI maps its own 404 to NotFound, like Repology: an
         // unknown Python package reads NotFound, not Lost.
         use crate::http::FakeHttpClient;
         let http = FakeHttpClient::new().with_status(
@@ -534,6 +764,63 @@ mod tests {
             vec![CollectorOutcome {
                 name: "pypi",
                 read: CollectorRead::NotFound,
+            }]
+        );
+    }
+
+    #[test]
+    fn collect_outcomes_maps_npm_and_crates_404_to_not_found() {
+        // npm and crates.io map their own 404 to NotFound, like PyPI
+        // and Repology: an unknown package reads NotFound, not Lost.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new()
+            .with_status("https://registry.npmjs.org/unknown-pkg", 404, "not found")
+            .with_status(
+                "https://crates.io/api/v1/crates/unknown-pkg",
+                404,
+                "not found",
+            );
+        let collectors: Vec<Box<dyn Collector + '_>> = vec![
+            Box::new(npm::NpmCollector::new(&http)),
+            Box::new(crates::CratesCollector::new(&http)),
+        ];
+        let (candidates, outcomes) = collect_outcomes("unknown-pkg", &collectors);
+        assert!(candidates.is_empty());
+        assert_eq!(
+            outcomes,
+            vec![
+                CollectorOutcome {
+                    name: "npm",
+                    read: CollectorRead::NotFound,
+                },
+                CollectorOutcome {
+                    name: "crates",
+                    read: CollectorRead::NotFound,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn collect_outcomes_maps_prerelease_only_npm_to_no_stable() {
+        // A prerelease-only packument is present-but-no-stable, not
+        // a miss: the outcome must carry that distinction through
+        // the collection boundary, or the watcher cannot veto the
+        // fallback to another source.
+        use crate::http::FakeHttpClient;
+        let http = FakeHttpClient::new().with(
+            "https://registry.npmjs.org/foo",
+            r#"{"dist-tags": {"latest": "3.0.0-beta.1"}, "versions": {"3.0.0-beta.1": {}}, "time": {"3.0.0-beta.1": "2024-06-01T00:00:00Z"}}"#,
+        );
+        let collectors: Vec<Box<dyn Collector + '_>> =
+            vec![Box::new(npm::NpmCollector::new(&http))];
+        let (candidates, outcomes) = collect_outcomes("foo", &collectors);
+        assert!(candidates.is_empty());
+        assert_eq!(
+            outcomes,
+            vec![CollectorOutcome {
+                name: "npm",
+                read: CollectorRead::NoStable,
             }]
         );
     }
