@@ -119,8 +119,9 @@ podman run --rm -v "$PWD/my-config.yaml:/app/config.yaml:ro" freshcrab
 
 OBS credentials live outside the repo. In CI they come from GitHub
 Actions secrets; in the container they are injected via environment
-variables or a mounted file (see `docs/runbook.md`). The Factory and
-devel-project reads use the OBS public API and need no credentials. The
+variables or a mounted file (see `docs/runbook.md`). Every run, report-only
+included, needs OBS credentials: since geectl 0.4.0 no anonymous OBS client
+is built, so the Factory and devel-project reads are authenticated reads. The
 open-submit-request dedup check uses the OBS search API, which has no
 public equivalent — without OBS credentials the check fails and the
 package is skipped (fail-closed) instead of being queued on an
@@ -268,7 +269,7 @@ src/
   dry_run.rs           global dry-run mode + the single guard every
                        mutation consults (CLI > env > config)
   collectors/          Repology, Anitya, PyPI, Distrowatch, upstream check
-  factory.rs           Factory version via geectl's public reads
+  factory.rs           Factory version via geectl's authenticated reads
                        (`cat` for the spec, `list_packages` for the list)
   target.rs            distribution targets (Factory / Leap) + the
                        per-target update-policy hook

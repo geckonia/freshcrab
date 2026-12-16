@@ -729,8 +729,8 @@ excluded). On a lookup failure nothing is swept that run.
 The sweeps need OBS credentials
 (`GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD`): the build results and the request
 search are authenticated reads, and without them the run fails closed.
-The package list comes from geectl's public read, so a project that
-is not publicly visible cannot be swept — the run fails instead of
+The package list comes from geectl's authenticated read, so a project that
+is not visible to these credentials cannot be swept — the run fails instead of
 reporting an unchecked result.
 
 - **Obsolete repositories.** A repository whose build path targets
@@ -909,9 +909,9 @@ and GitLab tokens are injected at run time:
   e.g. `podman run --rm -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD freshcrab ...` with the values pre-exported.
 - **In CI:** GitHub Actions secrets.
 
-The watcher and queue mostly need no credentials in report-only mode:
-the Factory and devel-project reads use the OBS public API
-(`/public/source/...`). The open-submit-request dedup check uses the
+Every run, report-only included, needs OBS credentials: since geectl 0.4.0
+no anonymous OBS client is built, so the Factory and devel-project reads
+are authenticated reads. The open-submit-request dedup check uses the
 OBS search API, which has no public equivalent and returns 401 without
 credentials — without OBS credentials the check fails and the package
 is skipped (fail-closed) instead of being queued on an unchecked
@@ -920,8 +920,8 @@ are read from the `GEECTL_OBS_USERNAME` / `GEECTL_OBS_PASSWORD` environment
 variables (the OBS API accepts HTTP Basic auth). `GEECTL_OBS_APIKEY[_FILE]` /
 `GEECTL_OBS_PASSWORD_FILE` are also accepted on the host, but only by the
 review queue: the watcher and pipeline read only the plain username/password
-pair, so a deployment that supplies only an API key runs dedup with an
-anonymous client and skips candidates fail-closed (filing then fails
+pair, so a deployment that supplies only an API key runs dedup unauthenticated
+and skips candidates fail-closed (filing then fails
 loudly). The `_FILE`
 variants are host paths and are not passed into the container. Geectl never
 reads an oscrc file, so no credential file is mounted. Pass them to the
@@ -935,8 +935,7 @@ podman run --rm -e GEECTL_OBS_USERNAME -e GEECTL_OBS_PASSWORD \
 ```
 
 Logging excludes the values. Without them the dedup check fails
-closed as above, and any live filing attempt fails loudly instead of
-filing anonymously.
+closed as above, and any live filing attempt fails loudly.
 
 The GitHub and GitLab tokens (`GITHUB_TOKEN`, `GITLAB_TOKEN` for the default host, `GITHUB_TOKEN_<HOST>` / `GITLAB_TOKEN_<HOST>` per host) are
 passed the same way (`-e GITHUB_TOKEN`, with the value pre-exported). Without a token the

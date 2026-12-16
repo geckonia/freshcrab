@@ -992,8 +992,10 @@ every submission).
 
 Credentials live outside the repo. OBS credentials and the
 GitHub and GitLab tokens are injected via environment variables
-(GitHub Actions secrets in CI, podman secrets in the container). The Factory and devel-project reads use the OBS public API and need no
-credentials; the open-submit-request dedup check uses the OBS search
+(GitHub Actions secrets in CI, podman secrets in the container). Every run,
+report-only included, needs OBS credentials: since geectl 0.4.0 no anonymous
+OBS client is built, so the Factory and devel-project reads are authenticated
+reads. The open-submit-request dedup check uses the OBS search
 API, which has no public equivalent — without credentials it fails and
 the package is skipped (fail-closed) instead of being queued on an
 unchecked dedup. The credentials are read from the `GEECTL_OBS_USERNAME` /
@@ -1152,7 +1154,7 @@ src/
   dry_run.rs           global dry-run mode + the single guard every
                        mutation consults (CLI > env > config)
   collectors/          Repology, Anitya, PyPI, Distrowatch, upstream check
-  factory.rs           Factory version via geectl's public reads
+  factory.rs           Factory version via geectl's authenticated reads
                        (`cat` for the spec, `list_packages` for the list)
   hygiene.rs           project-hygiene sweeps (report-only): obsolete
                        repositories + long-broken packages
