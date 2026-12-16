@@ -75,8 +75,11 @@ forward lands on the container's own address, where nothing
 listens. Run the container on the host network instead, and the
 dashboard is at `http://127.0.0.1:8080` on the host, host-local
 only — with the default loopback `ui_bind`; a configured `ui_bind`
-moves the dashboard to that address instead. The host's port 8080
-must be free: a bind failure is fatal to the daemon.
+moves the dashboard: a specific address is reachable at that
+address, while a wildcard (`0.0.0.0` or `::`) listens on all
+interfaces and is reached at a host address with the configured
+`ui_port`. The host's configured `ui_port` must be free: a bind
+failure is fatal to the daemon.
 
 ```sh
 podman run --rm --network host -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab

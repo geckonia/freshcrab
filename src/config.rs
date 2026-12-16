@@ -393,8 +393,10 @@ pub const DEFAULT_REVIEW_CANARY_SIZE: u32 = 3;
 /// choose the network — the container reaches the host's
 /// loopback only when run on the host network (`--network
 /// host`, or `Network=host` in the shipped Quadlet unit), and a
-/// non-loopback `ui_bind` is reachable on its own address
-/// instead. One home for the numbers: the
+/// specific non-loopback `ui_bind` is reachable at that address,
+/// while a wildcard (`0.0.0.0` or `::`) listens on all interfaces
+/// and is reached at a host address with the configured `ui_port`.
+/// One home for the numbers: the
 /// `Config::default` values and the `require_int` absent-key
 /// defaults below both read these.
 pub const DEFAULT_UI_BIND: &str = "127.0.0.1";
