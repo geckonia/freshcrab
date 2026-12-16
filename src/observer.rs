@@ -1178,8 +1178,11 @@ impl Observer {
     /// The status snapshot for one captured date: the
     /// single-date-read seam — the caller captures today once,
     /// so the month, the spend, and the allowances it reports
-    /// cannot straddle a midnight boundary.
-    fn snapshot_at(&self, today: (u32, u32, u32)) -> BudgetSnapshot {
+    /// cannot straddle a midnight boundary. The web UI's budget
+    /// take calls this with the day of the publication's one
+    /// captured instant (see `take_budget_at`), never with a
+    /// fresh `today_utc()` read.
+    pub(crate) fn snapshot_at(&self, today: (u32, u32, u32)) -> BudgetSnapshot {
         let spent_month = self.spent_in_current_month_at(today);
         BudgetSnapshot {
             month: month_key(today.0, today.1),

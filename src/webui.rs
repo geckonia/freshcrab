@@ -102,7 +102,7 @@ use crate::daemon::{effective_dry_run, PollSummary};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
-use crate::observer::{BudgetSnapshot, Observer};
+use crate::observer::{civil_from_days, BudgetSnapshot, Observer};
 use crate::queue::{
     day_key, day_of_epoch, day_start, now_unix, parse_day, sr_filed_in_range,
     testing_graduation_fingerprint_for, ts_in_range, HandoffDecision, LastCycleDispatch, Queue,
@@ -219,7 +219,16 @@ impl QueueSnapshot {
     /// its day off `snapshot_at` (see `BudgetPanel`), and the
     /// two halves of the budget panel share that one day.
     pub(crate) fn from_queue(queue: &Queue) -> Self {
-        let now = now_unix();
+        Self::from_queue_at(queue, now_unix())
+    }
+
+    /// Copy the live queue into a snapshot, stamped with the
+    /// caller's `now`: the same one-instant rule as
+    /// `from_queue`, for a caller that already captured the
+    /// instant both halves of a publication share (see
+    /// `publish`) — the count and the stamp derive from the
+    /// passed `now`, never from a fresh clock read.
+    pub(crate) fn from_queue_at(queue: &Queue, now: u64) -> Self {
         Self {
             entries: queue.entries().to_vec(),
             reviews: queue.reviews().to_vec(),
@@ -305,7 +314,10 @@ impl UiState {
     /// a read loads the latest publication lock-free and never
     /// blocks on a cycle, and a concurrent decision refresh is
     /// preserved, not clobbered. A cycle that recorded no poll
-    /// leaves the last poll in place.
+    /// leaves the last poll in place. Both takes share one
+    /// captured instant, so the queue half's SR count and the
+    /// budget half's spend are keyed to the same day even across
+    /// a midnight UTC boundary.
     pub(crate) fn publish(
         &self,
         queue: &Queue,
@@ -319,9 +331,14 @@ impl UiState {
         // never a half-swapped one. The swap is an RCU update
         // on the current publication, so a decision refresh that
         // lands between the load and the swap is retried onto
-        // the newer value instead of being clobbered.
-        let snapshot = Arc::new(QueueSnapshot::from_queue(queue));
-        let budget = Arc::new(take_budget(observer));
+        // the newer value instead of being clobbered. One
+        // instant for both halves: the queue snapshot and the
+        // budget take derive their stamps and days from the same
+        // `now`, so a publication can never mix days across a
+        // midnight UTC boundary between the two takes.
+        let now = now_unix();
+        let snapshot = Arc::new(QueueSnapshot::from_queue_at(queue, now));
+        let budget = Arc::new(take_budget_at(observer, now));
         self.published.rcu(|current| {
             let mut next = (**current).clone();
             next.snapshot = Some(Arc::clone(&snapshot));
@@ -758,7 +775,13 @@ fn handle_connection(
                     poll: published.poll,
                 },
                 None => {
-                    let Some(snapshot) = snapshot_for(&state.queue, cached) else {
+                    // One instant for both halves, as in
+                    // `publish`: the per-request takes are the
+                    // same pair, so their stamps and days share
+                    // the one `now` instead of straddling
+                    // midnight between two reads.
+                    let now = now_unix();
+                    let Some(snapshot) = snapshot_for_at(&state.queue, cached, now) else {
                         respond(
                             stream,
                             &Response::service_unavailable(
@@ -768,7 +791,8 @@ fn handle_connection(
                         );
                         return;
                     };
-                    let Some(budget) = budget_take_for(&state.observer, budget_cached) else {
+                    let Some(budget) = budget_take_for_at(&state.observer, budget_cached, now)
+                    else {
                         respond(
                             stream,
                             &Response::service_unavailable(
@@ -839,15 +863,22 @@ where
     }
 }
 
-/// The queue snapshot for one request, via the shared
-/// take/cache discipline: a fresh copy when the daemon is
-/// between cycles, the last snapshot taken while a cycle holds
-/// the lock, and nothing when no snapshot exists yet.
-fn snapshot_for(
+/// The queue snapshot for one request, stamped with the caller's
+/// `now`: a fresh copy when the daemon is between cycles, the
+/// last snapshot taken while a cycle holds the lock, and nothing
+/// when no snapshot exists yet — via the shared `take_cached`
+/// discipline. The stamp comes from the caller's `now`, the same
+/// one-instant rule as `from_queue`, for a caller that already
+/// captured the instant both halves of the take share (see
+/// `handle_connection`).
+fn snapshot_for_at(
     queue: &Mutex<Queue>,
     cached: &mut Option<Arc<QueueSnapshot>>,
+    now: u64,
 ) -> Option<Arc<QueueSnapshot>> {
-    take_cached(queue, cached, QueueSnapshot::from_queue)
+    take_cached(queue, cached, |queue| {
+        QueueSnapshot::from_queue_at(queue, now)
+    })
 }
 
 /// The observer snapshot for one request: the budget snapshot
@@ -863,35 +894,48 @@ pub(crate) struct BudgetTake {
     at: u64,
 }
 
-/// Take one budget snapshot from the observer: the snapshot plus
-/// the degraded warning, stamped now.
-fn take_budget(observer: &Observer) -> BudgetTake {
+/// Take one budget snapshot from the observer, stamped with the
+/// caller's `now`: the snapshot's day and the stamp derive from
+/// that one instant — the snapshot comes from the observer's
+/// single-date-read seam (`Observer::snapshot_at`) on the day of
+/// `now`, never from a fresh `today_utc()` read — so the spend
+/// and allowances and the stamp can never straddle midnight. The
+/// caller captures the instant once and both halves of a
+/// publication share it (see `publish`).
+fn take_budget_at(observer: &Observer, now: u64) -> BudgetTake {
     BudgetTake {
-        snapshot: observer.snapshot(),
+        snapshot: observer.snapshot_at(civil_from_days(day_of_epoch(now) as i64)),
         degraded: observer.degraded().map(|e| e.0.clone()),
-        at: now_unix(),
+        at: now,
     }
 }
 
-/// The budget take for one request, via the shared take/cache
-/// discipline: a fresh take when the daemon is between cycles,
-/// the last take while a cycle holds the lock, and nothing when
-/// no take exists yet.
-fn budget_take_for(
+/// The budget take for one request, stamped with the caller's
+/// `now`: a fresh take when the daemon is between cycles, the
+/// last take while a cycle holds the lock, and nothing when no
+/// take exists yet (the daemon has not finished its first cycle
+/// — 503, not a stale page) — via the shared `take_cached`
+/// discipline. The stamp comes from the caller's `now`, the same
+/// one-instant rule as `take_budget_at`, for a caller that
+/// already captured the instant both halves of the take share
+/// (see `handle_connection`).
+fn budget_take_for_at(
     observer: &Mutex<Observer>,
     cached: &mut Option<Arc<BudgetTake>>,
+    now: u64,
 ) -> Option<Arc<BudgetTake>> {
-    take_cached(observer, cached, take_budget)
+    take_cached(observer, cached, |observer| take_budget_at(observer, now))
 }
 
 /// The dashboard request's one take: the queue snapshot and the
 /// budget take acquired together for this request, plus the cycle
 /// status and the last cycle's poll summary from the same
-/// published state. The snapshot and budget halves come from
-/// different mutexes, so each keeps its own stamp — the queue
+/// published state. The two halves share one captured instant —
+/// `publish` and the per-request fallback both stamp them from
+/// the same `now` — so a take can never mix days across
+/// midnight. Each half still keeps its own stamp — the queue
 /// snapshot's `snapshot_at` and the budget take's `at` — and the
-/// panel records both, so a pair straddling two cycle generations
-/// is labelled as what it is, never presented as one instant.
+/// panel records both.
 struct DashboardSnapshot {
     snapshot: Arc<QueueSnapshot>,
     budget: Arc<BudgetTake>,
@@ -1434,6 +1478,34 @@ fn is_json_content_type(value: Option<&str>) -> bool {
     })
 }
 
+/// The default priority of the item a handle names, if any: an
+/// updater entry by package, or a review record by reference —
+/// the one lookup both the live queue and the published snapshot
+/// answer, so the two sources cannot disagree on what a handle
+/// means.
+fn priority_default_for(
+    handle: &str,
+    entries: &[QueueEntry],
+    reviews: &[ReviewRecord],
+) -> Option<Priority> {
+    entries
+        .iter()
+        .find(|entry| entry.package == handle)
+        .map(|entry| entry.kind.default_priority())
+        .or_else(|| {
+            reviews
+                .iter()
+                .find(|record| record.reference == handle)
+                .map(|record| {
+                    if record.hotfix {
+                        Priority::Hotfix
+                    } else {
+                        Priority::Routine
+                    }
+                })
+        })
+}
+
 /// The priority mutation (§2.6): `POST /api/priority
 /// {handle, priority}` stores a priority override through the
 /// same `config::set_priority_override` the CLI uses — one path,
@@ -1441,7 +1513,11 @@ fn is_json_content_type(value: Option<&str>) -> bool {
 /// only, else 403 + log. After auth, a POST whose
 /// `Content-Type` is not `application/json` is refused with 415,
 /// before the body is parsed: a cross-origin text/plain body can
-/// never land the mutation. The response is
+/// never land the mutation. The handle is looked up against the
+/// live queue first — a handle added by the current cycle is
+/// known, one decided away this cycle is not — with the
+/// published snapshot as the fallback only while a cycle holds
+/// the queue lock. The response is
 /// `{handle, priority, effective}` after read-back, plus the
 /// next-cycle bound; a handle matching no current item warns,
 /// never refuses. Each adjustment is logged to stderr (handle,
@@ -1449,9 +1525,11 @@ fn is_json_content_type(value: Option<&str>) -> bool {
 /// failure is a 500 with the detail
 /// on stderr, never in the response — the store error can name
 /// config content.
+#[allow(clippy::too_many_arguments)]
 fn handle_priority(
     request: &HttpRequest,
     snapshot: &QueueSnapshot,
+    queue: &Mutex<Queue>,
     config: &Config,
     config_path: &str,
     remote: Option<SocketAddr>,
@@ -1478,29 +1556,24 @@ fn handle_priority(
     if !valid_override_handle(&handle) {
         return Response::bad_request(true);
     }
-    // The handle's current item, if any: an updater entry by
-    // package, or a review record by reference. The old
-    // effective priority is the pre-mutation one for that item;
-    // a handle with no current item has no old effective, only
-    // a previous override (or none).
-    let default = snapshot
-        .entries
-        .iter()
-        .find(|entry| entry.package == handle)
-        .map(|entry| entry.kind.default_priority())
-        .or_else(|| {
-            snapshot
-                .reviews
-                .iter()
-                .find(|record| record.reference == handle)
-                .map(|record| {
-                    if record.hotfix {
-                        Priority::Hotfix
-                    } else {
-                        Priority::Routine
-                    }
-                })
-        });
+    // The handle's current item, if any: the live queue first —
+    // a handle added by the current cycle is known, and one
+    // decided away this cycle is not — with the published
+    // snapshot as the fallback only while a cycle holds the
+    // queue lock. The old effective priority is the
+    // pre-mutation one for that item; a handle with no current
+    // item has no old effective, only a previous override (or
+    // none).
+    let default = match queue.try_lock() {
+        Ok(live) => priority_default_for(&handle, live.entries(), live.reviews()),
+        Err(TryLockError::Poisoned(poisoned)) => {
+            let live = poisoned.into_inner();
+            priority_default_for(&handle, live.entries(), live.reviews())
+        }
+        Err(TryLockError::WouldBlock) => {
+            priority_default_for(&handle, &snapshot.entries, &snapshot.reviews)
+        }
+    };
     let unknown = default.is_none();
     let old = match default {
         Some(default) => config
@@ -2025,7 +2098,14 @@ fn route(
         if request.method != "POST" {
             return Response::method_not_allowed_post(json);
         }
-        return handle_priority(request, snapshot, config, config_path, remote);
+        return handle_priority(
+            request,
+            snapshot,
+            queue,
+            config,
+            config_path,
+            remote,
+        );
     }
     if request.path == "/api/decide" {
         if request.method != "POST" {
@@ -2613,7 +2693,19 @@ fn filtered_sorted_rows(
     config: &Config,
     query: &ListQuery,
 ) -> Vec<QueueRow> {
-    let now = now_unix();
+    filtered_sorted_rows_at(snapshot, config, query, now_unix())
+}
+
+/// The filtered, sorted rows for one captured `now`: the row
+/// builders and the caller share the one instant, so the ages a
+/// render shows and the cooldown/grace the rows carry can never
+/// straddle a minute boundary mid-page (see `render_dashboard`).
+fn filtered_sorted_rows_at(
+    snapshot: &QueueSnapshot,
+    config: &Config,
+    query: &ListQuery,
+    now: u64,
+) -> Vec<QueueRow> {
     let mut rows: Vec<QueueRow> = snapshot
         .entries
         .iter()
@@ -2769,7 +2861,12 @@ fn render_dashboard(
     cycle: &CycleStatus,
     poll: Option<&PollSummary>,
 ) -> String {
-    let rows = filtered_sorted_rows(snapshot, config, query);
+    // One instant for the whole render: the rows and the ages
+    // share the `now` the row builders ran on, so two rows with
+    // the same updated_at can never render different ages across
+    // a minute boundary mid-page.
+    let now = now_unix();
+    let rows = filtered_sorted_rows_at(snapshot, config, query, now);
     let total = rows.len();
     let (page_rows, page) = paginate(rows, query.page);
     let shown = page_rows.len();
@@ -2905,7 +3002,7 @@ fn render_dashboard(
             escape_html(row.priority.as_str()),
             if row.priority_overridden { " (override)" } else { "" },
             escape_html(&format_cycle_time(&row.updated_at)),
-            escape_html(&age_text(&row.updated_at, now_unix())),
+            escape_html(&age_text(&row.updated_at, now)),
             escape_html(&lock_text(row)),
             escape_html(&cooldown_text(row)),
             escape_html(&remaining_text(row.grace_remaining_secs)),
@@ -4696,6 +4793,9 @@ mod tests {
     /// Route a priority mutation in tests, with an explicit
     /// config file and peer address: the production route with
     /// the mutation's inputs made explicit.
+    /// The live queue mirrors the snapshot: the steady state, in
+    /// which the published snapshot is the queue copy the last
+    /// cycle-end publish took.
     fn route_priority_test(
         request: &HttpRequest,
         snapshot: &QueueSnapshot,
@@ -4703,27 +4803,91 @@ mod tests {
         config_path: &str,
         remote: Option<SocketAddr>,
     ) -> Response {
-        let dashboard = dashboard_for(snapshot, &canned_budget());
-        let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
+        route_priority_test_with_live(
+            request,
+            snapshot,
+            &snapshot.entries,
+            &snapshot.reviews,
+            config,
+            config_path,
+            remote,
+        )
+    }
+
+    /// Route a priority mutation in tests against an explicit
+    /// live queue: the entries and records the live queue holds,
+    /// which may differ from the snapshot — a handle added this
+    /// cycle, or decided away — so the lookup's source is pinned.
+    #[allow(clippy::too_many_arguments)]
+    fn route_priority_test_with_live(
+        request: &HttpRequest,
+        snapshot: &QueueSnapshot,
+        live_entries: &[QueueEntry],
+        live_records: &[ReviewRecord],
+        config: &Config,
+        config_path: &str,
+        remote: Option<SocketAddr>,
+    ) -> Response {
+        let (queue, dir) = live_queue_for(live_entries, live_records);
+        let response = route_priority_on_queue(
+            request,
+            snapshot,
+            &queue,
+            config,
+            config_path,
+            remote,
+        );
+        drop(queue);
+        drop(dir);
+        response
+    }
+
+    /// A live queue holding the given entries and records, on a
+    /// temp store: the queue a priority test routes against.
+    fn live_queue_for(
+        entries: &[QueueEntry],
+        records: &[ReviewRecord],
+    ) -> (Mutex<Queue>, tempfile::TempDir) {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
-        let queue = Mutex::new(Queue::open(path.to_str().unwrap()).unwrap());
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let dry_run = DryRun::new(false);
+        for entry in entries {
+            queue
+                .add(entry.clone(), DedupChecks::none(), &dry_run)
+                .unwrap();
+        }
+        queue.reviews_mut().extend(records.iter().cloned());
+        (Mutex::new(queue), dir)
+    }
+
+    /// Route a priority mutation in tests against a caller-held
+    /// live queue: the production route with the mutation's
+    /// inputs made explicit, so a test can hold the queue lock
+    /// across the route and pin the snapshot fallback.
+    fn route_priority_on_queue(
+        request: &HttpRequest,
+        snapshot: &QueueSnapshot,
+        queue: &Mutex<Queue>,
+        config: &Config,
+        config_path: &str,
+        remote: Option<SocketAddr>,
+    ) -> Response {
+        let dashboard = dashboard_for(snapshot, &canned_budget());
+        let panel = BudgetPanel::from_snapshots(&dashboard, config, None);
         let published = ArcSwap::from_pointee(PublishedState::default());
-        let response = route(
+        route(
             request,
             &dashboard,
             &panel,
             config,
             &mut ScanCache::default(),
             config_path,
-            &queue,
+            queue,
             &published,
             None,
             remote,
-        );
-        drop(queue);
-        drop(dir);
-        response
+        )
     }
 
     fn loopback_addr() -> SocketAddr {
@@ -4741,12 +4905,37 @@ mod tests {
         initial: &str,
         remote: Option<SocketAddr>,
     ) -> (Response, String, tempfile::TempDir) {
+        let snapshot = canned_snapshot();
+        post_priority_on_temp_config_with_live(
+            body,
+            initial,
+            &snapshot,
+            &snapshot.entries,
+            &snapshot.reviews,
+            remote,
+        )
+    }
+
+    /// A priority mutation through the route, over a temp config
+    /// file, against an explicit live queue: the response plus
+    /// the file's text after the call. The snapshot and the live
+    /// queue may differ, so the lookup's source is pinned.
+    fn post_priority_on_temp_config_with_live(
+        body: &str,
+        initial: &str,
+        snapshot: &QueueSnapshot,
+        live_entries: &[QueueEntry],
+        live_records: &[ReviewRecord],
+        remote: Option<SocketAddr>,
+    ) -> (Response, String, tempfile::TempDir) {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("config.yaml");
         std::fs::write(&path, initial).unwrap();
-        let response = route_priority_test(
+        let response = route_priority_test_with_live(
             &post_priority(body),
-            &canned_snapshot(),
+            snapshot,
+            live_entries,
+            live_records,
             &canned_config(),
             path.to_str().unwrap(),
             remote,
@@ -5295,6 +5484,52 @@ mod tests {
             html.contains("/item?kind=updater&amp;package=alpha&amp;instance="),
             "got: {html}"
         );
+    }
+
+    #[test]
+    fn dashboard_rows_with_the_same_updated_at_render_the_same_age() {
+        // The render's rows and ages share one captured `now`:
+        // two rows with the same updated_at render the same age,
+        // never different ages across a minute boundary
+        // mid-page. The fix is one `now` binding in
+        // `render_dashboard`; this pins the observable outcome
+        // it guarantees.
+        let mut one = test_entry("one", UpdateKind::Routine);
+        one.updated_at = "300".to_string();
+        let mut two = test_entry("two", UpdateKind::Routine);
+        two.updated_at = "300".to_string();
+        let snapshot = QueueSnapshot {
+            entries: vec![one, two],
+            reviews: vec![],
+            last_cycle_dispatch: None,
+            srs_filed_today: 0,
+            reserved_sr_slots: 0,
+            hygiene_watched: HashSet::new(),
+            snapshot_at: 1_700_000_000,
+        };
+        let config = canned_config();
+        let present = HashSet::from(["default".to_string()]);
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::default(),
+            Some(&present),
+            &CycleStatus::default(),
+            None,
+        );
+        let age_of = |handle: &str| -> String {
+            let row = html
+                .split("<tr>")
+                .find(|row| row.contains(&format!(">{handle}</a>")))
+                .unwrap_or_else(|| panic!("no row for {handle}"));
+            row.split(" ago)")
+                .next()
+                .and_then(|before| before.rsplit('(').next())
+                .unwrap_or_else(|| panic!("no age in row for {handle}"))
+                .to_string()
+        };
+        assert_eq!(age_of("one"), age_of("two"));
     }
 
     #[test]
@@ -6834,6 +7069,31 @@ mod tests {
     }
 
     #[test]
+    fn publish_stamps_both_halves_from_one_instant() {
+        // The publication's two halves share one captured
+        // instant: with the clock pinned a second before
+        // midnight UTC and ticking two seconds per `today_utc`
+        // read, a publish that re-read the clock for the budget
+        // half would stamp it on the next day — the queue half's
+        // SR count and the budget half's spend keyed to different
+        // days. The one `now` in `publish` closes that straddle.
+        let (state, _dir, _path) = decide_test_state();
+        let _clock = crate::observer::PinnedToday::pin_at_instant(1_797_465_599);
+        let _tick = crate::observer::PinnedTick::arm(2);
+        {
+            let queue_guard = state.queue.lock().unwrap();
+            let observer_guard = state.observer.lock().unwrap();
+            state.publish(&queue_guard, &observer_guard, None, CycleStatus::default());
+        }
+        let published = state.read_published().expect("published state");
+        assert_eq!(published.budget.at, published.snapshot.snapshot_at);
+        assert_eq!(
+            day_of_epoch(published.budget.at),
+            day_of_epoch(1_797_465_599)
+        );
+    }
+
+    #[test]
     fn decide_dry_run_does_not_refresh_the_published_queue() {
         // A dry-run decision records nothing, so the publication
         // must keep the pre-decision state: the refresh runs only
@@ -7163,6 +7423,81 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
         assert_eq!(body["warning"], "no current item matches this handle");
         assert!(text.contains("not-queued:hotfix"), "config was: {text}");
+    }
+
+    #[test]
+    fn priority_live_queue_handle_added_this_cycle_is_known() {
+        // A handle added by the current cycle is in the live
+        // queue but not yet in the published snapshot: the
+        // lookup reads the live queue, so the mutation knows the
+        // handle and warns about nothing.
+        let snapshot = canned_snapshot();
+        let mut live_entries = snapshot.entries.clone();
+        live_entries.push(test_entry("new-pkg", UpdateKind::Routine));
+        let (response, text, _dir) = post_priority_on_temp_config_with_live(
+            r#"{"handle":"new-pkg","priority":"hotfix"}"#,
+            "",
+            &snapshot,
+            &live_entries,
+            &snapshot.reviews,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert!(body.get("warning").is_none(), "body was: {body}");
+        assert!(text.contains("new-pkg:hotfix"), "config was: {text}");
+    }
+
+    #[test]
+    fn priority_handle_decided_away_this_cycle_warns() {
+        // A handle decided away this cycle is in the published
+        // snapshot but no longer in the live queue: the lookup
+        // reads the live queue, so the mutation warns that no
+        // current item matches — and still stores the override.
+        let snapshot = canned_snapshot();
+        let live_entries: Vec<QueueEntry> = snapshot
+            .entries
+            .iter()
+            .filter(|entry| entry.package != "alpha")
+            .cloned()
+            .collect();
+        let (response, text, _dir) = post_priority_on_temp_config_with_live(
+            r#"{"handle":"alpha","priority":"security"}"#,
+            "",
+            &snapshot,
+            &live_entries,
+            &snapshot.reviews,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(body["warning"], "no current item matches this handle");
+        assert!(text.contains("alpha:security"), "config was: {text}");
+    }
+
+    #[test]
+    fn priority_snapshot_fallback_when_cycle_holds_the_lock() {
+        // While a cycle holds the queue lock the live queue
+        // cannot be read, so the lookup falls back to the
+        // published snapshot: a handle the snapshot knows reads
+        // as known, with no warning.
+        let snapshot = canned_snapshot();
+        let (queue, _dir) = live_queue_for(&snapshot.entries, &snapshot.reviews);
+        let config_dir = crate::test_support::test_tempdir().unwrap();
+        let config_path = config_dir.path().join("config.yaml");
+        std::fs::write(&config_path, "").unwrap();
+        let _held = queue.lock().unwrap();
+        let response = route_priority_on_queue(
+            &post_priority(r#"{"handle":"alpha","priority":"security"}"#),
+            &snapshot,
+            &queue,
+            &canned_config(),
+            config_path.to_str().unwrap(),
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        let body: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert!(body.get("warning").is_none(), "body was: {body}");
     }
 
     #[test]
@@ -8239,7 +8574,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_for_serves_fresh_cached_or_nothing() {
+    fn snapshot_for_at_serves_fresh_cached_or_nothing() {
         let path = crate::test_support::test_tmp_root()
             .join(format!("freshcrab-webui-test-{}.json", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -8248,14 +8583,14 @@ mod tests {
         let shared = Arc::new(Mutex::new(queue));
         let mut cached: Option<Arc<QueueSnapshot>> = None;
         // Fresh: a snapshot is taken.
-        let fresh = snapshot_for(&shared, &mut cached).unwrap();
+        let fresh = snapshot_for_at(&shared, &mut cached, now_unix()).unwrap();
         assert!(fresh.entries.is_empty());
         // Locked, no cache: nothing to serve.
         let guard = shared.lock().unwrap();
         let mut empty: Option<Arc<QueueSnapshot>> = None;
-        assert!(snapshot_for(&shared, &mut empty).is_none());
+        assert!(snapshot_for_at(&shared, &mut empty, now_unix()).is_none());
         // Locked, with a cache: the last snapshot serves.
-        assert!(snapshot_for(&shared, &mut cached).is_some());
+        assert!(snapshot_for_at(&shared, &mut cached, now_unix()).is_some());
         drop(guard);
         // A poisoned mutex recovers instead of failing.
         let poisoned = Arc::clone(&shared);
@@ -8264,7 +8599,7 @@ mod tests {
             panic!("test poison");
         });
         assert!(handle.join().is_err());
-        assert!(snapshot_for(&shared, &mut cached).is_some());
+        assert!(snapshot_for_at(&shared, &mut cached, now_unix()).is_some());
         drop(shared);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
