@@ -16,6 +16,7 @@ fn empty_home() -> &'static std::path::Path {
         let dir = freshcrab::test_support::test_tmp_root()
             .join(format!("freshcrab-test-cli-home-{}.d", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
         dir
     })
 }
@@ -635,6 +636,7 @@ fn status_ignores_missing_config() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     assert!(!dir.join("config.yaml").exists());
     let out = freshcrab()
         .arg("status")
@@ -847,6 +849,7 @@ fn status_ignores_kill_switch() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     std::fs::write(dir.join("config.yaml"), "kill_switch: true\n").unwrap();
     let out = freshcrab()
         .arg("status")
@@ -906,6 +909,7 @@ fn status_ignores_unimplemented_leap_target() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     std::fs::write(dir.join("config.yaml"), "targets:\n  - leap-16.0\n").unwrap();
     let out = freshcrab()
         .arg("status")
@@ -1001,6 +1005,7 @@ fn review_decide_ignores_invalid_packages() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     std::fs::write(dir.join("config.yaml"), "").unwrap();
     let out = freshcrab()
         .args([
@@ -1034,6 +1039,7 @@ fn paused_pipeline_ignores_invalid_packages() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     std::fs::write(dir.join("config.yaml"), "kill_switch: true\n").unwrap();
     let out = freshcrab()
         .args(["--packages", "bad/name"])
@@ -1091,6 +1097,7 @@ fn heartbeat_fixture(name: &str, entries: &str, reviews: &str) -> std::path::Pat
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     std::fs::write(
         dir.join("queue.json"),
         format!("{{\"entries\": {entries}, \"reviews\": {reviews}}}"),
@@ -1678,6 +1685,7 @@ fn clear_backoff_clears_a_corrupt_wait_through_the_cli() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     std::fs::write(dir.join("config.yaml"), "").unwrap();
     let queue_path = dir.join("queue.json");
     let path = queue_path.to_str().unwrap().to_string();
@@ -1925,6 +1933,7 @@ fn testing_with_review_decide_is_rejected() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     std::fs::write(dir.join("config.yaml"), "").unwrap();
     let out = freshcrab()
         .args(["--testing", "--review-decide", "api", "obs:42", "approve"])
@@ -1952,6 +1961,7 @@ fn no_testing_with_review_decide_is_rejected() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     std::fs::write(dir.join("config.yaml"), "").unwrap();
     let out = freshcrab()
         .args([
@@ -1987,6 +1997,7 @@ fn testing_under_dry_run_warns() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     std::fs::write(dir.join("config.yaml"), "kill_switch: true\n").unwrap();
     let out = freshcrab()
         .arg("--testing")
@@ -2013,6 +2024,7 @@ fn testing_under_live_does_not_warn() {
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     std::fs::write(dir.join("config.yaml"), "kill_switch: true\n").unwrap();
     let out = freshcrab()
         .args(["--live", "--testing"])
@@ -2123,6 +2135,7 @@ fn held_foo_store(
         std::process::id()
     ));
     std::fs::create_dir_all(&dir).unwrap();
+    freshcrab::test_support::test_tmp_mark_owned(&dir).unwrap();
     let queue_path = dir.join("queue.json");
     let path = queue_path.to_str().unwrap().to_string();
     let dry = DryRun::new(false);

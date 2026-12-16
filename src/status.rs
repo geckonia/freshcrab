@@ -4868,16 +4868,12 @@ mod tests {
     /// so the budget ledger beside the queue file is unique per
     /// test and no test can see another's ledger.
     fn budget_paths() -> (String, String) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let dir = format!(
-            "{}/freshcrab-status-test-budget-{}-{n}",
-            crate::test_support::test_tmp_root().display(),
-            std::process::id()
-        );
-        std::fs::create_dir_all(&dir).unwrap();
-        (format!("{dir}/queue.json"), format!("{dir}/config.yaml"))
+        let dir =
+            crate::test_support::test_tmp_fixture_dir("freshcrab-status-test-budget").unwrap();
+        (
+            format!("{}/queue.json", dir.display()),
+            format!("{}/config.yaml", dir.display()),
+        )
     }
 
     /// A config with the observer budget: token cap, money cap in

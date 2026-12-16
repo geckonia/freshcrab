@@ -8379,19 +8379,9 @@ mod tests {
         // would not fail it — root ignores read-only bits — but a
         // missing directory fails the tmp-file create for every
         // user, so the test pins the release as root too.
-        use std::os::unix::fs::PermissionsExt;
-        let dir = format!(
-            "{}/freshcrab-dispatch-save-fail-{}",
-            crate::test_support::test_tmp_root().display(),
-            std::process::id()
-        );
-        // A crashed earlier run may have left the dir read-only:
-        // reopen it for writing before setting up.
-        if std::path::Path::new(&dir).exists() {
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
-        }
-        fs::create_dir_all(&dir).unwrap();
-        let path = format!("{dir}/queue.json");
+        let dir =
+            crate::test_support::test_tmp_fixture_dir("freshcrab-dispatch-save-fail").unwrap();
+        let path = format!("{}/queue.json", dir.display());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let mut queue = Queue::open(&path).unwrap();
@@ -8414,6 +8404,10 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let _ = fs::remove_file(format!("{path}.guard.lock"));
+        // The directory is marked (see the marking above): drop the
+        // marker and the lock first, or remove_dir refuses a
+        // non-empty directory.
+        crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
         fs::remove_dir(&dir).unwrap();
         let worker = ReadyWorker {
             verdict: go_verdict("tree"),
@@ -8448,23 +8442,15 @@ mod tests {
         // save fails because the queue directory is gone by
         // dispatch time — but the handover file lives outside it,
         // so its removal is observable.
-        use std::os::unix::fs::PermissionsExt;
-        let dir = format!(
-            "{}/freshcrab-dispatch-spawn-fail-{}",
-            crate::test_support::test_tmp_root().display(),
-            std::process::id()
-        );
+        let dir =
+            crate::test_support::test_tmp_fixture_dir("freshcrab-dispatch-spawn-fail").unwrap();
         let handover_path = format!(
             "{}/freshcrab-handover-run-1-{}",
             crate::test_support::test_tmp_root().display(),
             std::process::id()
         );
-        if std::path::Path::new(&dir).exists() {
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
-        }
-        fs::create_dir_all(&dir).unwrap();
         fs::write(&handover_path, "{}").unwrap();
-        let path = format!("{dir}/queue.json");
+        let path = format!("{}/queue.json", dir.display());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let mut queue = Queue::open(&path).unwrap();
@@ -8487,6 +8473,10 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let _ = fs::remove_file(format!("{path}.guard.lock"));
+        // The directory is marked (see the marking above): drop the
+        // marker and the lock first, or remove_dir refuses a
+        // non-empty directory.
+        crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
         fs::remove_dir(&dir).unwrap();
         let worker = StartedWorker {
             handover_path: handover_path.clone(),
@@ -8526,17 +8516,10 @@ mod tests {
         // instead of a Muse one. The directory name is its own:
         // the Muse variant of this test uses the same process id,
         // and the two run in one test process.
-        use std::os::unix::fs::PermissionsExt;
-        let dir = format!(
-            "{}/freshcrab-dispatch-spawn-fail-opencode-{}",
-            crate::test_support::test_tmp_root().display(),
-            std::process::id()
-        );
-        if std::path::Path::new(&dir).exists() {
-            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o755));
-        }
-        fs::create_dir_all(&dir).unwrap();
-        let path = format!("{dir}/queue.json");
+        let dir =
+            crate::test_support::test_tmp_fixture_dir("freshcrab-dispatch-spawn-fail-opencode")
+                .unwrap();
+        let path = format!("{}/queue.json", dir.display());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let mut queue = Queue::open(&path).unwrap();
@@ -8559,6 +8542,10 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let _ = fs::remove_file(format!("{path}.guard.lock"));
+        // The directory is marked (see the marking above): drop the
+        // marker and the lock first, or remove_dir refuses a
+        // non-empty directory.
+        crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
         fs::remove_dir(&dir).unwrap();
         let killed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let worker = RecordingOpencodeStartedWorker {

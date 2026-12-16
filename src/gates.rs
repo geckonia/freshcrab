@@ -1369,6 +1369,7 @@ mod tests {
             .join(format!("freshcrab-gate-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("fixture dir");
+        crate::test_support::test_tmp_mark_owned(&dir).expect("mark fixture dir");
         dir
     }
 

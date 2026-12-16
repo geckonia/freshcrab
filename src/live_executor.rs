@@ -2832,6 +2832,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        crate::test_support::test_tmp_mark_owned(&dir).unwrap();
         let big = "x".repeat((MAX_COMPLETION_FILE_BYTES + 1) as usize);
         std::fs::write(dir.join("completion.json"), big).unwrap();
         let err = CompletionFile::read_from(&dir).unwrap_err();
@@ -2855,6 +2856,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        crate::test_support::test_tmp_mark_owned(&dir).unwrap();
         let status = std::process::Command::new("mkfifo")
             .arg(dir.join("completion.json"))
             .status()
@@ -2887,11 +2889,13 @@ mod tests {
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        crate::test_support::test_tmp_mark_owned(&dir).unwrap();
         let outside = crate::test_support::test_tmp_root().join(format!(
             "freshcrab-symlink-outside-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&outside).unwrap();
+        crate::test_support::test_tmp_mark_owned(&outside).unwrap();
         std::fs::write(
             outside.join("completion.json"),
             r#"{"run_id": "run-1", "package": "foo", "steps": {"branch": true, "bump": true, "spec_cleaner": true, "obs_build": true, "rpmcrab": true, "adversarial_audit": true}, "gate_stamp_tree": "tree-abc", "branch_project": "home:user:branches:foo", "started_at": 1000, "finished_at": 2000, "log_tail": []}"#,
