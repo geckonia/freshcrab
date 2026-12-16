@@ -73,8 +73,9 @@ use crate::dry_run::DryRun;
 use crate::factory::parse_spec_version;
 use crate::notify::strip_newlines;
 use crate::queue::{GateBuild, Queue, QueueEntry};
-use geectl::changelog::validate::ValidationReport;
+use geectl::changelog::validate::{Rule, ValidationReport};
 use geectl::changelog::{PackageSnapshot, ValidateOptions};
+use geectl::validators::{ChangelogValidator, EffectivePackage, SourceValidator, ValidationCtx};
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -497,45 +498,122 @@ pub fn validate_changelog(
     fail_outcome(&report, &skipped)
 }
 
-/// The Fail outcome for a validation report with findings: the
-/// rules that failed, the finding count, and the first rule's
-/// first message (sampled under its own rule name), plus the
-/// skipped rules.
-fn fail_outcome(report: &ValidationReport, skipped: &[&str]) -> CheckOutcome {
-    let mut rules: Vec<&str> = report
-        .findings
-        .iter()
-        .map(|finding| finding.rule.id())
-        .collect();
+/// The Fail reason for a finding list of (rule, message) pairs:
+/// the rules that failed, the finding count, and the first
+/// rule's first message (sampled under its own rule name), plus
+/// the skipped rules.
+fn fail_reason(findings: &[(String, String)], skipped: &[&str]) -> String {
+    let mut rules: Vec<&str> = findings.iter().map(|(rule, _)| rule.as_str()).collect();
     rules.sort_unstable();
     rules.dedup();
     // The sampled message belongs to the first rule in the sorted
     // list: sampling findings[0] could quote a later rule's
     // message under an earlier rule's name.
     let first_rule = rules[0];
-    let first = report
-        .findings
+    let first = findings
         .iter()
-        .find(|finding| finding.rule.id() == first_rule)
+        .find(|(rule, _)| rule == first_rule)
         .expect("the first sorted rule has a finding");
     let mut reason = format!(
         "{} ({} finding{}): {}",
         rules.join(", "),
-        report.findings.len(),
-        if report.findings.len() == 1 { "" } else { "s" },
-        strip_newlines(&first.message),
+        findings.len(),
+        if findings.len() == 1 { "" } else { "s" },
+        strip_newlines(&first.1),
     );
     if !skipped.is_empty() {
         reason.push_str(&format!("; skipped {}", skipped.join(", ")));
     }
-    CheckOutcome::Fail { reason }
+    reason
+}
+
+/// The Fail outcome for a validation report with findings.
+fn fail_outcome(report: &ValidationReport, skipped: &[&str]) -> CheckOutcome {
+    let findings: Vec<(String, String)> = report
+        .findings
+        .iter()
+        .map(|finding| (finding.rule.id().to_string(), finding.message.clone()))
+        .collect();
+    CheckOutcome::Fail {
+        reason: fail_reason(&findings, skipped),
+    }
+}
+
+/// A snapshot's files as the registry validator's pairs.
+fn snapshot_pairs(snapshot: &PackageSnapshot) -> Vec<(String, String)> {
+    snapshot
+        .files
+        .iter()
+        .map(|(name, content)| (name.clone(), content.clone()))
+        .collect()
+}
+
+/// Whether the caller's options are representable by the scoped
+/// validator: it runs geectl's default options (entries 1, no
+/// release list, no submitter identity, no target kind), and the
+/// merge carries over only the findings for the rules it cannot
+/// judge with those options (entry-author-matches-submitter,
+/// upstream-releases, files-referenced-in-spec). `entries` other
+/// than 1 asks the format and sequence checks to judge more than
+/// the one entry the scoped run sees, and `downgrade_allowed` /
+/// `downgrade_deferred` ask the upstream-releases rule to excuse
+/// a downgrade the scoped run refuses — neither is carried over.
+/// `releases` and `expected_author` are representable through the
+/// carry-over, and `news_section` only changes a message, never
+/// whether a rule fires. `tarball_present` and
+/// `news_lookup_failed` are ignored by the validation
+/// (deprecated), so they need no branch.
+fn scoped_validator_represents(options: &ValidateOptions<'_>) -> bool {
+    options.entries == 1 && !options.downgrade_allowed && !options.downgrade_deferred
 }
 
 /// Validate a `.changes` entry from snapshots the caller read
 /// through the gateway (no worktree): the branch snapshot against
 /// the filing target's snapshot, or no target when the target
 /// carries no package yet (a Gitea pool filing has no OBS target
-/// snapshot). The mapping differs from [`validate_changelog`] on
+/// snapshot). The findings are scoped to the submission: the
+/// unscoped leaf judges the whole `.changes` file, so a defect in
+/// frozen history the submission did not touch — two tail entries
+/// sharing a timestamp, as in tmux — refuses the gate. The scoped
+/// finding set comes from geectl's public registry validator
+/// ([`ChangelogValidator`]),
+/// which runs the whole changelog validation scoped to the
+/// submission; the daemon never reimplements the scoping. The
+/// validator runs geectl's default options (entries 1, no release
+/// list, no submitter identity, no target kind — a downgrade
+/// refuses here exactly as in the unscoped run), so the findings
+/// for the rules it cannot judge with the daemon's options are
+/// carried over from the unscoped report: entry-author-matches-
+/// submitter (the daemon passes its identity),
+/// upstream-releases (the release-list-dependent sub-cases, when
+/// the caller passes a release list — the daemon passes none, so
+/// those skip in both runs; the validator judges the downgrade
+/// and the repeated version with no release list, so those come
+/// from the scoped run and the merge counts each (rule, message)
+/// once), and
+/// files-referenced-in-spec (the validator drops it by design —
+/// the source-files validator owns it, which the daemon does not
+/// run; the daemon's snapshots carry only spec plus changes, so
+/// it cannot fire there).
+///
+/// Options the scoped validator cannot represent keep the
+/// original unscoped validation instead of the scoped merge:
+/// entries other than 1 (the scoped run checks one entry, so
+/// a format defect past the first entry would be dropped, and
+/// with a target a clean two-entry submission would be refused
+/// on the entry count instead), and a downgrade the caller
+/// allows or defers (the scoped run refuses it with default
+/// options). `releases` and `expected_author` stay
+/// representable through the carry-over above, and
+/// `news_section` only changes a message, never whether a
+/// rule fires — those keep the scoped merge.
+///
+/// The skipped rules come from the
+/// unscoped report: the scoped run would wrongly show
+/// entry-author-matches-submitter as skipped (it runs with no
+/// submitter identity), while the unscoped run is the one that
+/// judges the author's identity. The mapping differs from
+/// [`validate_changelog`] on
 /// skipped rules only in the whitelist: a report with no findings
 /// passes when the only skipped rule is upstream-releases and the
 /// local spec carries the planned version — the daemon cannot fetch
@@ -557,14 +635,79 @@ pub fn validate_changelog_snapshots(
     planned_version: &str,
 ) -> CheckOutcome {
     let report = geectl::changelog::validate::validate(local, target, options);
-    if !report.findings.is_empty() {
+    // The kept findings, as (rule, message) pairs. When the
+    // caller's options are representable by the scoped validator
+    // (see [`scoped_validator_represents`]), the scoped
+    // validator's findings, rendered `file:line: message`, plus
+    // the unscoped findings for the rules the validator cannot
+    // judge with the daemon's options — rendered the same way,
+    // so the Fail reason reads uniformly from either source.
+    // A carried-over finding the scoped run already emitted is
+    // not added a second time: the merge counts each
+    // (rule, message) once. Otherwise the scoped merge would
+    // silently drop what the options ask it to judge, so the
+    // kept findings are the unscoped report's own, rendered the
+    // same way — the original validation, unchanged.
+    let findings: Vec<(String, String)> = if scoped_validator_represents(options) {
+        // The scoped finding set, from geectl's registry validator:
+        // the whole changelog validation, scoped to the submission,
+        // so frozen history never refuses. No target kind is named,
+        // so a downgrade refuses here exactly as in the unscoped
+        // run with the daemon's default options.
+        let new_files = EffectivePackage::new(snapshot_pairs(local));
+        let base_files = target.map(|t| EffectivePackage::new(snapshot_pairs(t)));
+        let scoped = ChangelogValidator.validate(
+            &new_files,
+            base_files.as_ref(),
+            ValidationCtx {
+                target_kind: None,
+                downloader: None,
+                committed: None,
+            },
+        );
+        let mut merged: Vec<(String, String)> = scoped
+            .into_iter()
+            .map(|finding| (finding.rule.to_string(), finding.message))
+            .collect();
+        for finding in &report.findings {
+            if matches!(
+                finding.rule,
+                Rule::EntryAuthorMatchesSubmitter
+                    | Rule::UpstreamReleases
+                    | Rule::FilesReferencedInSpec
+            ) {
+                let carried = (
+                    finding.rule.id().to_string(),
+                    format!("{}:{}: {}", finding.file, finding.line, finding.message),
+                );
+                if !merged.contains(&carried) {
+                    merged.push(carried);
+                }
+            }
+        }
+        merged
+    } else {
+        report
+            .findings
+            .iter()
+            .map(|finding| {
+                (
+                    finding.rule.id().to_string(),
+                    format!("{}:{}: {}", finding.file, finding.line, finding.message),
+                )
+            })
+            .collect()
+    };
+    if !findings.is_empty() {
         // Sorted and deduped like `validate_changelog`, so the
         // Fail reason names the skipped rules in the same order
         // from either outcome.
         let mut skipped: Vec<&str> = report.skipped.iter().map(|skip| skip.rule.id()).collect();
         skipped.sort_unstable();
         skipped.dedup();
-        return fail_outcome(&report, &skipped);
+        return CheckOutcome::Fail {
+            reason: fail_reason(&findings, &skipped),
+        };
     }
     if !report.skipped.is_empty() {
         let mut skipped_notes: Vec<String> = report
@@ -1449,6 +1592,362 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&local_dir);
         let _ = std::fs::remove_dir_all(&target_dir);
+    }
+
+    /// A `.changes` pair whose frozen history carries a defect the
+    /// submission did not introduce: two tail entries sharing the
+    /// identical timestamp, so the entry-sequence rule fires on the
+    /// tail in an unscoped run. The target carries the same tail;
+    /// the local tree adds one well-formed head entry over it.
+    /// `broken_new_separator` shortens the new entry's separator
+    /// instead, so the new entry itself carries a defect.
+    fn frozen_history_pair(broken_new_separator: bool) -> (PackageSnapshot, PackageSnapshot) {
+        let sep = "-".repeat(67);
+        let tail = format!(
+            "{sep}\n\
+             Mon Dec 21 00:00:00 UTC 2009 - Guido Berhoerster <guido+opensuse.org@berhoerster.name>\n\
+             \n\
+             - Fix something old.\n\
+             \n\
+             {sep}\n\
+             Mon Dec 21 00:00:00 UTC 2009 - Guido Berhoerster <guido+opensuse.org@berhoerster.name>\n\
+             \n\
+             - Fix something older.\n"
+        );
+        let new_sep = if broken_new_separator {
+            "-".repeat(60)
+        } else {
+            sep.clone()
+        };
+        let local_changes = format!(
+            "{new_sep}\n\
+             Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\
+             \n\
+             - Update to 1.1.\n  * Fix the crash when opening an empty file.\n\
+             \n\
+             {tail}"
+        );
+        let spec = |version: &str| {
+            format!(
+                "Name:           foo\n\
+                 Version:        {version}\n\
+                 Release:        0\n\
+                 Summary:        Foo test package\n\
+                 License:        MIT\n\
+                 Source0:        foo-{version}.tar.gz\n\
+                 \n\
+                 %description\n\
+                 Foo test package.\n\
+                 \n\
+                 %changelog\n"
+            )
+        };
+        let mut local_files = BTreeMap::new();
+        local_files.insert("foo.spec".to_string(), spec("1.1"));
+        local_files.insert("foo.changes".to_string(), local_changes);
+        let mut target_files = BTreeMap::new();
+        target_files.insert("foo.spec".to_string(), spec("1.0"));
+        target_files.insert("foo.changes".to_string(), tail);
+        (
+            PackageSnapshot { files: local_files },
+            PackageSnapshot {
+                files: target_files,
+            },
+        )
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_passes_frozen_history_entry_sequence() {
+        // tmux: the branch adds one entry over a tail whose two
+        // 2009 entries share a timestamp. Unscoped, the
+        // entry-sequence finding on the frozen tail refuses;
+        // scoped to the submission, the tail is not the
+        // submission's, so the check passes (only
+        // upstream-releases skips, whitelisted by the version
+        // match).
+        let (local, target) = frozen_history_pair(false);
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_changelog_snapshots(&local, Some(&target), &options, "1.1"),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_still_refuses_a_defect_in_the_new_entry() {
+        // Scoping is not a blanket pass: a format defect in the
+        // added entry itself still refuses.
+        let (local, target) = frozen_history_pair(true);
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        match validate_changelog_snapshots(&local, Some(&target), &options, "1.1") {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.contains("changes-file-format"),
+                    "fail names the format rule: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the new entry's separator, got {other:?}"),
+        }
+    }
+
+    /// A `.changes` pair with two new entries over a clean tail:
+    /// the local tree adds two well-formed entries over the
+    /// target's one entry, except `broken_second_separator`
+    /// shortens the second new entry's separator instead, so only
+    /// the second submitted entry carries a defect.
+    fn two_new_entries_pair(broken_second_separator: bool) -> (PackageSnapshot, PackageSnapshot) {
+        let sep = "-".repeat(67);
+        let tail = format!(
+            "{sep}\n\
+             Tue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\
+             \n\
+             - Update to 1.0.\n"
+        );
+        let second_sep = if broken_second_separator {
+            "-".repeat(60)
+        } else {
+            sep.clone()
+        };
+        let local_changes = format!(
+            "{sep}\n\
+             Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\
+             \n\
+             - Update to 1.1.\n  * Fix the crash when opening an empty file.\n\
+             \n\
+             {second_sep}\n\
+             Sat Dec  5 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\
+             \n\
+             - Update to 1.1.\n  * Fix the crash when opening a second file.\n\
+             \n\
+             {tail}"
+        );
+        let spec = |version: &str| {
+            format!(
+                "Name:           foo\n\
+                 Version:        {version}\n\
+                 Release:        0\n\
+                 Summary:        Foo test package\n\
+                 License:        MIT\n\
+                 Source0:        foo-{version}.tar.gz\n\
+                 \n\
+                 %description\n\
+                 Foo test package.\n\
+                 \n\
+                 %changelog\n"
+            )
+        };
+        let mut local_files = BTreeMap::new();
+        local_files.insert("foo.spec".to_string(), spec("1.1"));
+        local_files.insert("foo.changes".to_string(), local_changes);
+        let mut target_files = BTreeMap::new();
+        target_files.insert("foo.spec".to_string(), spec("1.0"));
+        target_files.insert("foo.changes".to_string(), tail);
+        (
+            PackageSnapshot { files: local_files },
+            PackageSnapshot {
+                files: target_files,
+            },
+        )
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_refuses_a_format_defect_in_the_second_new_entry() {
+        // entries=2, two submitted entries, no target (a new
+        // package / the Gitea arm): a malformed separator confined
+        // to the second is checked by the options-aware run but
+        // the scoped run (entries 1) never sees it, and the format
+        // rule is not carried over — before the fix this read Note
+        // naming only the skipped rules, so the defective
+        // submission escaped with no finding naming the defect.
+        // The assertion names the separator defect itself: with a
+        // target the scoped run would refuse the same fixture on
+        // the entry count instead, which would pass this test for
+        // the wrong reason.
+        let (local, _target) = two_new_entries_pair(true);
+        let options = ValidateOptions {
+            entries: 2,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        match validate_changelog_snapshots(&local, None, &options, "1.1") {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.contains("separator is 60 dashes"),
+                    "fail names the second entry's separator defect: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the second entry's separator, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_passes_two_clean_new_entries() {
+        // The same two-entry submission with both separators
+        // well-formed passes: keeping the unscoped verdict for
+        // entries=2 does not refuse a clean submission.
+        let (local, target) = two_new_entries_pair(false);
+        let options = ValidateOptions {
+            entries: 2,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_changelog_snapshots(&local, Some(&target), &options, "1.1"),
+            CheckOutcome::Pass
+        );
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_keeps_the_unscoped_verdict_for_a_caller_allowed_downgrade() {
+        // Same root cause, second instance: a downgrade the caller
+        // allows (or defers to the version validator) is skipped
+        // by the options-aware run but refused by the scoped run,
+        // which runs with default options — the fallback keeps the
+        // caller's verdict instead of wrongly refusing.
+        let (local, target) = release_pair(
+            "1.0",
+            "1.1",
+            "- Update to 1.0.\n  * Fix the crash when opening an empty file.\n",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.\n",
+        );
+        for (downgrade_allowed, downgrade_deferred) in [(true, false), (false, true)] {
+            let options = ValidateOptions {
+                entries: 1,
+                expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+                downgrade_allowed,
+                downgrade_deferred,
+                ..Default::default()
+            };
+            assert_eq!(
+                validate_changelog_snapshots(&local, Some(&target), &options, "1.0"),
+                CheckOutcome::Pass,
+                "allowed={downgrade_allowed} deferred={downgrade_deferred}"
+            );
+        }
+    }
+
+    /// A `.changes` pair for the upstream-releases sub-cases the
+    /// scoped validator judges with no release list: the target
+    /// carries one entry over `target_version`, the local tree
+    /// adds one well-formed head entry over it. The local spec
+    /// carries `local_version`.
+    fn release_pair(
+        local_version: &str,
+        target_version: &str,
+        new_body: &str,
+        target_body: &str,
+    ) -> (PackageSnapshot, PackageSnapshot) {
+        let sep = "-".repeat(67);
+        // The body carries its own trailing newline: a second
+        // one would leave a trailing blank line at end of file,
+        // a format finding the unscoped run reports (the scoped
+        // merge drops it as outside the submission).
+        let target_changes = format!(
+            "{sep}\n\
+             Mon Dec 21 00:00:00 UTC 2009 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\
+             \n\
+             {target_body}"
+        );
+        let local_changes = format!(
+            "{sep}\n\
+             Sun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\
+             \n\
+             {new_body}\n\
+             \n\
+             {target_changes}"
+        );
+        let spec = |version: &str| {
+            format!(
+                "Name:           foo\n\
+                 Version:        {version}\n\
+                 Release:        0\n\
+                 Summary:        Foo test package\n\
+                 License:        MIT\n\
+                 Source0:        foo-{version}.tar.gz\n\
+                 \n\
+                 %description\n\
+                 Foo test package.\n\
+                 \n\
+                 %changelog\n"
+            )
+        };
+        let mut local_files = BTreeMap::new();
+        local_files.insert("foo.spec".to_string(), spec(local_version));
+        local_files.insert("foo.changes".to_string(), local_changes);
+        let mut target_files = BTreeMap::new();
+        target_files.insert("foo.spec".to_string(), spec(target_version));
+        target_files.insert("foo.changes".to_string(), target_changes);
+        (
+            PackageSnapshot { files: local_files },
+            PackageSnapshot {
+                files: target_files,
+            },
+        )
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_counts_a_downgrade_once() {
+        // The scoped validator judges the downgrade with no
+        // release list (geectl's check_release_range fires OLDER
+        // whenever the new version is older than the target's),
+        // so the unscoped carry-over must not count it a second
+        // time: one defect, one finding.
+        let (local, target) = release_pair(
+            "1.0",
+            "1.1",
+            "- Update to 1.0.\n  * Fix the crash when opening an empty file.\n",
+            "- Update to 1.1.\n  * Fix the crash when opening an empty file.\n",
+        );
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        match validate_changelog_snapshots(&local, Some(&target), &options, "1.0") {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.starts_with("upstream-releases (1 finding):"),
+                    "one defect, one finding: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the downgrade, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_changelog_snapshots_counts_a_repeated_version_once() {
+        // Same shape for REPEATED: the new entries describe 1.0
+        // and the target's .changes already does, so the scoped
+        // validator fires it with no release list and the
+        // carry-over must not duplicate it.
+        let (local, target) = release_pair(
+            "1.1",
+            "1.0",
+            "- 1.0: fix the crash.\n",
+            "- 1.0: first upload.\n",
+        );
+        let options = ValidateOptions {
+            entries: 1,
+            expected_author: Some("Tomas Chvatal <tomas.chvatal@gmail.com>"),
+            ..Default::default()
+        };
+        match validate_changelog_snapshots(&local, Some(&target), &options, "1.1") {
+            CheckOutcome::Fail { reason } => {
+                assert!(
+                    reason.starts_with("upstream-releases (1 finding):"),
+                    "one defect, one finding: {reason}"
+                );
+            }
+            other => panic!("expected Fail on the repeated version, got {other:?}"),
+        }
     }
 
     #[test]
