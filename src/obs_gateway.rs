@@ -583,10 +583,13 @@ impl<'a> GeectlObsGateway<'a> {
     /// scannable instance, each holding that instance's own
     /// client, plus the default client for the gateway itself.
     /// The Gitea client attaches to the gateway itself and to
-    /// every view: the maintenance forge serves every
-    /// instance's scmsync and maintainership reads, so a view
-    /// that is not the filing alias evaluates its forwards
-    /// instead of deferring them for a missing arm.
+    /// every view, so a view that is not the filing alias
+    /// evaluates its forwards instead of deferring them for a
+    /// missing arm — but a scmsync read serves only the server
+    /// the scmsync URL names (see `scmsync_endpoint` and
+    /// `bind_scmsync_endpoint`): a URL naming another server
+    /// abstains before any read, never answered from this
+    /// client's server.
     pub fn from_instance_clients(
         default_obs: &'a ObsClient<'a>,
         clients: impl IntoIterator<Item = (String, String, &'a ObsClient<'a>)>,
@@ -608,11 +611,13 @@ impl<'a> GeectlObsGateway<'a> {
                 is_default: Some(alias.as_str()) == default_alias.as_deref(),
                 url,
             });
-            // The maintenance Gitea client serves every
-            // instance's scmsync and maintainership reads, so it
-            // attaches to every view: a production view that is
-            // not the filing alias evaluates its forwards instead
-            // of deferring them for a missing arm.
+            // The maintenance Gitea client attaches to every
+            // view, so a production view that is not the filing
+            // alias evaluates its forwards instead of deferring
+            // them for a missing arm. The attachment alone
+            // serves nothing: a scmsync read is bound to the
+            // URL's endpoint (see `scmsync_endpoint` and `bind_scmsync_endpoint`), so a
+            // view reads only its own server's repos through it.
             if let Some(gitea) = gitea {
                 view = view.with_gitea(gitea);
             }
@@ -2377,10 +2382,13 @@ mod tests {
 
     #[test]
     fn maintenance_gitea_client_attaches_to_every_instance_view() {
-        // The maintenance Gitea client serves every instance's
-        // scmsync and maintainership reads: a production view
-        // that is not the filing alias reads through it instead
-        // of deferring for a missing arm.
+        // The maintenance Gitea client attaches to every view:
+        // a production view that is not the filing alias reads
+        // through it instead of deferring for a missing arm —
+        // for the login, which names no foreign coordinates. A
+        // scmsync read is bound to its URL's endpoint instead
+        // (see the `scmsync_foreign_host_*` tests), so the
+        // attachment alone never serves another server's repos.
         let http = FakeHttpClient::new().with(
             "https://src.opensuse.org/api/v1/user",
             r#"{"login": "scarabeus_iv", "full_name": "Tomas Chvatal", "email": "tomas.chvatal@gmail.com"}"#,
@@ -3401,7 +3409,9 @@ mod tests {
         .expect("gitea client");
         let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
         assert_eq!(
-            gateway.workflow_reviewers("pool", "foo").unwrap(),
+            gateway
+                .workflow_reviewers("pool", "foo")
+                .unwrap(),
             Vec::<String>::new()
         );
     }
@@ -3464,7 +3474,10 @@ mod tests {
         .expect("gitea client");
         let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
         let maintainership = gateway
-            .maintainership("devel:foo", "foo")
+            .maintainership(
+                "devel:foo",
+                "foo",
+            )
             .expect("colon owner must reach the server, not fail validation");
         assert_eq!(
             maintainership.project_maintainers(),
@@ -3511,7 +3524,10 @@ mod tests {
         let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
         assert_eq!(
             gateway
-                .workflow_reviewers("devel:foo", "foo")
+                .workflow_reviewers(
+                    "devel:foo",
+                    "foo",
+                )
                 .expect("colon owner must reach the server, not fail validation"),
             vec!["alice".to_string(), "bob".to_string()]
         );
@@ -3552,7 +3568,10 @@ mod tests {
         let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
         assert_eq!(
             gateway
-                .workflow_reviewers("devel:foo", "foo")
+                .workflow_reviewers(
+                    "devel:foo",
+                    "foo",
+                )
                 .expect("colon owner must reach the server, not fail validation"),
             Vec::<String>::new()
         );

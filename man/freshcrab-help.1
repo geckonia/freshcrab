@@ -36,6 +36,9 @@ record one board event for a queue entry, from an external orchestrator: the pha
 freshcrab\-help\-claim(1)
 take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content\-silence escalation work for it; dry\-run by default, pass \-\-live before claim to write (\-\-live is a top\-level flag, not a claim flag)
 .TP
+freshcrab\-help\-forward\-check(1)
+print the autoforward gate verdict and the forward verdict for one package, from live OBS reads, and exit with the gate verdict\*(Aqs code (0 ELIGIBLE, 3 BLOCKED, 4 NOT_YOURS, 5 UNREADABLE, 6 WRONG\-DEVEL, 2 usage); read\-only, it files nothing and writes nothing
+.TP
 freshcrab\-help\-record\-tokens(1)
 record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry\-run by default, pass \-\-live before record\-tokens to write (\-\-live is a top\-level flag, not a record\-tokens flag)
 .TP

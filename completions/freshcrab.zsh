@@ -167,6 +167,18 @@ _arguments "${_arguments_options[@]}" : \
 ':package -- the package whose entry to claim:_default' \
 && ret=0
 ;;
+(forward-check)
+_arguments "${_arguments_options[@]}" : \
+'--instance=[the OBS instance to check on (default\: the default instance)]:instance:_default' \
+'*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
+'(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
+'(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
+'--json[print the verdicts as JSON instead of text]' \
+'-h[Print help]' \
+'--help[Print help]' \
+':package -- the package to check:_default' \
+&& ret=0
+;;
 (record-tokens)
 _arguments "${_arguments_options[@]}" : \
 '--package=[the package the tokens belong to]:pkg:_default' \
@@ -232,6 +244,10 @@ _arguments "${_arguments_options[@]}" : \
 _arguments "${_arguments_options[@]}" : \
 && ret=0
 ;;
+(forward-check)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
 (record-tokens)
 _arguments "${_arguments_options[@]}" : \
 && ret=0
@@ -261,6 +277,7 @@ _freshcrab_commands() {
 'heartbeat:report progress on a locked queue item\: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag). With --watcher, report watcher liveness instead\: touch the backend'\''s liveness file, no queue item involved' \
 'event:record one board event for a queue entry, from an external orchestrator\: the phase transition lands in the per-entry event journal; dry-run by default, pass --live before event to write (--live is a top-level flag, not an event flag). A queued event for an unknown item creates the entry (needs --factory-version and --upstream-version); --ask opens a decision (waiting-user only) and the notification carries the ask and its options; resolution goes through decide, not --resolve' \
 'claim:take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content-silence escalation work for it; dry-run by default, pass --live before claim to write (--live is a top-level flag, not a claim flag)' \
+'forward-check:print the autoforward gate verdict and the forward verdict for one package, from live OBS reads, and exit with the gate verdict'\''s code (0 ELIGIBLE, 3 BLOCKED, 4 NOT_YOURS, 5 UNREADABLE, 6 WRONG-DEVEL, 2 usage); read-only, it files nothing and writes nothing' \
 'record-tokens:record metered tokens for one package and step, from an external watcher\: the full split lands in the ledger and the attribution rows; dry-run by default, pass --live before record-tokens to write (--live is a top-level flag, not a record-tokens flag)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -291,6 +308,11 @@ _freshcrab__subcmd__event_commands() {
     local commands; commands=()
     _describe -t commands 'freshcrab event commands' commands "$@"
 }
+(( $+functions[_freshcrab__subcmd__forward-check_commands] )) ||
+_freshcrab__subcmd__forward-check_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab forward-check commands' commands "$@"
+}
 (( $+functions[_freshcrab__subcmd__heartbeat_commands] )) ||
 _freshcrab__subcmd__heartbeat_commands() {
     local commands; commands=()
@@ -308,6 +330,7 @@ _freshcrab__subcmd__help_commands() {
 'heartbeat:report progress on a locked queue item\: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag). With --watcher, report watcher liveness instead\: touch the backend'\''s liveness file, no queue item involved' \
 'event:record one board event for a queue entry, from an external orchestrator\: the phase transition lands in the per-entry event journal; dry-run by default, pass --live before event to write (--live is a top-level flag, not an event flag). A queued event for an unknown item creates the entry (needs --factory-version and --upstream-version); --ask opens a decision (waiting-user only) and the notification carries the ask and its options; resolution goes through decide, not --resolve' \
 'claim:take the assignment lock on a queue entry for an external worker, so heartbeat, stale reclaim, and content-silence escalation work for it; dry-run by default, pass --live before claim to write (--live is a top-level flag, not a claim flag)' \
+'forward-check:print the autoforward gate verdict and the forward verdict for one package, from live OBS reads, and exit with the gate verdict'\''s code (0 ELIGIBLE, 3 BLOCKED, 4 NOT_YOURS, 5 UNREADABLE, 6 WRONG-DEVEL, 2 usage); read-only, it files nothing and writes nothing' \
 'record-tokens:record metered tokens for one package and step, from an external watcher\: the full split lands in the ledger and the attribution rows; dry-run by default, pass --live before record-tokens to write (--live is a top-level flag, not a record-tokens flag)' \
 'help:Print this message or the help of the given subcommand(s)' \
     )
@@ -337,6 +360,11 @@ _freshcrab__subcmd__help__subcmd__decide_commands() {
 _freshcrab__subcmd__help__subcmd__event_commands() {
     local commands; commands=()
     _describe -t commands 'freshcrab help event commands' commands "$@"
+}
+(( $+functions[_freshcrab__subcmd__help__subcmd__forward-check_commands] )) ||
+_freshcrab__subcmd__help__subcmd__forward-check_commands() {
+    local commands; commands=()
+    _describe -t commands 'freshcrab help forward-check commands' commands "$@"
 }
 (( $+functions[_freshcrab__subcmd__help__subcmd__heartbeat_commands] )) ||
 _freshcrab__subcmd__help__subcmd__heartbeat_commands() {

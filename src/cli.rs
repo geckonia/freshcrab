@@ -349,6 +349,21 @@ pub enum Commands {
         instance: Option<String>,
     },
 
+    /// print the autoforward gate verdict and the forward verdict for one package, from live OBS reads, and exit with the gate verdict's code (0 ELIGIBLE, 3 BLOCKED, 4 NOT_YOURS, 5 UNREADABLE, 6 WRONG-DEVEL, 2 usage); read-only, it files nothing and writes nothing
+    ForwardCheck {
+        /// the package to check
+        #[arg(value_name = "package")]
+        package: String,
+
+        /// the OBS instance to check on (default: the default instance)
+        #[arg(long, value_name = "instance")]
+        instance: Option<String>,
+
+        /// print the verdicts as JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+
     /// record metered tokens for one package and step, from an external watcher: the full split lands in the ledger and the attribution rows; dry-run by default, pass --live before record-tokens to write (--live is a top-level flag, not a record-tokens flag)
     RecordTokens {
         /// the package the tokens belong to
@@ -436,6 +451,60 @@ mod tests {
         assert_eq!(cli.review_ruleset, "rules.json");
         assert!(cli.live);
         assert!(!cli.dry_run);
+    }
+
+    #[test]
+    fn forward_check_full_flags_parsed() {
+        let cli = Cli::try_parse_from([
+            "freshcrab",
+            "forward-check",
+            "foo",
+            "--instance",
+            "staging",
+            "--json",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Commands::ForwardCheck {
+                package,
+                instance,
+                json,
+            }) => {
+                assert_eq!(package, "foo");
+                assert_eq!(instance.as_deref(), Some("staging"));
+                assert!(json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn forward_check_defaults_to_the_default_instance_and_text() {
+        let cli = Cli::try_parse_from(["freshcrab", "forward-check", "foo"]).unwrap();
+        match cli.command {
+            Some(Commands::ForwardCheck {
+                package,
+                instance,
+                json,
+            }) => {
+                assert_eq!(package, "foo");
+                assert_eq!(instance, None);
+                assert!(!json);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn forward_check_requires_a_package() {
+        let err = Cli::try_parse_from(["freshcrab", "forward-check"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::MissingRequiredArgument);
+    }
+
+    #[test]
+    fn forward_check_rejects_an_unknown_flag() {
+        let err = Cli::try_parse_from(["freshcrab", "forward-check", "foo", "--live"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::UnknownArgument);
     }
 
     #[test]

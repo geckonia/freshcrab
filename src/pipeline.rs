@@ -365,9 +365,13 @@ pub struct MaintenanceGiteaSelection<'a> {
 /// pool host whose client does not build is None the same way,
 /// with the name in the log. Returns the instance alias with the
 /// client: the down-skip matches Gitea-routed entries against it.
+/// Shared with the CLI forward-check, which selects the same way
+/// with no pool host named, so the plain-credentials setup wires
+/// the maintenance arm on the CLI path exactly as it does on the
+/// daemon path.
 /// The `error` tells a configuration error from a missing token
 /// (see [`MaintenanceGiteaSelection`]).
-fn select_maintenance_gitea_client<'a>(
+pub fn select_maintenance_gitea_client<'a>(
     scan: &InstanceScan,
     geectl_http: &'a dyn geectl::http::HttpClient,
     pool_host: Option<&str>,
