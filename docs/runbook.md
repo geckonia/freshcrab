@@ -47,7 +47,9 @@ fails (the cycle still runs, but nothing classifies). `--live` turns live
 mode on and `--testing` holds every filing for human review, so the
 run does the real work and files nothing. `--network host` shares the
 host's loopback with the container, which is what makes the
-loopback-bound dashboard reachable (see the web UI below). A live
+loopback-bound dashboard reachable (see the web UI below). The image
+alone does not choose the network: without `--network host` the
+dashboard stays on the container's own loopback. A live
 run needs a finite
 observer budget (`token_cap` and/or `money_cap_micros` in the
 `observer:` section of the config) or the daemon refuses to start;
@@ -72,8 +74,9 @@ container's loopback, so a published port cannot reach it: the
 forward lands on the container's own address, where nothing
 listens. Run the container on the host network instead, and the
 dashboard is at `http://127.0.0.1:8080` on the host, host-local
-only. The host's port 8080 must be free: a bind failure is fatal
-to the daemon.
+only — with the default loopback `ui_bind`; a configured `ui_bind`
+moves the dashboard to that address instead. The host's port 8080
+must be free: a bind failure is fatal to the daemon.
 
 ```sh
 podman run --rm --network host -v "$PWD/config.yaml:/app/config.yaml:ro" freshcrab
@@ -155,6 +158,10 @@ dry_run: true
 
 # The web UI dashboard (docs/architecture.md): bound at daemon
 # startup, so changing the bind or the port needs a restart.
+# Host-local reachability assumes the loopback bind below: the
+# image alone does not choose the network, so the container
+# reaches the host's loopback only on the host network
+# (--network host, or Network=host in the shipped Quadlet unit).
 # The base URL is reloaded each cycle; empty means notifications
 # carry no dashboard link.
 ui_bind: 127.0.0.1

@@ -388,9 +388,13 @@ pub const DEFAULT_MAX_ACCEPT_ACTIONS_PER_DAY: u32 = 60;
 pub const DEFAULT_REVIEW_CANARY_SIZE: u32 = 3;
 
 /// The web UI bind address and port: the
-/// dashboard listens on loopback by default; the container runs
-/// on the host network, so the host's loopback reaches it. One
-/// home for the numbers: the
+/// dashboard listens on loopback by default. Host-local
+/// reachability assumes that default: the image alone does not
+/// choose the network — the container reaches the host's
+/// loopback only when run on the host network (`--network
+/// host`, or `Network=host` in the shipped Quadlet unit), and a
+/// non-loopback `ui_bind` is reachable on its own address
+/// instead. One home for the numbers: the
 /// `Config::default` values and the `require_int` absent-key
 /// defaults below both read these.
 pub const DEFAULT_UI_BIND: &str = "127.0.0.1";
@@ -619,9 +623,12 @@ pub struct Config {
     /// (the default) means no item is overridden.
     pub priority_overrides: Vec<PriorityOverride>,
     /// The web UI bind address: the dashboard
-    /// listens on this address. Default `127.0.0.1` (loopback); the
-    /// container runs on the host network, so the host's loopback
-    /// reaches it. Read at startup —
+    /// listens on this address. Default `127.0.0.1` (loopback).
+    /// Host-local reachability assumes that default, and the
+    /// image alone does not choose the network: the container
+    /// reaches the host's loopback only when run on the host
+    /// network (`--network host`, or `Network=host` in the
+    /// shipped Quadlet unit). Read at startup —
     /// changing it needs a restart, since the listener is bound
     /// once. An IP literal only: a hostname is a config error.
     /// Startup requires the port: if the address cannot be bound,

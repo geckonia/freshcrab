@@ -1036,11 +1036,14 @@ every value is labelled store-read.
   a request before any snapshot exists gets 503. A handler panic
   drops that connection; a server-thread panic ends the dashboard,
   not the daemon. One request per connection, no keep-alive. The
-  Dockerfile exposes no port; the container runs on the host
-  network (`--network host`), so the host's loopback reaches the
-  daemon's loopback-bound server. A published port (`-p`) cannot
-  reach it: the forward lands on the container's own address,
-  where nothing listens.
+  Dockerfile exposes no port, and the image alone chooses no
+  network: the operator runs the container on the host network
+  (`--network host`, or `Network=host` in the shipped Quadlet
+  unit), so the host's loopback reaches the daemon's
+  loopback-bound server — with the default loopback `ui_bind`;
+  a configured `ui_bind` moves the server to that address
+  instead. A published port (`-p`) cannot reach it: the forward
+  lands on the container's own address, where nothing listens.
 - Routes: `GET /` (the dashboard page), `GET /api/queue` (the same
   list as JSON), `GET /item?...` and `GET /api/item?...` (one item
   as HTML or JSON), `GET /api/budget` (the budget panel as JSON),
