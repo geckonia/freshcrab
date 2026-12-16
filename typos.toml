@@ -5,3 +5,4 @@
 # only when it is a real word the dictionary does not know (a project
 # name, an API term).
 [default.extend-words]
+WRONLY = "WRONLY"

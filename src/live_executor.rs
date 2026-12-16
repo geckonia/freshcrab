@@ -1369,6 +1369,8 @@ mod tests {
             backend: AgentBackend::Opencode,
             agent: None,
             grader_prefix: None,
+            muse_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
+            external_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
         }
     }
 

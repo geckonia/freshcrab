@@ -72,7 +72,7 @@ except for the claim rename and the state transitions below.
 
 | State | Written by | Meaning |
 | --- | --- | --- |
-| `requested` | daemon | The item is handed over. The watcher has not claimed it yet. |
+| `requested` | daemon | The item is handed over. The watcher has not claimed it yet. A live watcher with no free slot leaves it here; the daemon does not fall back while the watcher reports liveness (see Watcher liveness below). |
 | `completed` | watcher | The worker finished and the completion + verdict pair is on disk. The watcher attests the pair by writing this state; the daemon collects only an attested pair. |
 | `collected` | daemon | The daemon collected the pair. Never written by the watcher. |
 | `revoked` | daemon | The daemon revoked the run (see below). |
@@ -86,6 +86,49 @@ transitions a claimed file to `completed` (both files present)
 or `failed` (terminal stop, no completion) and nothing else.
 The daemon transitions to `collected` after a successful
 collect, and to `revoked` on revoke.
+
+## Watcher liveness
+
+Claiming is not the liveness signal. The daemon declares a
+handover backend down when a live handover is still
+`requested` past the claim window (20 minutes by default —
+`agent.muse_claim_window_secs` for the Muse backend,
+`agent.external_claim_window_secs` for the external backend)
+with no fresh watcher liveness signal for that backend. A
+live watcher with no free slot leaves handovers `requested`
+past the window and the backend stays up: the item stays
+queued with no fallback. A watcher that stops reporting
+liveness past the window is declared down as before, and the
+item falls back to opencode when that path is configured, or
+to planning-only (`DryRunExecutor`) otherwise.
+
+The signal is one file per backend,
+`<data-dir>/handover/<backend>.alive` (`muse.alive`,
+`external.alive`): the watcher touches it every cycle, and
+the daemon reads its mtime, never its content. Report it
+through the CLI — the contract surface, like the progress
+heartbeat — every watcher cycle:
+
+`freshcrab --config <config_path> --queue <queue_path> --live heartbeat --watcher muse`
+
+(or `--watcher external` for the external backend; the Muse
+watcher runs it through the worktree's cargo run, like the
+progress heartbeat). Dry-run logs the would-do; `--live`
+writes. A watcher without the binary touches the file
+directly — the file and its mtime are the contract, the CLI
+is one way to write it. One file per backend: a Muse signal
+never clears the external backend, and the reverse.
+
+`claimed` means accepted, not started: when the watcher's
+concurrency exceeds its worker slots it claims at once and
+queues internally, so a claimed handover may sit with no
+worker on it yet. The worker's first progress heartbeat is
+what proves it started. The lock rules still run against a
+claimed run — no progress for 30 minutes reads as stale, and
+a stale claimed run with no completion is crashed and
+escalated by collect, not requeued — so a run queued inside
+the watcher past those limits is escalated like any other
+stalled run.
 
 ## The completion + verdict pair
 
@@ -188,6 +231,10 @@ instead of working on an assignment the daemon no longer
 believes is held. The daemon treats a lock with no progress
 for 30 minutes as stale, and reclaims a stale lock once it
 is over 1 hour old.
+
+Watcher liveness is a separate heartbeat form:
+`heartbeat --watcher <backend>` (see Watcher liveness
+above) — it names no queue item and touches no lock.
 
 ## Revoke handling
 

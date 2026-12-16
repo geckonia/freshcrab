@@ -568,13 +568,14 @@ pub(crate) fn reclaim_for_cycle(
     now: u64,
     dry_run: &DryRun,
     inspector: &dyn ContainerInspector,
+    claim_window: &dyn Fn(AgentBackend) -> u64,
 ) -> Result<ReclaimSummary, String> {
     // Kill the recorded containers before the reclaim clears
     // their records — a live agent must never survive its lock
     // (see `kill_reclaimable_spawns`).
     kill_reclaimable_spawns(queue, now, dry_run, inspector);
     let queue_report = queue
-        .reclaim_stale(now, dry_run)
+        .reclaim_stale(now, dry_run, claim_window)
         .map_err(|e| format!("reclaim failed: {e}"))?;
     // The reclaim resolved each cleared spawn's handover revoke
     // before clearing it (see `Queue::reclaim_stale`): a run
@@ -724,7 +725,11 @@ fn park_with_heartbeat(
 ///   otherwise a completion present validates (a sidecar is only
 ///   trusted once the watcher marked the pair `completed`);
 ///   no completion with a fresh lock parks, with a stale lock
-///   or over the backstop takes the crash path.
+///   or over the backstop takes the crash path — unless the
+///   handover is a live, unclaimed request (still `requested`
+///   with a fresh watcher marker), which parks like the fresh
+///   case: the watcher is about to claim it, and the reclaim
+///   that follows preserves it the same way.
 /// - inspect error: leave parked, log loudly, and heartbeat
 ///   the lock so reclaim does not clear the spawn while the
 ///   container may still mutate the branch; a running container
@@ -1396,6 +1401,35 @@ fn collect_handover_entry(
         if !stale && !over_backstop {
             return Ok(false);
         }
+        // A live, unclaimed request is preserved, never crashed:
+        // the watcher is full and queuing internally, about to
+        // claim the request — the same check reclaim applies
+        // (see `Queue::handover_is_live_unclaimed_request`).
+        // Collect runs before reclaim in the live cycle, so
+        // without this the crash would destroy the request
+        // reclaim would have preserved. Parked without a
+        // heartbeat, like the fresh case above: the marker is
+        // the liveness signal, and when it goes stale the next
+        // cycle crashes (or reclaims) as before.
+        if queue.handover_is_live_unclaimed_request(
+            &entry.package,
+            &entry.instance,
+            spawn.backend,
+            now,
+            config
+                .agent
+                .as_ref()
+                .map(|agent| agent.claim_window_secs(spawn.backend))
+                .unwrap_or(crate::config::DEFAULT_CLAIM_WINDOW_SECS),
+        ) {
+            if dry_run.live() {
+                eprintln!(
+                    "collect: {}: handover still requested with a fresh watcher liveness signal; preserving the live request",
+                    entry.package
+                );
+            }
+            return Ok(false);
+        }
         let why = match (stale, over_backstop) {
             (true, true) => "stale and over max_run_secs",
             (true, false) => "stale (no progress for the worker limit)",
@@ -1981,16 +2015,22 @@ fn fold_collect_report(
     report.outcomes.extend(collect.outcomes);
 }
 
-/// The claim window for a Muse handover:
-/// 2 watcher cycles at the 10-minute watcher cadence (design
-/// §1e/§6). A handover still `requested` past it means the
-/// watcher never claimed it — the Muse backend is down.
-const MUSE_CLAIM_WINDOW_SECS: u64 = 20 * 60;
+/// The default claim window for a handover backend: 2 watcher
+/// cycles at the 10-minute watcher cadence (design §1e/§6). A
+/// handover still `requested` past it, with no fresh watcher
+/// liveness signal, means the watcher never claimed it — the
+/// backend is down. The configured per-backend window
+/// (`AgentSettings::claim_window_secs`) is what the check reads;
+/// this is the default it falls back to. Test-only: the name
+/// the tests below use for the default window.
+#[cfg(test)]
+const MUSE_CLAIM_WINDOW_SECS: u64 = crate::config::DEFAULT_CLAIM_WINDOW_SECS;
 
-/// Whether the Muse backend is down for this run: a live
-/// Muse spawn whose handover file is still `requested` past the
-/// claim window — the watcher never claimed it. Only live spawns
-/// count (an entry parked `in_progress`/`pending` with a Muse
+/// Whether a handover backend is down for this run: a live
+/// spawn whose handover file is still `requested` past the
+/// claim window — the watcher never claimed it — with no fresh
+/// watcher liveness signal for the backend. Only live spawns
+/// count (an entry parked `in_progress`/`pending` with a
 /// spawn record): an orphan file with no parked entry behind it
 /// is reclaim/watcher cleanup's business, not a backend signal.
 /// A claimed run reads as nothing: the watcher renames the file
@@ -2000,13 +2040,47 @@ const MUSE_CLAIM_WINDOW_SECS: u64 = 20 * 60;
 /// evidence either — the run itself is handled by the
 /// reclaim/escalation paths — so it is skipped (loudly) instead
 /// of declaring the backend down.
-/// Whether a handover backend is down: a live handover still
-/// `requested` past the claim window means the watcher is not
-/// claiming, so the dispatcher falls back instead of queuing
-/// behind a dead watcher. The backend names which spawn
-/// records to watch — a Muse handover says nothing about the
-/// external watcher, and the reverse.
-fn handover_backend_down(queue: &Queue, now: u64, backend: AgentBackend) -> bool {
+/// A fresh liveness signal clears the check outright: a live
+/// watcher with no free slot claims nothing because it is
+/// queuing internally, so an unclaimed handover is a full
+/// watcher, not a dead one, and the item stays `requested`
+/// with no fallback. A stale or absent signal keeps the age
+/// rule, so a watcher that never adopted the signal is still
+/// detected as down exactly as before. The backend names which
+/// spawn records to watch — a Muse handover says nothing about
+/// the external watcher, and the reverse — and the liveness
+/// file is per backend too, so one backend's signal never
+/// clears another's.
+fn handover_backend_down(
+    queue: &Queue,
+    now: u64,
+    backend: AgentBackend,
+    claim_window_secs: u64,
+) -> bool {
+    // A fresh liveness signal for this backend means the watcher
+    // is alive: whatever the unclaimed handovers say about
+    // queueing, they say nothing about the backend being down.
+    // A data-dir failure reads as no signal — the age rule below
+    // decides, loudly as before, instead of the check failing
+    // the dispatch.
+    match queue.data_dir() {
+        Ok(dir) => {
+            if crate::handover::watcher_liveness_fresh(
+                &dir.join("handover"),
+                backend,
+                now,
+                claim_window_secs,
+            ) {
+                return false;
+            }
+        }
+        Err(e) => {
+            eprintln!(
+                "{} backend check: cannot resolve queue data dir ({e}); falling back to the handover-age rule",
+                backend.as_str()
+            );
+        }
+    }
     for entry in queue.entries() {
         if entry.status != "in_progress" && entry.status != "pending" {
             continue;
@@ -2050,7 +2124,7 @@ fn handover_backend_down(queue: &Queue, now: u64, backend: AgentBackend) -> bool
             }
         };
         let age = now.saturating_sub(created.max(0) as u64);
-        if age >= MUSE_CLAIM_WINDOW_SECS {
+        if age >= claim_window_secs {
             return true;
         }
     }
@@ -2100,7 +2174,8 @@ fn handover_data_dir(queue: &Queue) -> Result<std::path::PathBuf, String> {
 /// dispatcher's probe mode is the established outage path.
 /// `muse` hands the item to the Muse backend through a handover
 /// file; when the Muse backend is down (a live handover still
-/// `requested` past the claim window) it falls back to opencode
+/// `requested` past the claim window with no fresh watcher
+/// liveness signal) it falls back to opencode
 /// when that path is configured and not itself down, and
 /// otherwise keeps the dry-run executor: live mode refuses and
 /// the entry escalates instead of piling another handover onto
@@ -2136,7 +2211,8 @@ fn executor_for_dispatch(
     // The handover checks read handover files, so they run
     // only when the selected backend can fall back to or from a
     // handover backend.
-    let handover_down = |backend| handover_backend_down(queue, now, backend);
+    let handover_down =
+        |backend| handover_backend_down(queue, now, backend, agent.claim_window_secs(backend));
     let opencode_down = queue.llm_backend_outage().is_some();
     match agent.backend {
         AgentBackend::Opencode => Ok(opencode_executor(agent)),
@@ -2160,8 +2236,9 @@ fn executor_for_dispatch(
             // hands the item over through a handover file, and
             // the watcher claims it. When the watcher is down
             // (a live handover still `requested` past the claim
-            // window) the item falls back to opencode when that
-            // path is configured, exactly like the Muse arm.
+            // window with no fresh watcher liveness signal) the
+            // item falls back to opencode when that path is
+            // configured, exactly like the Muse arm.
             if !handover_down(AgentBackend::External) {
                 Ok(Box::new(HandoverExecutor::new(
                     handover_data_dir(queue)?,
@@ -2925,7 +3002,18 @@ pub fn run_pipeline_once(
         None
     };
 
-    let reclaim = reclaim_for_cycle(queue, now, dry_run, &PodmanInspector)?;
+    // The claim window is the configured per-backend window,
+    // the same one backend selection reads: a watcher that touched
+    // its marker inside it is live, so the reclaim preserves the
+    // request it is about to claim instead of revoking it.
+    let claim_window = |backend: AgentBackend| {
+        config
+            .agent
+            .as_ref()
+            .map(|agent| agent.claim_window_secs(backend))
+            .unwrap_or(crate::config::DEFAULT_CLAIM_WINDOW_SECS)
+    };
+    let reclaim = reclaim_for_cycle(queue, now, dry_run, &PodmanInspector, &claim_window)?;
     if dry_run.live() && (reclaim.queue_requeued > 0 || reclaim.queue_parked > 0) {
         eprintln!(
             "reclaimed {} stale locks ({} requeued, {} parked with unreconciled intent)",
@@ -13757,6 +13845,8 @@ mod tests {
                 backend: AgentBackend::Opencode,
                 agent: None,
                 grader_prefix: None,
+                muse_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
+                external_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
             }),
             ..Config::default()
         }
@@ -13814,6 +13904,8 @@ mod tests {
             backend: AgentBackend::Opencode,
             agent: None,
             grader_prefix: None,
+            muse_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
+            external_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
         }
     }
 
@@ -13982,11 +14074,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A queue with one live Muse spawn whose handover file is
-    /// still `requested`, `age_secs` old: the Muse backend's
+    /// A queue with one live handover spawn whose handover file
+    /// is still `requested`, `age_secs` old: the backend's
     /// claim-window signal. Returns the temp dir, the queue,
     /// and the `now` the file's age is measured against.
-    fn stale_muse_setup(tag: &str, age_secs: u64) -> (std::path::PathBuf, Queue, u64) {
+    fn stale_handover_setup(
+        tag: &str,
+        age_secs: u64,
+        backend: AgentBackend,
+    ) -> (std::path::PathBuf, Queue, u64) {
         let dir = test_dir(tag);
         let handover_dir = dir.join("handover");
         std::fs::create_dir_all(&handover_dir).unwrap();
@@ -14005,17 +14101,25 @@ mod tests {
             .expect("queue add");
         let now = now_unix();
         let handover_path = handover_dir.join("run-1.json");
-        let spawn = SpawnRecord::new_muse(
-            "run-1",
-            handover_path.to_str().unwrap(),
-            dir.join("run-1").to_str().unwrap(),
-        );
+        let spawn = match backend {
+            AgentBackend::Muse => SpawnRecord::new_muse(
+                "run-1",
+                handover_path.to_str().unwrap(),
+                dir.join("run-1").to_str().unwrap(),
+            ),
+            AgentBackend::External => SpawnRecord::new_external(
+                "run-1",
+                handover_path.to_str().unwrap(),
+                dir.join("run-1").to_str().unwrap(),
+            ),
+            _ => unreachable!("handover backends only"),
+        };
         queue
             .record_spawn_for("foo", "", spawn, &dry)
             .expect("record Muse spawn");
         let handover = HandoverFile {
             run_id: "run-1".to_string(),
-            backend: AgentBackend::Muse,
+            backend,
             package: "foo".to_string(),
             instance: String::new(),
             factory_version: "1.9".to_string(),
@@ -14063,12 +14167,25 @@ mod tests {
         (dir, queue, now)
     }
 
+    /// A queue with one live Muse spawn whose handover file is
+    /// still `requested`, `age_secs` old: the Muse backend's
+    /// claim-window signal. Returns the temp dir, the queue,
+    /// and the `now` the file's age is measured against.
+    fn stale_muse_setup(tag: &str, age_secs: u64) -> (std::path::PathBuf, Queue, u64) {
+        stale_handover_setup(tag, age_secs, AgentBackend::Muse)
+    }
+
     #[test]
     fn muse_backend_down_stale_unclaimed_handover() {
         // Exactly at the claim window: still `requested` past it
         // means the watcher never claimed it.
         let (dir, queue, now) = stale_muse_setup("m7-down-stale", MUSE_CLAIM_WINDOW_SECS);
-        assert!(handover_backend_down(&queue, now, AgentBackend::Muse));
+        assert!(handover_backend_down(
+            &queue,
+            now,
+            AgentBackend::Muse,
+            MUSE_CLAIM_WINDOW_SECS
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14077,7 +14194,12 @@ mod tests {
         // Just written: the watcher has had no chance to claim it
         // yet, so it is not a down signal.
         let (dir, queue, now) = stale_muse_setup("m7-down-fresh", 0);
-        assert!(!handover_backend_down(&queue, now, AgentBackend::Muse));
+        assert!(!handover_backend_down(
+            &queue,
+            now,
+            AgentBackend::Muse,
+            MUSE_CLAIM_WINDOW_SECS
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14088,7 +14210,12 @@ mod tests {
         // signal.
         let (dir, queue, now) = stale_muse_setup("m7-down-claimed", MUSE_CLAIM_WINDOW_SECS);
         std::fs::remove_file(dir.join("handover").join("run-1.json")).unwrap();
-        assert!(!handover_backend_down(&queue, now, AgentBackend::Muse));
+        assert!(!handover_backend_down(
+            &queue,
+            now,
+            AgentBackend::Muse,
+            MUSE_CLAIM_WINDOW_SECS
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14105,6 +14232,8 @@ mod tests {
             backend: AgentBackend::Muse,
             agent: None,
             grader_prefix: None,
+            muse_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
+            external_claim_window_secs: MUSE_CLAIM_WINDOW_SECS,
         }
     }
 
@@ -14115,7 +14244,12 @@ mod tests {
         // reclaim/escalation paths.
         let (dir, queue, now) = stale_muse_setup("m7-down-unreadable", MUSE_CLAIM_WINDOW_SECS);
         std::fs::write(dir.join("handover").join("run-1.json"), "{not json").unwrap();
-        assert!(!handover_backend_down(&queue, now, AgentBackend::Muse));
+        assert!(!handover_backend_down(
+            &queue,
+            now,
+            AgentBackend::Muse,
+            MUSE_CLAIM_WINDOW_SECS
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14130,7 +14264,96 @@ mod tests {
         let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
         value["created_at"] = serde_json::Value::String("not-a-date".to_string());
         std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
-        assert!(!handover_backend_down(&queue, now, AgentBackend::Muse));
+        assert!(!handover_backend_down(
+            &queue,
+            now,
+            AgentBackend::Muse,
+            MUSE_CLAIM_WINDOW_SECS
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_backend_down_live_watcher_leaves_stale_handover_requested() {
+        // The #736 case: a handover still `requested` past the
+        // claim window, but the watcher touched its liveness
+        // file this cycle — the watcher is alive and queuing
+        // internally, so the backend is not down and the item
+        // stays `requested` with no fallback.
+        let (dir, queue, now) = stale_muse_setup("m7-down-live-watcher", MUSE_CLAIM_WINDOW_SECS);
+        crate::handover::touch_watcher_liveness(&dir.join("handover"), AgentBackend::Muse)
+            .expect("touch liveness");
+        assert!(!handover_backend_down(
+            &queue,
+            now,
+            AgentBackend::Muse,
+            MUSE_CLAIM_WINDOW_SECS
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_backend_down_stale_liveness_is_down_as_before() {
+        // A liveness file older than the window is no signal:
+        // the watcher stopped reporting, so the age rule decides
+        // exactly as before the signal existed.
+        let (dir, queue, now) = stale_muse_setup("m7-down-stale-liveness", MUSE_CLAIM_WINDOW_SECS);
+        let handover_dir = dir.join("handover");
+        crate::handover::touch_watcher_liveness(&handover_dir, AgentBackend::Muse)
+            .expect("touch liveness");
+        let stale = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(now - MUSE_CLAIM_WINDOW_SECS - 1);
+        std::fs::File::open(handover_dir.join("muse.alive"))
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        assert!(handover_backend_down(
+            &queue,
+            now,
+            AgentBackend::Muse,
+            MUSE_CLAIM_WINDOW_SECS
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_backend_down_ignores_muse_liveness() {
+        // Liveness is per backend: a live Muse watcher says
+        // nothing about the external watcher.
+        let (dir, queue, now) = stale_handover_setup(
+            "m7-down-other-backend",
+            MUSE_CLAIM_WINDOW_SECS,
+            AgentBackend::External,
+        );
+        crate::handover::touch_watcher_liveness(&dir.join("handover"), AgentBackend::Muse)
+            .expect("touch liveness");
+        assert!(handover_backend_down(
+            &queue,
+            now,
+            AgentBackend::External,
+            MUSE_CLAIM_WINDOW_SECS
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn muse_backend_down_custom_claim_window() {
+        // The window is per-backend config, not the 20-minute
+        // default: a handover 10 minutes old is down under a
+        // 5-minute window and healthy under a 30-minute one.
+        let (dir, queue, now) = stale_muse_setup("m7-down-custom-window", 10 * 60);
+        assert!(handover_backend_down(
+            &queue,
+            now,
+            AgentBackend::Muse,
+            5 * 60
+        ));
+        assert!(!handover_backend_down(
+            &queue,
+            now,
+            AgentBackend::Muse,
+            30 * 60
+        ));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -14168,6 +14391,35 @@ mod tests {
         let handover = HandoverFile::read_from(&files[0].path()).expect("handover file reads");
         assert_eq!(handover.run_id, spawn.run_id);
         assert_eq!(handover.state, HANDOVER_STATE_REQUESTED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn executor_for_dispatch_muse_backend_live_watcher_engages_live() {
+        // A live watcher (fresh liveness) with a handover still
+        // `requested` past the claim window: the item stays with
+        // the Muse backend instead of falling back — the watcher
+        // is queuing internally, not dead.
+        let (dir, queue, now) = stale_muse_setup("m7-muse-live-watcher", MUSE_CLAIM_WINDOW_SECS);
+        crate::handover::touch_watcher_liveness(&dir.join("handover"), AgentBackend::Muse)
+            .expect("touch liveness");
+        let config = Config {
+            agent: Some(muse_agent()),
+            path: dir.join("config.yaml").to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let executor =
+            executor_for_dispatch(&config, &queue, now).expect("dispatch resolves an executor");
+        let plan = factory_plan();
+        let gateway = FakeObsGateway::new();
+        let dry = DryRun::new(false);
+        let execution = executor
+            .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
+            .unwrap();
+        let Execution::Started { spawn } = execution else {
+            panic!("expected Started, got {execution:?}");
+        };
+        assert_eq!(spawn.backend, AgentBackend::Muse);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -15772,7 +16024,10 @@ mod tests {
         // And reclaim now clears the spawn and requeues the entry
         // instead of the heartbeat pinning it in_progress forever.
         let inspector = FakeInspector::new();
-        let summary = reclaim_for_cycle(&mut queue, now_unix(), &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, now_unix(), &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 1);
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "pending");
@@ -16415,7 +16670,10 @@ mod tests {
         let (dir, mut queue, dry) = spawn_setup("reclaim-kill", 1000);
         let inspector = FakeInspector::new();
         inspector.state("c1", ContainerState::Running);
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 1);
         assert_eq!(inspector.killed.borrow().as_slice(), ["c1"]);
         let stored = queue.find("foo").unwrap();
@@ -16425,13 +16683,270 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A queue with one hour-old requested Muse handover whose
+    /// lock was taken an hour ago with no progress: reclaimable
+    /// by age alone, so the only thing that can save it from the
+    /// revoke is a fresh watcher liveness marker. Returns the temp
+    /// dir, the queue, the setup `now`, and the live dry run.
+    fn hour_old_requested_setup(tag: &str) -> (std::path::PathBuf, Queue, u64, DryRun) {
+        let (dir, mut queue, now) = stale_handover_setup(tag, 3600, AgentBackend::Muse);
+        let dry = DryRun::new(false);
+        queue
+            .lock_entry("foo", "worker-1", now - 3600, &dry)
+            .unwrap();
+        (dir, queue, now, dry)
+    }
+
+    #[test]
+    fn reclaim_preserves_live_unclaimed_request_with_a_fresh_marker() {
+        // A live watcher protects the queued request, not just
+        // backend selection: the handover is still `requested`,
+        // the lock is an hour old and untouched, and the watcher
+        // touched its marker just now — the watcher is full and
+        // queuing internally, about to claim, so the full reclaim
+        // cycle must leave the request alone.
+        let (dir, mut queue, _, dry) = hour_old_requested_setup("reclaim-live-request");
+        let now = now_unix();
+        crate::handover::touch_watcher_liveness(&dir.join("handover"), AgentBackend::Muse)
+            .expect("touch liveness");
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, now, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(summary.queue_parked, 0);
+        assert_eq!(summary.queue_content_silence, 0);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.lock.is_some());
+        assert!(stored.spawn_record.is_some());
+        let handover =
+            crate::handover::HandoverFile::read_from(&dir.join("handover").join("run-1.json"))
+                .unwrap();
+        assert_eq!(handover.state, HANDOVER_STATE_REQUESTED);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_revokes_requested_handover_with_a_stale_marker() {
+        // Stale-marker control: the same hour-old requested run,
+        // but the watcher has not touched its marker inside the
+        // claim window — the watcher is dead or never adopted the
+        // signal, so the reclaim revokes the handover and requeues
+        // the entry as before.
+        let (dir, mut queue, _, dry) = hour_old_requested_setup("reclaim-stale-marker");
+        let now = now_unix();
+        let handover_dir = dir.join("handover");
+        crate::handover::touch_watcher_liveness(&handover_dir, AgentBackend::Muse)
+            .expect("touch liveness");
+        let stale = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(now - crate::config::DEFAULT_CLAIM_WINDOW_SECS - 1);
+        std::fs::File::open(handover_dir.join("muse.alive"))
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, now, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert_eq!(summary.queue_parked, 0);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.lock.is_none());
+        assert!(stored.spawn_record.is_none());
+        assert!(!dir.join("handover").join("run-1.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reclaim_does_not_preserve_a_claimed_handover_with_a_fresh_marker() {
+        // Claimed control: the same hour-old run with a fresh
+        // marker, but the watcher already claimed the handover
+        // (renamed to `.claimed.json`, so the recorded path is
+        // gone) — a claimed request is not an unclaimed one, so
+        // the reclaim proceeds as before instead of preserving it.
+        let (dir, mut queue, _, dry) = hour_old_requested_setup("reclaim-claimed");
+        let now = now_unix();
+        crate::handover::touch_watcher_liveness(&dir.join("handover"), AgentBackend::Muse)
+            .expect("touch liveness");
+        std::fs::rename(
+            dir.join("handover").join("run-1.json"),
+            dir.join("handover").join("run-1.claimed.json"),
+        )
+        .unwrap();
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, now, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert_eq!(summary.queue_requeued, 1);
+        assert_eq!(summary.queue_parked, 0);
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.lock.is_none());
+        assert!(stored.spawn_record.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Collect-then-reclaim with a live, unclaimed request: the
+    /// stale lock and missing completion would crash the run in
+    /// collect, but the watcher is live and about to claim it, so
+    /// collect must park it like the fresh-lock case — and the
+    /// reclaim that follows must preserve it too. Fails before
+    /// the collect guard: collect escalates the run.
+    #[test]
+    fn collect_preserves_live_unclaimed_request_with_a_fresh_marker() {
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+            muse_valid_setup("collect-live-request", "requested", true);
+        let now = now_unix();
+        crate::handover::touch_watcher_liveness(&dir.join("handover"), AgentBackend::Muse)
+            .expect("touch liveness");
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.filed, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        assert!(stored.lock.is_some());
+        let handover =
+            crate::handover::HandoverFile::read_from(&dir.join("handover").join("run-1.json"))
+                .unwrap();
+        assert_eq!(handover.state, HANDOVER_STATE_REQUESTED);
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, now, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(summary.queue_parked, 0);
+        assert_eq!(summary.queue_content_silence, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        assert!(stored.lock.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_preserves_live_unclaimed_external_request_with_a_fresh_marker() {
+        // External mirror of the Muse guard above: the guard is
+        // per backend, so a Muse-only suite leaves the external
+        // path unproven — a live external watcher queuing
+        // internally must park in collect and preserve in reclaim
+        // exactly like a live Muse one.
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) = muse_valid_setup_for(
+            AgentBackend::External,
+            "collect-live-external",
+            "requested",
+            true,
+        );
+        let now = now_unix();
+        crate::handover::touch_watcher_liveness(&dir.join("handover"), AgentBackend::External)
+            .expect("touch liveness");
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.escalated, 0);
+        assert_eq!(report.stuck, 0);
+        assert_eq!(report.filed, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        assert!(stored.lock.is_some());
+        let handover =
+            crate::handover::HandoverFile::read_from(&dir.join("handover").join("run-1.json"))
+                .unwrap();
+        assert_eq!(handover.state, HANDOVER_STATE_REQUESTED);
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, now, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(summary.queue_parked, 0);
+        assert_eq!(summary.queue_content_silence, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_some());
+        assert!(stored.lock.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_crashes_request_with_a_stale_marker_then_reclaim_has_nothing() {
+        // Stale-marker control: the same hour-old requested run,
+        // but the watcher has not touched its marker inside the
+        // claim window — collect crashes it as before, and the
+        // reclaim that follows finds nothing reclaimable.
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+            muse_valid_setup("collect-stale-marker", "requested", true);
+        let now = now_unix();
+        let handover_dir = dir.join("handover");
+        crate::handover::touch_watcher_liveness(&handover_dir, AgentBackend::Muse)
+            .expect("touch liveness");
+        let stale = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(now - crate::config::DEFAULT_CLAIM_WINDOW_SECS - 1);
+        std::fs::File::open(handover_dir.join("muse.alive"))
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.stuck, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert!(stored.handoff.is_some());
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, now, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(summary.queue_parked, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn collect_crashes_claimed_request_with_a_fresh_marker_then_reclaim_has_nothing() {
+        // Claimed control: the same hour-old run with a fresh
+        // marker, but the watcher already claimed the handover
+        // (renamed to `.claimed.json`) — a claimed request is not
+        // an unclaimed one, so collect crashes it as before and
+        // the reclaim that follows finds nothing reclaimable.
+        let (dir, mut queue, dry, _workdir, _completion, _verdict) =
+            muse_valid_setup("collect-claimed", "requested", true);
+        let now = now_unix();
+        crate::handover::touch_watcher_liveness(&dir.join("handover"), AgentBackend::Muse)
+            .expect("touch liveness");
+        std::fs::rename(
+            dir.join("handover").join("run-1.json"),
+            dir.join("handover").join("run-1.claimed.json"),
+        )
+        .unwrap();
+        let report = muse_collect(&mut queue, &dry, &mut None);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.stuck, 0);
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert!(stored.handoff.is_some());
+        let inspector = FakeInspector::new();
+        let summary = reclaim_for_cycle(&mut queue, now, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
+        assert_eq!(summary.queue_requeued, 0);
+        assert_eq!(summary.queue_parked, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn reclaim_skips_kill_for_gone_container() {
         let (dir, mut queue, dry) = spawn_setup("reclaim-gone", 1000);
         // No state canned: the fake defaults to Gone, the `--rm`
         // case — the container is already gone when reclaim looks.
         let inspector = FakeInspector::new();
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 1);
         assert!(inspector.killed.borrow().is_empty());
         let stored = queue.find("foo").unwrap();
@@ -16446,7 +16961,10 @@ mod tests {
         let inspector = FakeInspector::new();
         inspector.state("c1", ContainerState::Running);
         inspector.fail_kill("podman kill failed (exit status: 125): permission denied");
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 0);
         assert_eq!(inspector.killed.borrow().as_slice(), ["c1"]);
         // The reclaim deferred (the heartbeat made the lock
@@ -16469,7 +16987,10 @@ mod tests {
         let inspector = FakeInspector::new();
         inspector.state("c1", ContainerState::Running);
         inspector.fail_kill("podman kill failed (exit status: 125): no such container");
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 1);
         assert_eq!(inspector.killed.borrow().as_slice(), ["c1"]);
         let stored = queue.find("foo").unwrap();
@@ -16486,7 +17007,10 @@ mod tests {
         inspector.fail_kill(
             "podman kill failed (exit status: 125): no such file or directory: /run/containers/storage",
         );
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 0);
         assert_eq!(inspector.killed.borrow().as_slice(), ["c1"]);
         // A storage/config failure is not a raced `--rm` exit:
@@ -16503,7 +17027,10 @@ mod tests {
         let (dir, mut queue, dry) = spawn_setup("reclaim-inspect-fail", 1000);
         let inspector = FakeInspector::new();
         inspector.fail_inspect("podman inspect failed: boom");
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 0);
         assert!(inspector.killed.borrow().is_empty());
         // Same deferral-then-escalation as the kill-failure case:
@@ -16534,7 +17061,10 @@ mod tests {
             )
             .unwrap();
         let inspector = FakeInspector::new();
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 1);
         assert!(inspector.killed.borrow().is_empty());
         let stored = queue.find("foo").unwrap();
@@ -16626,7 +17156,10 @@ mod tests {
         let claimed = dir.join("handover").join("run-1.claimed.json");
         std::fs::rename(&handover_path, &claimed).unwrap();
         let inspector = FakeInspector::new();
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 1);
         assert!(inspector.killed.borrow().is_empty());
         let stored = queue.find("foo").unwrap();
@@ -16650,7 +17183,10 @@ mod tests {
             muse_spawn_setup("reclaim-muse-revoke-fails", 1000);
         std::fs::write(&handover_path, "{not json").unwrap();
         let inspector = FakeInspector::new();
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 0);
         assert_eq!(summary.queue_parked, 1);
         let stored = queue.find("foo").unwrap();
@@ -16677,7 +17213,10 @@ mod tests {
         // revokes.
         let (dir, mut queue, dry, handover_path) = muse_spawn_setup("reclaim-muse-remove", 1000);
         let inspector = FakeInspector::new();
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 1);
         assert!(!handover_path.exists());
         let stored = queue.find("foo").unwrap();
@@ -16695,7 +17234,10 @@ mod tests {
         let claimed = dir.join("handover").join("run-1.claimed.json");
         std::fs::rename(&handover_path, &claimed).unwrap();
         let inspector = FakeInspector::new();
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_parked, 1);
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "escalated");
@@ -16728,7 +17270,10 @@ mod tests {
         )
         .unwrap();
         let inspector = FakeInspector::new();
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 0);
         assert_eq!(summary.queue_parked, 0);
         let stored = queue.find("foo").unwrap();
@@ -16762,7 +17307,10 @@ mod tests {
             .heartbeat_entry_for("foo", "", None, HandoffProgress::default(), 4600, &dry)
             .unwrap();
         let inspector = FakeInspector::new();
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_content_silence, 0);
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "in_progress");
@@ -16783,7 +17331,10 @@ mod tests {
             .heartbeat_entry_for("foo", "", None, HandoffProgress::default(), 4600, &dry)
             .unwrap();
         let inspector = FakeInspector::new();
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_content_silence, 1);
         let stored = queue.find("foo").unwrap();
         assert_eq!(stored.status, "escalated");
@@ -16796,7 +17347,10 @@ mod tests {
         let (dir, mut queue, dry) = spawn_setup("reclaim-fresh", 4600);
         let inspector = FakeInspector::new();
         inspector.state("c1", ContainerState::Running);
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 0);
         assert!(inspector.killed.borrow().is_empty());
         let stored = queue.find("foo").unwrap();
@@ -16816,7 +17370,10 @@ mod tests {
         queue.set_status("foo", "in_progress", &dry).unwrap();
         queue.lock_entry("foo", "worker-1", 1000, &dry).unwrap();
         let inspector = FakeInspector::new();
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 1);
         assert!(inspector.killed.borrow().is_empty());
         let stored = queue.find("foo").unwrap();
@@ -16830,7 +17387,10 @@ mod tests {
         let dry = DryRun::new(true);
         let inspector = FakeInspector::new();
         inspector.state("c1", ContainerState::Running);
-        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut queue, 4600, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 0);
         assert!(inspector.killed.borrow().is_empty());
         let stored = queue.find("foo").unwrap();
@@ -17482,7 +18042,10 @@ mod tests {
         // The heartbeat must exempt the entry from reclaim, not
         // just persist a timestamp: a future reclaim change that
         // ignored last_progress_at must fail here.
-        let summary = reclaim_for_cycle(&mut reloaded, now, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut reloaded, now, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 0);
         let kept = reloaded.find("foo").unwrap();
         assert!(kept.spawn_record.is_some());
@@ -17760,7 +18323,10 @@ mod tests {
         // The heartbeat must exempt the entry from reclaim, not
         // just persist a timestamp: a future reclaim change that
         // ignored last_progress_at must fail here.
-        let summary = reclaim_for_cycle(&mut reloaded, now, &dry, &inspector).unwrap();
+        let summary = reclaim_for_cycle(&mut reloaded, now, &dry, &inspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         assert_eq!(summary.queue_requeued, 0);
         let kept = reloaded.find("foo").unwrap();
         assert!(kept.spawn_record.is_some());

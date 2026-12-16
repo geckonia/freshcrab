@@ -68,7 +68,7 @@ freshcrab\-record\-verdict(1)
 stage a verdict grade for a review record: the daemon reviewer stage records it on the next cycle; dry\-run by default, pass \-\-live before record\-verdict to write (\-\-live is a top\-level flag, not a record\-verdict flag)
 .TP
 freshcrab\-heartbeat(1)
-report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry\-run by default, pass \-\-live before heartbeat to write (\-\-live is a top\-level flag, not a heartbeat flag)
+report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry\-run by default, pass \-\-live before heartbeat to write (\-\-live is a top\-level flag, not a heartbeat flag). With \-\-watcher, report watcher liveness instead: touch the backend\*(Aqs liveness file, no queue item involved
 .TP
 freshcrab\-event(1)
 record one board event for a queue entry, from an external orchestrator: the phase transition lands in the per\-entry event journal; dry\-run by default, pass \-\-live before event to write (\-\-live is a top\-level flag, not an event flag). A queued event for an unknown item creates the entry (needs \-\-factory\-version and \-\-upstream\-version); \-\-ask opens a decision (waiting\-user only) and the notification carries the ask and its options; resolution goes through decide, not \-\-resolve

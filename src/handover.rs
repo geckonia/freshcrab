@@ -1560,6 +1560,173 @@ fn claimed_handover_path(path: &Path) -> PathBuf {
     path.with_extension("claimed.json")
 }
 
+/// The watcher liveness file for a handover backend:
+/// `<handover-dir>/<backend>.alive` — `muse.alive` or
+/// `external.alive`. The watcher touches it every cycle
+/// (`freshcrab heartbeat --watcher <backend>`, or a plain
+/// `touch` of this path); the daemon reads its mtime, never
+/// its content, so the file is empty and a concurrent touch
+/// cannot tear a read.
+pub fn watcher_liveness_path(handover_dir: &Path, backend: AgentBackend) -> PathBuf {
+    handover_dir.join(format!("{}.alive", backend.as_str()))
+}
+
+/// Touch the watcher liveness file for a backend: create it
+/// (and the handover dir) when absent, refresh its mtime when
+/// present. The content is meaningless — the mtime is the
+/// signal — so the file is left empty. The touch never truncates
+/// and never follows a symlink: a symlink or non-regular entry
+/// at the marker path is refused outright, so a planted link
+/// cannot redirect the signal onto another file, a planted FIFO
+/// cannot hang the heartbeat, and a marker another writer is
+/// using as its own signal is never erased.
+pub fn touch_watcher_liveness(handover_dir: &Path, backend: AgentBackend) -> Result<(), String> {
+    std::fs::create_dir_all(handover_dir).map_err(|e| {
+        format!(
+            "cannot create handover dir {} for watcher liveness: {e}",
+            handover_dir.display()
+        )
+    })?;
+    let path = watcher_liveness_path(handover_dir, backend);
+    touch_liveness_marker(&path)
+}
+
+/// Refresh the mtime of one liveness marker without truncating
+/// it and without following a symlink. On Unix the open carries
+/// `O_NOFOLLOW` and the mtime is set on the opened fd, so a
+/// symlink swapped in after the open cannot redirect the write;
+/// a newly created file already carries mtime=now, and an
+/// existing one gets its mtime refreshed below. The open also
+/// carries `O_NONBLOCK` and the fd is fstat-checked before the
+/// touch: a FIFO at the marker path would block a plain write
+/// open forever, so it is refused as a non-regular entry
+/// instead of hanging the heartbeat.
+#[cfg(unix)]
+fn touch_liveness_marker(path: &Path) -> Result<(), String> {
+    use rustix::fs::{Mode, OFlags, Timespec, Timestamps, UTIME_NOW};
+    use std::os::unix::ffi::OsStrExt as _;
+    let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        format!(
+            "cannot touch watcher liveness file {}: path contains a NUL byte",
+            path.display()
+        )
+    })?;
+    // CREATE | WRONLY | NOFOLLOW | NONBLOCK, no O_TRUNC:
+    // create when absent, open when present without touching its
+    // bytes, and fail on a symlink instead of following it.
+    // NONBLOCK so a FIFO at the marker path cannot block the
+    // open forever: without a reader the open itself refuses it
+    // (ENXIO), and with a reader attached the fstat below refuses
+    // it (and any other non-regular entry) instead of touching it.
+    let file = rustix::fs::open(
+        cpath.as_c_str(),
+        OFlags::CREATE | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o644),
+    )
+    .map_err(|e| format!("cannot touch watcher liveness file {}: {e}", path.display()))?;
+    let file = std::fs::File::from(file);
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return Err(format!(
+            "cannot touch watcher liveness file {}: marker is not a regular file",
+            path.display()
+        ));
+    }
+    let now = Timespec {
+        tv_sec: 0,
+        tv_nsec: UTIME_NOW,
+    };
+    rustix::fs::futimens(
+        &file,
+        &Timestamps {
+            last_access: now,
+            last_modification: now,
+        },
+    )
+    .map_err(|e| {
+        format!(
+            "cannot refresh watcher liveness file {}: {e}",
+            path.display()
+        )
+    })?;
+    Ok(())
+}
+
+/// Non-Unix refresh: refuse a symlinked or non-regular marker,
+/// then set the mtime of the regular file (or create it when
+/// absent). Best-effort against a link swapped in between the
+/// check and the open — this platform has no `O_NOFOLLOW`.
+#[cfg(not(unix))]
+fn touch_liveness_marker(path: &Path) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(format!(
+            "cannot touch watcher liveness file {}: refusing a symlinked marker",
+            path.display()
+        )),
+        Ok(meta) if !meta.is_file() => Err(format!(
+            "cannot touch watcher liveness file {}: marker is not a regular file",
+            path.display()
+        )),
+        Ok(_) => std::fs::File::open(path)
+            .and_then(|f| f.set_modified(std::time::SystemTime::now()))
+            .map_err(|e| {
+                format!(
+                    "cannot refresh watcher liveness file {}: {e}",
+                    path.display()
+                )
+            }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::File::create(path).map_err(|e| {
+                format!("cannot touch watcher liveness file {}: {e}", path.display())
+            })?;
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "cannot touch watcher liveness file {}: {e}",
+            path.display()
+        )),
+    }
+}
+
+/// Whether the watcher liveness signal for a backend is fresh
+/// at `now`: the file exists and its mtime is within
+/// `window_secs` of `now`. A missing or unreadable file, or an
+/// unreadable mtime, reads as no signal — never as fresh — so
+/// a watcher that never adopted the signal is still detected
+/// as down by the handover-age rule. The marker is read through
+/// the link itself, never through it: a symlink (or a directory,
+/// or any other non-regular entry) at the marker path is not a
+/// signal. A future mtime within the window is clock skew
+/// between the watcher host and the daemon — the watcher touched
+/// it more recently than the daemon's clock believes — so it
+/// reads as fresh. A far-future mtime (beyond the window) is a
+/// bad clock: it would read as fresh forever and suppress the
+/// fallback indefinitely, so it reads as no signal.
+pub fn watcher_liveness_fresh(
+    handover_dir: &Path,
+    backend: AgentBackend,
+    now: u64,
+    window_secs: u64,
+) -> bool {
+    let Ok(metadata) = std::fs::symlink_metadata(watcher_liveness_path(handover_dir, backend))
+    else {
+        return false;
+    };
+    if !metadata.is_file() {
+        return false;
+    }
+    let Ok(modified) = metadata.modified() else {
+        return false;
+    };
+    let Ok(mtime) = modified.duration_since(std::time::SystemTime::UNIX_EPOCH) else {
+        return false;
+    };
+    let mtime = mtime.as_secs();
+    if mtime > now.saturating_add(window_secs) {
+        return false;
+    }
+    now.saturating_sub(mtime) < window_secs
+}
+
 /// The failure of a live handover read:
 /// `NotFound` when neither the claimed variant nor the
 /// recorded path exists — the run has no handover file to read —
@@ -2612,6 +2779,8 @@ mod tests {
             backend: AgentBackend::Muse,
             agent: None,
             grader_prefix: None,
+            muse_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
+            external_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
         }
     }
 
@@ -2625,7 +2794,248 @@ mod tests {
             backend: AgentBackend::External,
             agent: None,
             grader_prefix: Some("skill-changes-review".to_string()),
+            muse_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
+            external_claim_window_secs: crate::config::DEFAULT_CLAIM_WINDOW_SECS,
         }
+    }
+
+    #[test]
+    fn watcher_liveness_touch_creates_a_fresh_signal() {
+        // The touch is the signal: absent reads as no watcher,
+        // present reads as alive, and the path names the backend.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        assert!(!watcher_liveness_fresh(
+            &handover_dir,
+            AgentBackend::Muse,
+            crate::queue::now_unix(),
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        ));
+        touch_watcher_liveness(&handover_dir, AgentBackend::Muse).expect("touch liveness");
+        assert_eq!(
+            watcher_liveness_path(&handover_dir, AgentBackend::Muse),
+            handover_dir.join("muse.alive")
+        );
+        assert!(watcher_liveness_fresh(
+            &handover_dir,
+            AgentBackend::Muse,
+            crate::queue::now_unix(),
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        ));
+    }
+
+    #[test]
+    fn watcher_liveness_stale_after_the_window() {
+        // A touch older than the window is no signal: the
+        // watcher stopped reporting.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        touch_watcher_liveness(&handover_dir, AgentBackend::External).expect("touch liveness");
+        let now = crate::queue::now_unix();
+        let stale = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(now - crate::config::DEFAULT_CLAIM_WINDOW_SECS - 1);
+        std::fs::File::open(handover_dir.join("external.alive"))
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+        assert!(!watcher_liveness_fresh(
+            &handover_dir,
+            AgentBackend::External,
+            now,
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        ));
+    }
+
+    #[test]
+    fn watcher_liveness_is_per_backend() {
+        // One backend's touch never clears another's: a live
+        // Muse watcher says nothing about the external watcher.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        touch_watcher_liveness(&handover_dir, AgentBackend::Muse).expect("touch liveness");
+        assert!(!watcher_liveness_fresh(
+            &handover_dir,
+            AgentBackend::External,
+            crate::queue::now_unix(),
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        ));
+    }
+
+    #[test]
+    fn watcher_liveness_touch_does_not_truncate() {
+        // The marker's content is meaningless, but the touch must
+        // not erase it: a marker another writer is using as its
+        // own signal is never truncated away by a touch.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        touch_watcher_liveness(&handover_dir, AgentBackend::External).expect("touch liveness");
+        let path = handover_dir.join("external.alive");
+        std::fs::write(&path, b"keep me").unwrap();
+        touch_watcher_liveness(&handover_dir, AgentBackend::External).expect("touch liveness");
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        assert!(watcher_liveness_fresh(
+            &handover_dir,
+            AgentBackend::External,
+            crate::queue::now_unix(),
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn watcher_liveness_touch_refuses_a_symlink() {
+        // A symlink at the marker path is refused outright: a
+        // planted link must not redirect the signal onto another
+        // file, and the link's target must stay untouched.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        std::fs::create_dir_all(&handover_dir).unwrap();
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"victim").unwrap();
+        std::os::unix::fs::symlink(&victim, handover_dir.join("external.alive")).unwrap();
+        assert!(touch_watcher_liveness(&handover_dir, AgentBackend::External).is_err());
+        assert_eq!(std::fs::read(&victim).unwrap(), b"victim");
+        assert!(!watcher_liveness_fresh(
+            &handover_dir,
+            AgentBackend::External,
+            crate::queue::now_unix(),
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn watcher_liveness_touch_refuses_a_fifo() {
+        // A FIFO at the marker path is refused — and must never
+        // block the open: the open carries `O_NONBLOCK`, so a
+        // planted FIFO stalls nothing. Without it this test hangs
+        // on the open.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        std::fs::create_dir_all(&handover_dir).unwrap();
+        let fifo = handover_dir.join("external.alive");
+        // `mkfifo` has no safe std wrapper; the coreutils
+        // binary is the way the live-executor tests make one.
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        assert!(touch_watcher_liveness(&handover_dir, AgentBackend::External).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn watcher_liveness_touch_refuses_a_fifo_with_a_reader() {
+        // A FIFO with a reader attached: the O_NONBLOCK open
+        // succeeds (a reader is present), so only the fstat
+        // refuses it — this pins the regular-file check, which
+        // the no-reader test cannot reach (its open fails with
+        // ENXIO before the fstat runs).
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        std::fs::create_dir_all(&handover_dir).unwrap();
+        let fifo = handover_dir.join("external.alive");
+        // `mkfifo` has no safe std wrapper; the coreutils
+        // binary is the way the live-executor tests make one.
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mkfifo failed: {status}");
+        // Hold a nonblocking read end open: a reader must be
+        // attached before the touch, or the touch's write open
+        // fails with ENXIO instead of reaching the fstat.
+        use rustix::fs::{Mode, OFlags};
+        use std::os::unix::ffi::OsStrExt as _;
+        let cpath = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let _reader = rustix::fs::open(
+            cpath.as_c_str(),
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        let err = touch_watcher_liveness(&handover_dir, AgentBackend::External).unwrap_err();
+        assert!(err.contains("not a regular file"), "error was: {err}");
+    }
+
+    #[test]
+    fn watcher_liveness_touch_refuses_a_non_regular_marker() {
+        // A directory at the marker path is not a marker: the
+        // touch refuses it instead of following it or replacing
+        // it with a file.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        std::fs::create_dir_all(handover_dir.join("external.alive")).unwrap();
+        assert!(touch_watcher_liveness(&handover_dir, AgentBackend::External).is_err());
+        assert!(handover_dir.join("external.alive").is_dir());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn watcher_liveness_fresh_rejects_a_symlink() {
+        // A symlinked marker is not a signal even when its target
+        // is fresh: the reader reads the link itself, never
+        // through it.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        std::fs::create_dir_all(&handover_dir).unwrap();
+        let target = dir.path().join("target");
+        std::fs::write(&target, b"fresh").unwrap();
+        std::os::unix::fs::symlink(&target, handover_dir.join("external.alive")).unwrap();
+        assert!(!watcher_liveness_fresh(
+            &handover_dir,
+            AgentBackend::External,
+            crate::queue::now_unix(),
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        ));
+    }
+
+    #[test]
+    fn watcher_liveness_fresh_rejects_a_far_future_marker() {
+        // A far-future mtime is a bad clock, not a live watcher:
+        // it would read as fresh forever and suppress the
+        // fallback indefinitely, so it reads as no signal.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        touch_watcher_liveness(&handover_dir, AgentBackend::External).expect("touch liveness");
+        let now = crate::queue::now_unix();
+        let far_future = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(now + crate::config::DEFAULT_CLAIM_WINDOW_SECS + 1);
+        std::fs::File::open(handover_dir.join("external.alive"))
+            .unwrap()
+            .set_modified(far_future)
+            .unwrap();
+        assert!(!watcher_liveness_fresh(
+            &handover_dir,
+            AgentBackend::External,
+            now,
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        ));
+    }
+
+    #[test]
+    fn watcher_liveness_fresh_tolerates_clock_skew_within_the_window() {
+        // A future mtime inside the window is clock skew between
+        // the watcher host and the daemon: the watcher touched it
+        // more recently than the daemon's clock believes, so it
+        // still reads as fresh.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        touch_watcher_liveness(&handover_dir, AgentBackend::External).expect("touch liveness");
+        let now = crate::queue::now_unix();
+        let skewed = std::time::SystemTime::UNIX_EPOCH
+            + std::time::Duration::from_secs(now + crate::config::DEFAULT_CLAIM_WINDOW_SECS - 1);
+        std::fs::File::open(handover_dir.join("external.alive"))
+            .unwrap()
+            .set_modified(skewed)
+            .unwrap();
+        assert!(watcher_liveness_fresh(
+            &handover_dir,
+            AgentBackend::External,
+            now,
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        ));
     }
 
     fn factory_plan() -> UpdatePlan {

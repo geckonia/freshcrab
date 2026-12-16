@@ -36778,7 +36778,10 @@ mod tests {
         // `reclaim_for_cycle`): the stale lock is dropped there,
         // so the arm can take the record.
         drop(queue);
-        crate::pipeline::reclaim_for_cycle(&mut store, 5000, &live_run, &StubInspector).unwrap();
+        crate::pipeline::reclaim_for_cycle(&mut store, 5000, &live_run, &StubInspector, &|_| {
+            crate::config::DEFAULT_CLAIM_WINDOW_SECS
+        })
+        .unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = comment_on(
             &source,
@@ -40657,8 +40660,14 @@ mod tests {
         // `reclaim_for_cycle`): the stale lock with its persisted
         // intent parks the record there, so the arm never writes
         // the follow-up twice.
-        crate::pipeline::reclaim_for_cycle(&mut store, 1000 + 3600, &live_run, &StubInspector)
-            .unwrap();
+        crate::pipeline::reclaim_for_cycle(
+            &mut store,
+            1000 + 3600,
+            &live_run,
+            &StubInspector,
+            &|_| crate::config::DEFAULT_CLAIM_WINDOW_SECS,
+        )
+        .unwrap();
         let mut queue = ReviewQueue::new(&mut store);
         let report = follow_up_trivial_on(
             &source,
