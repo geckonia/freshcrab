@@ -448,11 +448,13 @@ fn ingest_poll_items_with_vars(
         if item.forge == ForgeKind::Bugwarden {
             record.bugzilla_status = item.status.clone();
         }
-        // The GitHub head and review state ride on the record
-        // beside the queue status the same way: a catch-up loop
-        // that cannot show the head a review state was read at
-        // cannot judge it. Only GitHub items carry them; every
-        // other forge leaves them empty.
+        // The GitHub head, review state, and check state ride on
+        // the record beside the queue status the same way: a
+        // catch-up loop that cannot show the head a review state
+        // was read at cannot judge it, and one that cannot show
+        // whether the checks passed cannot judge the head either.
+        // Only GitHub items carry them; every other forge leaves
+        // them empty.
         if item.forge == ForgeKind::GitHub {
             record.head = item.head.clone();
             record.asked_reviewers = item.asked_reviewers.clone();
@@ -477,6 +479,7 @@ fn ingest_poll_items_with_vars(
                 .iter()
                 .map(|check| CheckEntry {
                     name: check.name.clone(),
+                    app: check.app.clone(),
                     state: check.state.clone(),
                     when: check.when.clone(),
                     event_id: check.event_id,
@@ -3415,6 +3418,637 @@ mod tests {
         assert_eq!(stored.review_state, "none");
         assert_eq!(stored.review_sha, "bbb2222");
         assert!(stored.reviews.is_empty());
+    }
+
+    #[test]
+    fn ingest_carries_github_check_state() {
+        // A GitHub item carrying a collapsed check state lands it
+        // on the record at ingest; the per-check entries ride
+        // with the state.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "abc1234".to_string();
+        github.check_state = "failed".to_string();
+        github.check_sha = "abc1234".to_string();
+        github.checks = vec![
+            crate::sources::SourceCheck {
+                name: "ci".to_string(),
+                app: "github-actions".to_string(),
+                state: "failure".to_string(),
+                when: Some("2026-12-16T09:30:00Z".to_string()),
+                event_id: Some(6),
+            },
+            crate::sources::SourceCheck {
+                name: "fmt".to_string(),
+                app: "github-actions".to_string(),
+                state: "pending".to_string(),
+                when: None,
+                event_id: Some(7),
+            },
+        ];
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.check_state, "failed");
+        assert_eq!(stored.check_sha, "abc1234");
+        assert_eq!(stored.checks.len(), 2);
+        assert_eq!(stored.checks[0].name, "ci");
+        assert_eq!(stored.checks[0].app, "github-actions");
+        assert_eq!(stored.checks[0].state, "failure");
+        assert_eq!(stored.checks[0].event_id, Some(6));
+        assert_eq!(stored.checks[1].name, "fmt");
+        assert_eq!(stored.checks[1].app, "github-actions");
+        assert_eq!(stored.checks[1].state, "pending");
+    }
+
+    #[test]
+    fn ingest_carries_github_check_app_identity() {
+        // Same-name checks from two publishers land as two
+        // entries with their apps: the newer success from one
+        // app never hides the older failure from the other.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "abc1234".to_string();
+        github.check_state = "failed".to_string();
+        github.check_sha = "abc1234".to_string();
+        github.checks = vec![
+            crate::sources::SourceCheck {
+                name: "ci".to_string(),
+                app: "github-actions".to_string(),
+                state: "failure".to_string(),
+                when: Some("2026-12-16T09:00:00Z".to_string()),
+                event_id: Some(1),
+            },
+            crate::sources::SourceCheck {
+                name: "ci".to_string(),
+                app: "other-ci".to_string(),
+                state: "success".to_string(),
+                when: Some("2026-12-16T09:30:00Z".to_string()),
+                event_id: Some(6),
+            },
+        ];
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.check_state, "failed");
+        assert_eq!(stored.checks.len(), 2);
+        assert_eq!(stored.checks[0].name, "ci");
+        assert_eq!(stored.checks[0].app, "github-actions");
+        assert_eq!(stored.checks[0].state, "failure");
+        assert_eq!(stored.checks[1].name, "ci");
+        assert_eq!(stored.checks[1].app, "other-ci");
+        assert_eq!(stored.checks[1].state, "success");
+    }
+
+    #[test]
+    fn ingest_refreshes_github_check_state_without_resetting_classification() {
+        // A check-state change on re-poll updates the record in
+        // place; the classification the record already carries
+        // (tier, action, rule) survives the refresh, like the
+        // review-state refresh.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.check_state = "success".to_string();
+        github.check_sha = "aaa1111".to_string();
+        github.checks = vec![crate::sources::SourceCheck {
+            name: "ci".to_string(),
+            app: String::new(),
+            state: "success".to_string(),
+            when: Some("2026-12-16T09:00:00Z".to_string()),
+            event_id: Some(1),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(review.set_classification(
+            "default",
+            "github:geckonia/freshcrab#12",
+            "human",
+            "escalate-human",
+            Some("needs-human"),
+            "1",
+        ));
+        github.head = "bbb2222".to_string();
+        github.check_state = "failed".to_string();
+        github.check_sha = "bbb2222".to_string();
+        github.checks = vec![
+            crate::sources::SourceCheck {
+                name: "ci".to_string(),
+                app: String::new(),
+                state: "failure".to_string(),
+                when: Some("2026-12-16T10:00:00Z".to_string()),
+                event_id: Some(2),
+            },
+            crate::sources::SourceCheck {
+                name: "clippy".to_string(),
+                app: String::new(),
+                state: "failure".to_string(),
+                when: None,
+                event_id: Some(3),
+            },
+        ];
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.check_state, "failed");
+        assert_eq!(stored.check_sha, "bbb2222");
+        assert_eq!(stored.checks.len(), 2);
+        assert_eq!(stored.checks[0].name, "ci");
+        assert_eq!(stored.tier, "human");
+        assert_eq!(stored.action.as_deref(), Some("escalate-human"));
+        assert_eq!(stored.matched_rule.as_deref(), Some("needs-human"));
+        assert_eq!(stored.ruleset_version.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn ingest_keeps_known_github_check_state_when_read_failed() {
+        // A re-poll whose check-runs read failed carries an empty
+        // check state: the record keeps its known checks instead
+        // of clearing them on a read gap.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.check_state = "failed".to_string();
+        github.check_sha = "aaa1111".to_string();
+        github.checks = vec![crate::sources::SourceCheck {
+            name: "ci".to_string(),
+            app: String::new(),
+            state: "failure".to_string(),
+            when: None,
+            event_id: Some(6),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        github.head = String::new();
+        github.check_state = String::new();
+        github.checks = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.check_state, "failed");
+        assert_eq!(stored.check_sha, "aaa1111");
+        assert_eq!(stored.checks.len(), 1);
+    }
+
+    #[test]
+    fn ingest_keeps_known_github_check_state_for_human_decided_record_when_read_failed() {
+        // The human-decided branch refreshes the check state the
+        // same way as the normal branch: a re-poll whose
+        // check-runs read failed carries an empty check state,
+        // and the decided record keeps its known checks instead
+        // of clearing them on a read gap.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.check_state = "failed".to_string();
+        github.check_sha = "aaa1111".to_string();
+        github.checks = vec![crate::sources::SourceCheck {
+            name: "ci".to_string(),
+            app: String::new(),
+            state: "failure".to_string(),
+            when: None,
+            event_id: Some(6),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(review
+            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+            .unwrap());
+        github.head = String::new();
+        github.check_state = String::new();
+        github.checks = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.check_state, "failed");
+        assert_eq!(stored.check_sha, "aaa1111");
+        assert_eq!(stored.checks.len(), 1);
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
+        assert_eq!(stored.status, "terminal");
+    }
+
+    #[test]
+    fn ingest_clears_github_checks_when_read_reports_none() {
+        // A read that happened and found no failing, pending, or
+        // passing check — state `none`, empty list — clears the
+        // stored checks: a cleared check must not linger past the
+        // read that saw it cleared.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.check_state = "failed".to_string();
+        github.check_sha = "aaa1111".to_string();
+        github.checks = vec![crate::sources::SourceCheck {
+            name: "ci".to_string(),
+            app: String::new(),
+            state: "failure".to_string(),
+            when: None,
+            event_id: Some(6),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        github.head = "bbb2222".to_string();
+        github.check_state = "none".to_string();
+        github.check_sha = "bbb2222".to_string();
+        github.checks = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.check_state, "none");
+        assert_eq!(stored.check_sha, "bbb2222");
+        assert!(stored.checks.is_empty());
+    }
+
+    #[test]
+    fn ingest_marks_check_state_stale_when_head_moves_and_read_fails() {
+        // The check state follows the same staleness rule as the
+        // review state: a head move past the SHA the stored runs
+        // were read at, with the refresh read failed, marks the
+        // state `stale` — the passing runs belong to the old head,
+        // not the current one. The entries stay, and the next
+        // successful read re-determines the state.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.check_state = "success".to_string();
+        github.check_sha = "aaa1111".to_string();
+        github.checks = vec![crate::sources::SourceCheck {
+            name: "ci".to_string(),
+            app: String::new(),
+            state: "success".to_string(),
+            when: None,
+            event_id: Some(1),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        github.head = "bbb2222".to_string();
+        github.check_state = String::new();
+        github.check_sha = String::new();
+        github.checks = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.check_state, "stale");
+        assert_eq!(stored.check_sha, "aaa1111");
+        assert_eq!(stored.checks.len(), 1);
+        assert_eq!(stored.checks[0].name, "ci");
+    }
+
+    #[test]
+    fn ingest_marks_check_state_stale_when_head_moves_and_read_fails_for_human_decided_record() {
+        // The human-decided branch marks the check state stale
+        // the same way as the normal branch.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.check_state = "success".to_string();
+        github.check_sha = "aaa1111".to_string();
+        github.checks = vec![crate::sources::SourceCheck {
+            name: "ci".to_string(),
+            app: String::new(),
+            state: "success".to_string(),
+            when: None,
+            event_id: Some(1),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(review
+            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+            .unwrap());
+        github.head = "bbb2222".to_string();
+        github.check_state = String::new();
+        github.check_sha = String::new();
+        github.checks = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.check_state, "stale");
+        assert_eq!(stored.check_sha, "aaa1111");
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
+    }
+
+    #[test]
+    fn ingest_keeps_check_state_when_head_unchanged_and_read_fails() {
+        // Staleness is about the head moving, not the read
+        // failing: the same head with a failed refresh keeps its
+        // known check state.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.check_state = "success".to_string();
+        github.check_sha = "aaa1111".to_string();
+        github.checks = vec![crate::sources::SourceCheck {
+            name: "ci".to_string(),
+            app: String::new(),
+            state: "success".to_string(),
+            when: None,
+            event_id: Some(1),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        github.head = "aaa1111".to_string();
+        github.check_state = String::new();
+        github.check_sha = String::new();
+        github.checks = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.check_state, "success");
+        assert_eq!(stored.check_sha, "aaa1111");
+        assert_eq!(stored.checks.len(), 1);
+    }
+
+    #[test]
+    fn ingest_keeps_check_state_when_head_unchanged_and_read_fails_for_human_decided_record() {
+        // Same-head failed refresh on the human-decided branch
+        // keeps the known check state, like the normal branch.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "aaa1111".to_string();
+        github.check_state = "success".to_string();
+        github.check_sha = "aaa1111".to_string();
+        github.checks = vec![crate::sources::SourceCheck {
+            name: "ci".to_string(),
+            app: String::new(),
+            state: "success".to_string(),
+            when: None,
+            event_id: Some(1),
+        }];
+        ingest_poll_items(
+            &mut review,
+            &[github.clone()],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert!(review
+            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+            .unwrap());
+        github.head = "aaa1111".to_string();
+        github.check_state = String::new();
+        github.check_sha = String::new();
+        github.checks = Vec::new();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.updated, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.check_state, "success");
+        assert_eq!(stored.check_sha, "aaa1111");
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
     }
 
     #[test]

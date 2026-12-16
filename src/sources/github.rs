@@ -29,8 +29,8 @@ use crate::http::{HttpClient, HttpError};
 use crate::ident::split_repository;
 use crate::sources::{
     github_handle, parse_failure_description, parse_list_rows, reject_schemed_host,
-    ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError,
-    SourceHealth, SourceItem, SourceReview, MAX_POLL_PAGES,
+    ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceCheck,
+    SourceError, SourceHealth, SourceItem, SourceReview, MAX_POLL_PAGES,
 };
 use crate::validate::no_whitespace;
 use geectl::pull_request::OpinionState;
@@ -51,6 +51,47 @@ pub(crate) const DEFAULT_HOST: &str = "github.com";
 /// truncated and the item's review state stays unread, instead of
 /// collapsing a prefix as the latest state.
 const GITHUB_MAX_REVIEW_PAGES: u32 = 3;
+
+/// The most check-runs pages one detail read fetches. A full
+/// page at the cap reports truncated: the tail may hold a newer
+/// run for a check name, so a prefix never collapses as the
+/// latest state.
+const GITHUB_MAX_CHECK_RUN_PAGES: u32 = 3;
+
+/// The most consecutive failed detail reads (reviews or
+/// check-runs) one poll tolerates before it stops enriching:
+/// a burst of failures means the forge is down or the quota is
+/// spent, so further detail reads would only burn quota and
+/// delay the poll — the remaining items keep their last-known
+/// state and the next cycle retries. A successful detail read
+/// resets the count. This is the fast stop for a dead forge
+/// only: it never bounds total work, because successes reset
+/// it — the page budget below does that.
+const GITHUB_MAX_ENRICHMENT_FAILURES: u32 = 3;
+
+/// The most detail pages one poll spends on enrichment (reviews
+/// and check-runs reads together): every page charges against
+/// it, successful or failed, and a successful read never resets
+/// it — so alternating failures and successes, and a poll full
+/// of successful reads, still stop at the same bound instead of
+/// consuming the whole poll. Twenty pages covers ten items at
+/// the typical one page per read (two reads per item); a poll
+/// with more items leaves the tail unread this cycle and the
+/// next cycle retries it, like the list phase's page budget.
+const GITHUB_MAX_ENRICHMENT_PAGES: u32 = 20;
+
+/// The fixed string a spent enrichment page budget reads as:
+/// the detail fetches produce it when no pages remain, and the
+/// enrichment loop matches it to stop on a spent budget instead
+/// of burning the failure budget. One spelling, so a rename
+/// cannot silently split the producer from the matcher.
+const GITHUB_ENRICHMENT_BUDGET_MESSAGE: &str = "github enrichment page budget exhausted";
+
+/// The fixed string a GitHub rate limit reads as: `map_keyed_error`
+/// produces it for a 429, and the enrichment loop matches it to stop
+/// on quota instead of burning the failure budget. One spelling, so
+/// a rename cannot silently split the producer from the matcher.
+const GITHUB_RATE_LIMIT_MESSAGE: &str = "github rate limit reached";
 
 /// The most pull requests one list page asks for. GitHub caps
 /// `per_page` at 100 and silently serves 100 for a larger value,
@@ -122,6 +163,51 @@ struct GitHubReview {
     commit_id: Option<String>,
 }
 
+/// One check run from the check-runs answer (`GET
+/// /repos/{owner}/{repo}/commits/{ref}/check-runs`). Unknown
+/// fields are ignored. `status` is the GitHub wire spelling
+/// (`queued` | `in_progress` | `completed` | `waiting` |
+/// `requested`); `conclusion` is the wire spelling (`success` |
+/// `failure` | `neutral` | `cancelled` | `timed_out` |
+/// `action_required` | `stale` | `skipped` |
+/// `startup_failure`) or null while the run has not finished.
+/// `app` is the GitHub App that published the run, when the
+/// response carries one: the publisher identity. `id` and `name`
+/// are required: a run without either parses as no row at all —
+/// the poll skips it and reports truncated, like any malformed
+/// row.
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubCheckRun {
+    id: i64,
+    name: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    completed_at: Option<String>,
+    /// The GitHub App that published the run, when the response
+    /// carries it. The app carries the publisher identity the
+    /// collapse keys on: the stable id when present, else the
+    /// slug. A run without an app parses with none.
+    #[serde(default)]
+    app: Option<GitHubApp>,
+}
+
+/// The GitHub App that published a check run, from the
+/// check-runs answer. Unknown fields are ignored. The `id` is
+/// the stable publisher identity: the collapse keys on it when
+/// present, so a slug rename never splits one publisher into
+/// two checks. The `slug` is the display name and the fallback
+/// key when the answer carries no id.
+#[derive(Debug, Clone, Deserialize)]
+struct GitHubApp {
+    #[serde(default)]
+    id: Option<i64>,
+    #[serde(default)]
+    slug: String,
+}
+
 /// One pull request from the list answer. Unknown fields are
 /// ignored; the answer shape is GitHub's, not freshcrab's. The
 /// list carries `requested_reviewers` and `requested_teams` too,
@@ -147,6 +233,25 @@ struct GitHubPullRequest {
     assignees: Vec<GitHubUser>,
     requested_reviewers: Vec<GitHubUser>,
     requested_teams: Vec<GitHubTeam>,
+}
+
+/// A listed pull request awaiting its detail reads. The poll
+/// finishes listing and filtering first and enriches only the
+/// items that survive (see `poll`): the detail reads never run
+/// for a row the limit drops, and a page of slow or failing
+/// detail reads cannot delay the list.
+struct PendingPull {
+    owner: String,
+    name: String,
+    number: u64,
+    target: String,
+    title: String,
+    author: String,
+    state: String,
+    assignees: Vec<String>,
+    asked_reviewers: Vec<String>,
+    asked_teams: Vec<String>,
+    head: String,
 }
 
 /// A team membership answer: `state` is `active` for a member,
@@ -288,7 +393,7 @@ impl<'a> GitHubSource<'a> {
                 }
                 error => map_keyed_error(
                     error,
-                    "github rate limit reached",
+                    GITHUB_RATE_LIMIT_MESSAGE,
                     "github token rejected",
                     "github request failed",
                 ),
@@ -343,7 +448,7 @@ impl<'a> GitHubSource<'a> {
             Err(error) => {
                 return Err(map_keyed_error(
                     error,
-                    "github rate limit reached",
+                    GITHUB_RATE_LIMIT_MESSAGE,
                     "github token rejected",
                     "github request failed",
                 ))
@@ -410,7 +515,7 @@ impl<'a> GitHubSource<'a> {
             Err(error) => {
                 return Err(map_keyed_error(
                     error,
-                    "github rate limit reached",
+                    GITHUB_RATE_LIMIT_MESSAGE,
                     "github token rejected",
                     "github request failed",
                 ))
@@ -425,13 +530,19 @@ impl<'a> GitHubSource<'a> {
     /// parameter, like the list fetch. A full page at the cap
     /// reports truncated: the tail may hold a newer verdict, so
     /// a prefix never collapses as the latest state. Path
-    /// segments are percent-encoded, like the list fetch.
+    /// segments are percent-encoded, like the list fetch. Every
+    /// page charges against the shared enrichment budget
+    /// (`pages`): a page attempted is a page spent, failed or
+    /// not — so a poll that pages deep on one item cannot starve
+    /// the rest. Past the budget the read reports spent instead
+    /// of fetching.
     fn fetch_reviews(
         &self,
         token: &str,
         owner: &str,
         repo: &str,
         number: u64,
+        pages: &mut u32,
     ) -> Result<Vec<GitHubReview>, SourceError> {
         let mut reviews = Vec::new();
         let mut page: u32 = 1;
@@ -447,10 +558,17 @@ impl<'a> GitHubSource<'a> {
             if page > 1 {
                 url.push_str(&format!("&page={page}"));
             }
-            let body = self.http.get_bearer(&url, token).map_err(|error| {
+            if *pages >= GITHUB_MAX_ENRICHMENT_PAGES {
+                return Err(SourceError::Down(
+                    GITHUB_ENRICHMENT_BUDGET_MESSAGE.to_string(),
+                ));
+            }
+            let result = self.http.get_bearer(&url, token);
+            *pages = pages.saturating_add(1);
+            let body = result.map_err(|error| {
                 map_keyed_error(
                     error,
-                    "github rate limit reached",
+                    GITHUB_RATE_LIMIT_MESSAGE,
                     "github token rejected",
                     "github request failed",
                 )
@@ -575,6 +693,264 @@ impl<'a> GitHubSource<'a> {
         };
         (state.to_string(), entries)
     }
+
+    /// The check runs of one head commit, across pages until a
+    /// short page. Page 1 omits the `page` parameter, like the
+    /// reviews fetch. A full page at the cap reports truncated:
+    /// the tail may hold a newer run for a check name, so a
+    /// prefix never collapses as the latest state. The answer is
+    /// an object, not a bare list: the runs live under
+    /// `check_runs`, so a missing or mistyped key is a wrong
+    /// response, and a malformed run inside the list skips only
+    /// itself — the history is a prefix, so the collapse below
+    /// would read a partial history as the latest state. Every page
+    /// charges against the shared enrichment budget (`pages`), like
+    /// the reviews fetch: a page attempted is a page spent.
+    fn fetch_check_runs(
+        &self,
+        token: &str,
+        owner: &str,
+        repo: &str,
+        head: &str,
+        pages: &mut u32,
+    ) -> Result<Vec<GitHubCheckRun>, SourceError> {
+        let mut runs = Vec::new();
+        let mut page: u32 = 1;
+        loop {
+            let mut url = format!(
+                "{}/repos/{}/{}/commits/{}/check-runs?per_page={}",
+                self.api_base(),
+                encode_path(owner),
+                encode_path(repo),
+                encode_path(head),
+                GITHUB_MAX_PER_PAGE,
+            );
+            if page > 1 {
+                url.push_str(&format!("&page={page}"));
+            }
+            if *pages >= GITHUB_MAX_ENRICHMENT_PAGES {
+                return Err(SourceError::Down(
+                    GITHUB_ENRICHMENT_BUDGET_MESSAGE.to_string(),
+                ));
+            }
+            let result = self.http.get_bearer(&url, token);
+            *pages = pages.saturating_add(1);
+            let body = result.map_err(|error| {
+                map_keyed_error(
+                    error,
+                    GITHUB_RATE_LIMIT_MESSAGE,
+                    "github token rejected",
+                    "github request failed",
+                )
+            })?;
+            let values: Vec<serde_json::Value> =
+                match serde_json::from_str::<serde_json::Value>(&body) {
+                    Ok(value) => match value.get("check_runs") {
+                        Some(serde_json::Value::Array(values)) => values.clone(),
+                        _ => {
+                            return Err(SourceError::WrongResponse(
+                                "unexpected value in github check-runs response".to_string(),
+                            ));
+                        }
+                    },
+                    Err(error) => {
+                        return Err(SourceError::WrongResponse(parse_failure_description(
+                            &error,
+                            "github check-runs response",
+                        )));
+                    }
+                };
+            let raw_rows = values.len();
+            let mut skipped = false;
+            for value in values {
+                match serde_json::from_value(value) {
+                    Ok(run) => runs.push(run),
+                    Err(_) => {
+                        eprintln!(
+                            "github: skipping a malformed row in the github check-runs response"
+                        );
+                        skipped = true;
+                    }
+                }
+            }
+            if skipped {
+                return Err(SourceError::WrongResponse(
+                    "github check-runs response truncated".to_string(),
+                ));
+            }
+            let full = raw_rows >= GITHUB_MAX_PER_PAGE as usize;
+            if !full {
+                break;
+            }
+            if page >= GITHUB_MAX_CHECK_RUN_PAGES {
+                return Err(SourceError::WrongResponse(
+                    "github check-runs response truncated".to_string(),
+                ));
+            }
+            page = page.saturating_add(1);
+        }
+        Ok(runs)
+    }
+
+    /// The collapsed check state of one pull request: the latest
+    /// run per (check name, publisher) and the dominance state
+    /// over them. The publisher is the stable app id when the run
+    /// carries one, the slug when it carries only that, and the
+    /// run itself when it carries neither — two unknown publishers
+    /// share no identity, so each run is its own entry. The latest
+    /// run per name and publisher wins by run id — ids grow with
+    /// creation, so the greatest id is the newest run whatever
+    /// order the pages arrived in. A newer same-name run from
+    /// another publisher never hides an older run: the two are
+    /// different checks, so both stay in the entries and a failure
+    /// from either fails the aggregate. A failure dominates: any failed run fails the
+    /// aggregate, including a run that failed to start
+    /// (`startup_failure`). A run still in flight dominates a
+    /// pass: any pending run reads `pending`. A neutral or
+    /// skipped conclusion is neither a pass nor a fail: it never
+    /// masks a failure and never counts as a pass, so a PR whose
+    /// checks all came back neutral or skipped reads `none` —
+    /// no check verdict, not a pass. A stale conclusion reads
+    /// neutral the same way: the run was superseded, so it is
+    /// neither a pass nor a fail. A completed run with no
+    /// conclusion — or with a conclusion the code does not know —
+    /// reads pending: the server gave no usable verdict, so
+    /// none is invented and no green is claimed for it.
+    fn collapse_check_runs(runs: &[GitHubCheckRun]) -> (String, Vec<SourceCheck>) {
+        let mut entries: Vec<SourceCheck> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        for run in runs {
+            let state = if run.status != "completed" {
+                "pending"
+            } else {
+                match run.conclusion.as_deref() {
+                    Some("success") => "success",
+                    Some(
+                        "failure" | "cancelled" | "timed_out" | "action_required"
+                        | "startup_failure",
+                    ) => "failure",
+                    Some("skipped") => "skipped",
+                    Some("neutral" | "stale") => "neutral",
+                    // An unknown conclusion is a verdict the code
+                    // cannot interpret, so none is invented: it
+                    // reads pending like a run with no conclusion,
+                    // never green, never a failure.
+                    Some(_) | None => "pending",
+                }
+            };
+            // The publisher identity the collapse keys on: the
+            // stable app id when the run carries one (a slug rename
+            // must not split one publisher into two checks), the
+            // slug when it carries only that, and the run itself
+            // when it carries neither — two unknown publishers
+            // share no identity, so each run is its own entry and
+            // a newer success can never hide an older failure.
+            // The entry keeps the slug for display; the key rides
+            // beside it because the entry carries no id.
+            let (app, key) = match run.app.as_ref() {
+                Some(app) => match app.id {
+                    Some(id) => (app.slug.clone(), format!("id:{id}")),
+                    None if !app.slug.is_empty() => {
+                        (app.slug.clone(), format!("slug:{}", app.slug))
+                    }
+                    None => (String::new(), format!("run:{}", run.id)),
+                },
+                None => (String::new(), format!("run:{}", run.id)),
+            };
+            let entry = SourceCheck {
+                name: run.name.clone(),
+                app,
+                state: state.to_string(),
+                when: run.completed_at.clone(),
+                event_id: Some(run.id),
+            };
+            match entries
+                .iter_mut()
+                .enumerate()
+                .find(|(i, entry)| entry.name == run.name && keys[*i] == key)
+            {
+                Some((_, existing)) => {
+                    if run.id > existing.event_id.unwrap_or(0) {
+                        *existing = entry;
+                    }
+                }
+                None => {
+                    keys.push(key);
+                    entries.push(entry);
+                }
+            }
+        }
+        let state = if entries.iter().any(|entry| entry.state == "failure") {
+            "failed"
+        } else if entries.iter().any(|entry| entry.state == "pending") {
+            "pending"
+        } else if entries.iter().any(|entry| entry.state == "success") {
+            "success"
+        } else {
+            "none"
+        };
+        (state.to_string(), entries)
+    }
+}
+
+/// True when the source error is a GitHub rate limit: the fixed
+/// string `map_keyed_error` produces for a 429. The enrichment
+/// loop stops on it — a quota that is gone cannot serve the next
+/// read either, so further attempts only burn the budget.
+fn is_github_rate_limit(error: &SourceError) -> bool {
+    matches!(error, SourceError::Down(message) if message == GITHUB_RATE_LIMIT_MESSAGE)
+}
+
+/// True when the source error is a spent enrichment page budget:
+/// the fixed string the detail fetches produce when no pages
+/// remain. The enrichment loop stops on it — the budget is
+/// spent, so further attempts only run past the bound.
+fn is_github_enrichment_budget_exhausted(error: &SourceError) -> bool {
+    matches!(error, SourceError::Down(message) if message == GITHUB_ENRICHMENT_BUDGET_MESSAGE)
+}
+
+/// Note a failed detail read against the enrichment budgets: a
+/// rate limit, a spent page budget, or an auth rejection stops
+/// enrichment at once — the quota is gone, the budget is spent,
+/// or (for a 403) the token is rotated or GitHub is throttling,
+/// so no later detail read this poll can succeed. Any other
+/// failure spends one consecutive failure: a burst trips the
+/// fast stop, while a success resets it. The page budget is
+/// charged by the fetches themselves, so this never sees a page
+/// count — it only decides whether to stop.
+fn note_enrichment_error(error: &SourceError, failures: &mut u32, stopped: &mut bool) {
+    if is_github_rate_limit(error) {
+        // The quota is gone: no later detail read this poll can
+        // succeed, so stop now instead of burning the budget.
+        *stopped = true;
+        eprintln!(
+            "github: rate limit reached: leaving the remaining review/check states unread this poll"
+        );
+    } else if is_github_enrichment_budget_exhausted(error) {
+        *stopped = true;
+        eprintln!(
+            "github: enrichment page budget reached ({GITHUB_MAX_ENRICHMENT_PAGES} pages): leaving the remaining review/check states unread this poll"
+        );
+    } else if matches!(error, SourceError::AuthRejected(_)) {
+        // A 403 is either a rotated token or GitHub throttling
+        // (secondary rate limits answer 403): either way no later
+        // detail read this poll can succeed, so stop now instead
+        // of burning the budget one failure at a time. The loud
+        // token path is unaffected: the list phase still
+        // propagates an auth rejection out of the poll.
+        *stopped = true;
+        eprintln!(
+            "github: auth rejected on a detail read: leaving the remaining review/check states unread this poll"
+        );
+    } else {
+        *failures = failures.saturating_add(1);
+        if *failures >= GITHUB_MAX_ENRICHMENT_FAILURES {
+            *stopped = true;
+            eprintln!(
+                "github: enrichment failure budget reached ({GITHUB_MAX_ENRICHMENT_FAILURES} consecutive failed detail reads): leaving the remaining review/check states unread this poll"
+            );
+        }
+    }
 }
 
 impl ForgeSource for GitHubSource<'_> {
@@ -697,7 +1073,7 @@ impl ForgeSource for GitHubSource<'_> {
         let repo_count = repo_count.max(1);
         let base_share = MAX_POLL_PAGES / repo_count;
         let extra_pages = MAX_POLL_PAGES % repo_count;
-        let mut items: Vec<SourceItem> = Vec::new();
+        let mut pending: Vec<PendingPull> = Vec::new();
         let mut foreign: usize = 0;
         let mut truncated = false;
         let mut pages: u32 = 0;
@@ -775,79 +1151,28 @@ impl ForgeSource for GitHubSource<'_> {
                     }) {
                         foreign += 1;
                     }
-                    // The head rides on the list row; the reviews
-                    // need one detail read per listed pull request —
-                    // the list's page budget bounds how many pull
-                    // requests that is, including ones the foreign
-                    // limit later drops. The read is best-effort,
-                    // like the identity read: a failed read leaves
-                    // the review state unread (empty) instead of
-                    // failing the poll — the record keeps its
-                    // last-known state at ingest and the next cycle
-                    // retries. A failed read never invents a state.
-                    let asked: Vec<String> = pull
-                        .requested_reviewers
-                        .iter()
-                        .map(|reviewer| reviewer.login.clone())
-                        .collect();
-                    let asked_teams: Vec<String> = pull
-                        .requested_teams
-                        .iter()
-                        .map(|team| team.slug.clone())
-                        .collect();
-                    let head = pull
-                        .head
-                        .as_ref()
-                        .map(|head| head.sha.clone())
-                        .unwrap_or_default();
-                    // The state was read at this poll's head —
-                    // whether current or stale, the determination
-                    // happened against it — so the item carries
-                    // that head as the SHA the state belongs to.
-                    // A failed read carries no SHA: the record
-                    // keeps its last-known state at ingest.
-                    let (review_state, reviews, review_sha) = match self.fetch_reviews(
-                        token,
-                        owner,
-                        name,
-                        pull.number,
-                    ) {
-                        Ok(reviews) => {
-                            let (review_state, reviews) =
-                                Self::collapse_reviews(&reviews, &asked, &asked_teams, &head);
-                            (review_state, reviews, head.clone())
-                        }
-                        Err(error) => {
-                            eprintln!(
-                                    "github: reviews read failed for {owner}/{name}#{} ({error}): leaving the review state unread",
-                                    pull.number
-                                );
-                            (String::new(), Vec::new(), String::new())
-                        }
-                    };
-                    // The check runs ride on the head the list row
-                    // carries — the next commit on this branch reads
-                    // them; until then the check state stays unread.
-                    let (check_state, checks, check_sha) =
-                        (String::new(), Vec::new(), String::new());
-                    items.push(SourceItem {
-                        handle: github_handle(&self.host, owner, name, pull.number),
-                        forge: ForgeKind::GitHub,
-                        instance: self.host.clone(),
-                        instance_url: String::new(),
+                    // The listing carries the head and the asks;
+                    // the detail reads wait until listing and
+                    // filtering finish (see below): a row the
+                    // foreign limit drops is never read, and a
+                    // page of slow detail reads cannot delay the
+                    // list.
+                    pending.push(PendingPull {
+                        owner: owner.to_string(),
+                        name: name.to_string(),
+                        number: pull.number,
+                        target: target.clone(),
                         title: pull.title,
                         author: pull
                             .user
                             .as_ref()
                             .map(|user| user.login.clone())
                             .unwrap_or_default(),
-                        kind: ItemKind::Submission,
-                        status: if pull.state.is_empty() {
+                        state: if pull.state.is_empty() {
                             "open".to_string()
                         } else {
                             pull.state
                         },
-                        target: target.clone(),
                         assignees: pull
                             .assignees
                             .into_iter()
@@ -866,13 +1191,11 @@ impl ForgeSource for GitHubSource<'_> {
                             .map(|team| team.slug)
                             .filter(|slug| !slug.is_empty())
                             .collect(),
-                        head,
-                        review_state,
-                        reviews,
-                        review_sha,
-                        check_state,
-                        checks,
-                        check_sha,
+                        head: pull
+                            .head
+                            .as_ref()
+                            .map(|head| head.sha.clone())
+                            .unwrap_or_default(),
                     });
                 }
                 if foreign > limit as usize {
@@ -890,7 +1213,7 @@ impl ForgeSource for GitHubSource<'_> {
         // discovery leg before its cap, and the queue keys them
         // like any item).
         let mut foreign_kept = 0usize;
-        items.retain(|item| {
+        pending.retain(|item| {
             if identity
                 .as_deref()
                 .is_some_and(|id| ForgeKind::GitHub.logins_equal(id, item.author.as_str()))
@@ -901,6 +1224,132 @@ impl ForgeSource for GitHubSource<'_> {
                 foreign_kept <= limit as usize
             }
         });
+        // Enrichment runs after listing and filtering, on the kept
+        // items only: the detail reads never run for a row the
+        // limit dropped, and a page of slow or failing detail reads
+        // cannot delay the list or abort the next list request on
+        // quota. Each read is best-effort, like the identity read:
+        // a failed read leaves the state unread (empty) instead of
+        // failing the poll — the record keeps its last-known state
+        // at ingest and the next cycle retries. A failed read never
+        // invents a state. A row without a head has no commit to
+        // read and no head to attribute a verdict to, so both
+        // states stay unread. The two detail reads share one
+        // consecutive-failure budget (see
+        // GITHUB_MAX_ENRICHMENT_FAILURES): once it trips, the
+        // remaining items stay unread this poll — the fast stop for
+        // a dead forge. Total work is bounded separately, by one
+        // shared page budget (see GITHUB_MAX_ENRICHMENT_PAGES):
+        // every detail page charges against it, successful or
+        // failed, so alternating failures and successes — and a
+        // poll full of successful reads — still stop at the same
+        // bound instead of consuming the whole poll. A rate-limit
+        // failure, a spent page budget, or an auth rejection stops
+        // enrichment at once instead of spending the budget: the
+        // quota is gone, the budget is spent, or (for a 403) the
+        // token is rotated or GitHub is throttling, so no later
+        // detail read this poll can succeed.
+        let mut enrichment_failures: u32 = 0;
+        let mut enrichment_pages: u32 = 0;
+        let mut enrichment_stopped = false;
+        let mut items: Vec<SourceItem> = Vec::new();
+        for pending in pending {
+            // The state was read at this poll's head — whether
+            // current or stale, the determination happened against
+            // it — so the item carries that head as the SHA the
+            // state belongs to. A failed read carries no SHA: the
+            // record keeps its last-known state at ingest.
+            let (review_state, reviews, review_sha) = if pending.head.is_empty()
+                || enrichment_stopped
+                || enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES
+            {
+                (String::new(), Vec::new(), String::new())
+            } else {
+                match self.fetch_reviews(
+                    token,
+                    &pending.owner,
+                    &pending.name,
+                    pending.number,
+                    &mut enrichment_pages,
+                ) {
+                    Ok(reviews) => {
+                        enrichment_failures = 0;
+                        let (review_state, reviews) = Self::collapse_reviews(
+                            &reviews,
+                            &pending.asked_reviewers,
+                            &pending.asked_teams,
+                            &pending.head,
+                        );
+                        (review_state, reviews, pending.head.clone())
+                    }
+                    Err(error) => {
+                        eprintln!(
+                                "github: reviews read failed for {}/{}#{} ({error}): leaving the review state unread",
+                                pending.owner, pending.name, pending.number
+                            );
+                        note_enrichment_error(
+                            &error,
+                            &mut enrichment_failures,
+                            &mut enrichment_stopped,
+                        );
+                        (String::new(), Vec::new(), String::new())
+                    }
+                }
+            };
+            let (check_state, checks, check_sha) = if pending.head.is_empty()
+                || enrichment_stopped
+                || enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES
+            {
+                (String::new(), Vec::new(), String::new())
+            } else {
+                match self.fetch_check_runs(
+                    token,
+                    &pending.owner,
+                    &pending.name,
+                    &pending.head,
+                    &mut enrichment_pages,
+                ) {
+                    Ok(runs) => {
+                        enrichment_failures = 0;
+                        let (check_state, checks) = Self::collapse_check_runs(&runs);
+                        (check_state, checks, pending.head.clone())
+                    }
+                    Err(error) => {
+                        eprintln!(
+                                "github: check-runs read failed for {}/{}#{} ({error}): leaving the check state unread",
+                                pending.owner, pending.name, pending.number
+                            );
+                        note_enrichment_error(
+                            &error,
+                            &mut enrichment_failures,
+                            &mut enrichment_stopped,
+                        );
+                        (String::new(), Vec::new(), String::new())
+                    }
+                }
+            };
+            items.push(SourceItem {
+                handle: github_handle(&self.host, &pending.owner, &pending.name, pending.number),
+                forge: ForgeKind::GitHub,
+                instance: self.host.clone(),
+                instance_url: String::new(),
+                title: pending.title,
+                author: pending.author,
+                kind: ItemKind::Submission,
+                status: pending.state,
+                target: pending.target,
+                assignees: pending.assignees,
+                asked_reviewers: pending.asked_reviewers,
+                asked_teams: pending.asked_teams,
+                head: pending.head,
+                review_state,
+                reviews,
+                review_sha,
+                check_state,
+                checks,
+                check_sha,
+            });
+        }
         Ok(PollPage { items, truncated })
     }
 }
@@ -959,8 +1408,121 @@ mod tests {
         ]"#
     }
 
+    fn stale_reviews_json() -> &'static str {
+        // Erin's approval was submitted against the older head
+        // `aaa1111`, while the listed head is `bbb2222`.
+        r#"[{"user": {"login": "erin"}, "state": "APPROVED", "submitted_at": "2026-12-16T09:30:00Z", "id": 21, "commit_id": "aaa1111"}]"#
+    }
+
+    fn pulls_without_head_json() -> &'static str {
+        r#"[{"number": 12, "title": "fix the thing", "state": "open", "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#
+    }
+
     fn approved_reviews_json() -> &'static str {
         r#"[{"user": {"login": "erin"}, "state": "APPROVED", "submitted_at": "2026-12-16T09:30:00Z", "id": 21, "commit_id": "bbb2222"}]"#
+    }
+
+    fn check_runs_url(owner: &str, repo: &str, head: &str) -> String {
+        format!(
+            "https://api.github.com/repos/{owner}/{repo}/commits/{head}/check-runs?per_page=100"
+        )
+    }
+
+    fn check_runs_url_page(owner: &str, repo: &str, head: &str, page: u32) -> String {
+        format!("{}&page={page}", check_runs_url(owner, repo, head))
+    }
+
+    fn check_runs_json() -> &'static str {
+        r#"{"total_count": 6, "check_runs": [
+            {"id": 1, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": "2026-12-16T09:00:00Z", "app": {"slug": "github-actions"}},
+            {"id": 2, "name": "clippy", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T09:05:00Z", "app": {"slug": "github-actions"}},
+            {"id": 3, "name": "fmt", "status": "in_progress", "conclusion": null, "app": {"slug": "github-actions"}},
+            {"id": 4, "name": "docs", "status": "completed", "conclusion": "neutral", "completed_at": "2026-12-16T09:15:00Z", "app": {"slug": "github-actions"}},
+            {"id": 5, "name": "skip-me", "status": "completed", "conclusion": "skipped", "completed_at": "2026-12-16T09:20:00Z", "app": {"slug": "github-actions"}},
+            {"id": 6, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T09:30:00Z", "app": {"slug": "github-actions"}}
+        ]}"#
+    }
+
+    fn check_runs_two_apps_json() -> &'static str {
+        // The same check name from two publishers: the older
+        // failure from one app must survive the newer success
+        // from the other.
+        r#"{"total_count": 2, "check_runs": [
+            {"id": 1, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T09:00:00Z", "app": {"slug": "github-actions"}},
+            {"id": 6, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": "2026-12-16T09:30:00Z", "app": {"slug": "other-ci"}}
+        ]}"#
+    }
+
+    fn success_check_runs_json() -> &'static str {
+        r#"{"total_count": 1, "check_runs": [{"id": 7, "name": "ci", "status": "completed", "conclusion": "success", "completed_at": "2026-12-16T09:00:00Z", "app": {"slug": "github-actions"}}]}"#
+    }
+
+    fn check_run(id: i64, name: &str, status: &str, conclusion: Option<&str>) -> GitHubCheckRun {
+        check_run_app(id, name, None, status, conclusion)
+    }
+
+    fn check_run_app(
+        id: i64,
+        name: &str,
+        app: Option<&str>,
+        status: &str,
+        conclusion: Option<&str>,
+    ) -> GitHubCheckRun {
+        GitHubCheckRun {
+            id,
+            name: name.to_string(),
+            status: status.to_string(),
+            conclusion: conclusion.map(str::to_string),
+            completed_at: None,
+            app: app.map(|slug| GitHubApp {
+                id: None,
+                slug: slug.to_string(),
+            }),
+        }
+    }
+
+    fn check_run_app_id(
+        id: i64,
+        name: &str,
+        app_id: i64,
+        slug: &str,
+        status: &str,
+        conclusion: Option<&str>,
+    ) -> GitHubCheckRun {
+        GitHubCheckRun {
+            id,
+            name: name.to_string(),
+            status: status.to_string(),
+            conclusion: conclusion.map(str::to_string),
+            completed_at: None,
+            app: Some(GitHubApp {
+                id: Some(app_id),
+                slug: slug.to_string(),
+            }),
+        }
+    }
+
+    fn many_check_runs_json(count: u64) -> String {
+        let rows: Vec<String> = (1..=count)
+            .map(|n| {
+                format!(
+                    r#"{{"id": {n}, "name": "run{n}", "status": "completed", "conclusion": "success", "completed_at": "2026-12-16T09:00:00Z"}}"#
+                )
+            })
+            .collect();
+        format!(
+            r#"{{"total_count": {count}, "check_runs": [{}]}}"#,
+            rows.join(",")
+        )
+    }
+
+    fn paged_check_runs() -> (String, String) {
+        // 101 runs: a hundred passing runs on the first page, then
+        // a failing run for a new check name on the tail page —
+        // the collapse must read the tail page to see the failure.
+        let first = many_check_runs_json(100);
+        let second = r#"{"total_count": 1, "check_runs": [{"id": 101, "name": "ci", "status": "completed", "conclusion": "failure", "completed_at": "2026-12-16T10:00:00Z"}]}"#.to_string();
+        (first, second)
     }
 
     fn review(login: &str, state: &str) -> GitHubReview {
@@ -1253,15 +1815,18 @@ mod tests {
         let item = &page.items[0];
         assert_eq!(item.head, "aaa1111");
         assert_eq!(item.review_state, "changes_requested");
+        assert_eq!(item.review_sha, "aaa1111");
         assert_eq!(item.reviews.len(), 2);
         assert_eq!(item.reviews[0].reviewer, "carol");
         assert_eq!(item.reviews[0].state, "approved");
         assert_eq!(item.reviews[0].event_id, Some(11));
+        assert_eq!(item.reviews[0].commit_id.as_deref(), Some("aaa1111"));
         assert_eq!(item.reviews[1].reviewer, "dave");
         assert_eq!(item.reviews[1].state, "changes_requested");
         let item = &page.items[1];
         assert_eq!(item.head, "bbb2222");
         assert_eq!(item.review_state, "approved");
+        assert_eq!(item.review_sha, "bbb2222");
         assert_eq!(item.reviews.len(), 1);
         assert_eq!(item.reviews[0].reviewer, "erin");
         // The reads went over the bearer path.
@@ -1326,16 +1891,433 @@ mod tests {
     }
 
     #[test]
+    fn poll_carries_check_state() {
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with(
+                &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with(&reviews_url("geckonia", "freshcrab", 12), reviews_json())
+            .with(
+                &reviews_url("geckonia", "freshcrab", 13),
+                approved_reviews_json(),
+            )
+            .with(&reviews_url("geckonia", "geectl", 12), reviews_json())
+            .with(
+                &reviews_url("geckonia", "geectl", 13),
+                approved_reviews_json(),
+            )
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "aaa1111"),
+                check_runs_json(),
+            )
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "bbb2222"),
+                success_check_runs_json(),
+            )
+            .with(
+                &check_runs_url("geckonia", "geectl", "aaa1111"),
+                check_runs_json(),
+            )
+            .with(
+                &check_runs_url("geckonia", "geectl", "bbb2222"),
+                success_check_runs_json(),
+            );
+        let source = new_source(&http, &repos());
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 4);
+        let item = &page.items[0];
+        assert_eq!(item.head, "aaa1111");
+        assert_eq!(item.check_state, "failed");
+        assert_eq!(item.check_sha, "aaa1111");
+        assert_eq!(item.checks.len(), 5);
+        assert_eq!(item.checks[0].name, "ci");
+        assert_eq!(item.checks[0].state, "failure");
+        assert_eq!(item.checks[0].event_id, Some(6));
+        assert_eq!(item.checks[1].name, "clippy");
+        assert_eq!(item.checks[1].state, "failure");
+        assert_eq!(item.checks[2].name, "fmt");
+        assert_eq!(item.checks[2].state, "pending");
+        assert_eq!(item.checks[3].name, "docs");
+        assert_eq!(item.checks[3].state, "neutral");
+        assert_eq!(item.checks[4].name, "skip-me");
+        assert_eq!(item.checks[4].state, "skipped");
+        let item = &page.items[1];
+        assert_eq!(item.head, "bbb2222");
+        assert_eq!(item.check_state, "success");
+        assert_eq!(item.check_sha, "bbb2222");
+        assert_eq!(item.checks.len(), 1);
+        assert_eq!(item.checks[0].name, "ci");
+        assert_eq!(item.checks[0].state, "success");
+        // The reads went over the bearer token, keyed off the head.
+        assert!(http
+            .bearer_gets()
+            .contains(&check_runs_url("geckonia", "freshcrab", "aaa1111")));
+    }
+
+    #[test]
+    fn poll_leaves_check_state_empty_when_check_runs_unread() {
+        // No canned check-runs response: the detail read fails, the
+        // poll still succeeds, and the items carry the head from
+        // the list row with an unread (empty) check state — the
+        // record keeps its last-known state at ingest.
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            pulls_json(),
+        );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.items[0].head, "aaa1111");
+        assert_eq!(page.items[0].check_state, "");
+        assert!(page.items[0].checks.is_empty());
+    }
+
+    #[test]
+    fn poll_marks_review_state_stale_when_verdicts_for_older_head() {
+        // A successful reviews read whose verdicts were submitted
+        // against an older head reads `stale` for the listed head:
+        // the approval is not attributed to a head it never
+        // reviewed. The reviewed SHA rides on the entry, and the
+        // item carries the listed head as the SHA the state was
+        // determined at.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with(
+                &reviews_url("geckonia", "freshcrab", 13),
+                stale_reviews_json(),
+            );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        let item = &page.items[1];
+        assert_eq!(item.head, "bbb2222");
+        assert_eq!(item.review_state, "stale");
+        assert_eq!(item.review_sha, "bbb2222");
+        assert_eq!(item.reviews.len(), 1);
+        assert_eq!(item.reviews[0].reviewer, "erin");
+        assert_eq!(item.reviews[0].commit_id.as_deref(), Some("aaa1111"));
+    }
+
+    #[test]
+    fn poll_leaves_review_state_empty_when_head_missing() {
+        // A list row without a head has no commit to attribute a
+        // verdict to: the reviews read is skipped, not attempted,
+        // and the state stays unread instead of carrying a verdict
+        // for an unknown head.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_without_head_json(),
+            )
+            .with(&reviews_url("geckonia", "freshcrab", 12), reviews_json());
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 1);
+        let item = &page.items[0];
+        assert_eq!(item.head, "");
+        assert_eq!(item.review_state, "");
+        assert!(item.reviews.is_empty());
+        assert_eq!(item.review_sha, "");
+        assert!(!http
+            .bearer_gets()
+            .contains(&reviews_url("geckonia", "freshcrab", 12)));
+    }
+
+    #[test]
+    fn poll_enriches_only_kept_items_after_listing() {
+        // Listing and filtering finish before any detail read:
+        // with a limit of one, the second listed pull is dropped
+        // by the retain, and its reviews and check runs are never
+        // read — while the list itself still fetched first.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(&pulls_url("geckonia", "freshcrab", 2), pulls_json())
+            .with(&reviews_url("geckonia", "freshcrab", 12), reviews_json())
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "aaa1111"),
+                check_runs_json(),
+            );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let scope = PollScope {
+            limit: Some(1),
+            ..PollScope::default()
+        };
+        let page = source.poll(&scope).unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.items.len(), 1);
+        let item = &page.items[0];
+        assert_eq!(item.head, "aaa1111");
+        assert_eq!(item.review_state, "changes_requested");
+        assert_eq!(item.check_state, "failed");
+        let gets = http.bearer_gets();
+        assert!(!gets.contains(&reviews_url("geckonia", "freshcrab", 13)));
+        assert!(!gets.contains(&check_runs_url("geckonia", "freshcrab", "bbb2222")));
+        let list_at = gets
+            .iter()
+            .position(|url| url == &pulls_url("geckonia", "freshcrab", 2))
+            .unwrap();
+        let detail_at = gets
+            .iter()
+            .position(|url| url == &reviews_url("geckonia", "freshcrab", 12))
+            .unwrap();
+        assert!(list_at < detail_at);
+    }
+
+    #[test]
+    fn poll_bounds_enrichment_on_failures() {
+        // With no canned detail responses every detail read fails:
+        // the listing still finishes for both repos, and the
+        // enrichment stops after the consecutive-failure budget —
+        // three detail reads attempted, the rest left unread.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with(
+                &pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            );
+        let source = new_source(&http, &repos());
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert!(!page.truncated);
+        assert_eq!(page.items.len(), 4);
+        assert!(page.items.iter().all(|item| item.review_state.is_empty()));
+        assert!(page.items.iter().all(|item| item.check_state.is_empty()));
+        let gets = http.bearer_gets();
+        assert!(gets.contains(&pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE)));
+        assert!(gets.contains(&pulls_url("geckonia", "geectl", GITHUB_MAX_PER_PAGE)));
+        let first = reviews_url("geckonia", "freshcrab", 12);
+        let second = check_runs_url("geckonia", "freshcrab", "aaa1111");
+        let third = reviews_url("geckonia", "freshcrab", 13);
+        let detail: Vec<&str> = gets
+            .iter()
+            .map(String::as_str)
+            .filter(|url| url.contains("/reviews") || url.contains("/check-runs"))
+            .collect();
+        assert_eq!(
+            detail,
+            vec![first.as_str(), second.as_str(), third.as_str()]
+        );
+    }
+
+    #[test]
+    fn poll_stops_enrichment_on_rate_limit() {
+        // A rate-limited detail read stops enrichment at once:
+        // the quota is gone, so the check-runs read for the same
+        // item and every read for the next item never run — the
+        // failure budget is not spent waiting for them to fail.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with_status(
+                &reviews_url("geckonia", "freshcrab", 12),
+                429,
+                "rate limited",
+            );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(page.items.iter().all(|item| item.review_state.is_empty()));
+        assert!(page.items.iter().all(|item| item.check_state.is_empty()));
+        let gets = http.bearer_gets();
+        let detail: Vec<&str> = gets
+            .iter()
+            .map(String::as_str)
+            .filter(|url| url.contains("/reviews") || url.contains("/check-runs"))
+            .collect();
+        assert_eq!(
+            detail,
+            vec![reviews_url("geckonia", "freshcrab", 12).as_str()]
+        );
+    }
+
+    /// Twelve pulls with heads, for the enrichment-budget tests:
+    /// each pull carries a head so both detail reads run for it.
+    fn many_pulls_with_heads_json(count: u64) -> String {
+        let pulls: Vec<String> = (1..=count)
+            .map(|number| {
+                format!(
+                    r#"{{"number": {number}, "title": "pr {number}", "state": "open", "head": {{"sha": "head{number}"}}, "user": {{"login": "author{number}"}}, "assignees": [], "requested_reviewers": [], "requested_teams": []}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", pulls.join(","))
+    }
+
+    #[test]
+    fn poll_bounds_enrichment_on_total_pages() {
+        // Twelve items, every detail read succeeding: the
+        // enrichment still stops after the shared page budget —
+        // twenty pages — so the tail items stay unread this poll
+        // instead of consuming the whole poll. A successful read
+        // charges its pages like a failed one; there is no reset.
+        let count = 12u64;
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            &many_pulls_with_heads_json(count),
+        );
+        for n in 1..=count {
+            http = http
+                .with(&reviews_url("geckonia", "freshcrab", n), reviews_json())
+                .with(
+                    &check_runs_url("geckonia", "freshcrab", &format!("head{n}")),
+                    success_check_runs_json(),
+                );
+        }
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 12);
+        // Twenty pages: two reads per item for the first ten
+        // items, one page each; the last two items stay unread.
+        let gets = http.bearer_gets();
+        let detail: Vec<&str> = gets
+            .iter()
+            .map(String::as_str)
+            .filter(|url| url.contains("/reviews") || url.contains("/check-runs"))
+            .collect();
+        assert_eq!(detail.len(), 20);
+        for item in page.items.iter().take(10) {
+            assert!(!item.review_state.is_empty());
+            assert!(!item.check_state.is_empty());
+        }
+        for item in page.items.iter().skip(10) {
+            assert!(item.review_state.is_empty());
+            assert!(item.check_state.is_empty());
+        }
+    }
+
+    #[test]
+    fn poll_bounds_enrichment_on_alternating_failures() {
+        // Alternating failures never trip the consecutive-failure
+        // budget — every success resets it — so only the shared
+        // page budget stops the enrichment: the reviews read fails
+        // and the check-runs read succeeds for every item, yet the
+        // poll still stops after twenty pages with the tail unread.
+        let count = 12u64;
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            &many_pulls_with_heads_json(count),
+        );
+        for n in 1..=count {
+            http = http.with(
+                &check_runs_url("geckonia", "freshcrab", &format!("head{n}")),
+                success_check_runs_json(),
+            );
+        }
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 12);
+        let gets = http.bearer_gets();
+        let detail: Vec<&str> = gets
+            .iter()
+            .map(String::as_str)
+            .filter(|url| url.contains("/reviews") || url.contains("/check-runs"))
+            .collect();
+        assert_eq!(detail.len(), 20);
+        for item in page.items.iter().take(10) {
+            assert!(item.review_state.is_empty());
+            assert!(!item.check_state.is_empty());
+        }
+        for item in page.items.iter().skip(10) {
+            assert!(item.review_state.is_empty());
+            assert!(item.check_state.is_empty());
+        }
+    }
+
+    #[test]
+    fn poll_stops_enrichment_on_auth_rejected() {
+        // A 403 on a detail read stops enrichment at once: GitHub
+        // returns 403 for throttling as well as for a rejected
+        // token, so either way no later detail read this poll can
+        // succeed — a rotated token fails every read and a throttle
+        // fails every read — and the budget is not burned waiting
+        // for them to fail.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with_status(&reviews_url("geckonia", "freshcrab", 12), 403, "forbidden");
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        assert!(page.items.iter().all(|item| item.review_state.is_empty()));
+        assert!(page.items.iter().all(|item| item.check_state.is_empty()));
+        let gets = http.bearer_gets();
+        let detail: Vec<&str> = gets
+            .iter()
+            .map(String::as_str)
+            .filter(|url| url.contains("/reviews") || url.contains("/check-runs"))
+            .collect();
+        assert_eq!(
+            detail,
+            vec![reviews_url("geckonia", "freshcrab", 12).as_str()]
+        );
+    }
+
+    #[test]
+    fn poll_carries_check_app_identity() {
+        // Same-name runs from two publishers ride as two entries
+        // with their apps, and the older failure still fails the
+        // aggregate.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                pulls_json(),
+            )
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "aaa1111"),
+                check_runs_two_apps_json(),
+            );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        let item = &page.items[0];
+        assert_eq!(item.head, "aaa1111");
+        assert_eq!(item.check_state, "failed");
+        assert_eq!(item.check_sha, "aaa1111");
+        assert_eq!(item.checks.len(), 2);
+        assert_eq!(item.checks[0].name, "ci");
+        assert_eq!(item.checks[0].app, "github-actions");
+        assert_eq!(item.checks[0].state, "failure");
+        assert_eq!(item.checks[1].app, "other-ci");
+        assert_eq!(item.checks[1].state, "success");
+    }
+
+    #[test]
     fn fetch_reviews_pages_through_full_pages() {
         let (first, second) = paged_reviews();
         let http = FakeHttpClient::new()
             .with(&reviews_url("geckonia", "freshcrab", 12), &first)
             .with(&reviews_url_page("geckonia", "freshcrab", 12, 2), &second);
         let source = new_source(&http, &repos());
+        let mut pages = 0;
         let reviews = source
-            .fetch_reviews(TOKEN, "geckonia", "freshcrab", 12)
+            .fetch_reviews(TOKEN, "geckonia", "freshcrab", 12, &mut pages)
             .unwrap();
         assert_eq!(reviews.len(), 101);
+        assert_eq!(pages, 2);
         assert!(http
             .bearer_gets()
             .contains(&reviews_url_page("geckonia", "freshcrab", 12, 2)));
@@ -1502,10 +2484,323 @@ mod tests {
                 &many_reviews_json(100),
             );
         let source = new_source(&http, &repos());
+        let mut pages = 0;
         let error = source
-            .fetch_reviews(TOKEN, "geckonia", "freshcrab", 12)
+            .fetch_reviews(TOKEN, "geckonia", "freshcrab", 12, &mut pages)
             .unwrap_err();
         assert!(matches!(error, SourceError::WrongResponse(_)));
+        assert_eq!(pages, 3);
+    }
+
+    #[test]
+    fn collapse_check_runs_failure_dominates() {
+        let runs = vec![
+            check_run(1, "ci", "completed", Some("success")),
+            check_run(2, "clippy", "completed", Some("failure")),
+            check_run(3, "fmt", "in_progress", None),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "failed");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[1].state, "failure");
+        assert_eq!(entries[2].state, "pending");
+    }
+
+    #[test]
+    fn collapse_check_runs_pending_beats_success() {
+        let runs = vec![
+            check_run(1, "ci", "completed", Some("success")),
+            check_run(2, "fmt", "queued", None),
+        ];
+        let (state, _) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "pending");
+    }
+
+    #[test]
+    fn collapse_check_runs_neutral_and_skipped_do_not_mask_failure() {
+        // Neutral and skipped runs neither fail the aggregate nor
+        // hide a failure from it.
+        let runs = vec![
+            check_run(1, "clippy", "completed", Some("failure")),
+            check_run(2, "docs", "completed", Some("neutral")),
+            check_run(3, "skip-me", "completed", Some("skipped")),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "failed");
+        assert_eq!(entries.len(), 3);
+        // All neutral or skipped: no check verdict, not a pass.
+        let runs = vec![
+            check_run(1, "docs", "completed", Some("neutral")),
+            check_run(2, "skip-me", "completed", Some("skipped")),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "none");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].state, "neutral");
+        assert_eq!(entries[1].state, "skipped");
+    }
+
+    #[test]
+    fn collapse_check_runs_latest_run_per_name_wins() {
+        // The greatest run id is the newest run whatever order the
+        // pages arrived in: both orders collapse the same way.
+        // The runs share one publisher: two runs with no app are
+        // two unknown publishers and never collapse (see
+        // `collapse_check_runs_unknown_publishers_both_kept`).
+        let newer_first = vec![
+            check_run_app(
+                6,
+                "ci",
+                Some("github-actions"),
+                "completed",
+                Some("success"),
+            ),
+            check_run_app(
+                1,
+                "ci",
+                Some("github-actions"),
+                "completed",
+                Some("failure"),
+            ),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&newer_first);
+        assert_eq!(state, "success");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].state, "success");
+        assert_eq!(entries[0].event_id, Some(6));
+        let older_first = vec![
+            check_run_app(
+                1,
+                "ci",
+                Some("github-actions"),
+                "completed",
+                Some("failure"),
+            ),
+            check_run_app(
+                6,
+                "ci",
+                Some("github-actions"),
+                "completed",
+                Some("success"),
+            ),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&older_first);
+        assert_eq!(state, "success");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].event_id, Some(6));
+    }
+
+    #[test]
+    fn collapse_check_runs_empty_is_none() {
+        let (state, entries) = GitHubSource::collapse_check_runs(&[]);
+        assert_eq!(state, "none");
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn collapse_check_runs_stale_and_missing_conclusion() {
+        // A stale conclusion is neither a pass nor a fail, like a
+        // neutral one; a completed run with no conclusion at all
+        // reads pending — the server gave no verdict, so none is
+        // invented.
+        let runs = vec![
+            check_run(1, "ci", "completed", Some("stale")),
+            check_run(2, "other", "completed", None),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "pending");
+        assert_eq!(entries[0].state, "neutral");
+        assert_eq!(entries[1].state, "pending");
+    }
+
+    #[test]
+    fn collapse_check_runs_same_name_different_app_both_kept() {
+        // A newer same-name run from another app never hides an
+        // older failure: the two are different checks, so both
+        // stay and the failure fails the aggregate.
+        let runs = vec![
+            check_run_app(
+                1,
+                "ci",
+                Some("github-actions"),
+                "completed",
+                Some("failure"),
+            ),
+            check_run_app(6, "ci", Some("other-ci"), "completed", Some("success")),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "failed");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "ci");
+        assert_eq!(entries[0].app, "github-actions");
+        assert_eq!(entries[0].state, "failure");
+        assert_eq!(entries[1].app, "other-ci");
+        assert_eq!(entries[1].state, "success");
+    }
+
+    #[test]
+    fn collapse_check_runs_unknown_publishers_both_kept() {
+        // Two runs with no publishing app are two unknown
+        // publishers, not one: the newer success must not hide
+        // the older failure by collapsing on the empty slug.
+        let runs = vec![
+            check_run(1, "ci", "completed", Some("failure")),
+            check_run(6, "ci", "completed", Some("success")),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "failed");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].state, "failure");
+        assert_eq!(entries[1].state, "success");
+    }
+
+    #[test]
+    fn collapse_check_runs_same_app_latest_run_wins() {
+        // The same name from the same app is one check: the
+        // newest run replaces the older one.
+        let runs = vec![
+            check_run_app(
+                1,
+                "ci",
+                Some("github-actions"),
+                "completed",
+                Some("failure"),
+            ),
+            check_run_app(
+                6,
+                "ci",
+                Some("github-actions"),
+                "completed",
+                Some("success"),
+            ),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "success");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].app, "github-actions");
+        assert_eq!(entries[0].state, "success");
+        assert_eq!(entries[0].event_id, Some(6));
+    }
+
+    #[test]
+    fn collapse_check_runs_app_id_keys_publisher_across_slug_rename() {
+        // The stable app id keys the publisher, not the slug: an
+        // app that renamed its slug is still one publisher, so the
+        // newest run replaces the older one instead of leaving a
+        // stale failure beside the new success.
+        let runs = vec![
+            check_run_app_id(1, "ci", 5, "old-slug", "completed", Some("failure")),
+            check_run_app_id(6, "ci", 5, "new-slug", "completed", Some("success")),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "success");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].app, "new-slug");
+        assert_eq!(entries[0].state, "success");
+        assert_eq!(entries[0].event_id, Some(6));
+    }
+
+    #[test]
+    fn collapse_check_runs_startup_failure_is_failure() {
+        // A run that failed to start failed: it never reads
+        // neutral, and it fails the aggregate beside a pass.
+        let runs = vec![
+            check_run(1, "ci", "completed", Some("startup_failure")),
+            check_run(2, "fmt", "completed", Some("success")),
+        ];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "failed");
+        assert_eq!(entries[0].state, "failure");
+    }
+
+    #[test]
+    fn collapse_check_runs_unknown_conclusion_is_pending() {
+        // A conclusion the code does not know is a verdict it
+        // cannot interpret: it reads pending, never green, and
+        // it holds a pass back from green.
+        let runs = vec![check_run(1, "ci", "completed", Some("mystery"))];
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "pending");
+        assert_eq!(entries[0].state, "pending");
+        let runs = vec![
+            check_run(1, "ci", "completed", Some("mystery")),
+            check_run(2, "fmt", "completed", Some("success")),
+        ];
+        let (state, _) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "pending");
+    }
+
+    #[test]
+    fn fetch_check_runs_pages_through_full_pages() {
+        let (first, second) = paged_check_runs();
+        let http = FakeHttpClient::new()
+            .with(&check_runs_url("geckonia", "freshcrab", "aaa1111"), &first)
+            .with(
+                &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 2),
+                &second,
+            );
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let runs = source
+            .fetch_check_runs(TOKEN, "geckonia", "freshcrab", "aaa1111", &mut pages)
+            .unwrap();
+        assert_eq!(runs.len(), 101);
+        assert_eq!(pages, 2);
+        assert!(http.bearer_gets().contains(&check_runs_url_page(
+            "geckonia",
+            "freshcrab",
+            "aaa1111",
+            2
+        )));
+        let (state, entries) = GitHubSource::collapse_check_runs(&runs);
+        assert_eq!(state, "failed");
+        assert_eq!(entries.len(), 101);
+        assert_eq!(entries[100].name, "ci");
+        assert_eq!(entries[100].state, "failure");
+    }
+
+    #[test]
+    fn fetch_check_runs_reports_truncated_after_page_cap() {
+        // Three full pages and still no short page: the tail may
+        // hold a newer run for a check name, so the read fails
+        // instead of collapsing a prefix as the latest state.
+        let http = FakeHttpClient::new()
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "aaa1111"),
+                &many_check_runs_json(100),
+            )
+            .with(
+                &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 2),
+                &many_check_runs_json(100),
+            )
+            .with(
+                &check_runs_url_page("geckonia", "freshcrab", "aaa1111", 3),
+                &many_check_runs_json(100),
+            );
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let error = source
+            .fetch_check_runs(TOKEN, "geckonia", "freshcrab", "aaa1111", &mut pages)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::WrongResponse(_)));
+        assert_eq!(pages, 3);
+    }
+
+    #[test]
+    fn fetch_check_runs_reports_truncated_on_malformed_row() {
+        // A run without a name is a malformed row: the history is
+        // a prefix, so the read fails instead of collapsing a
+        // partial history as the latest state.
+        let body = r#"{"total_count": 2, "check_runs": [{"id": 1, "name": "ci", "status": "completed", "conclusion": "success"}, {"id": 2, "status": "completed", "conclusion": "success"}]}"#;
+        let http =
+            FakeHttpClient::new().with(&check_runs_url("geckonia", "freshcrab", "aaa1111"), body);
+        let source = new_source(&http, &repos());
+        let mut pages = 0;
+        let error = source
+            .fetch_check_runs(TOKEN, "geckonia", "freshcrab", "aaa1111", &mut pages)
+            .unwrap_err();
+        assert!(matches!(error, SourceError::WrongResponse(_)));
+        assert_eq!(pages, 1);
     }
 
     #[test]

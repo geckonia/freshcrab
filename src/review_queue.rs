@@ -3129,8 +3129,10 @@ pub struct ReviewEntry {
 /// and the server-side run id. The mirror of `ReviewEntry` for
 /// checks — a check is not a reviewer, so it carries its own
 /// entry shape instead of reusing the reviewer field. The entry
-/// is keyed by (name, app): the same name from two publishers
-/// is two entries, never one hiding the other.
+/// is keyed by (name, publisher): the same name from two
+/// publishers is two entries, never one hiding the other — and a
+/// run with no publisher is its own entry, keyed by the run
+/// itself, so two unknown publishers never collapse.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckEntry {
     pub name: String,
