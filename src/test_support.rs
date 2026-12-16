@@ -623,9 +623,17 @@ fn entry_is_reapable(
     reap_grace: std::time::Duration,
     pid_dir_max_age: std::time::Duration,
 ) -> bool {
-    if pid == Some(our_pid) {
-        return false;
-    }
+    // The caller holds the ownership lock, which proves the named
+    // owner dead: a name-head pid matching this process is a
+    // recycled pid (successive isolated CI runs share the pid and
+    // the target dir), not a live owner — a live owner holds the
+    // lock and never reaches this check. So a matching pid counts
+    // as dead for the probe, and the grace still bounds the reap.
+    let pid_dead = match pid {
+        Some(p) if p == our_pid => true,
+        Some(p) => !pid_is_alive(p),
+        None => false,
+    };
     let Ok(clone) = dirfd.try_clone() else {
         return false;
     };
@@ -639,7 +647,7 @@ fn entry_is_reapable(
         return false;
     };
     match pid {
-        Some(pid) => (!pid_is_alive(pid) && age > reap_grace) || age > pid_dir_max_age,
+        Some(_) => (pid_dead && age > reap_grace) || age > pid_dir_max_age,
         None => age > pid_dir_max_age,
     }
 }
@@ -2959,18 +2967,22 @@ mod tests {
 
     /// The sweep reaps a dead process's subdir and keeps the live
     /// ones. The dead pid is the largest pid value, which no process
-    /// holds; the live ones are this process and pid 1. Unix only:
-    /// pid liveness is a Unix probe, so anywhere else every pid
-    /// reads alive and nothing is reaped by pid.
+    /// holds; the live one is pid 1. A subdir named with this
+    /// process's own pid is a stale leftover from a previous run
+    /// with a recycled pid — the sweep holds its lock, which proves
+    /// the named owner dead — so it is reaped too; the current run's
+    /// own dir survives because its lock is held, not because of its
+    /// name. Unix only: pid liveness is a Unix probe, so anywhere
+    /// else every pid reads alive and nothing is reaped by pid.
     #[test]
     #[cfg(unix)]
-    fn sweep_reaps_dead_pid_subdirs_and_keeps_live_ones() {
+    fn sweep_reaps_dead_and_recycled_pid_subdirs_and_keeps_live_ones() {
         let dir = super::test_tempdir().unwrap();
         let root = dir.path();
         let dead = owned_dir_under(root, &i32::MAX.to_string());
         std::fs::write(dead.join("queue.json"), "{}").unwrap();
-        let live = owned_dir_under(root, &std::process::id().to_string());
-        std::fs::write(live.join("queue.json"), "{}").unwrap();
+        let recycled = owned_dir_under(root, &std::process::id().to_string());
+        std::fs::write(recycled.join("queue.json"), "{}").unwrap();
         let init = owned_dir_under(root, "1");
         super::sweep_stale_test_tmp_at(
             root,
@@ -2979,7 +2991,7 @@ mod tests {
             TEST_TMP_PID_DIR_MAX_AGE,
         );
         assert!(!dead.exists(), "dead pid subdir was not reaped");
-        assert!(live.exists(), "own pid subdir was reaped");
+        assert!(!recycled.exists(), "recycled own-pid subdir was not reaped");
         assert!(init.exists(), "live pid 1 subdir was reaped");
     }
 
@@ -3011,15 +3023,18 @@ mod tests {
     /// pid) — but only for a directory from before ownership locks:
     /// a locked dir whose owner still holds the lock is never reaped
     /// by age (see `sweep_keeps_an_aged_dir_whose_ownership_lock_is_held`).
-    /// The sweep never reaps its own subdir, however old its mtime
-    /// reads, and a legacy entry past its rotation stays: without the
+    /// A subdir named with this process's own pid is a recycled pid
+    /// from a previous run, not the current run's dir — the current
+    /// run's dir survives because its lock is held — so it is reaped
+    /// by age too. A legacy entry past its rotation stays: without the
     /// marker it is not positively ours.
     #[test]
+    #[cfg(unix)]
     fn sweep_reaps_by_age() {
         let dir = super::test_tempdir().unwrap();
         let root = dir.path();
         let old_pid = owned_dir_under(root, "1");
-        let own = owned_dir_under(root, &std::process::id().to_string());
+        let recycled = owned_dir_under(root, &std::process::id().to_string());
         let old_legacy = root.join("freshcrab-test-review-1-ThreadId(1)-old-0-1.json");
         std::fs::write(&old_legacy, "{}").unwrap();
         let eight_days = SystemTime::now() + std::time::Duration::from_secs(8 * 24 * 60 * 60);
@@ -3034,7 +3049,7 @@ mod tests {
             old_legacy.exists(),
             "ancient legacy entry was reaped without the ownership marker"
         );
-        assert!(own.exists(), "own pid subdir was reaped");
+        assert!(!recycled.exists(), "recycled own-pid subdir was not reaped");
     }
 
     /// At the real now, the same entries are all fresh and stay.
