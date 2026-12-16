@@ -152,10 +152,7 @@ fn resolve_test_tmp_root() -> (std::path::PathBuf, bool) {
 /// pin the trust and fallback rules without pointing
 /// `CARGO_TARGET_DIR` at a fixture.
 fn resolve_test_tmp_root_for(worktree: &Path) -> (std::path::PathBuf, bool) {
-    if existing_ancestors_are_real_dirs(worktree)
-        && dir_is_writable(worktree)
-        && is_trusted_test_tmp_root(worktree)
-    {
+    if worktree_root_is_usable(worktree) {
         return (worktree.to_path_buf(), true);
     }
     let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
@@ -170,21 +167,74 @@ fn resolve_test_tmp_root_for(worktree: &Path) -> (std::path::PathBuf, bool) {
     );
 }
 
+/// Whether the worktree root can be the trusted test-temp root:
+/// it must be creatable through verified handles and writable, with
+/// no symlinked component. Unix creates it through the anchored
+/// walk (`create_verified_dir`), so an ancestor swapped to a link
+/// between the check and the creation cannot redirect the creation;
+/// other platforms keep the check-then-create order, with the
+/// post-creation trust check failing closed.
+fn worktree_root_is_usable(worktree: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(fd) = create_verified_dir(worktree) else {
+            return false;
+        };
+        dir_is_writable_at(&fd) && is_trusted_test_tmp_root(worktree)
+    }
+    #[cfg(not(unix))]
+    {
+        let existed = worktree.exists();
+        let usable = existing_ancestors_are_real_dirs(worktree)
+            && dir_is_writable(worktree)
+            && is_trusted_test_tmp_root(worktree);
+        if !usable && !existed {
+            // We created the dir but it is not trusted (an ancestor
+            // was swapped to a link between the check and the
+            // creation): remove the stray empty dir instead of
+            // leaving it in the linked tree. Only an empty dir is
+            // removed, so a raced creation by another process loses
+            // nothing.
+            if std::fs::read_dir(worktree)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_dir(worktree);
+            }
+        }
+        usable
+    }
+}
+
 /// The shared system-temp fallback base: the fallback dir when its
 /// ancestors are real directories, else the system temp dir itself.
-/// The ancestor check gates creating the fallback dir, but an
-/// already-existing fallback through a symlinked parent would still
-/// be used as the base — and the own dir created inside the linked
-/// tree — so a refused fallback falls through to the system temp dir
-/// instead.
+/// The ancestor check gates creating the fallback dir, and the
+/// created dir is re-verified afterwards: an ancestor swapped to a
+/// link between the check and the creation would have made the dir
+/// inside the linked tree, so an unverified fallback falls through
+/// to the system temp dir instead of being used as the base.
 fn test_tmp_fallback_base(fallback: &Path) -> std::path::PathBuf {
     let system_temp = std::env::temp_dir();
     if existing_ancestors_are_real_dirs(fallback) {
+        let existed = fallback.exists();
         let _ = std::fs::create_dir_all(fallback);
-        fallback.to_path_buf()
-    } else {
-        system_temp
+        if is_trusted_test_tmp_root(fallback) {
+            return fallback.to_path_buf();
+        }
+        if !existed {
+            // We created the dir but it is not trusted (an ancestor
+            // was swapped to a link between the check and the
+            // creation): remove the stray empty dir instead of
+            // leaving it in the linked tree.
+            if std::fs::read_dir(fallback)
+                .map(|mut entries| entries.next().is_none())
+                .unwrap_or(false)
+            {
+                let _ = std::fs::remove_dir(fallback);
+            }
+        }
     }
+    system_temp
 }
 
 /// Whether every component of `path` that already exists is a real
@@ -286,6 +336,32 @@ fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<()> {
         .create_new(true)
         .open(dir.join(TEST_TMP_OWNERSHIP_LOCK))?;
     file.try_lock_exclusive()?;
+    hold_test_tmp_lock(dir, file)?;
+    match std::fs::File::create_new(dir.join(TEST_TMP_OWNERSHIP_MARKER)) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // The marker already exists: only a regular file proves
+            // ownership — a symlink at the name must not be trusted.
+            let meta = std::fs::symlink_metadata(dir.join(TEST_TMP_OWNERSHIP_MARKER))?;
+            if meta.is_file() {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "test temp ownership marker is not a regular file",
+                ))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Keep a flocked ownership lock for the process: the held lock is
+/// the liveness proof the stale sweep trusts, and a directory whose
+/// lock is held is never reaped while the owner runs. Entries for
+/// directories that no longer exist are pruned, so the set stays
+/// bounded by the live dirs.
+fn hold_test_tmp_lock(dir: &Path, file: std::fs::File) -> std::io::Result<()> {
     match HELD_TEST_TMP_LOCKS.lock() {
         Ok(mut held) => {
             // Prune locks for dirs that are gone: the dir was
@@ -293,14 +369,181 @@ fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<()> {
             // descriptor is dead weight.
             held.retain(|(path, _)| path.exists());
             held.push((dir.to_path_buf(), file));
+            Ok(())
         }
+        Err(_) => Err(std::io::Error::other(
+            "test temp ownership lock registry is poisoned",
+        )),
+    }
+}
+
+/// Mark `dir` as a freshcrab-owned test temp dir, holding its
+/// ownership lock for the process: the marker plus a flocked lock
+/// is what lets the stale sweep reap the dir later. Fixture dirs
+/// created with `create_dir_all` call this right after creation; a
+/// leftover from a previous run — lock file present, marker
+/// missing — is completed instead of recreated, and a leftover
+/// whose lock is held by a live process fails closed, so a caller
+/// never reuses a live directory.
+pub fn test_tmp_mark_owned(dir: &Path) -> std::io::Result<()> {
+    let already_held = match HELD_TEST_TMP_LOCKS.lock() {
+        Ok(held) => held.iter().any(|(path, _)| path == dir),
         Err(_) => {
             return Err(std::io::Error::other(
                 "test temp ownership lock registry is poisoned",
             ));
         }
+    };
+    if already_held {
+        return Ok(());
     }
-    std::fs::File::create_new(dir.join(TEST_TMP_OWNERSHIP_MARKER)).map(|_| ())
+    match mark_test_tmp_dir_owned_locked(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => complete_leftover_marking(dir),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove the ownership marker and lock file from `dir`: the
+/// teardown counterpart to `test_tmp_mark_owned`, for tests that
+/// remove a marked directory mid-test to simulate it being gone —
+/// `remove_dir` refuses a directory that still holds the marker
+/// and the lock. Best-effort: a missing file is not an error. The
+/// held lock stays held for the process (the directory is being
+/// removed anyway) and is pruned when the next directory is marked.
+pub fn test_tmp_unmark_owned(dir: &Path) {
+    #[cfg(unix)]
+    {
+        // Remove through an opened handle, not by path: a directory
+        // swapped in at the name between the call and the removal
+        // must not lose its own marker and lock.
+        if let Some(dirfd) = open_verified_dir(dir) {
+            let _ = rustix::fs::unlinkat(
+                &dirfd,
+                TEST_TMP_OWNERSHIP_MARKER,
+                rustix::fs::AtFlags::empty(),
+            );
+            let _ = rustix::fs::unlinkat(
+                &dirfd,
+                TEST_TMP_OWNERSHIP_LOCK,
+                rustix::fs::AtFlags::empty(),
+            );
+            return;
+        }
+    }
+    let _ = std::fs::remove_file(dir.join(TEST_TMP_OWNERSHIP_MARKER));
+    let _ = std::fs::remove_file(dir.join(TEST_TMP_OWNERSHIP_LOCK));
+}
+
+/// Complete the marking of a leftover directory whose lock file
+/// already exists: take the lock (a held lock fails closed — the
+/// owner lives), then ensure the marker. Unix opens the directory
+/// without following a link and works through the handle, so a
+/// swapped ancestor cannot redirect the lock or the marker.
+#[cfg(unix)]
+fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
+    // Open through the verified walk, not a single NOFOLLOW open:
+    // NOFOLLOW covers only the final component, so a swapped
+    // intermediate ancestor would redirect the lock and the marker.
+    let Some(dirfd) = open_verified_dir(dir) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "test temp directory is not a verified directory",
+        ));
+    };
+    let file = match acquire_test_tmp_ownership_lock_at(&dirfd) {
+        TestTmpLock::Acquired(file) => file,
+        TestTmpLock::Absent => {
+            // No lock file: create it through the handle and take
+            // the flock — a raced symlink makes the create fail
+            // and the marking fail closed.
+            let fd = rustix::fs::openat(
+                &dirfd,
+                TEST_TMP_OWNERSHIP_LOCK,
+                rustix::fs::OFlags::RDWR
+                    | rustix::fs::OFlags::CREATE
+                    | rustix::fs::OFlags::EXCL
+                    | rustix::fs::OFlags::NOFOLLOW
+                    | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::from_bits_truncate(0o666),
+            )?;
+            let file = std::fs::File::from(fd);
+            file.try_lock_exclusive()?;
+            file
+        }
+        TestTmpLock::Held => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "test temp directory is owned by a live process",
+            ));
+        }
+    };
+    hold_test_tmp_lock(dir, file)?;
+    match rustix::fs::openat(
+        &dirfd,
+        TEST_TMP_OWNERSHIP_MARKER,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::EXCL
+            | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::from_bits_truncate(0o666),
+    ) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if marker_is_regular_file_at(&dirfd) {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "test temp ownership marker is not a regular file",
+                ))
+            }
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Complete the marking of a leftover directory whose lock file
+/// already exists: take the lock (a held lock fails closed — the
+/// owner lives), then ensure the marker. Directory handles are
+/// unavailable here, so the lock and the marker are checked by
+/// name; the lock is proven a regular file before opening.
+#[cfg(not(unix))]
+fn complete_leftover_marking(dir: &Path) -> std::io::Result<()> {
+    let file = match acquire_test_tmp_ownership_lock(dir) {
+        TestTmpLock::Acquired(file) => file,
+        TestTmpLock::Absent => {
+            let lock_path = dir.join(TEST_TMP_OWNERSHIP_LOCK);
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&lock_path)?;
+            file.try_lock_exclusive()?;
+            file
+        }
+        TestTmpLock::Held => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "test temp directory is owned by a live process",
+            ));
+        }
+    };
+    hold_test_tmp_lock(dir, file)?;
+    match std::fs::File::create_new(dir.join(TEST_TMP_OWNERSHIP_MARKER)) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            if dir_is_freshcrab_owned(dir) {
+                Ok(())
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "test temp ownership marker is not a regular file",
+                ))
+            }
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether `dir` carries the ownership marker as a regular file:
@@ -335,10 +578,20 @@ enum TestTmpLock {
 /// has not finished, never a legacy dir.
 #[cfg(not(unix))]
 fn acquire_test_tmp_ownership_lock(dir: &Path) -> TestTmpLock {
+    let lock_path = dir.join(TEST_TMP_OWNERSHIP_LOCK);
+    // Without NOFOLLOW, a symlink at the name would redirect the
+    // flock to an unrelated inode: refuse a non-regular lock file
+    // before opening it, and fail closed to Held.
+    match std::fs::symlink_metadata(&lock_path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return TestTmpLock::Held,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TestTmpLock::Absent,
+        Err(_) => return TestTmpLock::Held,
+    }
     let file = match std::fs::OpenOptions::new()
         .read(true)
         .write(true)
-        .open(dir.join(TEST_TMP_OWNERSHIP_LOCK))
+        .open(&lock_path)
     {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TestTmpLock::Absent,
@@ -354,46 +607,183 @@ fn acquire_test_tmp_ownership_lock(dir: &Path) -> TestTmpLock {
 /// through the handle: exclusive acquisition proves the owner is
 /// gone, a held lock proves it lives. Anything unprovable fails
 /// closed to `Held` — and a missing lock file fails closed too, for
-/// the same reason as the path version.
+/// the same reason as the path version. The lock file is opened
+/// without following a link and proven a regular file: a symlink at
+/// the name would redirect the flock to an unrelated inode, and
+/// the acquired "ownership" would prove nothing about this
+/// directory.
 #[cfg(unix)]
 fn acquire_test_tmp_ownership_lock_at(dirfd: &rustix::fd::OwnedFd) -> TestTmpLock {
     let file = match rustix::fs::openat(
         dirfd,
         TEST_TMP_OWNERSHIP_LOCK,
-        rustix::fs::OFlags::RDWR,
+        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::NOFOLLOW,
         rustix::fs::Mode::empty(),
     ) {
         Ok(fd) => std::fs::File::from(fd),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return TestTmpLock::Absent,
         Err(_) => return TestTmpLock::Held,
     };
+    match file.metadata() {
+        Ok(meta) if meta.is_file() => {}
+        _ => return TestTmpLock::Held,
+    }
     match file.try_lock_exclusive() {
         Ok(()) => TestTmpLock::Acquired(file),
         Err(_) => TestTmpLock::Held,
     }
 }
 
-/// Open `root` as a verified directory handle: the final component
-/// is opened without following a link, and the handle is proven to
-/// be the directory the path names — the path is re-statted after
-/// the open and must name the same inode. The caller checks the
-/// whole path for symlinked components first
-/// (`is_trusted_test_tmp_root`); this closes the window between
-/// that check and the open for the final component, and every later
-/// step works through the handle, so an ancestor replaced after the
-/// open cannot redirect the listing or the removal.
+/// Split `path` into its base handle and its components: an
+/// absolute path starts at `/`, a relative one at the current
+/// directory. The root and `.` components carry no directory of
+/// their own and are skipped; `..` is passed through as a name,
+/// which is safe — it resolves against a verified parent, never
+/// through a link.
 #[cfg(unix)]
-fn open_verified_dir(root: &Path) -> Option<rustix::fd::OwnedFd> {
-    let fd = rustix::fs::openat(
-        rustix::fs::CWD,
-        root,
-        rustix::fs::OFlags::RDONLY
+fn open_path_base_and_components(
+    path: &Path,
+) -> Option<(rustix::fd::OwnedFd, Vec<std::ffi::CString>)> {
+    let mut components = Vec::new();
+    let mut absolute = false;
+    for component in path.components() {
+        match component {
+            std::path::Component::RootDir => absolute = true,
+            std::path::Component::CurDir => {}
+            std::path::Component::Normal(name) => {
+                use std::os::unix::ffi::OsStrExt;
+                components.push(std::ffi::CString::new(name.as_bytes()).ok()?);
+            }
+            std::path::Component::ParentDir => {
+                components.push(std::ffi::CString::new("..").ok()?);
+            }
+            std::path::Component::Prefix(_) => return None,
+        }
+    }
+    let base = if absolute {
+        rustix::fs::open(
+            "/",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .ok()?
+    } else {
+        rustix::fs::open(
+            ".",
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .ok()?
+    };
+    Some((base, components))
+}
+
+/// Open the components of a path one by one from `base`, never
+/// following a link: each component is opened with NOFOLLOW and
+/// must be a directory, so a symlinked component anywhere on the
+/// path — not just the final one — refuses the open. When
+/// `create_missing` is set, a missing component is created with
+/// `mkdirat` under its verified parent and then opened; without
+/// it, a missing component refuses the open. The returned handle
+/// names exactly the directory the path names, so later steps work
+/// through the handle and an ancestor replaced after the open
+/// cannot redirect them.
+#[cfg(unix)]
+fn open_path_components(
+    base: &rustix::fd::OwnedFd,
+    components: &[std::ffi::CString],
+    create_missing: bool,
+) -> Option<rustix::fd::OwnedFd> {
+    let mut dir = base.try_clone().ok()?;
+    for component in components {
+        let flags = rustix::fs::OFlags::RDONLY
             | rustix::fs::OFlags::DIRECTORY
             | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC;
+        let next = match rustix::fs::openat(
+            &dir,
+            component.as_c_str(),
+            flags,
+            rustix::fs::Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(e) if create_missing && e.kind() == std::io::ErrorKind::NotFound => {
+                rustix::fs::mkdirat(
+                    &dir,
+                    component.as_c_str(),
+                    rustix::fs::Mode::from_bits_truncate(0o777),
+                )
+                .ok()?;
+                rustix::fs::openat(&dir, component.as_c_str(), flags, rustix::fs::Mode::empty())
+                    .ok()?
+            }
+            Err(_) => return None,
+        };
+        dir = next;
+    }
+    Some(dir)
+}
+
+/// Create `path` (and any missing parents) through verified
+/// handles, then open it: every component is opened without
+/// following a link and missing ones are created under their
+/// verified parent, so `create_dir_all` can never create through a
+/// symlinked ancestor swapped in between the check and the
+/// creation. Returns the opened handle; the caller drops it — the
+/// directory persists.
+#[cfg(unix)]
+fn create_verified_dir(path: &Path) -> Option<rustix::fd::OwnedFd> {
+    let (base, components) = open_path_base_and_components(path)?;
+    open_path_components(&base, &components, true)
+}
+
+/// Whether new files can be created under the directory `dirfd`
+/// names: a probe file is created through the handle and removed
+/// right after, so the probe cannot be redirected by a path swap.
+#[cfg(unix)]
+fn dir_is_writable_at(dirfd: &rustix::fd::OwnedFd) -> bool {
+    let probe = format!(
+        ".writability-probe-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let Ok(name) = std::ffi::CString::new(probe.as_str()) else {
+        return false;
+    };
+    let Ok(file) = rustix::fs::openat(
+        dirfd,
+        name.as_c_str(),
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::EXCL
             | rustix::fs::OFlags::CLOEXEC,
-        rustix::fs::Mode::empty(),
-    )
-    .ok()?;
+        rustix::fs::Mode::from_bits_truncate(0o666),
+    ) else {
+        return false;
+    };
+    drop(file);
+    rustix::fs::unlinkat(dirfd, name.as_c_str(), rustix::fs::AtFlags::empty()).is_ok()
+}
+
+/// Open `root` as a verified directory handle, walking every
+/// component from a trusted descriptor: each ancestor is opened
+/// without following a link, so a symlinked ancestor anywhere on
+/// the path refuses the open — the old final-component-only
+/// NOFOLLOW could not see one. The handle is proven to be the
+/// directory the path names (device/inode re-stat) and the whole
+/// path is re-checked for symlinked components, so a component
+/// swapped in after the walk is seen, not swept.
+#[cfg(unix)]
+fn open_verified_dir(root: &Path) -> Option<rustix::fd::OwnedFd> {
+    let (base, components) = open_path_base_and_components(root)?;
+    let fd = open_path_components(&base, &components, false)?;
     if !dir_fd_matches_path(&fd, root) {
         return None;
     }
@@ -574,9 +964,21 @@ fn sweep_stale_test_tmp_at(
             && entry_is_reapable(&entry_fd, pid, our_pid, now, reap_grace, pid_dir_max_age);
         if reapable {
             // Re-verify ownership immediately before removal, so a
-            // marker swapped in between is seen, not swept.
-            if marker_is_regular_file_at(&entry_fd) {
-                remove_tree_contents_at(&entry_fd);
+            // marker swapped in between is seen, not swept; empty
+            // the directory — the marker and the lock go last, so a
+            // failed removal leaves them in place for a later sweep
+            // to retry — and only unlink the entry itself when the
+            // emptying succeeded and the entry is still the
+            // directory just verified.
+            // Verify the identity before emptying, as well as after:
+            // a directory swapped in at the name between the
+            // reapable check and the emptying must not have its
+            // contents removed before the post-check sees it.
+            if marker_is_regular_file_at(&entry_fd)
+                && dir_fd_matches_name_at(&root_fd, name.as_c_str(), &entry_fd)
+                && remove_tree_contents_at(&entry_fd)
+                && dir_fd_matches_name_at(&root_fd, name.as_c_str(), &entry_fd)
+            {
                 let _ =
                     rustix::fs::unlinkat(&root_fd, name.as_c_str(), rustix::fs::AtFlags::REMOVEDIR);
             }
@@ -601,6 +1003,31 @@ fn marker_is_regular_file_at(dirfd: &rustix::fd::OwnedFd) -> bool {
         )
     })
     .unwrap_or(false)
+}
+
+/// Whether the directory `fd` names is still the entry `name`
+/// under `parent_fd`: the device and inode of the name (read
+/// without following a link) must match the handle, so a directory
+/// swapped in at the same name between the check and the removal
+/// is seen, not removed.
+#[cfg(unix)]
+fn dir_fd_matches_name_at(
+    parent_fd: &rustix::fd::OwnedFd,
+    name: &std::ffi::CStr,
+    fd: &rustix::fd::OwnedFd,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = rustix::fs::statat(parent_fd, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+    else {
+        return false;
+    };
+    let Ok(clone) = fd.try_clone() else {
+        return false;
+    };
+    let Ok(fmeta) = std::fs::File::from(clone).metadata() else {
+        return false;
+    };
+    meta.st_dev == fmeta.dev() && meta.st_ino == fmeta.ino()
 }
 
 /// Whether the directory `dirfd` names is reapable right now, once
@@ -652,204 +1079,155 @@ fn entry_is_reapable(
     }
 }
 
-/// Remove every entry inside the directory `dirfd` names, through
-/// the handle: subdirectories are opened without following links
-/// and emptied first, files and links are unlinked by name from
-/// their parent handle. The caller only ever passes a real
-/// directory it positively identified as ours, so this never
-/// follows a link. Best-effort: failures are ignored, so a partial
-/// removal leaves the rest for a later sweep.
+/// Remove one entry inside the directory `dirfd` names, through
+/// the handle, and report whether it is gone: a directory is
+/// opened without following a link, emptied first, proven still
+/// the entry just emptied, and only then unlinked; a file is
+/// opened without following a link and proven still the file just
+/// statted before it is unlinked. A failure anywhere leaves the
+/// entry in place and reports false, so the caller keeps the
+/// marker and the lock for a later sweep to retry.
 #[cfg(unix)]
-fn remove_tree_contents_at(dirfd: &rustix::fd::OwnedFd) {
-    let Ok(mut dir) = rustix::fs::Dir::read_from(dirfd) else {
-        return;
+fn remove_tree_entry_at(dirfd: &rustix::fd::OwnedFd, name: &std::ffi::CString) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = rustix::fs::statat(
+        dirfd,
+        name.as_c_str(),
+        rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+    ) else {
+        return false;
     };
-    // Collect the names first: entries are removed as they are
-    // processed, and removing during a directory read can skip
-    // entries the cursor has not reached yet.
-    let mut names: Vec<std::ffi::CString> = Vec::new();
-    while let Some(entry) = dir.read() {
-        let Ok(entry) = entry else {
-            continue;
-        };
-        let name = entry.file_name();
-        if name.to_bytes() == b"." || name.to_bytes() == b".." {
-            continue;
-        }
-        names.push(name.to_owned());
-    }
-    drop(dir);
-    for name in &names {
-        let Ok(meta) = rustix::fs::statat(
+    if matches!(
+        rustix::fs::FileType::from_raw_mode(meta.st_mode),
+        rustix::fs::FileType::Directory
+    ) {
+        let Ok(child) = rustix::fs::openat(
             dirfd,
             name.as_c_str(),
-            rustix::fs::AtFlags::SYMLINK_NOFOLLOW,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
         ) else {
-            continue;
+            return false;
         };
-        if matches!(
-            rustix::fs::FileType::from_raw_mode(meta.st_mode),
-            rustix::fs::FileType::Directory
-        ) {
-            if let Ok(child) = rustix::fs::openat(
-                dirfd,
-                name.as_c_str(),
-                rustix::fs::OFlags::RDONLY
-                    | rustix::fs::OFlags::DIRECTORY
-                    | rustix::fs::OFlags::NOFOLLOW
-                    | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            ) {
-                remove_tree_contents_at(&child);
-                let _ =
-                    rustix::fs::unlinkat(dirfd, name.as_c_str(), rustix::fs::AtFlags::REMOVEDIR);
+        if !remove_tree_contents_at(&child) {
+            return false;
+        }
+        if !dir_fd_matches_name_at(dirfd, name.as_c_str(), &child) {
+            return false;
+        }
+        rustix::fs::unlinkat(dirfd, name.as_c_str(), rustix::fs::AtFlags::REMOVEDIR).is_ok()
+    } else {
+        let Ok(file) = rustix::fs::openat(
+            dirfd,
+            name.as_c_str(),
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        ) else {
+            return false;
+        };
+        let Ok(fmeta) = std::fs::File::from(file).metadata() else {
+            return false;
+        };
+        if meta.st_dev != fmeta.dev() || meta.st_ino != fmeta.ino() {
+            return false;
+        }
+        rustix::fs::unlinkat(dirfd, name.as_c_str(), rustix::fs::AtFlags::empty()).is_ok()
+    }
+}
+
+/// Remove every entry inside the directory `dirfd` names, through
+/// the handle, and report whether the directory is now empty:
+/// subdirectories are opened without following links and emptied
+/// first, files and links are unlinked by name from their parent
+/// handle, and every removal is identity-checked (see
+/// `remove_tree_entry_at`). The caller only ever passes a real
+/// directory it positively identified as ours, so this never
+/// follows a link. The marker and the lock go last: a failed
+/// removal must leave them in place, so a later sweep sees a
+/// marked, locked directory and can retry instead of an unmarked
+/// one it will never touch again.
+#[cfg(unix)]
+fn remove_tree_contents_at(dirfd: &rustix::fd::OwnedFd) -> bool {
+    // Re-list before the marker and the lock go: an entry added
+    // concurrently after a listing would otherwise leave a
+    // non-empty directory whose marker and lock are already gone,
+    // so the caller can never retry it. The loop re-lists until a
+    // pass finds nothing but the marker and the lock; the ownership
+    // model excludes a live writer, so the loop terminates, and the
+    // pass cap fails closed if it ever does not.
+    for _ in 0..16 {
+        let Ok(mut dir) = rustix::fs::Dir::read_from(dirfd) else {
+            return false;
+        };
+        // Collect the names first: entries are removed as they are
+        // processed, and removing during a directory read can skip
+        // entries the cursor has not reached yet.
+        let mut names: Vec<std::ffi::CString> = Vec::new();
+        while let Some(entry) = dir.read() {
+            let Ok(entry) = entry else {
+                continue;
+            };
+            let name = entry.file_name();
+            if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                continue;
             }
-        } else {
-            let _ = rustix::fs::unlinkat(dirfd, name.as_c_str(), rustix::fs::AtFlags::empty());
+            names.push(name.to_owned());
+        }
+        drop(dir);
+        let mut deferred = Vec::new();
+        let mut found = false;
+        for name in &names {
+            if name.to_bytes() == TEST_TMP_OWNERSHIP_MARKER.as_bytes()
+                || name.to_bytes() == TEST_TMP_OWNERSHIP_LOCK.as_bytes()
+            {
+                deferred.push(name);
+                continue;
+            }
+            found = true;
+            if !remove_tree_entry_at(dirfd, name) {
+                return false;
+            }
+        }
+        if !found {
+            // A fresh listing proved nothing but the marker and the
+            // lock remain, so removing them cannot strand a
+            // non-empty directory.
+            for name in deferred {
+                if !remove_tree_entry_at(dirfd, name) {
+                    return false;
+                }
+            }
+            return true;
         }
     }
+    false
 }
 
 /// The sweep with an explicit clock and thresholds, so tests can pin
 /// the rules without waiting out the grace or aging entries.
 /// Non-Unix: directory handles are unavailable, so the listing and
-/// the removal re-resolve the path — the same marker, lock, pid and
-/// age rules apply, but an ancestor replaced mid-sweep is not
-/// anchored out the way the Unix handle version anchors it.
+/// the removal would re-resolve paths — an ancestor replaced
+/// mid-sweep could redirect either. Destructive cleanup is skipped
+/// where confinement is unavailable: stale directories are left
+/// for the operator or a Unix run to reap.
 #[cfg(not(unix))]
 fn sweep_stale_test_tmp_at(
-    root: &Path,
-    now: SystemTime,
-    reap_grace: std::time::Duration,
-    pid_dir_max_age: std::time::Duration,
+    _root: &Path,
+    _now: SystemTime,
+    _reap_grace: std::time::Duration,
+    _pid_dir_max_age: std::time::Duration,
 ) {
-    // The root itself is the ownership boundary: a symlinked
-    // component anywhere on its path would make read_dir list
-    // another tree, so refuse an unverified root outright.
-    if !is_trusted_test_tmp_root(root) {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return;
-    };
-    let our_pid = std::process::id();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            continue;
-        };
-        // Only real directories are ever removed: a file, or a
-        // symlink to a directory, is left alone — the sweep never
-        // follows a link.
-        if !meta.is_dir() {
-            continue;
-        }
-        // Positive ownership first: a name or an age alone never
-        // qualifies a directory — only the marker freshcrab wrote
-        // at creation proves it is ours. A numeric prefix, a legacy
-        // name, a foreign dir: all left alone.
-        if !dir_is_freshcrab_owned(&path) {
-            continue;
-        }
-        // The ownership lock is the liveness proof, and exclusive
-        // acquisition is required before reaping: a live owner holds
-        // it for the run, so a held lock vetoes the reap whatever
-        // the pid probe or the age says. A marked directory with no
-        // lock file is left alone too. The acquired lock stays open
-        // until after the removal below.
-        let _lock = match acquire_test_tmp_ownership_lock(&path) {
-            TestTmpLock::Acquired(file) => Some(file),
-            TestTmpLock::Held | TestTmpLock::Absent => continue,
-        };
-        // A test temp dir is named by tempfile (`tmp` plus random
-        // characters) and carries no pid, so the pid rules below
-        // only fire for a dir whose name happens to start with a
-        // pid: the pid is parsed from the name head, and a marked
-        // dir whose name carries no pid has no owner to probe — only
-        // the age backstop reaps it.
-        let pid = entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.split('-').next())
-            .and_then(|head| head.parse::<u32>().ok());
-        let reapable = match pid {
-            Some(pid) => {
-                // Two evaluations: the first decides, the second —
-                // immediately before removal — re-probes liveness
-                // and re-stats the mtime, so a pid recycled, or a
-                // live owner writing, in between is seen, not swept.
-                pid_subdir_is_reapable(&path, pid, our_pid, now, reap_grace, pid_dir_max_age)
-                    && pid_subdir_is_reapable(&path, pid, our_pid, now, reap_grace, pid_dir_max_age)
-            }
-            None => dir_is_older_than(&path, now, pid_dir_max_age),
-        };
-        if reapable {
-            // Re-verify ownership immediately before removal, so a
-            // marker swapped in between is seen, not swept.
-            if dir_is_freshcrab_owned(&path) {
-                let _ = remove_test_tmp_entry(&path);
-            }
-        }
-    }
-}
-
-/// Whether `dir`'s mtime is older than `max_age` at `now`: a fresh
-/// stat, so the age is read at decision time, not listing time. A
-/// future mtime reads as fresh: the dir is kept, never reaped on a
-/// clock the sweep cannot trust.
-#[cfg(not(unix))]
-fn dir_is_older_than(dir: &Path, now: SystemTime, max_age: std::time::Duration) -> bool {
-    std::fs::symlink_metadata(dir)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|age| age > max_age)
-}
-
-/// Whether a pid subdir is reapable right now, once the caller has
-/// taken its ownership lock: past the recycling grace with a dead
-/// pid, or older than any test process can live, pid or no pid. The
-/// lock already proves the creator dead, so a live pid here is a
-/// recycled one. The caller evaluates this twice — once to decide,
-/// once immediately before removal — so a pid recycled, or a live
-/// owner writing, between the two is seen, not swept.
-#[cfg(not(unix))]
-fn pid_subdir_is_reapable(
-    path: &Path,
-    pid: u32,
-    our_pid: u32,
-    now: SystemTime,
-    reap_grace: std::time::Duration,
-    pid_dir_max_age: std::time::Duration,
-) -> bool {
-    if pid == our_pid {
-        return false;
-    }
-    let Some(age) = std::fs::symlink_metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-    else {
-        return false;
-    };
-    (!pid_is_alive(pid) && age > reap_grace) || age > pid_dir_max_age
-}
-
-/// Remove one swept entry: a directory tree. The caller only ever
-/// passes a real directory it positively identified as ours, so this
-/// never follows a link.
-#[cfg(not(unix))]
-fn remove_test_tmp_entry(path: &Path) -> std::io::Result<()> {
-    std::fs::remove_dir_all(path)
 }
 
 /// Whether a pid names a live process. Unix only: the existence
 /// probe (`kill(pid, 0)` via rustix), where "no such process" is
 /// dead and anything else — including "no permission" — is alive.
-/// Anywhere else, or on any unexpected error, assume alive: the
-/// sweep then only reaps a subdir by pid when the pid is gone. The
-/// 7-day age rule can still reap one whose pid answers (a recycled
-/// pid).
+/// On any unexpected error, assume alive: the sweep then only
+/// reaps a subdir by pid when the pid is gone. The 7-day age rule
+/// can still reap one whose pid answers (a recycled pid).
 #[cfg(unix)]
 fn pid_is_alive(pid: u32) -> bool {
     let Ok(pid) = i32::try_from(pid) else {
@@ -866,18 +1244,29 @@ fn pid_is_alive(pid: u32) -> bool {
     }
 }
 
-#[cfg(not(unix))]
-fn pid_is_alive(_pid: u32) -> bool {
-    true
+/// The cargo target dir for this checkout: `CARGO_TARGET_DIR` when
+/// cargo builds elsewhere, else `target/` under the crate root. A
+/// relative value is resolved against the crate root, and an
+/// existing dir is canonicalized, so the root is always named by
+/// an absolute path with no symlinked component.
+fn cargo_target_dir() -> std::path::PathBuf {
+    cargo_target_dir_from(std::env::var_os("CARGO_TARGET_DIR"))
 }
 
-/// The cargo target dir for this checkout: `CARGO_TARGET_DIR` when
-/// cargo builds elsewhere, else `target/` under the crate root.
-fn cargo_target_dir() -> std::path::PathBuf {
-    std::env::var_os("CARGO_TARGET_DIR")
-        .filter(|v| !v.is_empty())
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target"))
+fn cargo_target_dir_from(value: Option<std::ffi::OsString>) -> std::path::PathBuf {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    match value.filter(|v| !v.is_empty()) {
+        Some(v) => {
+            let path = std::path::PathBuf::from(v);
+            let absolute = if path.is_absolute() {
+                path
+            } else {
+                manifest.join(path)
+            };
+            std::fs::canonicalize(&absolute).unwrap_or(absolute)
+        }
+        None => manifest.join("target"),
+    }
 }
 
 /// Whether new files can be created under `dir`: creating the dir
