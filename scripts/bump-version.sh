@@ -228,8 +228,19 @@ if [ -s "$stale_tmp" ]; then
   # of each matching line: any other occurrence of the old version on
   # the same line is still stale. A suffixed tag (`:v<old>-rc1`,
   # `:v<old>_extra`) is not an exact reference and still fails.
+  # The mid-line expression runs twice, and the duplication is the
+  # fix, not an accident: the expression consumes the character
+  # after the tag, so two exact tags separated by a single character
+  # share it — the first match eats the separator and the second tag
+  # loses its left boundary, so one pass leaves it behind (and with
+  # three tags, the middle one). The first pass strips the tags at
+  # odd positions in such a run and re-emits both boundary characters
+  # of each, so every tag left behind is flanked by boundary
+  # characters again and the second pass strips those — two passes
+  # cover a run of any length.
   stale_filtered_tmp=$(mktemp)
   sed -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$old_re\$|\\1|g" \
+      -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$old_re\\([^A-Za-z0-9_.-]\\)|\\1\\2|g" \
       -e "s|\\([^A-Za-z0-9_.-]\\)ghcr\\.io/geckonia/freshcrab:v$old_re\\([^A-Za-z0-9_.-]\\)|\\1\\2|g" \
       "$docs_tmp" >"$stale_filtered_tmp"
   # The re-test grep is fail-closed like the git grep above: only
