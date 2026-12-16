@@ -372,8 +372,10 @@ flowchart TD
   collectors.
 - Budgets already enforced, per component (not observer-enforced):
   the dispatcher concurrency limit, the daily SR cap
-  (`daily_sr_cap`, config), Repology pacing (1 request/second),
-  the queue lock (one writer at a time). The observer's budget
+  (`daily_sr_cap`, config), Repology rate limiting (1
+  request/second, 500/day cap, 429 block for the rest of the
+  day, daily dump fallback — see the Collectors table), the
+  queue lock (one writer at a time). The observer's budget
   values are per-lab config, default unlimited.
 - Exhaustion: when the token budget is out, the daemon finishes: it
   stops processing and exits. An in-flight unit is never
@@ -823,7 +825,7 @@ in-progress items, and the reconciliation state for parked items.
 
 | Priority | Collector | What it gives |
 |---|---|---|
-| 1 (primary) | **Repology** (repology.org) | Newest version across hundreds of distros and upstreams, JSON API (`GET /api/v1/project/<name>`). Statuses: newest, devel, unique, outdated, legacy, rolling, noscheme, incorrect, untrusted, ignored. Rate limit 1 request/second — the collector paces itself. |
+| 1 (primary) | **Repology** (repology.org) | Newest version across hundreds of distros and upstreams, JSON API (`GET /api/v1/project/<name>`). Statuses: newest, devel, unique, outdated, legacy, rolling, noscheme, incorrect, untrusted, ignored. Rate limit 1 request/second, 500 requests/day (our own margin under the ~1000/day block threshold third-party configs report — the official terms state no daily number), 429 blocks the API for the rest of the day; all enforced by a shared limiter in the client, never by callers. When the API is unavailable, capped, or blocked, the daily database dump answers instead: `repology-database-dump-latest.sql.zst` from dumps.repology.org, streamed and parsed (never restored to PostgreSQL), one download and one scan per day. |
 | 2 | **Anitya / release-monitoring.org** | Upstream releases (GitHub, GitLab, PyPI, ...), JSON API (`GET /api/v2/projects/?name=<name>`). |
 | 3 | **PyPI JSON API** | `https://pypi.org/pypi/<name>/json`, for Python packages only. |
 | 4 (signal) | **Distrowatch** | A secondary signal only — it confirms a version only with another source. |

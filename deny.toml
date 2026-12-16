@@ -18,6 +18,8 @@ allow = [
     "Apache-2.0",
     # One transitive crate is licensed this way.
     "Apache-2.0 WITH LLVM-exception",
+    # zstd-sys is dual-licensed BSD-3-Clause AND BSD-2-Clause.
+    "BSD-2-Clause",
     "BSD-3-Clause",
     "CDLA-Permissive-2.0",
     "ISC",

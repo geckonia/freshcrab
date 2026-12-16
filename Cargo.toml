@@ -8,7 +8,7 @@ edition = "2021"
 rust-version = "1.99.1"
 description = "Automatic updater and validator for openSUSE Tumbleweed/Factory"
 license = "Apache-2.0"
-repository = "https://github.com/scarabeusiv/freshcrab"
+repository = "https://github.com/geckonia/freshcrab"
 
 [lib]
 name = "freshcrab"
@@ -54,6 +54,10 @@ sandogasa-rpmvercmp = "0.29"
 sha2 = "0.11"
 # Base64 for the HTTP Basic auth header.
 base64 = "0.23"
+# zstd streaming decompression for the Repology database dump fallback
+# (src/collectors/repology_dump.rs): the dump is a ~2.6 GB zstd file
+# parsed in a stream, never restored to PostgreSQL.
+zstd = "0.14"
 # Percent-encoding for URL path/query values (src/collectors/mod.rs):
 # the hand-rolled loops are replaced by the crate's encode sets
 # (2.3.2 is already in the lock via ureq; no new transitive deps).

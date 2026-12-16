@@ -1,0 +1,1485 @@
+//! Repology database dump fallback (bulk path).
+//!
+//! When the API is unavailable, capped, or blocked, the collector
+//! falls back to Repology's daily database dump instead of failing
+//! the package:
+//!
+//! * Dumps: https://dumps.repology.org/ — one complete PostgreSQL
+//!   dump per day (`repology-database-dump-latest.sql.zst`, ~2.6 GB
+//!   zstd-compressed, >10 GB restored; verified against the live
+//!   index 2026-12-16). No checksum file is published, so the
+//!   download is verified by size (against `Content-Length` /
+//!   `Content-Range`) and by the zstd stream itself, which fails
+//!   the scan on corrupt input: the decoder is consumed to EOF
+//!   after the packages block, so a corrupt tail fails the scan
+//!   instead of passing silently.
+//! * Streaming parse, not a restore: the dump is never loaded into
+//!   PostgreSQL and never held in memory whole. The `.zst` is
+//!   decoded in a stream and only the `COPY public.packages` rows
+//!   are scanned, aggregating one candidate per project (`effname`).
+//!   A full restore would need a PostgreSQL server, the
+//!   `libversion`/`trgm` extensions, and >10 GB of disk for a
+//!   lookup the daemon makes a few times a day; the stream answers
+//!   the same question with one sequential pass.
+//! * The scan is lazy and shared: the first fallback lookup in a
+//!   process triggers one download (resumable, at most once a day)
+//!   and a scan; later lookups read the in-memory map. Concurrent
+//!   cold lookups share the one download (serialized — see
+//!   `ensure_dump`) and each scan the shared file. A scan
+//!   that fails leaves the original API error standing — the dump
+//!   never converts a failed read into a wrong answer — and a
+//!   read/zstd failure drops the corrupt file and its meta when
+//!   they still belong to the generation scanned, so the next
+//!   lookup re-downloads instead of re-scanning the same broken
+//!   file for the rest of the day. A structural failure — a dump
+//!   the parser cannot use — is remembered for the generation
+//!   scanned, so later lookups in the sweep answer it without
+//!   rescanning the file; a replacement retries the scan. A resume records the
+//!   served dump identity with the partial file and restarts from
+//!   zero when it changes, so a download straddling the 04:00 UTC
+//!   rollover never splices two different dumps.
+
+use crate::collectors::repology_limiter::utc_today;
+use crate::collectors::Candidate;
+use crate::http::{HttpClient, HttpError};
+use crate::version::rpmvercmp;
+use fs2::FileExt;
+use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+pub const DUMP_BASE_URL: &str = "https://dumps.repology.org";
+pub const DUMP_LATEST_FILE: &str = "repology-database-dump-latest.sql.zst";
+
+const DUMP_FILE: &str = "repology-dump.sql.zst";
+const DUMP_PART_FILE: &str = "repology-dump.sql.zst.part";
+const DUMP_META_FILE: &str = "repology-dump.json";
+
+/// Lock file beside the dump: an exclusive flock on it serializes
+/// the shared download across threads and processes.
+const DUMP_LOCK_FILE: &str = "repology-dump.lock";
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct DumpMeta {
+    date: String,
+    size: u64,
+}
+
+const DUMP_PART_META_FILE: &str = "repology-dump.sql.zst.part.json";
+
+/// The identity served with a partial download, recorded beside
+/// the `.part` file: a resume after the 04:00 UTC rollover
+/// compares it against the identity the server serves now and
+/// restarts from zero when it changes, instead of splicing two
+/// different dumps together.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct PartMeta {
+    identity: Option<String>,
+}
+
+fn read_part_meta(path: &Path) -> Option<PartMeta> {
+    let body = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+fn write_part_meta(path: &Path, identity: &Option<String>) {
+    if let Some(identity) = identity {
+        let meta = PartMeta {
+            identity: Some(identity.clone()),
+        };
+        if let Ok(body) = serde_json::to_string(&meta) {
+            let _ = std::fs::write(path, body);
+        }
+    }
+}
+
+/// A recorded identity that differs from the served one means the
+/// dump rolled over mid-download: the partial file belongs to a
+/// different dump and can never resume. Either side missing means
+/// no identity signal — the server (or a test fake) states none —
+/// so the resume proceeds as before and the scan is the backstop.
+fn identity_changed(recorded: &Option<String>, served: &Option<String>) -> bool {
+    matches!((recorded, served), (Some(a), Some(b)) if a != b)
+}
+
+/// Repology `versionclass` values, from the `packages` table
+/// (repology-updater `sql.d/schema.sql`): 1 newest, 2 outdated,
+/// 3 ignored, 4 unique, 5 devel, 6 legacy, 7 incorrect,
+/// 8 untrusted, 9 noscheme, 10 rolling. The API reports the same
+/// names as `status` strings; the dump stores the numbers.
+const VERSIONCLASS_NEWEST: i64 = 1;
+const VERSIONCLASS_OUTDATED: i64 = 2;
+const VERSIONCLASS_UNIQUE: i64 = 4;
+const VERSIONCLASS_LEGACY: i64 = 6;
+const VERSIONCLASS_ROLLING: i64 = 10;
+const RELEASE_CLASSES: &[i64] = &[
+    VERSIONCLASS_OUTDATED,
+    VERSIONCLASS_UNIQUE,
+    VERSIONCLASS_LEGACY,
+    VERSIONCLASS_ROLLING,
+];
+
+/// Column indices in the `COPY public.packages` header, resolved
+/// by name at scan time so the parser survives a column reorder or
+/// an added column in a later dump.
+struct Columns {
+    repo: usize,
+    effname: usize,
+    version: usize,
+    versionclass: usize,
+    shadow: usize,
+    total: usize,
+}
+
+#[derive(Debug)]
+struct Row {
+    repo: String,
+    effname: String,
+    version: String,
+    versionclass: i64,
+    shadow: bool,
+}
+
+/// Unescape one COPY text-format field: `\N` is NULL, `\\`, `\t`,
+/// `\n`, `\r`, `\b`, `\f`, `\v` are the escapes pg_dump emits.
+fn unescape_copy_field(field: &str) -> Option<String> {
+    if field == "\\N" {
+        return None;
+    }
+    let mut out = String::with_capacity(field.len());
+    let mut chars = field.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('t') => out.push('\t'),
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('b') => out.push('\u{8}'),
+            Some('f') => out.push('\u{c}'),
+            Some('v') => out.push('\u{b}'),
+            Some('\\') => out.push('\\'),
+            Some(other) => out.push(other),
+            None => out.push('\\'),
+        }
+    }
+    Some(out)
+}
+
+/// Parse the `COPY public.packages (cols...) FROM stdin;` header.
+/// Any other line is not the packages block. A packages header
+/// without a required column is a hard error: the dump is not
+/// what the parser expects, and guessing would invent answers.
+fn parse_copy_header(line: &str) -> Result<Option<Columns>, HttpError> {
+    let Some(rest) = line.strip_prefix("COPY ") else {
+        return Ok(None);
+    };
+    let Some((table, cols)) = rest.split_once(" (") else {
+        return Ok(None);
+    };
+    let table = table.replace('"', "");
+    if table != "public.packages" {
+        return Ok(None);
+    }
+    let Some((cols, _)) = cols.split_once(')') else {
+        return Err(HttpError::Other(
+            "repology dump packages COPY header has no closing parenthesis".to_string(),
+        ));
+    };
+    let names: Vec<&str> = cols.split(',').map(str::trim).collect();
+    let find = |name: &str| names.iter().position(|c| *c == name);
+    let (Some(repo), Some(effname), Some(version), Some(versionclass), Some(shadow)) = (
+        find("repo"),
+        find("effname"),
+        find("version"),
+        find("versionclass"),
+        find("shadow"),
+    ) else {
+        return Err(HttpError::Other(
+            "repology dump packages COPY header lacks a required column (repo, effname, version, versionclass, shadow)".to_string(),
+        ));
+    };
+    Ok(Some(Columns {
+        repo,
+        effname,
+        version,
+        versionclass,
+        shadow,
+        total: names.len(),
+    }))
+}
+
+/// Parse one COPY row: fields split on raw tabs (COPY escapes a
+/// literal tab as the two characters `\t`, so a raw split is
+/// exact). A row with the wrong field count is a structural
+/// error; a row with an unusable value (NULL/empty version or
+/// effname, unparsable versionclass, non-boolean shadow) is
+/// skipped — one bad row must not fail the whole dump.
+fn parse_copy_row(line: &str, cols: &Columns) -> Result<Option<Row>, HttpError> {
+    let fields: Vec<&str> = line.split('\t').collect();
+    if fields.len() != cols.total {
+        return Err(HttpError::Other(format!(
+            "repology dump packages row has {} fields, expected {}",
+            fields.len(),
+            cols.total
+        )));
+    }
+    let field = |idx: usize| unescape_copy_field(fields[idx]);
+    let Some(repo) = field(cols.repo).filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let Some(effname) = field(cols.effname).filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let Some(version) = field(cols.version).filter(|v| !v.trim().is_empty()) else {
+        return Ok(None);
+    };
+    let Some(versionclass) = field(cols.versionclass).and_then(|v| v.trim().parse::<i64>().ok())
+    else {
+        return Ok(None);
+    };
+    let Some(shadow) = field(cols.shadow).and_then(|v| match v.as_str() {
+        "t" => Some(true),
+        "f" => Some(false),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    Ok(Some(Row {
+        repo,
+        effname,
+        version: version.trim().to_string(),
+        versionclass,
+        shadow,
+    }))
+}
+
+/// Per-project aggregation while scanning, with the same candidate
+/// rules as `parse_repology_response`: the best newest version
+/// wins, `multi_source` when at least two distinct repos report
+/// that version; otherwise the best release-class version wins,
+/// never multi-source. Shadow rows never reach here — they are
+/// placeholders, not sources, so a project whose rows are all
+/// shadow yields no candidate instead of self-confirming.
+#[derive(Debug, Default)]
+struct ProjectAgg {
+    newest_best: Option<String>,
+    newest_repos: HashSet<String>,
+    release_best: Option<String>,
+}
+
+impl ProjectAgg {
+    fn add(&mut self, repo: &str, version: &str, versionclass: i64) {
+        if versionclass == VERSIONCLASS_NEWEST {
+            match &self.newest_best {
+                Some(best) => match rpmvercmp(version, best) {
+                    Ordering::Greater => {
+                        self.newest_best = Some(version.to_string());
+                        self.newest_repos.clear();
+                        self.newest_repos.insert(repo.to_string());
+                    }
+                    Ordering::Equal => {
+                        self.newest_repos.insert(repo.to_string());
+                    }
+                    Ordering::Less => {}
+                },
+                None => {
+                    self.newest_best = Some(version.to_string());
+                    self.newest_repos.insert(repo.to_string());
+                }
+            }
+        } else if RELEASE_CLASSES.contains(&versionclass) {
+            let better = match &self.release_best {
+                Some(best) => rpmvercmp(version, best) == Ordering::Greater,
+                None => true,
+            };
+            if better {
+                self.release_best = Some(version.to_string());
+            }
+        }
+    }
+
+    fn candidate(&self) -> Option<Candidate> {
+        if let Some(version) = &self.newest_best {
+            return Some(Candidate {
+                collector: "repology",
+                version: version.clone(),
+                multi_source: self.newest_repos.len() >= 2,
+            });
+        }
+        self.release_best.as_ref().map(|version| Candidate {
+            collector: "repology",
+            version: version.clone(),
+            multi_source: false,
+        })
+    }
+}
+
+/// Scan a decoded dump stream for the `packages` COPY block and
+/// aggregate one candidate per project. Only the first packages
+/// block is aggregated; the scan stops aggregating at its end, but
+/// the decoder is consumed to EOF before the map is published, so
+/// a corrupt tail fails the scan instead of passing silently.
+fn scan_dump<R: std::io::BufRead>(mut read: R) -> Result<HashMap<String, Candidate>, HttpError> {
+    let mut columns: Option<Columns> = None;
+    let mut terminated = false;
+    let mut aggs: HashMap<String, ProjectAgg> = HashMap::new();
+    // Lines are read with `read_line`, not `lines()`: the iterator
+    // takes the reader by value, and the drain to EOF below needs
+    // the reader still owned here.
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read_bytes = read
+            .read_line(&mut line)
+            .map_err(|e| HttpError::Other(format!("repology dump read failed: {e}")))?;
+        if read_bytes == 0 {
+            break;
+        }
+        // `BufRead::lines` strips one trailing newline and carriage
+        // return; the scan does the same by hand.
+        if line.ends_with('\n') {
+            line.pop();
+            if line.ends_with('\r') {
+                line.pop();
+            }
+        }
+        let Some(cols) = columns.as_ref() else {
+            match parse_copy_header(&line)? {
+                Some(cols) => columns = Some(cols),
+                None => continue,
+            }
+            continue;
+        };
+        if line == "\\." {
+            terminated = true;
+            break;
+        }
+        if let Some(row) = parse_copy_row(&line, cols)? {
+            if !row.shadow {
+                aggs.entry(row.effname.clone()).or_default().add(
+                    &row.repo,
+                    &row.version,
+                    row.versionclass,
+                );
+            }
+        }
+    }
+    if columns.is_none() {
+        return Err(HttpError::Other(
+            "repology dump has no packages COPY block".to_string(),
+        ));
+    }
+    if !terminated {
+        // EOF without the COPY terminator: the table is partial —
+        // a truncated download — and the rows read so far are not
+        // a complete answer.
+        return Err(HttpError::Other(
+            "repology dump packages COPY block has no terminator".to_string(),
+        ));
+    }
+    // Consume the decoder to EOF before publishing: the scan stops
+    // at the terminator, so a corrupt zstd tail after it would
+    // otherwise never be decoded and a partial table accepted.
+    std::io::copy(&mut read, &mut std::io::sink())
+        .map_err(|e| HttpError::Other(format!("repology dump read failed: {e}")))?;
+    Ok(aggs
+        .into_iter()
+        .filter_map(|(effname, agg)| agg.candidate().map(|c| (effname, c)))
+        .collect())
+}
+
+fn scan_file(path: &Path) -> Result<HashMap<String, Candidate>, HttpError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| HttpError::Other(format!("repology dump open failed: {e}")))?;
+    let decoder = zstd::stream::read::Decoder::new(file)
+        .map_err(|e| HttpError::Other(format!("repology dump zstd open failed: {e}")))?;
+    let reader = std::io::BufReader::with_capacity(128 * 1024, decoder);
+    scan_dump(reader)
+}
+
+fn read_meta(path: &Path) -> Option<DumpMeta> {
+    let body = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&body).ok()
+}
+
+/// Identity of the dump file as scanned: its length, mtime, and —
+/// on Unix — its device and inode. A published replacement always
+/// arrives by rename, so it has a different inode; comparing the
+/// identity under the publication lock tells whether the paths on
+/// disk still belong to the generation this scan read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DumpIdentity {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    file_id: (u64, u64),
+}
+
+fn dump_identity(path: &Path) -> Option<DumpIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some(DumpIdentity {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        file_id: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        },
+    })
+}
+
+/// Open the dump lock file and take it exclusively. The lock
+/// serializes the shared download (`ensure_dump`) and the
+/// corruption cleanup (`invalidate_dump`): both hold it while
+/// they decide what the dump paths belong to.
+fn lock_dump(dir: &Path) -> Result<std::fs::File, HttpError> {
+    // The lock file is never written, only locked: the open
+    // states that explicitly.
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(dir.join(DUMP_LOCK_FILE))
+        .map_err(|e| HttpError::Other(format!("repology dump lock failed: {e}")))?;
+    lock_file
+        .lock_exclusive()
+        .map_err(|e| HttpError::Other(format!("repology dump lock failed: {e}")))?;
+    Ok(lock_file)
+}
+
+/// Drop a corrupt dump and its meta, but only when the paths on
+/// disk still belong to the generation the caller scanned. The
+/// scan runs after `ensure_dump` releases the publication lock,
+/// so by invalidation time another reader may have removed the
+/// corrupt file and a retry may have published a valid
+/// replacement: deleting unconditionally would remove the
+/// replacement and force another download. Reacquiring the lock
+/// first serializes against the publisher, and the identity
+/// recheck under it proves the paths are still the scanned
+/// generation. When the lock cannot be taken, or the file is
+/// already gone, nothing is removed: a stale meta beside a
+/// missing file is harmless (`fresh_dump` needs the file), and
+/// deleting without the lock is the race this exists to prevent.
+fn invalidate_dump(dir: &Path, scanned: DumpIdentity) {
+    let Ok(_lock) = lock_dump(dir) else {
+        return;
+    };
+    if dump_identity(&dir.join(DUMP_FILE)) != Some(scanned) {
+        return;
+    }
+    let _ = std::fs::remove_file(dir.join(DUMP_FILE));
+    let _ = std::fs::remove_file(dir.join(DUMP_META_FILE));
+}
+
+/// The cached dump for today, when the meta date matches and the
+/// file size matches the recorded size. No lock is taken here: a
+/// hit means the file is complete (the meta is written after the
+/// rename), so serving it needs no synchronization; the caller
+/// rechecks under the lock when a download may happen.
+fn fresh_dump(dir: &Path, today: &str) -> Option<(PathBuf, String)> {
+    let meta = read_meta(&dir.join(DUMP_META_FILE))?;
+    if meta.date != today {
+        return None;
+    }
+    let len = std::fs::metadata(dir.join(DUMP_FILE))
+        .map(|m| m.len())
+        .ok()?;
+    if len != meta.size {
+        return None;
+    }
+    Some((dir.join(DUMP_FILE), meta.date))
+}
+
+/// A 416 (range not satisfiable): the dump rolled over at 04:00 UTC
+/// and shrank below the resumed offset. The partial file can never
+/// resume, so it goes — the next call starts from zero.
+fn is_range_not_satisfiable(error: &HttpError) -> bool {
+    matches!(error, HttpError::Other(msg) if msg.contains("416"))
+}
+
+/// A scan failure caused by the file on disk being unreadable or
+/// corrupt (a truncated download — including a COPY block without
+/// its terminator — disk corruption, a rollover splice) — as
+/// opposed to a structural failure, where the dump is well-formed
+/// but not what the parser expects and re-downloading the same
+/// dump cannot help. The messages are constructed by `scan_file` /
+/// `scan_dump` in this module, so the classification lives next
+/// to them.
+fn is_corrupt_dump_error(error: &HttpError) -> bool {
+    match error {
+        HttpError::Other(msg) => {
+            msg.starts_with("repology dump open failed")
+                || msg.starts_with("repology dump zstd open failed")
+                || msg.starts_with("repology dump read failed")
+                || msg.starts_with("repology dump packages COPY block has no terminator")
+        }
+        _ => false,
+    }
+}
+
+/// The scan cache: the dump date of the scanned dump plus the
+/// project -> candidate map from that scan, and a deterministic
+/// scan failure remembered for the generation that produced it.
+/// One download per dump date per process: the download is
+/// serialized by an exclusive flock on a lock file beside the
+/// dump (see `ensure_dump`), so concurrent cold lookups share one
+/// file; each still scans it (a read-only pass — the scan never
+/// writes), and the publication under this mutex dedups the map.
+/// Later lookups read the map. A structural scan failure (no COPY
+/// block, a header without a required column, a row with the
+/// wrong field count) is deterministic for the dump on disk —
+/// re-downloading the same dump cannot fix it — so it is
+/// remembered keyed by the dump's date and identity instead of
+/// rescanning the same file for every fallback package. A
+/// replacement (a new identity, so a new inode) or a new day
+/// retries the scan; a successful scan clears the record.
+#[derive(Default)]
+struct ScanCache {
+    map: Option<(String, Arc<HashMap<String, Candidate>>)>,
+    failure: Option<(String, DumpIdentity, HttpError)>,
+}
+
+type DumpCache = Arc<Mutex<ScanCache>>;
+
+/// The dump fallback: downloads `repology-database-dump-latest.sql.zst`
+/// into the state dir and answers project lookups from a streamed
+/// scan of it. Cloning shares the download and the scan cache.
+#[derive(Clone)]
+pub struct RepologyDump<'a> {
+    http: &'a dyn HttpClient,
+    state_dir: Option<PathBuf>,
+    cache: DumpCache,
+}
+
+impl<'a> RepologyDump<'a> {
+    pub fn new(http: &'a dyn HttpClient, state_dir: Option<PathBuf>) -> Self {
+        RepologyDump {
+            http,
+            state_dir,
+            cache: Arc::new(Mutex::new(ScanCache::default())),
+        }
+    }
+
+    /// Look a project up in the dump, downloading and scanning on
+    /// first use for the dump's date. `None` when the dump has no
+    /// usable entry for the project; `Err` when the dump cannot be
+    /// used at all (no state dir, download failed, scan failed).
+    pub fn lookup(&self, project: &str) -> Result<Option<Candidate>, HttpError> {
+        let map = self.candidates()?;
+        Ok(map.get(project).cloned())
+    }
+
+    fn candidates(&self) -> Result<Arc<HashMap<String, Candidate>>, HttpError> {
+        let today = utc_today();
+        {
+            let cache = self.cache.lock().unwrap();
+            if let Some((date, map)) = cache.map.as_ref() {
+                if *date == today {
+                    return Ok(map.clone());
+                }
+            }
+        }
+        let (path, date) = self.ensure_dump(&today)?;
+        // The identity of the file about to be scanned. The scan
+        // runs after `ensure_dump` releases the publication lock,
+        // so by the time it fails another reader may already have
+        // published a replacement — invalidation rechecks this
+        // identity under the lock and drops only the generation
+        // actually scanned.
+        let scanned = dump_identity(&path);
+        // A deterministic scan failure remembered for this
+        // generation: answer it without rescanning the same file
+        // for every fallback package. A replacement has a new
+        // identity, so it retries the scan instead.
+        if let Some(scanned) = scanned {
+            let cache = self.cache.lock().unwrap();
+            if let Some((failed_date, failed_identity, error)) = cache.failure.as_ref() {
+                if *failed_date == date && *failed_identity == scanned {
+                    return Err(error.clone());
+                }
+            }
+        }
+        let map = match scan_file(&path) {
+            Ok(map) => Arc::new(map),
+            Err(error) => {
+                if is_corrupt_dump_error(&error) {
+                    // A read/zstd failure means the file on disk is
+                    // corrupt — a truncated download, disk corruption,
+                    // or a rollover splice — so drop it and its meta:
+                    // the next lookup re-downloads instead of
+                    // re-scanning the same broken file for the rest
+                    // of the day. A structural failure (no COPY
+                    // block, a bad header or row) cannot be fixed by
+                    // re-downloading the same dump, so that file stays.
+                    if let (Some(dir), Some(scanned)) = (&self.state_dir, scanned) {
+                        invalidate_dump(dir, scanned);
+                    }
+                } else if let Some(scanned) = scanned {
+                    // A structural failure is deterministic for this
+                    // generation: remember it, so the next lookup in
+                    // this sweep answers without rescanning the file.
+                    // Without an identity there is no generation to
+                    // key on, so nothing is remembered and the next
+                    // lookup scans again.
+                    let mut cache = self.cache.lock().unwrap();
+                    cache.failure = Some((date.clone(), scanned, error.clone()));
+                }
+                return Err(error);
+            }
+        };
+        let mut cache = self.cache.lock().unwrap();
+        if let Some((cached_date, cached_map)) = cache.map.as_ref() {
+            if *cached_date == date {
+                return Ok(cached_map.clone());
+            }
+        }
+        cache.map = Some((date, map.clone()));
+        // The generation that failed structurally is gone — replaced
+        // or superseded — so its remembered failure goes with it.
+        cache.failure = None;
+        Ok(map)
+    }
+
+    /// Return the dump file for today, downloading it when the
+    /// cached copy is missing, stale, or the wrong size. A fresh
+    /// cached dump is served without taking the lock; anything
+    /// else takes an exclusive flock on a lock file beside the
+    /// dump and rechecks freshness under it, so concurrent cold
+    /// lookups share one download instead of both creating and
+    /// truncating the same part file and renaming it. The lock
+    /// is released before the scan — scanning is read-only — and
+    /// the cache publication rechecks under its own mutex. A scan
+    /// failure invalidates under the lock again (see
+    /// `invalidate_dump`), so a stale reader can never delete a
+    /// replacement published after its scan.
+    fn ensure_dump(&self, today: &str) -> Result<(PathBuf, String), HttpError> {
+        let Some(dir) = &self.state_dir else {
+            return Err(HttpError::Other(
+                "repology dump fallback has no state directory".to_string(),
+            ));
+        };
+        // A fresh cached dump needs no lock: serve it even when
+        // the state dir is read-only and no lock file can be
+        // created there. Anything else takes the lock and rechecks
+        // under it, so two concurrent cold lookups still share one
+        // download.
+        if let Some(fresh) = fresh_dump(dir, today) {
+            return Ok(fresh);
+        }
+        let _lock = lock_dump(dir)?;
+        if let Some(fresh) = fresh_dump(dir, today) {
+            return Ok(fresh);
+        }
+        let meta_path = dir.join(DUMP_META_FILE);
+        let file_path = dir.join(DUMP_FILE);
+        self.download(&file_path, &meta_path, today)
+    }
+
+    /// Download the dump, resuming a partial `.part` file when the
+    /// server honours ranges. One download attempt per call; a
+    /// failure leaves the partial file for the next call, except a
+    /// 416, which deletes it — the dump rolled over and the offset
+    /// can never resume. The served identity is recorded with the
+    /// partial file, and a resume under a different identity
+    /// restarts from zero: the dump rolls over at 04:00 UTC, and
+    /// resuming yesterday's prefix into today's dump splices two
+    /// different dumps. The meta records the download date and
+    /// the verified size, so a stale or truncated file is never
+    /// mistaken for today's dump.
+    fn download(
+        &self,
+        file_path: &Path,
+        meta_path: &Path,
+        today: &str,
+    ) -> Result<(PathBuf, String), HttpError> {
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let part_path = file_path
+            .parent()
+            .map(|dir| dir.join(DUMP_PART_FILE))
+            .unwrap_or_else(|| PathBuf::from(DUMP_PART_FILE));
+        let part_meta_path = file_path
+            .parent()
+            .map(|dir| dir.join(DUMP_PART_META_FILE))
+            .unwrap_or_else(|| PathBuf::from(DUMP_PART_META_FILE));
+        let mut offset = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+        let recorded_identity = read_part_meta(&part_meta_path).and_then(|m| m.identity);
+        let range = if offset > 0 { Some(offset) } else { None };
+        let (mut reader, mut status, mut total, mut identity) =
+            match self.http.get_stream(&url, range) {
+                Ok(value) => value,
+                Err(error) => {
+                    if offset > 0 && is_range_not_satisfiable(&error) {
+                        let _ = std::fs::remove_file(&part_path);
+                        let _ = std::fs::remove_file(&part_meta_path);
+                    }
+                    return Err(error);
+                }
+            };
+        if offset > 0 && (identity_changed(&recorded_identity, &identity) || status == 200) {
+            // The server ignored the range, or the dump rolled over
+            // at 04:00 UTC and the partial file belongs to a
+            // different dump: either way a full body appended after
+            // a partial prefix would corrupt the file, so restart
+            // from zero instead.
+            let _ = std::fs::remove_file(&part_path);
+            let _ = std::fs::remove_file(&part_meta_path);
+            offset = 0;
+            (reader, status, total, identity) = self.http.get_stream(&url, None)?;
+        }
+        if status != 200 && status != 206 {
+            return Err(HttpError::Other(format!(
+                "repology dump download failed: http status {status} for {url}"
+            )));
+        }
+        // Record the served identity with the partial file, so a
+        // later resume can tell whether the dump rolled over. No
+        // identity served means no signal: drop any stale sidecar
+        // instead of comparing against it later.
+        match &identity {
+            Some(_) => write_part_meta(&part_meta_path, &identity),
+            None => {
+                let _ = std::fs::remove_file(&part_meta_path);
+            }
+        }
+        let copied = {
+            let mut file = if offset == 0 {
+                std::fs::File::create(&part_path)
+            } else {
+                std::fs::OpenOptions::new().append(true).open(&part_path)
+            }
+            .map_err(|e| HttpError::Other(format!("repology dump part open failed: {e}")))?;
+            let mut writer = std::io::BufWriter::with_capacity(128 * 1024, &mut file);
+            let mut reader = std::io::BufReader::with_capacity(128 * 1024, reader);
+            let copied = std::io::copy(&mut reader, &mut writer)
+                .map_err(|e| HttpError::Other(format!("repology dump download failed: {e}")))?;
+            writer
+                .flush()
+                .map_err(|e| HttpError::Other(format!("repology dump part flush failed: {e}")))?;
+            copied
+        };
+        let final_size = offset + copied;
+        if let Some(total) = total {
+            if final_size != total {
+                // A corrupt partial never wedges the fallback: drop
+                // it and fail, so the next call starts clean.
+                let _ = std::fs::remove_file(&part_path);
+                let _ = std::fs::remove_file(&part_meta_path);
+                return Err(HttpError::Other(format!(
+                    "repology dump download size mismatch: got {final_size} bytes, expected {total}"
+                )));
+            }
+        }
+        std::fs::rename(&part_path, file_path)
+            .map_err(|e| HttpError::Other(format!("repology dump rename failed: {e}")))?;
+        let _ = std::fs::remove_file(&part_meta_path);
+        let meta = DumpMeta {
+            date: today.to_string(),
+            size: final_size,
+        };
+        let body = serde_json::to_string(&meta)
+            .map_err(|e| HttpError::Other(format!("repology dump meta encode failed: {e}")))?;
+        let tmp = meta_path.with_extension("json.tmp");
+        std::fs::write(&tmp, body)
+            .map_err(|e| HttpError::Other(format!("repology dump meta write failed: {e}")))?;
+        std::fs::rename(&tmp, meta_path)
+            .map_err(|e| HttpError::Other(format!("repology dump meta rename failed: {e}")))?;
+        Ok((file_path.to_path_buf(), today.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::FakeHttpClient;
+
+    const HEADER: &str = "COPY public.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;";
+    const ROW_TMUX_DEBIAN: &str =
+        "debian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}";
+    const ROW_TMUX_FEDORA: &str =
+        "fedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}	{}";
+    const ROW_TMUX_ARCH: &str =
+        "arch\ttmux\t\\N\ttmux\ttmux\t3.8\t3.8\t2\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}";
+    const ROW_OTHER: &str =
+        "debian\tother\t\\N\tother\tother\t1.0\t1.0\t2\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}";
+    const ROW_SHADOWED: &str = "debian\tshadowed\t\\N\tshadowed\tshadowed\t9.9\t9.9\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tt\tf\t{}\t{}";
+    const ROW_BAD_VERSION: &str =
+        "debian\tbadver\t\\N\tbadver\tbadver\t\t\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}";
+
+    fn fixture_sql() -> String {
+        [
+            "-- fixture",
+            HEADER,
+            ROW_TMUX_DEBIAN,
+            ROW_TMUX_FEDORA,
+            ROW_TMUX_ARCH,
+            ROW_OTHER,
+            ROW_SHADOWED,
+            ROW_BAD_VERSION,
+            "\\.",
+        ]
+        .join("\n")
+    }
+
+    fn compress(text: &str) -> Vec<u8> {
+        zstd::stream::encode_all(text.as_bytes(), 3).unwrap()
+    }
+
+    #[test]
+    fn unescape_copy_fields() {
+        assert_eq!(unescape_copy_field("\\N"), None);
+        assert_eq!(unescape_copy_field("a\\tb"), Some("a\tb".to_string()));
+        assert_eq!(unescape_copy_field("a\\\\b"), Some("a\\b".to_string()));
+        assert_eq!(unescape_copy_field("a\\nb"), Some("a\nb".to_string()));
+        assert_eq!(unescape_copy_field("plain"), Some("plain".to_string()));
+    }
+
+    #[test]
+    fn scan_aggregates_like_the_api_parse() {
+        let map = scan_dump(std::io::Cursor::new(fixture_sql())).unwrap();
+        // Newest 3.8a from two repos: multi-source.
+        let tmux = map.get("tmux").unwrap();
+        assert_eq!(tmux.version, "3.8a");
+        assert!(tmux.multi_source);
+        // Release-class only: best release version, never multi-source.
+        let other = map.get("other").unwrap();
+        assert_eq!(other.version, "1.0");
+        assert!(!other.multi_source);
+        // All-shadow project: no candidate. Empty version: no candidate.
+        assert!(!map.contains_key("shadowed"));
+        assert!(!map.contains_key("badver"));
+    }
+
+    #[test]
+    fn scan_rejects_missing_column() {
+        let sql = "COPY public.packages (repo, effname, version) FROM stdin;\n\\.\n";
+        assert!(scan_dump(std::io::Cursor::new(sql)).is_err());
+    }
+
+    #[test]
+    fn scan_rejects_no_copy_block() {
+        assert!(scan_dump(std::io::Cursor::new("nothing here\n")).is_err());
+    }
+
+    #[test]
+    fn scan_rejects_missing_terminator() {
+        // EOF without the COPY terminator is a partial table: the
+        // rows read so far are not a complete answer.
+        let sql = format!("{HEADER}\n{ROW_TMUX_DEBIAN}\n");
+        assert!(scan_dump(std::io::Cursor::new(sql)).is_err());
+    }
+
+    #[test]
+    fn scan_accepts_trailing_sql_after_terminator() {
+        // The dump continues past the packages block: trailing SQL
+        // is consumed, not rejected — only a corrupt tail fails.
+        let sql = format!("{}\n-- later statements\n", fixture_sql());
+        let map = scan_dump(std::io::Cursor::new(sql)).unwrap();
+        assert_eq!(map.get("tmux").unwrap().version, "3.8a");
+    }
+
+    #[test]
+    fn scan_file_rejects_corrupt_zstd_tail() {
+        // The scan stops aggregating at the terminator, so a corrupt
+        // tail after it must still fail: the decoder is consumed to
+        // EOF before the map is published.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut bytes = compress(&fixture_sql());
+        bytes.extend_from_slice(b"this is not a zstd frame");
+        let path = dir.path().join("dump.sql.zst");
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(scan_file(&path).is_err());
+    }
+
+    #[test]
+    fn scan_failure_missing_terminator_drops_dump_for_redownload() {
+        // The control for the corrupt-drop: a truncated dump — the
+        // COPY block without its terminator — is a corrupt file, so
+        // it goes and the next lookup re-downloads instead of
+        // re-scanning the same partial table.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let truncated = [HEADER, ROW_TMUX_DEBIAN, ROW_TMUX_FEDORA].join("\n");
+        let body = compress(&truncated);
+        std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
+        let meta = serde_json::json!({
+            "date": utc_today(),
+            "size": body.len(),
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert!(dump.lookup("tmux").is_err());
+        assert!(!dir.path().join(DUMP_FILE).exists());
+        assert!(!dir.path().join(DUMP_META_FILE).exists());
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(http.gets().len(), 1);
+    }
+
+    #[test]
+    fn scan_rejects_field_count_mismatch() {
+        let sql = format!("{HEADER}\nshort\trow\n\\.\n");
+        assert!(scan_dump(std::io::Cursor::new(sql)).is_err());
+    }
+
+    #[test]
+    fn scan_file_decodes_zstd() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("dump.sql.zst");
+        std::fs::write(&path, compress(&fixture_sql())).unwrap();
+        let map = scan_file(&path).unwrap();
+        assert_eq!(map.get("tmux").unwrap().version, "3.8a");
+    }
+
+    #[test]
+    fn lookup_downloads_once_then_serves_from_cache() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(dump.lookup("other").unwrap().unwrap().version, "1.0");
+        assert!(dump.lookup("absent").unwrap().is_none());
+        // One GET for the download; the second and third lookups
+        // read the in-memory map, not the network.
+        assert_eq!(http.gets().len(), 1);
+        assert!(dir.path().join(DUMP_FILE).exists());
+    }
+
+    #[test]
+    fn scan_failure_drops_corrupt_dump_for_redownload() {
+        // The wedge: a corrupt-but-size-valid dump (a truncated
+        // download with unknown total, disk corruption) was trusted
+        // by ensure_dump and failed every fallback lookup for the
+        // rest of the day, with no re-download ever attempted. A
+        // read/zstd scan failure drops the file and its meta, so
+        // the next lookup re-downloads.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let garbage = vec![0x7fu8; 64];
+        std::fs::write(dir.path().join(DUMP_FILE), &garbage).unwrap();
+        let meta = serde_json::json!({
+            "date": utc_today(),
+            "size": garbage.len(),
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert!(dump.lookup("tmux").is_err());
+        // The corrupt file and its meta are gone: the next lookup
+        // re-downloads instead of re-scanning the same broken file.
+        assert!(!dir.path().join(DUMP_FILE).exists());
+        assert!(!dir.path().join(DUMP_META_FILE).exists());
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(http.gets().len(), 1);
+    }
+
+    #[test]
+    fn structural_scan_failure_keeps_dump() {
+        // The control for the corrupt-drop: a well-formed dump the
+        // parser cannot use (no packages COPY block) cannot be
+        // fixed by re-downloading the same dump, so the file stays
+        // and no re-download is attempted.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let body = compress("nothing here\n");
+        std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
+        let meta = serde_json::json!({
+            "date": utc_today(),
+            "size": body.len(),
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert!(dump.lookup("tmux").is_err());
+        assert!(dump.lookup("tmux").is_err());
+        assert_eq!(http.gets().len(), 0);
+        assert!(dir.path().join(DUMP_FILE).exists());
+    }
+
+    #[test]
+    fn structural_scan_failure_remembered_across_lookups() {
+        // The CR: a structurally incompatible dump (here a
+        // packages header without a required column) stayed on disk
+        // and was rescanned for every fallback package. The failure
+        // is deterministic for this generation, so the second
+        // lookup answers from the remembered failure without
+        // touching the file at all: with the file unreadable, a
+        // rescan would fail on open, not with the structural error.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let sql = "COPY public.packages (repo, effname, version) FROM stdin;\n\\.\n";
+        let body = compress(sql);
+        std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
+        let meta = serde_json::json!({
+            "date": utc_today(),
+            "size": body.len(),
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let first = dump.lookup("tmux").unwrap_err();
+        assert!(first.to_string().contains("lacks a required column"));
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.path().join(DUMP_FILE);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let second = dump.lookup("other").unwrap_err();
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
+        assert_eq!(second.to_string(), first.to_string());
+        assert_eq!(http.gets().len(), 0);
+        assert!(dir.path().join(DUMP_FILE).exists());
+    }
+
+    #[test]
+    fn structural_scan_failure_retries_on_replacement() {
+        // The control: the remembered failure belongs to the
+        // generation scanned, so a replacement dump (new inode) is
+        // scanned again instead of answering the old failure — and
+        // the success clears the record, so later lookups serve
+        // the new map.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let sql = "COPY public.packages (repo, effname, version) FROM stdin;\n\\.\n";
+        let body = compress(sql);
+        std::fs::write(dir.path().join(DUMP_FILE), &body).unwrap();
+        let meta = serde_json::json!({
+            "date": utc_today(),
+            "size": body.len(),
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert!(dump.lookup("tmux").is_err());
+        // Publish a valid replacement exactly as a retry's download
+        // would: write beside the dump and rename over it, so the
+        // path gains a new inode, then write the meta for the new
+        // generation.
+        let replacement = compress(&fixture_sql());
+        let tmp = dir.path().join("repology-dump.sql.zst.tmp");
+        std::fs::write(&tmp, &replacement).unwrap();
+        std::fs::rename(&tmp, dir.path().join(DUMP_FILE)).unwrap();
+        let meta = serde_json::json!({
+            "date": utc_today(),
+            "size": replacement.len(),
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(dump.lookup("other").unwrap().unwrap().version, "1.0");
+        assert_eq!(http.gets().len(), 0);
+    }
+
+    #[test]
+    fn resume_restarts_when_dump_identity_changes() {
+        // The rollover splice: a resume straddling the 04:00 UTC
+        // rollover spliced two different dumps, and the size check
+        // passed on the spliced content by construction. A served
+        // identity that differs from the one recorded with the
+        // partial file restarts the download from zero instead.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let dump_a = compress(&fixture_sql());
+        let dump_b = compress(&fixture_sql().replace("3.8a", "3.9a"));
+        let half = dump_a.len() / 2;
+        std::fs::write(dir.path().join(DUMP_PART_FILE), &dump_a[..half]).unwrap();
+        std::fs::write(
+            dir.path().join(DUMP_PART_META_FILE),
+            serde_json::to_string(&PartMeta {
+                identity: Some("dump-a".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new()
+            .with_bytes(&url, 200, dump_b.clone())
+            .with_stream_identity(&url, "dump-b");
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.9a");
+        // The file is dump B whole, not a splice of A and B.
+        assert_eq!(std::fs::read(dir.path().join(DUMP_FILE)).unwrap(), dump_b);
+        assert!(!dir.path().join(DUMP_PART_FILE).exists());
+        assert!(!dir.path().join(DUMP_PART_META_FILE).exists());
+    }
+
+    #[test]
+    fn resume_continues_when_dump_identity_matches() {
+        // The control for the identity restart: the same dump
+        // under the same identity resumes as before, with one
+        // ranged GET and no re-download.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let compressed = compress(&fixture_sql());
+        let half = compressed.len() / 2;
+        std::fs::write(dir.path().join(DUMP_PART_FILE), &compressed[..half]).unwrap();
+        std::fs::write(
+            dir.path().join(DUMP_PART_META_FILE),
+            serde_json::to_string(&PartMeta {
+                identity: Some("dump-a".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new()
+            .with_bytes(&url, 200, compressed.clone())
+            .with_stream_identity(&url, "dump-a");
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(
+            std::fs::metadata(dir.path().join(DUMP_FILE)).unwrap().len(),
+            compressed.len() as u64
+        );
+        assert_eq!(http.gets().len(), 1);
+    }
+
+    #[test]
+    fn range_not_satisfiable_drops_part_and_identity() {
+        // A 416 means the dump rolled over and shrank below the
+        // resumed offset: the partial file goes, and the identity
+        // recorded with it goes too, so a later resume cannot
+        // compare against a stale identity.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let compressed = compress(&fixture_sql());
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        // The partial file is longer than the served dump, so the
+        // ranged request answers 416.
+        std::fs::write(
+            dir.path().join(DUMP_PART_FILE),
+            vec![0u8; compressed.len() + 10],
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join(DUMP_PART_META_FILE),
+            serde_json::to_string(&PartMeta {
+                identity: Some("dump-a".to_string()),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compressed);
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert!(dump.lookup("tmux").is_err());
+        assert!(!dir.path().join(DUMP_PART_FILE).exists());
+        assert!(!dir.path().join(DUMP_PART_META_FILE).exists());
+    }
+
+    #[test]
+    fn lookup_resumes_a_partial_download() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let compressed = compress(&fixture_sql());
+        let half = compressed.len() / 2;
+        std::fs::write(
+            dir.path().join("repology-dump.sql.zst.part"),
+            &compressed[..half],
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compressed.clone());
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(
+            std::fs::metadata(dir.path().join(DUMP_FILE)).unwrap().len(),
+            compressed.len() as u64
+        );
+        assert!(!dir.path().join("repology-dump.sql.zst.part").exists());
+    }
+
+    #[test]
+    fn lookup_fails_when_no_state_dir() {
+        let http = FakeHttpClient::new();
+        let dump = RepologyDump::new(&http, None);
+        assert!(dump.lookup("tmux").is_err());
+    }
+
+    #[test]
+    fn fresh_dump_served_from_read_only_state_dir() {
+        // The fast path needs no lock: a fresh cached dump is
+        // served even when the state dir is read-only and no lock
+        // file can be created there — no download is attempted.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let compressed = compress(&fixture_sql());
+        std::fs::write(dir.path().join(DUMP_FILE), &compressed).unwrap();
+        let meta = serde_json::json!({
+            "date": utc_today(),
+            "size": compressed.len(),
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let original = std::fs::metadata(dir.path()).unwrap().permissions();
+        let mut perms = original.clone();
+        perms.set_readonly(true);
+        std::fs::set_permissions(dir.path(), perms).unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compressed);
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        let found = dump.lookup("tmux");
+        std::fs::set_permissions(dir.path(), original).unwrap();
+        assert_eq!(found.unwrap().unwrap().version, "3.8a");
+        assert_eq!(http.gets().len(), 0);
+        assert!(!dir.path().join(DUMP_LOCK_FILE).exists());
+    }
+
+    /// A client that ignores `Range` and answers 200 with the full
+    /// body: the downloader must restart from zero instead of
+    /// appending the full body after the partial prefix.
+    struct IgnoresRangeClient {
+        body: Vec<u8>,
+    }
+
+    impl HttpClient for IgnoresRangeClient {
+        fn get(&self, _url: &str) -> Result<String, HttpError> {
+            Err(HttpError::Other("unused".to_string()))
+        }
+
+        fn post(
+            &self,
+            _url: &str,
+            _body: &str,
+            _auth: Option<(&str, &str)>,
+        ) -> Result<String, HttpError> {
+            Err(HttpError::Other("unused".to_string()))
+        }
+
+        fn get_stream(
+            &self,
+            _url: &str,
+            _range_from: Option<u64>,
+        ) -> Result<crate::http::StreamedGet, HttpError> {
+            let total = self.body.len() as u64;
+            Ok((
+                Box::new(std::io::Cursor::new(self.body.clone())),
+                200,
+                Some(total),
+                None,
+            ))
+        }
+    }
+
+    #[test]
+    fn download_restarts_when_server_ignores_range() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let compressed = compress(&fixture_sql());
+        let half = compressed.len() / 2;
+        std::fs::write(
+            dir.path().join("repology-dump.sql.zst.part"),
+            &compressed[..half],
+        )
+        .unwrap();
+        let http = IgnoresRangeClient {
+            body: compressed.clone(),
+        };
+        let dump = RepologyDump::new(&http, Some(dir.path().to_path_buf()));
+        assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+        assert_eq!(
+            std::fs::metadata(dir.path().join(DUMP_FILE)).unwrap().len(),
+            compressed.len() as u64
+        );
+    }
+
+    /// A client whose first `get_stream` waits for the test to
+    /// release it, and counts GETs: the stalled first download
+    /// the second cold lookup must wait behind.
+    struct GatedStreamClient {
+        started: std::sync::atomic::AtomicUsize,
+        gate: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+        body: Vec<u8>,
+    }
+
+    impl GatedStreamClient {
+        fn new(gate: std::sync::mpsc::Receiver<()>, body: Vec<u8>) -> Self {
+            GatedStreamClient {
+                started: std::sync::atomic::AtomicUsize::new(0),
+                gate: std::sync::Mutex::new(Some(gate)),
+                body,
+            }
+        }
+
+        fn started(&self) -> usize {
+            self.started.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl HttpClient for GatedStreamClient {
+        fn get(&self, _url: &str) -> Result<String, HttpError> {
+            Err(HttpError::Other("unused".to_string()))
+        }
+
+        fn post(
+            &self,
+            _url: &str,
+            _body: &str,
+            _auth: Option<(&str, &str)>,
+        ) -> Result<String, HttpError> {
+            Err(HttpError::Other("unused".to_string()))
+        }
+
+        fn get_stream(
+            &self,
+            _url: &str,
+            _range_from: Option<u64>,
+        ) -> Result<crate::http::StreamedGet, HttpError> {
+            let n = self
+                .started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if n == 1 {
+                // The first download stalls until the test releases
+                // it; the gate is taken out of the mutex first, so
+                // a second download is never blocked on this lock —
+                // only on the dump lock.
+                if let Some(rx) = self.gate.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+            let total = self.body.len() as u64;
+            Ok((
+                Box::new(std::io::Cursor::new(self.body.clone())),
+                200,
+                Some(total),
+                None,
+            ))
+        }
+    }
+
+    #[test]
+    fn concurrent_cold_lookups_share_one_download() {
+        // The CR: two concurrent cold lookups both created and
+        // truncated the same part file and renamed it. With the
+        // download serialized under the dump lock, the second
+        // caller waits out the first caller's stalled stream,
+        // rechecks freshness under the lock, and reuses the first
+        // caller's file — one download serves both lookups.
+        use std::sync::mpsc;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let http = GatedStreamClient::new(release_rx, compress(&fixture_sql()));
+        let path = dir.path().to_path_buf();
+        std::thread::scope(|s| {
+            let first = s.spawn(|| RepologyDump::new(&http, Some(path.clone())).lookup("tmux"));
+            // Wait until the first download started: a test that
+            // passes over a download that never stalled proves nothing.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while http.started() == 0 {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "first download never started"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let second = s.spawn(|| RepologyDump::new(&http, Some(path.clone())).lookup("tmux"));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            // The second lookup never reached the client while the
+            // first download was stalled: one download, not two.
+            assert_eq!(http.started(), 1);
+            assert!(!second.is_finished());
+            drop(release_tx);
+            assert_eq!(first.join().unwrap().unwrap().unwrap().version, "3.8a");
+            assert_eq!(second.join().unwrap().unwrap().unwrap().version, "3.8a");
+            assert_eq!(http.started(), 1);
+        });
+    }
+
+    #[test]
+    fn stale_scan_failure_keeps_published_replacement() {
+        // The CR: a stale reader scanned the corrupt dump, then a
+        // retry published a valid replacement, then the stale
+        // reader's unconditional cleanup deleted the replacement
+        // (and its meta) and forced another download. With
+        // invalidation under the publication lock and a generation
+        // recheck, the paused reader wakes to a different
+        // generation and leaves it alone.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let garbage = vec![0x7fu8; 64];
+        std::fs::write(dir.path().join(DUMP_FILE), &garbage).unwrap();
+        let meta = serde_json::json!({
+            "date": utc_today(),
+            "size": garbage.len(),
+        });
+        std::fs::write(
+            dir.path().join(DUMP_META_FILE),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let url = format!("{DUMP_BASE_URL}/{DUMP_LATEST_FILE}");
+        let http = FakeHttpClient::new().with_bytes(&url, 200, compress(&fixture_sql()));
+        let path = dir.path().to_path_buf();
+        // Hold the publication lock: the stale reader pauses on it
+        // after its scan fails, before it can invalidate anything.
+        let lock_file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(path.join(DUMP_LOCK_FILE))
+            .unwrap();
+        lock_file.lock_exclusive().unwrap();
+        std::thread::scope(|s| {
+            let stale = s.spawn(|| RepologyDump::new(&http, Some(path.clone())).lookup("tmux"));
+            // The scan of the 64-byte file fails immediately, so a
+            // short sleep leaves the reader parked on the lock; the
+            // assertion proves it is paused, not finished.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!stale.is_finished());
+            // Publish a replacement exactly as a retry's download
+            // would: write beside the dump and rename over it, so
+            // the path gains a new inode, then write the meta for
+            // the new generation.
+            let replacement = compress(&fixture_sql());
+            let tmp = path.join("repology-dump.sql.zst.tmp");
+            std::fs::write(&tmp, &replacement).unwrap();
+            std::fs::rename(&tmp, path.join(DUMP_FILE)).unwrap();
+            let meta = serde_json::json!({
+                "date": utc_today(),
+                "size": replacement.len(),
+            });
+            std::fs::write(
+                path.join(DUMP_META_FILE),
+                serde_json::to_string(&meta).unwrap(),
+            )
+            .unwrap();
+            // Release the lock: the stale reader now rechecks the
+            // generation and must leave the replacement alone.
+            drop(lock_file);
+            assert!(stale.join().unwrap().is_err());
+            // The replacement and its meta survive, and the next
+            // lookup serves them without another download.
+            assert_eq!(std::fs::read(path.join(DUMP_FILE)).unwrap(), replacement);
+            let meta: DumpMeta =
+                serde_json::from_str(&std::fs::read_to_string(path.join(DUMP_META_FILE)).unwrap())
+                    .unwrap();
+            assert_eq!(meta.date, utc_today());
+            assert_eq!(meta.size, replacement.len() as u64);
+            let dump = RepologyDump::new(&http, Some(path.clone()));
+            assert_eq!(dump.lookup("tmux").unwrap().unwrap().version, "3.8a");
+            assert_eq!(http.gets().len(), 0);
+        });
+    }
+}

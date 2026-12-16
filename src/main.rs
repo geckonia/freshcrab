@@ -1865,7 +1865,17 @@ fn main() -> ExitCode {
             }
         }
     }
-    let watcher = Watcher::new(&http, factory, None, &dry_run);
+    let mut watcher = Watcher::new(&http, factory, None, &dry_run);
+    // The Repology limiter counts per UTC day and the dump cache
+    // live beside the queue file, so they survive restarts; the
+    // watcher owns the one limiter every Repology request goes
+    // through. A bare queue file name (`queue.json`) has parent
+    // `""`, so the state dir is the working directory — beside the
+    // queue file. Only a path with no parent at all keeps the
+    // in-memory limiter and a disabled dump fallback.
+    if let Some(dir) = std::path::Path::new(&queue_path).parent() {
+        watcher = watcher.with_repology_state_dir(dir.to_path_buf());
+    }
 
     if let Some(_daemon_config) = daemon_config {
         // The config path was resolved above (the subcommand
