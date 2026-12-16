@@ -5,7 +5,11 @@
 # from the check only as an exact reference; a suffixed tag, a second
 # stale occurrence on the same line, and a binary hit still fail the
 # check (fail-closed), while two or three exact tags on one line pass.
-# Each case runs the real script end to end in a
+# A fail case must show the diagnostic for the branch it pins — the
+# binary case requires the binary-specific one, so a generic stale
+# rejection cannot count as its success — and a passing bump must move
+# the manifest, lockfile and man-page versions, so a no-op exit 0
+# cannot count as success. Each case runs the real script end to end in a
 # scratch git repo with a stub `cargo` on PATH: the stub applies the
 # version already written to Cargo.toml to the lock entry and emits a
 # regenerated man page, so the script reaches the stale check without
@@ -101,10 +105,13 @@ plant() {
     && git -c user.name=test -c user.email=test@example.com commit -qm "$msg")
 }
 
-# run_case NAME EXPECT DIR — run the real bump to 9.9.10 in the
-# fixture; EXPECT is pass (exit 0) or fail (exit nonzero).
+# run_case NAME EXPECT DIR [DIAG] — run the real bump to 9.9.10 in the
+# fixture; EXPECT is pass (exit 0) or fail (exit nonzero). A fail case
+# must show DIAG in the output (default: the generic stale diagnostic);
+# the binary case passes its binary-specific diagnostic, so a generic
+# stale rejection cannot count as its success.
 run_case() {
-  local name="$1" expect="$2" dir="$3"
+  local name="$1" expect="$2" dir="$3" diag="${4:-old version 9.9.9 still appears in}"
   local rc=0 out="${TMP}/${name}.out"
   (cd "$dir" && PATH="${TMP}/bin:${PATH}" bash scripts/bump-version.sh 9.9.10 >"$out" 2>&1) || rc=$?
   if [ "$expect" = pass ] && [ "$rc" -eq 0 ]; then
@@ -116,11 +123,11 @@ run_case() {
     # unrelated fixture failure (stub cargo, manifest check) exits
     # nonzero too. Require the stale diagnostic in the output, so
     # such a failure cannot count as success.
-    if grep -F -q 'old version 9.9.9 still appears in' "$out"; then
+    if grep -F -q "$diag" "$out"; then
       echo "ok: ${name} (failed as expected, exit ${rc})"
       return
     fi
-    echo "FAIL: ${name} (expected a stale-check failure, got exit ${rc} with no stale diagnostic)" >&2
+    echo "FAIL: ${name} (expected a stale-check failure showing '${diag}', got exit ${rc} without it)" >&2
     sed 's/^/  /' "$out" >&2
     failures=1
     return
@@ -130,11 +137,34 @@ run_case() {
   failures=1
 }
 
+# assert_bumped DIR — a successful bump moved all three version
+# surfaces to 9.9.10: the manifest, the lock entry, and the man page.
+# Exit 0 alone would also pass for a script that did nothing.
+assert_bumped() {
+  local dir="$1"
+  local manifest locked
+  manifest=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.toml" | head -1)
+  locked=$(sed -n '/^[[:space:]]*name[[:space:]]*=[[:space:]]*"freshcrab"/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$dir/Cargo.lock" | head -1)
+  if [ "$manifest" != "9.9.10" ] || [ "$locked" != "9.9.10" ]; then
+    echo "FAIL: bumped versions wrong (Cargo.toml=$manifest Cargo.lock=$locked, expected 9.9.10)" >&2
+    failures=1
+    return
+  fi
+  if ! grep -F -q 'freshcrab 9.9.10' "$dir/man/freshcrab.1"; then
+    echo "FAIL: man page still carries the old version:" >&2
+    sed 's/^/  /' "$dir/man/freshcrab.1" >&2
+    failures=1
+    return
+  fi
+  echo "ok: bumped surfaces carry 9.9.10"
+}
+
 # The exact published tag in both docs passes: it points at the
 # current release and is not a stale version surface.
 dir="${TMP}/exact-tag"
 make_fixture "$dir"
 run_case "exact-tag passes" pass "$dir"
+assert_bumped "$dir"
 
 # A suffixed tag is not the published tag: the stale check matched it
 # before the exception, and the exception must not strip its prefix.
@@ -149,6 +179,15 @@ make_fixture "$dir"
 printf 'podman pull ghcr.io/geckonia/freshcrab:v9.9.9_extra\n' > "$dir/README.md"
 plant "$dir" "suffixed tag"
 run_case "suffixed _extra tag fails" fail "$dir"
+
+# A suffixed tag followed by a space and command continuation still
+# fails: the exception's mid-line form strips only an exact tag, so
+# the suffix keeps the line stale even where the tag is not at EOL.
+dir="${TMP}/suffixed-continuation"
+make_fixture "$dir"
+printf '  ghcr.io/geckonia/freshcrab:v9.9.9-rc1 \\\n    --some-flag\n' > "$dir/README.md"
+plant "$dir" "suffixed tag with continuation"
+run_case "suffixed -rc1 tag with continuation fails" fail "$dir"
 
 # A line with the exact tag AND a second stale occurrence still fails:
 # the exception removes only the tag, the remainder is re-tested.
@@ -182,7 +221,7 @@ make_fixture "$dir"
 mkdir -p "$dir/assets"
 printf 'freshcrab 9.9.9\x00binary\n' > "$dir/assets/blob.bin"
 plant "$dir" "binary hit"
-run_case "binary hit fails" fail "$dir"
+run_case "binary hit fails" fail "$dir" "old version 9.9.9 still appears in a binary file:"
 
 # An exact tag in a script still fails: the exception applies only
 # to README.md and docs/runbook.md, not to any other tracked file.
