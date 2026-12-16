@@ -157,7 +157,7 @@ CVE validation needs two inputs per (Leap release, package):
   endpoint before assuming it.
 - **The package changelog: what the Leap package actually
   contains.** The `.changes` file from OBS for the package on the
-  Leap project (public API, no credentials — same as the Factory
+  Leap project (authenticated read — same as the Factory
   spec reads). This is the text `changelog_names_cve` runs
   over.
 - **OBS maintenance data (corroboration).** Leap 15.x updates are
