@@ -309,17 +309,20 @@ const EXTERNAL_COMPLETION_HEADING: &str = "### Completion file (External)";
 /// so an inline mention (`see ## External variant below`) or a
 /// deeper heading (`### External variant ...`, whose `## ` prefix
 /// starts one character into the line) never matches. The heading
-/// is a complete title: the rest of the line must be empty or a
-/// parenthetical suffix — the variant headings carry one
-/// (`## Muse variant (Muse backend only)`) — so a longer-titled
-/// section (`## External variant notes`) never matches a search
-/// for the shorter title, and the search continues past it.
+/// is a complete title: the rest of the line must be empty or
+/// whitespace followed by exactly its own appendix suffix — each
+/// variant heading carries one (`## Muse variant (Muse backend
+/// only)`) — so a
+/// longer-titled section (`## External variant notes`) or a
+/// decoy (`## External variant (notes) extra (draft)`) never
+/// matches a search for the shorter title, and the search
+/// continues past it.
 fn find_heading_line(text: &str, heading: &str) -> Option<usize> {
     let mut from = 0;
     while from <= text.len() {
         let pos = from + text[from..].find(heading)?;
         if (pos == 0 || text.as_bytes()[pos - 1] == b'\n')
-            && heading_ends_line(text, pos + heading.len())
+            && heading_ends_line(text, heading, pos + heading.len())
         {
             return Some(pos);
         }
@@ -328,15 +331,44 @@ fn find_heading_line(text: &str, heading: &str) -> Option<usize> {
     None
 }
 
-/// The rest of the line after a heading title: empty, or a
-/// parenthetical suffix (` (Muse backend only)`). Anything else
-/// after the title — ` notes`, an unclosed ` (notes`, text after
-/// a closing paren — is a different, longer-titled section, not
-/// this heading.
-fn heading_ends_line(text: &str, after: usize) -> bool {
+/// The parenthetical suffix the canonical brief template actually
+/// carries for a variant heading (`worker/brief.md`): the Muse
+/// appendix carries `(Muse backend only)`, the external appendix
+/// carries `(external backend only)`. The title is what identifies
+/// a section; the suffix is only that heading's disambiguator, so
+/// a heading carrying the other variant's suffix is
+/// self-contradictory, not that variant's appendix — the allowlist
+/// is per-heading, never shared. Any other heading carries no
+/// suffix at all.
+fn allowed_heading_suffix(heading: &str) -> Option<&'static str> {
+    match heading {
+        MUSE_VARIANT_HEADING => Some("(Muse backend only)"),
+        EXTERNAL_VARIANT_HEADING => Some("(external backend only)"),
+        _ => None,
+    }
+}
+
+/// The rest of the line after a heading title: empty, or
+/// whitespace followed by exactly that heading's own appendix
+/// suffix. The separator is required: a suffix glued to the
+/// title — `## External variant(external backend only)` — is a
+/// different, longer-titled section, not the appendix (trim()
+/// alone accepted it, it won before the real appendix and then
+/// failed to find Tools). Any other parenthetical — ` (notes)`,
+/// ` (notes) extra (draft)`, a second suffix after the first, or
+/// the other variant's suffix — is a different, longer-titled
+/// section, not this heading: a decoy heading before the real
+/// appendix must not be resolved as the appendix, or the
+/// renderer splices into the decoy and misses the real
+/// subsections (and a Tools decoy moves the deletion boundary).
+fn heading_ends_line(text: &str, heading: &str, after: usize) -> bool {
     let rest = text[after..].split('\n').next().unwrap_or("");
     let trimmed = rest.trim();
-    trimmed.is_empty() || (trimmed.starts_with('(') && trimmed.ends_with(')'))
+    if trimmed.is_empty() {
+        return true;
+    }
+    allowed_heading_suffix(heading)
+        .is_some_and(|suffix| trimmed == suffix && rest.starts_with(char::is_whitespace))
 }
 
 /// The splice ranges resolved on the pristine brief must be
@@ -4097,6 +4129,142 @@ always `null`
     }
 
     #[test]
+    fn find_heading_line_rejects_parenthetical_decoys() {
+        // plusky CR on #751: any parenthetical text is not a
+        // complete title — only the bare heading and that heading's
+        // own appendix suffix match (see the cross-matched test).
+        // A decoy before the real heading must be skipped.
+        let text = "## External variant (notes) extra (draft)\n\ndecoy.\n\n## External variant (external backend only)\n\nreal.\n";
+        assert_eq!(
+            find_heading_line(text, "## External variant"),
+            Some(
+                text.find("## External variant (external backend only)")
+                    .unwrap()
+            )
+        );
+        // A Tools decoy is not the Tools section.
+        assert_eq!(
+            find_heading_line(
+                "## Tools in the container (notes)\n\ndecoy.\n",
+                "## Tools in the container"
+            ),
+            None
+        );
+        // A second suffix after a supported one is not a
+        // complete title either.
+        assert_eq!(
+            find_heading_line(
+                "## Muse variant (Muse backend only) (draft)\n",
+                "## Muse variant"
+            ),
+            None
+        );
+        // An unknown suffix alone is not a complete title.
+        assert_eq!(
+            find_heading_line("## External variant (draft)\n", "## External variant"),
+            None
+        );
+        // The two supported suffixes still match.
+        assert_eq!(
+            find_heading_line("## Muse variant (Muse backend only)\n", "## Muse variant"),
+            Some(0)
+        );
+        assert_eq!(
+            find_heading_line(
+                "## External variant (external backend only)\n",
+                "## External variant"
+            ),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn find_heading_line_rejects_cross_matched_suffix() {
+        // Deferred OCR low on #751: the suffix allowlist was
+        // global, so `## Muse variant (external backend only)`
+        // matched a search for `## Muse variant` — a heading
+        // carrying the other variant suffix is
+        // self-contradictory, not that variant appendix. The
+        // suffix is scoped per heading: each variant heading
+        // accepts only its own suffix, any other heading accepts
+        // no suffix at all.
+        assert_eq!(
+            find_heading_line(
+                "## Muse variant (external backend only)\n",
+                "## Muse variant"
+            ),
+            None
+        );
+        assert_eq!(
+            find_heading_line(
+                "## External variant (Muse backend only)\n",
+                "## External variant"
+            ),
+            None
+        );
+        // A cross-matched decoy before the real appendix is
+        // skipped, not resolved.
+        let text = "## Muse variant (external backend only)\n\ndecoy.\n\n## Muse variant (Muse backend only)\n\nreal.\n";
+        assert_eq!(
+            find_heading_line(text, "## Muse variant"),
+            Some(text.find("## Muse variant (Muse backend only)").unwrap())
+        );
+        // A supported suffix on a non-variant heading is not a
+        // complete title either.
+        assert_eq!(
+            find_heading_line(
+                "## Tools in the container (Muse backend only)\n\ndecoy.\n",
+                "## Tools in the container"
+            ),
+            None
+        );
+        assert_eq!(
+            find_heading_line(
+                "### Tools via SSH (external backend only)\n",
+                "### Tools via SSH"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn find_heading_line_rejects_unseparated_suffix() {
+        // plusky CR2 on #751: `## External variant(external
+        // backend only)` — no separator between the title and
+        // the suffix — is a different, longer-titled section,
+        // not the appendix: trim() accepted it, it won before
+        // the real appendix and then failed to find Tools. The
+        // suffix must be separated from the title by
+        // whitespace. Pinned for both variants.
+        assert_eq!(
+            find_heading_line(
+                "## External variant(external backend only)\n",
+                "## External variant"
+            ),
+            None
+        );
+        assert_eq!(
+            find_heading_line("## Muse variant(Muse backend only)\n", "## Muse variant"),
+            None
+        );
+        // A no-separator decoy before the real appendix is
+        // skipped, not resolved.
+        let text = "## External variant(external backend only)\n\ndecoy.\n\n## External variant (external backend only)\n\nreal.\n";
+        assert_eq!(
+            find_heading_line(text, "## External variant"),
+            Some(
+                text.find("## External variant (external backend only)")
+                    .unwrap()
+            )
+        );
+        let text = "## Muse variant(Muse backend only)\n\ndecoy.\n\n## Muse variant (Muse backend only)\n\nreal.\n";
+        assert_eq!(
+            find_heading_line(text, "## Muse variant"),
+            Some(text.find("## Muse variant (Muse backend only)").unwrap())
+        );
+    }
+
+    #[test]
     fn render_muse_brief_skips_a_similarly_named_section_before_the_appendix() {
         // #737: a `## Muse variant notes` section before the real
         // `## Muse variant (Muse backend only)` appendix must not
@@ -4147,6 +4315,280 @@ always `null`
         assert!(rendered.contains("Hand the filing over — you never file in this run"));
         assert!(rendered.contains("## External variant notes"));
         assert!(!rendered.contains("## External variant (external backend only)"));
+    }
+
+    #[test]
+    fn render_muse_brief_skips_parenthetical_external_appendix_decoy() {
+        // plusky CR on #751: a `## External variant (notes)
+        // extra (draft)` decoy before the real appendix must not
+        // be resolved as the appendix — the renderer would select
+        // the decoy and fail closed on its missing subsections.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## External variant (external backend only)\n",
+            "## External variant (notes) extra (draft)\n\nThese notes are not the appendix.\n\n## External variant (external backend only)\n",
+            1,
+        );
+        let rendered = render_muse_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools via SSH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        // The real external appendix was dropped, not left behind.
+        assert!(!rendered.contains("## External variant (external backend only)"));
+        assert!(!rendered.contains("### Tools on PATH"));
+        // The decoy itself survives as ordinary text.
+        assert!(rendered.contains("## External variant (notes) extra (draft)"));
+    }
+
+    #[test]
+    fn render_muse_brief_skips_parenthetical_tools_decoy() {
+        // plusky CR on #751: a `## Tools in the container
+        // (notes)` decoy before the real Tools section must not
+        // be resolved as the Tools section — the splice would
+        // replace the decoy and leave the real section behind.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## Tools in the container\n",
+            "## Tools in the container (notes)\n\nThese notes are not the Tools section.\n\n## Tools in the container\n",
+            1,
+        );
+        let rendered = render_muse_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools via SSH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        // The real Tools section was replaced, not left behind.
+        assert!(!rendered.contains("## Tools in the container\n"));
+        // The decoy itself survives as ordinary text.
+        assert!(rendered.contains("## Tools in the container (notes)"));
+    }
+
+    #[test]
+    fn render_muse_brief_skips_cross_matched_muse_appendix_decoy() {
+        // Deferred OCR low on #751: a `## Muse variant
+        // (external backend only)` decoy before the real appendix
+        // must not be resolved as the appendix — the suffix
+        // belongs to the other variant.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## Muse variant (Muse backend only)\n",
+            "## Muse variant (external backend only)\n\nThese notes are not the appendix.\n\n## Muse variant (Muse backend only)\n",
+            1,
+        );
+        let rendered = render_muse_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools via SSH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        // The real appendix was dropped, not left behind.
+        assert!(!rendered.contains("## Muse variant (Muse backend only)"));
+        // The decoy itself survives as ordinary text.
+        assert!(rendered.contains("## Muse variant (external backend only)"));
+    }
+
+    #[test]
+    fn render_muse_brief_fails_closed_on_cross_matched_only_appendix() {
+        // Deferred OCR low on #751: when the only Muse appendix
+        // heading carries the other variant suffix, there is no
+        // Muse appendix to render from — fail closed instead of
+        // splicing the wrong variant subsections.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## Muse variant (Muse backend only)\n",
+            "## Muse variant (external backend only)\n",
+            1,
+        );
+        let err = render_muse_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap_err();
+        assert_eq!(err, "brief has no Muse variant appendix to render from");
+    }
+
+    #[test]
+    fn render_external_brief_fails_closed_on_cross_matched_only_appendix() {
+        // OCR low on #751, symmetric to the Muse side: when the
+        // only External appendix heading carries the other
+        // variant suffix, there is no External appendix to render
+        // from — fail closed instead of splicing the wrong
+        // variant subsections.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## External variant (external backend only)\n",
+            "## External variant (Muse backend only)\n",
+            1,
+        );
+        let err = render_external_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap_err();
+        assert_eq!(err, "brief has no External variant appendix to render from");
+    }
+
+    #[test]
+    fn render_external_brief_skips_parenthetical_muse_appendix_decoy() {
+        // plusky CR on #751, symmetric: a `## Muse variant
+        // (notes) extra (draft)` decoy before the real appendix
+        // must not be resolved as the appendix.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## Muse variant (Muse backend only)\n",
+            "## Muse variant (notes) extra (draft)\n\nThese notes are not the appendix.\n\n## Muse variant (Muse backend only)\n",
+            1,
+        );
+        let rendered = render_external_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools on PATH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        // The real Muse appendix was dropped, not left behind.
+        assert!(!rendered.contains("## Muse variant (Muse backend only)"));
+        assert!(!rendered.contains("### Tools via SSH"));
+        // The decoy itself survives as ordinary text.
+        assert!(rendered.contains("## Muse variant (notes) extra (draft)"));
+    }
+
+    #[test]
+    fn render_external_brief_skips_parenthetical_tools_decoy() {
+        // plusky CR on #751, symmetric: a `## Tools in the
+        // container (notes)` decoy before the real Tools section
+        // must not be resolved as the Tools section.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## Tools in the container\n",
+            "## Tools in the container (notes)\n\nThese notes are not the Tools section.\n\n## Tools in the container\n",
+            1,
+        );
+        let rendered = render_external_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools on PATH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        // The real Tools section was replaced, not left behind.
+        assert!(!rendered.contains("## Tools in the container\n"));
+        // The decoy itself survives as ordinary text.
+        assert!(rendered.contains("## Tools in the container (notes)"));
+    }
+
+    #[test]
+    fn render_external_brief_skips_cross_matched_external_appendix_decoy() {
+        // Deferred OCR low on #751, symmetric: a `## External
+        // variant (Muse backend only)` decoy before the real
+        // appendix must not be resolved as the appendix.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## External variant (external backend only)\n",
+            "## External variant (Muse backend only)\n\nThese notes are not the appendix.\n\n## External variant (external backend only)\n",
+            1,
+        );
+        let rendered = render_external_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools on PATH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        // The real appendix was dropped, not left behind.
+        assert!(!rendered.contains("## External variant (external backend only)"));
+        // The decoy itself survives as ordinary text.
+        assert!(rendered.contains("## External variant (Muse backend only)"));
+    }
+
+    #[test]
+    fn render_external_brief_skips_unseparated_external_appendix_decoy() {
+        // plusky CR2 on #751: a `## External variant(external
+        // backend only)` decoy — no separator — before the real
+        // appendix must not be resolved as the appendix: it won
+        // the heading search and then failed to find Tools.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## External variant (external backend only)\n",
+            "## External variant(external backend only)\n\nThese notes are not the appendix.\n\n## External variant (external backend only)\n",
+            1,
+        );
+        let rendered = render_external_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/config.yaml",
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools on PATH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        // The real appendix was dropped, not left behind.
+        assert!(!rendered.contains("## External variant (external backend only)"));
+        // The decoy itself survives as ordinary text.
+        assert!(rendered.contains("## External variant(external backend only)"));
+    }
+
+    #[test]
+    fn render_muse_brief_skips_unseparated_muse_appendix_decoy() {
+        // plusky CR2 on #751, symmetric: a `## Muse variant(Muse
+        // backend only)` decoy — no separator — before the real
+        // appendix must not be resolved as the appendix.
+        let brief = WORKER_BRIEF_MD.replacen(
+            "## Muse variant (Muse backend only)\n",
+            "## Muse variant(Muse backend only)\n\nThese notes are not the appendix.\n\n## Muse variant (Muse backend only)\n",
+            1,
+        );
+        let rendered = render_muse_brief(
+            &brief,
+            &factory_plan(),
+            "run-1",
+            "default",
+            Path::new("/srv/freshcrab"),
+            "/srv/freshcrab/queue.json",
+        )
+        .unwrap();
+        assert!(rendered.contains("## Tools via SSH"));
+        assert!(rendered.contains("Hand the filing over — you never file in this run"));
+        // The real appendix was dropped, not left behind.
+        assert!(!rendered.contains("## Muse variant (Muse backend only)"));
+        // The decoy itself survives as ordinary text.
+        assert!(rendered.contains("## Muse variant(Muse backend only)"));
     }
 
     #[test]
