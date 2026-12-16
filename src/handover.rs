@@ -1274,7 +1274,7 @@ pub(crate) fn muse_worktree_path(data_dir: &Path, run_id: &str) -> PathBuf {
 /// to `openat` as one component, so a separator would resolve
 /// as several and follow symlinks in between. The deletion is
 /// anchored to the queue data dir and walks held directory
-/// fds, the same confinement as `confined_regular_file`: the
+/// fds with `O_NOFOLLOW` opens throughout: the
 /// data dir is opened once, then `worktrees`, the run dir and
 /// everything below are opened with `O_NOFOLLOW`, so a symlink
 /// at any depth refuses the cleanup instead of escaping the
@@ -2861,8 +2861,13 @@ pub enum MarkCollectedOutcome {
 /// in between. A malformed file errors: it stays for human
 /// triage, never silently deleted. Only the routed tail calls
 /// this: crash-pathed runs keep their terminal state, and a
-/// cap-stopped run stays parked, unmarked.
-pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, String> {
+/// cap-stopped run stays parked, unmarked. The mark is bound to
+/// `run_id`: a file naming another run is left in place
+/// (`NotCompleted`) instead of stamping `collected` onto a run
+/// collect never routed — the read here is fresh, so a
+/// replacement landing after collect's own read must not be
+/// marked.
+pub fn mark_handover_collected(path: &Path, run_id: &str) -> Result<MarkCollectedOutcome, String> {
     let (live, text) = match read_live_handover(path) {
         Ok(found) => found,
         Err((_, e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -2871,7 +2876,7 @@ pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, Stri
         Err((_, e)) => return Err(e.to_string()),
     };
     let mtime = std::fs::metadata(&live).and_then(|m| m.modified()).ok();
-    write_collected_mark(&live, &text, mtime)
+    write_collected_mark(&live, &text, mtime, run_id)
 }
 
 /// Write `collected` into a handover file read as `text` at
@@ -2882,15 +2887,22 @@ pub fn mark_handover_collected(path: &Path) -> Result<MarkCollectedOutcome, Stri
 /// to collected — the caller maps the refusal to
 /// `NotCompleted` and leaves the terminal state standing for
 /// the watcher. Split from the read so a test can drive the
-/// race by sequencing: read, mutate, write.
+/// race by sequencing: read, mutate, write. The mark is bound
+/// to `run_id`: a file naming another run refuses with
+/// `NotCompleted`, like a state move — collect's read verified
+/// the run, and this write must not stamp a replacement.
 fn write_collected_mark(
     live: &Path,
     text: &str,
     mtime: Option<std::time::SystemTime>,
+    run_id: &str,
 ) -> Result<MarkCollectedOutcome, String> {
     let mut file: HandoverFile = serde_json::from_str(text)
         .map_err(|e| format!("cannot parse handover file {}: {e}", live.display()))?;
     if file.state != HANDOVER_STATE_COMPLETED {
+        return Ok(MarkCollectedOutcome::NotCompleted);
+    }
+    if file.run_id != run_id {
         return Ok(MarkCollectedOutcome::NotCompleted);
     }
     file.state = HANDOVER_STATE_COLLECTED.to_string();
@@ -2909,189 +2921,47 @@ fn write_collected_mark(
     }
 }
 
-/// Resolve `.` and `..` in a path lexically, without touching
-/// the filesystem: `..` drops the previous normal component,
-/// and at the root it is a no-op, matching how the kernel
-/// resolves the path. A relative path with nothing left to
-/// drop keeps the `..`, so an escape above its base stays
-/// visible instead of silently collapsing.
-fn normalize_path_lexically(path: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::ParentDir => {
-                // Drop only a normal component: `pop` reports
-                // success for a trailing `..` too, so popping
-                // blind would eat every second leading `..`
-                // and hide an escape above the base.
-                match out.components().next_back() {
-                    Some(Component::Normal(_)) => {
-                        out.pop();
-                    }
-                    Some(Component::RootDir) | Some(Component::Prefix(_)) => {}
-                    _ => {
-                        out.push("..");
-                    }
-                }
-            }
-            Component::CurDir => {}
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-/// Whether the completion file the handover file names exists:
-/// an empty `completion_path` proves nothing — resolving it
-/// against the handover dir yields the dir itself, which always
-/// exists — so it reads as absent, never as present. The path
-/// is confined to the run directory (the dir holding the
-/// handover file): an absolute path outside it, or a relative
-/// path escaping it via `..`, reads as absent, never as
-/// present — the watcher-written path is not trusted to stay
-/// inside the run. The confinement is by resolution, not by
-/// spelling: on Unix every component below the run directory is
-/// opened without following symlinks, so a symlinked intermediate
-/// directory escapes nothing. Only a regular file counts, and a
-/// symlink at the path proves nothing either, matching the
-/// collect reader's regular-file check (`read_workdir_file`).
-fn completion_file_present(file: &HandoverFile, live: &Path) -> bool {
-    if file.completion_path.is_empty() {
-        return false;
-    }
-    let Some(run_dir) = live.parent() else {
-        return false;
-    };
-    let run_dir = normalize_path_lexically(run_dir);
-    if run_dir.as_os_str().is_empty() {
-        // No directory to confine to: the handover file has
-        // no parent to hold the completion inside of. A
-        // relative live path whose parent normalizes to empty
-        // ("." or a bare filename) reads as absent too — the
-        // check fails closed, and production paths are
-        // absolute.
-        return false;
-    }
-    let completion = Path::new(&file.completion_path);
-    let completion = if completion.is_absolute() {
-        completion.to_path_buf()
-    } else {
-        run_dir.join(completion)
-    };
-    let completion = normalize_path_lexically(&completion);
-    if !completion.starts_with(&run_dir) {
-        return false;
-    }
-    let Ok(relative) = completion.strip_prefix(&run_dir) else {
-        return false;
-    };
-    #[cfg(unix)]
-    {
-        confined_regular_file(&run_dir, relative)
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::symlink_metadata(&completion).is_ok_and(|m| m.is_file())
-    }
-}
-
-/// Whether `relative` names a regular file inside `run_dir`,
-/// resolved component by component without following a symlink
-/// in any component: the run directory is opened, then each
-/// intermediate component is opened with `O_DIRECTORY` plus
-/// `O_NOFOLLOW` and the final component with `O_NOFOLLOW`, so
-/// a symlink at any depth fails the open instead of escaping
-/// the run directory, and the verdict comes from `fstat` on
-/// the opened file, not from the path that named it. The opens
-/// go through rustix, not raw libc: this crate forbids `unsafe`
-/// code, and the safe wrapper is what buys `openat` here. The
-/// final open is nonblocking, so a FIFO at the completion path
-/// reads as absent instead of blocking the open forever. A
-/// non-UTF-8 or NUL-bearing component, a missing component, or
-/// an empty relative path all read as absent.
-#[cfg(unix)]
-fn confined_regular_file(run_dir: &Path, relative: &Path) -> bool {
-    use rustix::fs::{Mode, OFlags};
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::path::Component;
-    let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
-    for component in relative.components() {
-        match component {
-            Component::Normal(name) => parts.push(name),
-            Component::CurDir => {}
-            _ => return false,
-        }
-    }
-    let Some((last, parents)) = parts.split_last() else {
-        return false;
-    };
-    let run_dir = match std::ffi::CString::new(run_dir.as_os_str().as_bytes()) {
-        Ok(path) => path,
-        Err(_) => return false,
-    };
-    let Ok(mut dir) = rustix::fs::open(
-        run_dir.as_c_str(),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
-        return false;
-    };
-    for parent in parents {
-        let name = match std::ffi::CString::new(parent.as_bytes()) {
-            Ok(name) => name,
-            Err(_) => return false,
-        };
-        match rustix::fs::openat(
-            &dir,
-            name.as_c_str(),
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(next) => dir = next,
-            Err(_) => return false,
-        }
-    }
-    let name = match std::ffi::CString::new(last.as_bytes()) {
-        Ok(name) => name,
-        Err(_) => return false,
-    };
-    // The final open carries `O_NONBLOCK`: a FIFO at the
-    // completion path would block forever on open. The
-    // intermediates need none — `O_DIRECTORY` already fails
-    // them on non-directories.
-    let Ok(file) = rustix::fs::openat(
-        &dir,
-        name.as_c_str(),
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
-        return false;
-    };
-    std::fs::File::from(file)
-        .metadata()
-        .is_ok_and(|m| m.is_file())
-}
-
 /// True when the Muse run behind the handover file at `path`
-/// finished: the watcher marked it `completed`, or its
-/// completion file exists — the watcher marks `completed`
-/// only when the verdict sidecar is present too, so a
-/// finished run awaiting its delegate still shows the
-/// completion file). Any unreadable or malformed file reads as
-/// unfinished: reclaim proceeds as before, never parked on a
-/// file it cannot prove finished.
+/// finished with a watcher-attested completion: the watcher
+/// marked it `completed` (or `collected`, which the daemon
+/// only writes after `completed`). A completion file present
+/// with any other state proves nothing: the watcher marks
+/// `completed` only once the verdict sidecar lands too, so a
+/// run awaiting its delegate still shows a completion file
+/// with a pre-completed state, and the sidecar may belong to
+/// another run entirely — this helper never reads it. Any
+/// unreadable or malformed file reads as unfinished: reclaim
+/// proceeds as before, never parked on a file it cannot prove
+/// finished. Callers that need the completion bound to one
+/// run use `handover_completion_present_for`.
 pub fn handover_completion_present(path: &Path) -> bool {
-    let Ok((live, text)) = read_live_handover(path) else {
+    let Ok((_, text)) = read_live_handover(path) else {
         return false;
     };
     let Ok(file) = serde_json::from_str::<HandoverFile>(&text) else {
         return false;
     };
-    if file.state == HANDOVER_STATE_COMPLETED {
-        return true;
-    }
-    completion_file_present(&file, &live)
+    file.state == HANDOVER_STATE_COMPLETED || file.state == HANDOVER_STATE_COLLECTED
+}
+
+/// True when the Muse run behind the handover file at `path`
+/// finished with a watcher-attested completion for `run_id`:
+/// the watcher marked it `completed` (or `collected`) and
+/// the file names this run. A file naming another run proves
+/// nothing about this one: a stale or replaced file must never
+/// park a live run for collect. This is the finished predicate
+/// for the spawn filters (`QueueEntry::muse_spawn_finished`):
+/// reclaim, content-silence escalation, and stale takeover
+/// all leave an attested-finished run parked for collect.
+pub fn handover_completion_present_for(path: &Path, run_id: &str) -> bool {
+    let Ok((_, text)) = read_live_handover(path) else {
+        return false;
+    };
+    let Ok(file) = serde_json::from_str::<HandoverFile>(&text) else {
+        return false;
+    };
+    file.run_id == run_id
+        && (file.state == HANDOVER_STATE_COMPLETED || file.state == HANDOVER_STATE_COLLECTED)
 }
 
 #[cfg(test)]
@@ -6256,7 +6126,7 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         assert_eq!(
-            mark_handover_collected(&completed).unwrap(),
+            mark_handover_collected(&completed, "run-1").unwrap(),
             MarkCollectedOutcome::Marked
         );
         assert_eq!(
@@ -6270,11 +6140,37 @@ always `null`
         ] {
             let path = write_handover_file(dir.path(), "run-2.json", state);
             assert_eq!(
-                mark_handover_collected(&path).unwrap(),
+                mark_handover_collected(&path, "run-1").unwrap(),
                 MarkCollectedOutcome::NotCompleted
             );
             assert_eq!(read_handover_file(&path).state, state);
         }
+    }
+
+    #[test]
+    fn mark_collected_refuses_a_completed_file_for_another_run() {
+        // The collect mark is bound to the run collect routed:
+        // a completed file naming another run is left in place,
+        // not stamped `collected` — the replacement must keep
+        // its own state for its own collect.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let completed = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
+        assert_eq!(
+            mark_handover_collected(&completed, "run-2").unwrap(),
+            MarkCollectedOutcome::NotCompleted
+        );
+        assert_eq!(
+            read_handover_file(&completed).state,
+            HANDOVER_STATE_COMPLETED
+        );
+        assert_eq!(
+            mark_handover_collected(&completed, "run-1").unwrap(),
+            MarkCollectedOutcome::Marked
+        );
+        assert_eq!(
+            read_handover_file(&completed).state,
+            HANDOVER_STATE_COLLECTED
+        );
     }
 
     #[test]
@@ -6293,7 +6189,7 @@ always `null`
         failed.state = HANDOVER_STATE_FAILED.to_string();
         std::fs::write(&completed, serde_json::to_string_pretty(&failed).unwrap()).unwrap();
         assert_eq!(
-            write_collected_mark(&completed, &text, mtime).unwrap(),
+            write_collected_mark(&completed, &text, mtime, "run-1").unwrap(),
             MarkCollectedOutcome::NotCompleted
         );
         assert_eq!(read_handover_file(&completed).state, HANDOVER_STATE_FAILED);
@@ -6307,7 +6203,7 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("run-1.json");
         std::fs::write(&path, " ".repeat((MAX_COMPLETION_FILE_BYTES + 1) as usize)).unwrap();
-        let err = mark_handover_collected(&path).unwrap_err();
+        let err = mark_handover_collected(&path, "run-1").unwrap_err();
         assert!(err.contains("over the"), "{err}");
     }
 
@@ -6321,7 +6217,7 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("run-1.json");
         assert_eq!(
-            mark_handover_collected(&path).unwrap(),
+            mark_handover_collected(&path, "run-1").unwrap(),
             MarkCollectedOutcome::Gone
         );
     }
@@ -6917,10 +6813,10 @@ always `null`
     }
 
     #[test]
-    fn completion_file_present_ignores_a_directory() {
-        // A directory at the completion path is not a
-        // completion file: the run has not finished, so revoke
-        // proceeds instead of parking it.
+    fn revoke_removes_requested_file_with_directory_at_completion_path() {
+        // The sidecar is never consulted: a directory at the
+        // completion path changes nothing, so revoke removes
+        // the requested file instead of parking it.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         std::fs::create_dir(
@@ -6938,10 +6834,10 @@ always `null`
 
     #[test]
     #[cfg(unix)]
-    fn completion_file_present_ignores_a_symlink() {
-        // A symlink at the completion path proves nothing: the
-        // metadata is not followed, so a link to a real file
-        // still reads as absent and revoke proceeds.
+    fn revoke_removes_requested_file_with_symlink_at_completion_path() {
+        // The sidecar is never consulted: a symlink at the
+        // completion path changes nothing, so revoke removes
+        // the requested file instead of parking it.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let target = dir
@@ -6966,12 +6862,11 @@ always `null`
 
     #[test]
     #[cfg(unix)]
-    fn completion_file_present_ignores_a_symlinked_intermediate() {
-        // A symlink in an intermediate component escapes the
-        // run directory even though the spelled path stays
-        // inside it: `work/evil -> /etc` with
-        // `work/evil/passwd` must read as absent, while the
-        // same path through a real directory reads as present.
+    fn revoke_removes_requested_file_with_symlinked_intermediate_at_completion_path() {
+        // The sidecar is never consulted: a symlinked
+        // intermediate at the completion path changes nothing,
+        // so revoke removes the requested file instead of
+        // parking it.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let run_dir = dir.path().join("work").join("run-1");
@@ -6987,32 +6882,9 @@ always `null`
             .into_owned();
         std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
         assert!(!handover_completion_present(&recorded));
-        std::fs::remove_file(run_dir.join("evil")).unwrap();
-        std::fs::create_dir(run_dir.join("evil")).unwrap();
-        std::fs::write(run_dir.join("evil").join("passwd"), "x").unwrap();
-        assert!(handover_completion_present(&recorded));
-    }
-
-    #[test]
-    #[cfg(unix)]
-    fn completion_file_present_ignores_a_fifo() {
-        // A FIFO at the completion path reads as absent — and
-        // must never block the open: the final open carries
-        // `O_NONBLOCK`, so a worker-planted FIFO stalls
-        // nothing. Without it this test hangs on the open.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
-        let fifo = dir
-            .path()
-            .join("work")
-            .join("run-1")
-            .join("completion.json");
-        let status = std::process::Command::new("mkfifo")
-            .arg(&fifo)
-            .status()
-            .unwrap();
-        assert!(status.success(), "mkfifo failed: {status}");
-        assert!(!handover_completion_present(&recorded));
+        let outcome = revoke_handover_file(&recorded, "reclaimed stale lock").unwrap();
+        assert_eq!(outcome, RevokeOutcome::Removed);
+        assert!(!recorded.exists());
     }
 
     #[test]
@@ -7023,7 +6895,7 @@ always `null`
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         std::fs::create_dir(dir.path().join("run-1.claimed.json")).unwrap();
-        let err = mark_handover_collected(&recorded).unwrap_err();
+        let err = mark_handover_collected(&recorded, "run-1").unwrap_err();
         assert!(err.contains("is not a regular file"), "{err}");
         assert_eq!(
             read_handover_file(&recorded).state,
@@ -7032,7 +6904,13 @@ always `null`
     }
 
     #[test]
-    fn completion_present_reads_completion_file() {
+    fn completion_present_ignores_unattested_sidecar() {
+        // A completion file with a pre-completed state proves
+        // nothing: the watcher marks `completed` only once the
+        // verdict sidecar lands too, so the sidecar alone never
+        // reads as finished — reclaim and the spawn filters
+        // must act on the run instead of parking it for a
+        // collect that can never finish it.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         assert!(!handover_completion_present(&recorded));
@@ -7044,7 +6922,7 @@ always `null`
             "{}",
         )
         .unwrap();
-        assert!(handover_completion_present(&recorded));
+        assert!(!handover_completion_present(&recorded));
     }
 
     #[test]
@@ -7058,24 +6936,18 @@ always `null`
     }
 
     #[test]
-    fn completion_present_resolves_claimed_file() {
+    fn completion_present_resolves_claimed_completed_file() {
         // The watcher claims by rename: after any claim the
         // recorded path is gone, so the check must resolve the
-        // claimed variant (Low 1).
+        // claimed variant — and a completed claimed file still
+        // reads as finished, for this run only.
         let dir = crate::test_support::test_tempdir().unwrap();
-        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_COMPLETED);
         let claimed = dir.path().join("run-1.claimed.json");
         std::fs::rename(&recorded, &claimed).unwrap();
-        assert!(!handover_completion_present(&recorded));
-        std::fs::write(
-            dir.path()
-                .join("work")
-                .join("run-1")
-                .join("completion.json"),
-            "{}",
-        )
-        .unwrap();
         assert!(handover_completion_present(&recorded));
+        assert!(handover_completion_present_for(&recorded, "run-1"));
+        assert!(!handover_completion_present_for(&recorded, "run-2"));
     }
 
     #[test]
@@ -7088,37 +6960,11 @@ always `null`
     }
 
     #[test]
-    fn completion_present_is_false_for_empty_completion_path() {
-        // An empty path resolves against the handover dir to
-        // the dir itself, which always exists: without the
-        // guard the run reads as finished with no completion
-        // file at all.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
-        let mut file = read_handover_file(&recorded);
-        file.completion_path = String::new();
-        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
-        assert!(!handover_completion_present(&recorded));
-        // A completion file at the usual location changes
-        // nothing: the empty path names no file.
-        std::fs::write(
-            dir.path()
-                .join("work")
-                .join("run-1")
-                .join("completion.json"),
-            "{}",
-        )
-        .unwrap();
-        assert!(!handover_completion_present(&recorded));
-    }
-
-    #[test]
-    fn completion_present_ignores_absolute_path_outside_run_dir() {
-        // The watcher-written path is not trusted to stay
-        // inside the run: an absolute path to a real file
-        // outside the run directory reads as absent, so
-        // revoke proceeds instead of parking the run on a
-        // file that is not its completion.
+    fn revoke_removes_requested_file_with_outside_completion_path() {
+        // The sidecar is never consulted: an absolute path to
+        // a real file outside the run directory changes
+        // nothing, so revoke removes the requested file
+        // instead of parking it.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         let outside_dir = crate::test_support::test_tempdir().unwrap();
@@ -7134,9 +6980,11 @@ always `null`
     }
 
     #[test]
-    fn completion_present_ignores_dotdot_escape() {
-        // A relative path escaping the run directory via `..`
-        // reads as absent even when the file it names exists.
+    fn revoke_removes_requested_file_with_dotdot_completion_path() {
+        // The sidecar is never consulted: a relative path
+        // escaping the run directory via `..` changes nothing,
+        // so revoke removes the requested file instead of
+        // parking it.
         let dir = crate::test_support::test_tempdir().unwrap();
         let handover_dir = dir.path().join("handover");
         let recorded = write_handover_file(&handover_dir, "run-1.json", HANDOVER_STATE_REQUESTED);
@@ -7152,57 +7000,6 @@ always `null`
     }
 
     #[test]
-    fn completion_present_reads_relative_path_inside_run_dir() {
-        // A relative path staying inside the run directory
-        // reads as present, including one that collapses an
-        // interior `..` back inside.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
-        assert!(!handover_completion_present(&recorded));
-        std::fs::write(
-            dir.path()
-                .join("work")
-                .join("run-1")
-                .join("completion.json"),
-            "{}",
-        )
-        .unwrap();
-        let mut file = read_handover_file(&recorded);
-        file.completion_path = "work/run-1/completion.json".to_string();
-        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
-        assert!(handover_completion_present(&recorded));
-        file.completion_path = "work/run-1/../run-1/completion.json".to_string();
-        std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
-        assert!(handover_completion_present(&recorded));
-    }
-
-    #[test]
-    fn normalize_path_lexically_keeps_leading_dotdot() {
-        // A `..` with nothing left to drop stays in the path:
-        // collapsing it would hide an escape above the base.
-        assert_eq!(
-            normalize_path_lexically(Path::new("../../a")),
-            PathBuf::from("../../a")
-        );
-        assert_eq!(
-            normalize_path_lexically(Path::new("../..")),
-            PathBuf::from("../..")
-        );
-        assert_eq!(
-            normalize_path_lexically(Path::new("a/../../b")),
-            PathBuf::from("../b")
-        );
-        assert_eq!(
-            normalize_path_lexically(Path::new("/../etc/passwd")),
-            PathBuf::from("/etc/passwd")
-        );
-        assert_eq!(
-            normalize_path_lexically(Path::new("work/run-1/../run-1/completion.json")),
-            PathBuf::from("work/run-1/completion.json")
-        );
-    }
-
-    #[test]
     fn completion_present_reads_completed_state_with_empty_path() {
         // The state alone proves the run finished even when
         // the path is empty: the watcher marks `completed`
@@ -7213,5 +7010,33 @@ always `null`
         file.completion_path = String::new();
         std::fs::write(&recorded, serde_json::to_string_pretty(&file).unwrap()).unwrap();
         assert!(handover_completion_present(&recorded));
+    }
+
+    #[test]
+    fn completion_present_for_requires_matching_run() {
+        // The run-bound probe needs the watcher-attested state
+        // for this run: a completed file naming another run, and
+        // a requested file with a sidecar, both read as
+        // unfinished for this run; a collected file names a
+        // finished run too. The file's `run_id` rules, not its
+        // filename: these files are all named for other runs.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let requested = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
+        std::fs::write(
+            dir.path()
+                .join("work")
+                .join("run-1")
+                .join("completion.json"),
+            "{}",
+        )
+        .unwrap();
+        assert!(!handover_completion_present_for(&requested, "run-1"));
+        assert!(!handover_completion_present_for(&requested, "run-2"));
+        let completed = write_handover_file(dir.path(), "run-2.json", HANDOVER_STATE_COMPLETED);
+        assert!(handover_completion_present_for(&completed, "run-1"));
+        assert!(!handover_completion_present_for(&completed, "run-2"));
+        let collected = write_handover_file(dir.path(), "run-3.json", HANDOVER_STATE_COLLECTED);
+        assert!(handover_completion_present_for(&collected, "run-1"));
+        assert!(!handover_completion_present_for(&collected, "run-2"));
     }
 }
