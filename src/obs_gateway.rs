@@ -193,6 +193,14 @@ pub trait ObsGateway {
     /// Basic credentials (Bearer-only, or anonymous): the caller
     /// then has no login to prove, never another instance's.
     fn acting_login(&self) -> Option<String>;
+    /// The host of the Gitea instance this view reads
+    /// maintainership through: the host of its Gitea client's
+    /// base URL, or None when the view carries no Gitea client.
+    /// A caller holding a scmsync URL compares its host against
+    /// this before reusing the view's maintainership — a URL on
+    /// another host must not read (or 404 into an abstain on)
+    /// this instance's file for that repo.
+    fn gitea_host(&self) -> Option<String>;
     /// The packages a branch subproject holds, for the
     /// per-submission subproject collision check
     /// (`Worker::resolve_branch_project`): `None` when the project
@@ -625,6 +633,119 @@ pub(crate) fn is_missing_gitea_arm(err: &GeectlError) -> bool {
     err.kind() == ErrorKind::ConfigError && err.to_string().contains(MISSING_GITEA_ARM_MESSAGE)
 }
 
+/// The host of a scmsync URL, if it names one: the authority
+/// of a `scheme://` URL (minus any `user@` and `:port`), or
+/// the `user@host:` / `host:` prefix of a scp-like URL. None
+/// for a bare path, which names no host. A bracketed IPv6 host
+/// is kept whole: the colons inside `[2001:db8::1]` are address
+/// data, never a port separator, so two addresses in one prefix
+/// never collapse to the same host.
+pub fn scmsync_host(url: &str) -> Option<&str> {
+    if let Some((_, rest)) = url.split_once("://") {
+        let authority = rest.split(['/', '#', '?']).next().unwrap_or("");
+        let hostport = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host_without_port(hostport);
+        return if host.is_empty() { None } else { Some(host) };
+    }
+    if let Some((prefix, _)) = scp_split(url) {
+        if prefix.contains('@') || prefix.contains('.') {
+            let hostport = prefix.rsplit('@').next().unwrap_or(prefix);
+            let host = host_without_port(hostport);
+            return if host.is_empty() { None } else { Some(host) };
+        }
+    }
+    None
+}
+
+/// The host of a `[user@]host[:port]` authority without its
+/// port: a bracketed IPv6 host runs to its closing bracket. A
+/// bracket that never closes is malformed: the whole string is
+/// kept, so it can never compare equal to a well-formed host.
+fn host_without_port(hostport: &str) -> &str {
+    if let Some(rest) = hostport.strip_prefix('[') {
+        return match rest.find(']') {
+            Some(close) => &hostport[..close + 2],
+            None => hostport,
+        };
+    }
+    hostport.split(':').next().unwrap_or(hostport)
+}
+
+/// Split a scp-like URL at its separator colon: the colon after
+/// the host, not a colon inside a bracketed IPv6 host
+/// (`git@[2001:db8::1]:owner/repo` separates after the bracket).
+/// A `[` before the first colon opens the bracketed host; any
+/// other `[` is path data and the first colon separates.
+fn scp_split(url: &str) -> Option<(&str, &str)> {
+    let first_colon = url.find(':')?;
+    if let Some(open) = url.find('[') {
+        if open < first_colon {
+            if let Some(close) = url[open..].find(']') {
+                let after = open + close + 1;
+                return url[after..]
+                    .find(':')
+                    .map(|i| (&url[..after + i], &url[after + i + 1..]));
+            }
+        }
+    }
+    url.split_once(':')
+}
+
+/// The owner/repo of a scmsync URL: the last two path segments,
+/// without a trailing `.git`. An unparsable URL fails the gate
+/// closed — the git leg cannot be resolved, so it is unknown, not
+/// absent.
+///
+/// Only the scheme, credentials and host are stripped (plus a
+/// single scp-like `user@host:` or bare dotted-host prefix); the path segments travel
+/// verbatim, so an OBS project name keeps its colon:
+/// `https://src.opensuse.org/devel:foo/foo` is owner `devel:foo`,
+/// repo `foo`. A colon inside the path is never a separator —
+/// flattening it drops the project segment and the downstream
+/// repo read 404s on the mangled coordinate.
+///
+/// A `#revision` fragment (the obsinfo fallback returns
+/// `url#revision`) and any query are stripped by `scmsync_path`
+/// before the segments are read: neither is part of the repo
+/// name, and leaving the fragment in would read a repo named
+/// `foo#<sha>` that does not exist.
+pub fn scmsync_owner_repo(url: &str) -> Option<(String, String)> {
+    let path = scmsync_path(url);
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
+    let repo = segments.next_back()?;
+    let owner = segments.next_back()?;
+    Some((owner.to_string(), repo.to_string()))
+}
+
+/// The path of a scmsync URL: the scheme and the authority
+/// (`[user@]host[:port]`) are stripped, and so is a single
+/// scp-like `user@host:` prefix — or a bare `host:` prefix whose
+/// host is a dotted name. Anything else is the path, verbatim: a
+/// bare `devel:foo/foo` has neither `@` nor a dot before its
+/// colon, so the colon stays data, not a separator, while a bare
+/// `src.opensuse.org:pool/foo` strips its host like the old
+/// parser did.
+///
+/// A `#fragment` or `?query` ends the URL before the path is
+/// read: neither is part of the path, and content after a slash
+/// inside the query would otherwise parse as path segments (a
+/// query naming `?x=/owner/repo` must not resolve a repo from
+/// the query).
+pub fn scmsync_path(url: &str) -> &str {
+    let url = url.split(['#', '?']).next().unwrap_or(url);
+    if let Some((_, rest)) = url.split_once("://") {
+        // The first slash ends the authority.
+        return rest.split_once('/').map(|(_, path)| path).unwrap_or("");
+    }
+    if let Some((prefix, path)) = scp_split(url) {
+        if prefix.contains('@') || prefix.contains('.') {
+            return path;
+        }
+    }
+    url
+}
+
 /// The warning-severity findings of a filing, rendered one line
 /// each (`warning: rule: message`). Error-severity findings refuse
 /// the filing inside geectl, so a filed change carries only
@@ -827,6 +948,10 @@ impl ObsGateway for GeectlObsGateway<'_> {
             geectl::auth::Credentials::Basic { username, .. } => Some(username.clone()),
             _ => None,
         }
+    }
+    fn gitea_host(&self) -> Option<String> {
+        self.gitea
+            .and_then(|gitea| scmsync_host(gitea.base_url()).map(str::to_string))
     }
     fn branch_subproject_packages(
         &self,
@@ -1200,6 +1325,123 @@ pub use crate::test_support::FakeObsGateway;
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn scmsync_owner_repo_parses_https_and_ssh() {
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/pool/foo.git"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("git@src.opensuse.org:pool/foo.git"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        // An OBS project name keeps its colon: the owner is the
+        // project, not the last colon-free segment.
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/devel:foo/foo"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/devel:foo/foo.git"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("git@src.opensuse.org:devel:foo/foo.git"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("ssh://git@src.opensuse.org/devel:foo/foo.git"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("https://user:pass@src.opensuse.org/devel:foo/foo"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("devel:foo/foo"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        // A bare scp-like host without a user still strips: the
+        // dotted prefix names the host, not the project.
+        assert_eq!(
+            scmsync_owner_repo("src.opensuse.org:pool/foo"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        // The obsinfo fallback returns `url#revision`: the fragment
+        // is the pinned revision, not part of the repo name.
+        assert_eq!(
+            scmsync_owner_repo(
+                "https://src.opensuse.org/devel:foo/foo#345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2"
+            ),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/devel:foo/foo.git#deadbeef"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        // A query is stripped like the fragment: neither is part
+        // of the repo name.
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/devel:foo/foo?token=secret"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/pool/foo.git?x=1#deadbeef"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        // Degenerate inputs fail closed, never a wrong pair.
+        assert_eq!(scmsync_owner_repo(""), None);
+        assert_eq!(scmsync_owner_repo("https://src.opensuse.org"), None);
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/devel:foo/foo/"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(scmsync_owner_repo("not-a-url"), None);
+        // A query is never a path: content after a slash inside
+        // the query names no repo, and a query before any path
+        // ends the URL.
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org?x=/owner/repo"),
+            None
+        );
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/owner/repo?x=/other/repo2"),
+            Some(("owner".to_string(), "repo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("git@src.opensuse.org:owner/repo?x=/other"),
+            Some(("owner".to_string(), "repo".to_string()))
+        );
+    }
+
+    /// A bracketed IPv6 host is the host, not its first colon
+    /// segment: `[2001:db8::1]` and `[2001:db8::2]` are different
+    /// endpoints, and the port after the bracket is not the host.
+    #[test]
+    fn scmsync_host_keeps_bracketed_ipv6_whole() {
+        assert_eq!(
+            scmsync_host("https://[2001:db8::1]:8443/owner/repo"),
+            Some("[2001:db8::1]")
+        );
+        assert_eq!(
+            scmsync_host("https://user:pass@[2001:db8::1]/owner/repo"),
+            Some("[2001:db8::1]")
+        );
+        assert_eq!(
+            scmsync_host("git@[2001:db8::1]:owner/repo"),
+            Some("[2001:db8::1]")
+        );
+        assert_ne!(
+            scmsync_host("https://[2001:db8::1]/owner/repo"),
+            scmsync_host("https://[2001:db8::2]/owner/repo")
+        );
+        // A plain host with a port still strips the port.
+        assert_eq!(
+            scmsync_host("https://src.opensuse.org:8443/owner/repo"),
+            Some("src.opensuse.org")
+        );
+    }
     use super::*;
     use crate::http::FakeHttpClient;
     use geectl::gitea::PrCreateOptions;

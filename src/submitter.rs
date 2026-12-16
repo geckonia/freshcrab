@@ -35,7 +35,6 @@
 //! escalation, or a retry, so the run fails loudly instead of
 //! exiting 0 with the mutation in memory only.
 
-use std::borrow::Cow;
 
 use crate::config::Config;
 use crate::dispatcher::forge_dispatch_key;
@@ -2621,9 +2620,28 @@ fn build_forward_input(
     // file abstains; a failed read fails the gate.
     let mut git_package_maintainers = Vec::new();
     if let Some(url) = gateway.package_scmsync(&candidate.devel_project, &candidate.package)? {
-        let Some((owner, repo)) = scmsync_owner_repo(&url) else {
+        let Some((owner, repo)) = crate::obs_gateway::scmsync_owner_repo(&url) else {
             return Ok(None);
         };
+        // The git leg reuses this gateway's Gitea instance: a
+        // scmsync URL on another host must not read that
+        // instance's maintainership for this repo — and must not
+        // 404 into an abstain that silently drops the leg. A URL
+        // naming no host cannot be checked and is read as-is,
+        // like the hygiene leg. A mismatch abstains the leg, like
+        // an unparsable URL: the forward is deferred, never
+        // decided on another instance's maintainership.
+        if let (Some(url_host), Some(gateway_host)) =
+            (crate::obs_gateway::scmsync_host(&url), gateway.gitea_host())
+        {
+            if !url_host.eq_ignore_ascii_case(&gateway_host) {
+                eprintln!(
+                    "warning: scmsync URL host {url_host} does not match Gitea host {gateway_host} for {}/{}; git leg abstains",
+                    candidate.devel_project, candidate.package
+                );
+                return Ok(None);
+            }
+        }
         match gateway.maintainership(&owner, &repo) {
             Ok(maintainership) => {
                 project_maintainers.extend(expand_maintainers(
@@ -3049,101 +3067,6 @@ fn expand_maintainers(
         }
     }
     Ok(expanded)
-}
-
-/// The owner/repo of a scmsync URL: the last two path segments,
-/// without a trailing `.git`. An unparsable URL fails the gate
-/// closed — the git leg cannot be resolved, so it is unknown, not
-/// absent.
-///
-/// Only the path segments travel verbatim, so an OBS project name
-/// keeps its colon: `https://src.opensuse.org/devel:foo/foo` is
-/// owner `devel:foo`, repo `foo`. A colon inside the path is never
-/// a separator — flattening it drops the project segment and the
-/// downstream repo read 404s on the mangled coordinate. The colon
-/// lives in the owner position only: a colon in the last segment
-/// is malformed (`a.b/c:d` is not owner `a.b`, repo `c:d`) and
-/// fails closed, since a package name never contains one.
-fn scmsync_owner_repo(url: &str) -> Option<(String, String)> {
-    let path = scmsync_path(url)?;
-    let path = path.strip_suffix(".git").unwrap_or(&path);
-    let mut segments = path.split('/').filter(|segment| !segment.is_empty());
-    let repo = segments.next_back()?;
-    let owner = segments.next_back()?;
-    // A colon in the repo is malformed, not a pair: the repo is an
-    // OBS package name, which never contains one — a colon belongs
-    // to the project (owner) position. Without this, `a.b/c:d`
-    // yields the bogus pair ("a.b", "c:d") and the git leg reads a
-    // repo that cannot exist. Fail closed instead.
-    if repo.contains(':') {
-        return None;
-    }
-    Some((owner.to_string(), repo.to_string()))
-}
-
-/// The path of a scmsync URL, parsed by `gix-url` — git's own URL
-/// grammar — so the scheme, userinfo, host, port and scp-like
-/// `user@host:path` forms are the library's job, not string
-/// splits. A query or fragment never reaches the repo name, in
-/// any form: the first `?` or `#` ends the path before
-/// classification and parsing, so the same URL spells the same
-/// owner/repo whichever form it arrives in — the library never
-/// sees a suffix, and a URL-valued suffix never masquerades as a
-/// scheme. An scp-like IPv6
-/// literal fails closed the same way (gix-url splits at the first
-/// colon); git itself requires `ssh://` for IPv6, and OBS emits
-/// DNS hostnames.
-///
-/// One form never reaches the library: a bare `devel:foo/foo`.
-/// Git reads `devel` as a host there (`git ls-remote devel:foo/foo`
-/// fails resolving host `devel`), but an OBS scmsync URL spells a
-/// project that way, and the project name — colon included — is
-/// the owner. So a bare string whose first colon names neither a
-/// user (`@`), a dotted host, nor a bracketed host is a path, not
-/// `host:path`, and travels verbatim. That routing is the OBS domain
-/// rule, not URL
-/// parsing: everything with a scheme or a host goes through the
-/// library. A non-UTF-8 path fails closed.
-fn scmsync_path(url: &str) -> Option<Cow<'_, str>> {
-    // A query or fragment never reaches classification or parsing:
-    // `?` and `#` cannot appear in an OBS project or package name,
-    // so the first of either ends the path. Stripping first matters
-    // because a URL-valued suffix carries its own `://`: classifying
-    // the whole input reads that as a scheme delimiter, so
-    // `devel:foo/foo.git?next=https://example.org/x` falls through
-    // to the library and misparses instead of staying the bare path
-    // `devel:foo/foo.git`.
-    let url = match url.find(['?', '#']) {
-        Some(at) => &url[..at],
-        None => url,
-    };
-    if is_bare_obs_path(url) {
-        Some(Cow::Borrowed(url))
-    } else {
-        let parsed = gix_url::parse(bstr::BStr::new(url.as_bytes())).ok()?;
-        Some(Cow::Owned(parsed.path.to_str().ok()?.to_string()))
-    }
-}
-
-/// True when `url` is a bare OBS path, not a git URL: no scheme,
-/// and its first colon — if any — names neither a user, a dotted
-/// host, nor a bracketed host, so the colon is project data
-/// (`devel:foo/foo`), not a `host:path` separator. A bracketed host
-/// literal is never a bare path: an OBS project name cannot contain
-/// `[`, so `[::1]:pool/foo` is a host coordinate — it goes to the
-/// library, which rejects scp-like IPv6 (git requires `ssh://`
-/// there) and parses the schemed form — instead of returning a
-/// host-prefixed owner.
-fn is_bare_obs_path(url: &str) -> bool {
-    if url.contains("://") || url.starts_with('[') {
-        return false;
-    }
-    match url.split_once(':') {
-        Some((prefix, _)) => {
-            !prefix.contains('@') && !prefix.contains('.') && !prefix.contains('[')
-        }
-        None => true,
-    }
 }
 
 /// The `Version:` value of a package's spec file on the server.
@@ -8301,179 +8224,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn scmsync_owner_repo_parses_https_and_ssh() {
-        assert_eq!(
-            scmsync_owner_repo("https://src.opensuse.org/pool/foo.git"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("git@src.opensuse.org:pool/foo.git"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        // An OBS project name keeps its colon: the owner is the
-        // project, not the last colon-free segment.
-        assert_eq!(
-            scmsync_owner_repo("https://src.opensuse.org/devel:foo/foo"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("https://src.opensuse.org/devel:foo/foo.git"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("git@src.opensuse.org:devel:foo/foo.git"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("ssh://git@src.opensuse.org/devel:foo/foo.git"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("https://user:pass@src.opensuse.org/devel:foo/foo"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("devel:foo/foo"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        // A bare scp-like host without a user still strips: the
-        // dotted prefix names the host, not the project.
-        assert_eq!(
-            scmsync_owner_repo("src.opensuse.org:pool/foo"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        // Bracketed IPv6 hosts (#792): a bracketed host is never a
-        // bare path, with or without a username — the scp-like form
-        // fails closed (git requires `ssh://` for IPv6) instead of
-        // returning a host-prefixed owner, and the schemed form
-        // parses to the same owner/repo.
-        assert_eq!(scmsync_owner_repo("[::1]:pool/foo"), None);
-        assert_eq!(scmsync_owner_repo("[::1]:pool/foo.git"), None);
-        assert_eq!(scmsync_owner_repo("user@[::1]:pool/foo"), None);
-        assert_eq!(scmsync_owner_repo("git@[::1]:pool/foo"), None);
-        assert_eq!(scmsync_owner_repo("[::1]pool/foo"), None);
-        assert_eq!(
-            scmsync_owner_repo("ssh://git@[::1]:22/pool/foo"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("ssh://git@[::1]/pool/foo"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        // Degenerate inputs fail closed, never a wrong pair.
-        assert_eq!(scmsync_owner_repo(""), None);
-        assert_eq!(scmsync_owner_repo("https://src.opensuse.org"), None);
-        assert_eq!(
-            scmsync_owner_repo("https://src.opensuse.org/devel:foo/foo/"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        assert_eq!(scmsync_owner_repo("not-a-url"), None);
-        // A colon in the repo segment is malformed — a package
-        // name never contains one — and fails closed, never yields
-        // a bogus pair. One shape per URL form: bare, schemed,
-        // scp-like, and a colon project with a colon repo.
-        assert_eq!(scmsync_owner_repo("a.b/c:d"), None);
-        assert_eq!(
-            scmsync_owner_repo("https://src.opensuse.org/pool/fo:o"),
-            None
-        );
-        assert_eq!(
-            scmsync_owner_repo("git@src.opensuse.org:pool/fo:o.git"),
-            None
-        );
-        assert_eq!(scmsync_owner_repo("devel:foo/bar:baz"), None);
-        // The library owns the grammar: an explicit port, a
-        // multi-colon project, and a leading-slash scp-like path
-        // all parse to the same owner/repo as the old splits.
-        assert_eq!(
-            scmsync_owner_repo("ssh://git@src.opensuse.org:22/devel:foo/foo.git"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("https://src.opensuse.org/devel:languages:python/foo"),
-            Some(("devel:languages:python".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("git@src.opensuse.org:/pool/foo.git"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        // Deliberate divergence from the old splits, pinned: a
-        // query or fragment never reached a real scmsync URL, and
-        // the old parser kept it as part of the repo name
-        // (`foo.git?x=1`); the library drops it, so the repo is
-        // `foo`.
-        assert_eq!(
-            scmsync_owner_repo("https://src.opensuse.org/pool/foo.git?x=1"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("https://src.opensuse.org/pool/foo.git#frag"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        // A query or fragment never reaches the repo name, in
-        // any URL form: `scmsync_path` strips it before
-        // classification and parsing — the same URL spells the
-        // same owner/repo whichever form it arrives in. No real
-        // scmsync URL carries one.
-        assert_eq!(
-            scmsync_owner_repo("git@src.opensuse.org:pool/foo.git?x=1"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("git@src.opensuse.org:pool/foo.git#frag"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("git@src.opensuse.org:pool/foo?x=1"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("devel:foo/foo.git?x=1"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("devel:foo/foo#frag"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        // A URL-valued query or fragment must not change the
-        // classification: `?next=https://...` carries a `://`
-        // inside the suffix, and classifying the whole input
-        // first reads it as a scheme delimiter — the bare form
-        // falls through to the library and misparses. The strip
-        // runs before classification, so the owner/repo stay
-        // `devel:foo` / `foo` (or `pool` / `foo`) whatever the
-        // suffix spells, in every URL form.
-        assert_eq!(
-            scmsync_owner_repo("devel:foo/foo.git?next=https://example.org/x"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("devel:foo/foo.git#frag=https://example.org/x"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("devel:foo/foo?next=https://example.org/x"),
-            Some(("devel:foo".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("pool/foo.git?next=https://example.org/x"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("git@src.opensuse.org:pool/foo.git?next=https://example.org/x"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("git@src.opensuse.org:pool/foo.git#frag=https://example.org/x"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-        assert_eq!(
-            scmsync_owner_repo("https://src.opensuse.org/pool/foo.git?next=https://example.org/x"),
-            Some(("pool".to_string(), "foo".to_string()))
-        );
-    }
-
     /// The scmsync owner/repo reaches the gateway verbatim: a
     /// colon project (`devel:languages:python`) is the owner, not
     /// flattened to its last segment. The fake returns canned
@@ -8515,6 +8265,145 @@ mod tests {
         gateway.package_scmsync = Ok(Some(
             "https://src.opensuse.org/devel:languages:python/foo".to_string(),
         ));
+        gateway.maintainership = Ok(Maintainership {
+            version: "1.0".to_string(),
+            project: MaintainerInfo {
+                users: vec!["carol".to_string()],
+                groups: Vec::new(),
+            },
+            packages: BTreeMap::new(),
+        });
+        gateway.workflow_reviewers = Ok(Vec::new());
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 1);
+        assert_eq!(
+            gateway.maintainership_calls(),
+            vec![("devel:languages:python".to_string(), "foo".to_string())]
+        );
+        assert_eq!(
+            gateway.workflow_reviewers_calls(),
+            vec![("devel:languages:python".to_string(), "foo".to_string())]
+        );
+    }
+
+    /// A scmsync URL on another host than the gateway's Gitea
+    /// instance abstains the git leg: the forward is deferred,
+    /// and neither the maintainership nor the workflow
+    /// reviewers are read through the wrong instance.
+    #[test]
+    fn scmsync_foreign_host_abstains_without_reading_maintainership() {
+        use geectl::maintainership::{MaintainerInfo, Maintainership};
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.package_scmsync = Ok(Some(
+            "https://src.opensuse.org/devel:languages:python/foo".to_string(),
+        ));
+        gateway.gitea_host = Some("other.example.com".to_string());
+        gateway.maintainership = Ok(Maintainership {
+            version: "1.0".to_string(),
+            project: MaintainerInfo {
+                users: vec!["carol".to_string()],
+                groups: Vec::new(),
+            },
+            packages: BTreeMap::new(),
+        });
+        gateway.workflow_reviewers = Ok(Vec::new());
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 0);
+        assert!(
+            gateway.maintainership_calls().is_empty(),
+            "foreign-host maintainership must not be read"
+        );
+        assert!(
+            gateway.workflow_reviewers_calls().is_empty(),
+            "foreign-host workflow reviewers must not be read"
+        );
+    }
+
+    /// The same URL on the gateway's own Gitea host reads the
+    /// git leg through it: the endpoint check passes and the
+    /// forward files as before.
+    #[test]
+    fn scmsync_matching_host_reads_maintainership() {
+        use geectl::maintainership::{MaintainerInfo, Maintainership};
+        let dry = live();
+        let mut queue = test_queue();
+        queue.reviews_mut().push(forward_record());
+        let mut gateway = forward_gateway();
+        gateway.source_file_by_key.insert(
+            (
+                "openSUSE:Factory".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.9\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                "foo".to_string(),
+                "foo.changes".to_string(),
+            ),
+            "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                .to_string(),
+        );
+        gateway.package_scmsync = Ok(Some(
+            "https://src.opensuse.org/devel:languages:python/foo".to_string(),
+        ));
+        gateway.gitea_host = Some("src.opensuse.org".to_string());
         gateway.maintainership = Ok(Maintainership {
             version: "1.0".to_string(),
             project: MaintainerInfo {

@@ -1850,6 +1850,7 @@ fn cycle(
         Some(observer),
         down_set,
         metrics,
+        &[],
     ) {
         Ok(report) => {
             eprintln!(

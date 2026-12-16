@@ -180,17 +180,22 @@ freshcrab --packages-file ./my-packages.txt
 
 ### `--maintainer <login>`
 
-The scope is the packages `login` maintains on OBS: the OBS
+The scope is the packages `login` maintains: the OBS
 membership search for role `maintainer` (group-held roles
-count), intersected with the Factory package list — a maintained
+count) unioned with the git `_maintainership.json` leg (see
+below), intersected with the Factory package list — a maintained
 package outside Factory would 404 its spec read and land in
 coverage `failed`, so the intersection keeps the coverage
-honest. A lookup failure fails the run loudly, never silently
-scoping the feed to nothing or to everything; the login is never
-written into the error. A maintainer with no maintained packages
-in Factory is a genuine empty scope. Packages whose meta read
-404s are skipped, one stderr line each — a vanished package is
-visible, never silently missing from the scope.
+honest. A failed OBS lookup or Factory list fails the run
+loudly, never silently scoping the feed to nothing or to
+everything; the login is never written into the error. A failed
+git read does not fail the run: it is recorded as a partial
+failure (one stderr line, and the coverage degrades to
+`partial` with the git-maintainership source lost) while the
+OBS packages still resolve. A maintainer with no maintained
+packages in Factory is a genuine empty scope. Packages whose
+meta read 404s are skipped, one stderr line each — a vanished
+package is visible, never silently missing from the scope.
 
 `--maintainer` conflicts with `--packages` and
 `--packages-file`: the maintainer scope is the whole scope, not
@@ -202,14 +207,21 @@ freshcrab --maintainer alice
 
 ### `_maintainership.json`
 
-The maintainer scope resolves through the OBS membership search
-— the same maintainer roles the git `_maintainership.json`
-index mirrors. The index itself is consulted by the autoforward
-gate, per package, at filing time: it decides whether a filed
-update may be forwarded to the devel project. The two are
-different reads for different moments: the feed scope asks OBS
-who maintains a package; the filing gate asks the index whether
-the package may be forwarded.
+The maintainer scope reads the git `_maintainership.json`
+index as a second leg, alongside the OBS membership search:
+for each scmsync devel project in the Factory devel mapping,
+the project's file is read once per pass, and the packages
+listing `login` — persons, and members of listed `@`-groups —
+join the scope. The file's project scope does not bring
+packages in: like the OBS leg, this leg is package-direct. A
+project with no file contributes nothing and is not a failure;
+a failed read records a partial failure (see `--maintainer`
+above). The index is also consulted by the autoforward gate,
+per package, at filing time: it decides whether a filed update
+may be forwarded to the devel project. The two are different
+reads for different moments: the feed scope asks OBS and git
+who maintains a package; the filing gate asks the index
+whether the package may be forwarded.
 
 ## Versioning
 
