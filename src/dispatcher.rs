@@ -8412,9 +8412,9 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let _ = fs::remove_file(format!("{path}.guard.lock"));
-        // The directory is marked (see the marking above): drop the
-        // marker and the lock first, or remove_dir refuses a
-        // non-empty directory.
+        // The directory is marked at creation (see
+        // `test_tmp_fixture_dir`): drop the marker and the lock
+        // first, or remove_dir refuses a non-empty directory.
         crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
         fs::remove_dir(&dir).unwrap();
         let worker = ReadyWorker {
@@ -8481,9 +8481,9 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let _ = fs::remove_file(format!("{path}.guard.lock"));
-        // The directory is marked (see the marking above): drop the
-        // marker and the lock first, or remove_dir refuses a
-        // non-empty directory.
+        // The directory is marked at creation (see
+        // `test_tmp_fixture_dir`): drop the marker and the lock
+        // first, or remove_dir refuses a non-empty directory.
         crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
         fs::remove_dir(&dir).unwrap();
         let worker = StartedWorker {
@@ -8550,9 +8550,9 @@ mod tests {
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
         let _ = fs::remove_file(format!("{path}.guard.lock"));
-        // The directory is marked (see the marking above): drop the
-        // marker and the lock first, or remove_dir refuses a
-        // non-empty directory.
+        // The directory is marked at creation (see
+        // `test_tmp_fixture_dir`): drop the marker and the lock
+        // first, or remove_dir refuses a non-empty directory.
         crate::test_support::test_tmp_unmark_owned(std::path::Path::new(&dir));
         fs::remove_dir(&dir).unwrap();
         let killed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
