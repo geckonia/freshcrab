@@ -100,6 +100,8 @@ use geectl::config as geectl_config;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use serde::Serialize;
 
+mod ocr;
+
 use crate::config::{load_config, set_priority_override, valid_override_handle, Config, Priority};
 use crate::daemon::{effective_dry_run, PollSummary};
 use crate::dry_run::DryRun;
@@ -2230,7 +2232,8 @@ fn route(
         "/api/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(Item::Updater(entry))) => Response::json(&serde_json::json!({
                 "kind": "updater",
-                "item": entry,
+                "item": ocr::safe_record(entry, config),
+                "ocr": ocr::View::new(entry),
             })),
             Ok(Some(Item::Reviewer(record))) => Response::json(&serde_json::json!({
                 "kind": "review",
@@ -2660,7 +2663,7 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config, now:
             entry
                 .handoff
                 .as_ref()
-                .map(|handoff| handoff.unknown.clone())
+                .map(|handoff| crate::worker::public_escalation_reason(&handoff.unknown).to_owned())
         } else {
             None
         },
@@ -3433,10 +3436,7 @@ fn render_escalated_section(snapshot: &QueueSnapshot) -> String {
     }
     out.push_str("<ul>\n");
     for entry in entries {
-        let reason = entry
-            .escalation_reason
-            .as_deref()
-            .unwrap_or("no reason recorded");
+        let reason = ocr::reason(entry).unwrap_or("no reason recorded");
         out.push_str(&format!(
             "<li><a href=\"{}\">{}</a> escalated &mdash; {}</li>\n",
             escape_html(&item_href_updater(entry)),
@@ -3947,7 +3947,7 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
             item_field(
                 &mut out,
                 "Escalation reason",
-                entry.escalation_reason.as_deref().unwrap_or("—"),
+                ocr::reason(entry).unwrap_or("—"),
             );
             item_field(&mut out, "Created", &format_cycle_time(&entry.created_at));
             item_field(&mut out, "Updated", &format_cycle_time(&entry.updated_at));
@@ -3960,6 +3960,8 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                 );
             }
             out.push_str("</dl>\n");
+            ocr::View::new(entry).render(&mut out);
+            let entry = &ocr::safe_record(entry, config);
             if let Some(link) = forge_link_entry(entry) {
                 out.push_str(&format!(
                     "<p>Forge: <a href=\"{}\">{}</a></p>\n",
@@ -4581,10 +4583,7 @@ fn activity_stats(snapshot: &QueueSnapshot, from: u64, to: u64, now: u64) -> Act
         if let Some(ts) = ts_secs(entry.escalated_at.as_deref()) {
             if in_range(ts) {
                 escalations += 1;
-                let reason = entry
-                    .escalation_reason
-                    .clone()
-                    .unwrap_or_else(|| "no reason".to_string());
+                let reason = ocr::reason(entry).unwrap_or("no reason").to_string();
                 *escalations_by_reason.entry(reason).or_insert(0) += 1;
             }
         }
@@ -4950,6 +4949,8 @@ pub(crate) use tests::watch_test_cycle;
 
 #[cfg(test)]
 mod tests {
+    mod ocr;
+
     use super::*;
     use crate::dispatcher::ForgeDispatchCounts;
     use crate::observer::TokenAttribution;
