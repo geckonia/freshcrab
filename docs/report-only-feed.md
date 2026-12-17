@@ -108,7 +108,7 @@ note, with the package, the override that applied, and the reason.
 | --- | --- |
 | `package` | The Factory package name. |
 | `override_applied` | Which override applied: `skip`, `pin`, `track`, or `lockstep`. |
-| `reason` | Why no entry was produced. For `skip` it is the configured reason verbatim; for `pin` it names the pin and the candidate (`pinned at 4.7.1; candidate 5.0 not queued`); for `track` it names the rule and the rejected candidate or the unverifiable stream; for `lockstep` it names the partner with no candidate in this sweep. |
+| `reason` | Why no entry was produced. For `skip` it is the configured reason verbatim; for `pin` it names the pin and the candidate (`pinned at 4.7.1; candidate 5.0 not queued`); for `track` it names the rule and the rejected candidate or the unverifiable stream; for `lockstep` it names the partner with no surviving entry in this sweep. |
 
 A skipped package is never probed, so it counts in neither
 `coverage.checked` nor `coverage.undetermined` — its note is the only

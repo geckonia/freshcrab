@@ -11,6 +11,7 @@
 //! package by the caller; the package name plays no part in it.
 
 use crate::http::{HttpClient, HttpError};
+use crate::validate::is_owner_repo;
 use crate::version::{parse_rfc3339_to_epoch, rpmvercmp};
 use serde::Deserialize;
 use std::cmp::Ordering;
@@ -237,19 +238,12 @@ impl<'a> GithubReleasesChecker<'a> {
     /// The releases-list URL, after the repository-shape validation:
     /// the repo is caller-supplied config, so validate it before
     /// interpolating it into the URL (a `?` or `/` in it would rewrite
-    /// the request). Dot-only segments (`.`, `..`) are rejected too:
-    /// they pass the charset check but fail the repository-name check.
+    /// the request). The grammar lives in one place
+    /// (`crate::validate::is_owner_repo`) and config load enforces
+    /// the same predicate for `track.repo` and `github_repos`, so a
+    /// repo that loads is one this checker accepts.
     fn releases_url(&self) -> Result<String, HttpError> {
-        let segments: Vec<&str> = self.repo.split('/').collect();
-        let valid = segments.len() == 2
-            && segments.iter().all(|seg| {
-                !seg.is_empty()
-                    && !seg.chars().all(|ch| ch == '.')
-                    && seg
-                        .chars()
-                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
-            });
-        if !valid {
+        if !is_owner_repo(&self.repo) {
             return Err(HttpError::Other(format!(
                 "invalid GitHub repository: {:?}",
                 self.repo
@@ -343,6 +337,11 @@ mod tests {
         let checker = GithubReleasesChecker::new(&http, "owner/..");
         assert!(checker.confirm("foo", "2.0").is_err());
         let checker = GithubReleasesChecker::new(&http, "../repo");
+        assert!(checker.confirm("foo", "2.0").is_err());
+        // Characters outside the repository-name charset fail too.
+        let checker = GithubReleasesChecker::new(&http, "owner/repo!");
+        assert!(checker.confirm("foo", "2.0").is_err());
+        let checker = GithubReleasesChecker::new(&http, "owner/repo#frag");
         assert!(checker.confirm("foo", "2.0").is_err());
         // A well-formed repo builds the expected URL and reaches the
         // HTTP client: a canned release list for that URL confirms.

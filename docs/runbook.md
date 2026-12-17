@@ -170,7 +170,7 @@ package_overrides:
   gcc13:
     skip: "deliberately pinned to the GCC 13 line"
   # Valid only with its partner: an entry only when the partner also
-  # has a candidate in this sweep.
+  # has a surviving entry in this sweep.
   foo:
     lockstep_with: bar
 

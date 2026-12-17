@@ -34,11 +34,26 @@ pub fn is_email_like(value: &str) -> bool {
     }
 }
 
-/// True when the value is an `owner/repo` pair: exactly one `/`,
-/// both halves non-empty, no whitespace. (The GitHub repos rule.)
+/// True when the value is a GitHub `owner/repo` pair: exactly one
+/// `/`, both halves non-empty, each segment only ASCII letters,
+/// digits, `-`, `_` or `.` and never all dots. This is the same
+/// grammar the GitHub releases checker validates before
+/// interpolating the repo into its request URL (a `?` or a second
+/// `/` in a segment would rewrite the request), so a value that
+/// passes here is one the checker accepts — config load and the
+/// checker never disagree. (The GitHub repos rule.)
 pub fn is_owner_repo(value: &str) -> bool {
-    crate::ident::split_repository(crate::sources::ForgeKind::GitHub, value).is_some()
-        && no_whitespace(value)
+    let Some((owner, repo)) =
+        crate::ident::split_repository(crate::sources::ForgeKind::GitHub, value)
+    else {
+        return false;
+    };
+    [owner, repo].iter().all(|segment| {
+        !segment.chars().all(|ch| ch == '.')
+            && segment
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.')
+    })
 }
 
 /// True when the value is a Jira project key: at least two
@@ -84,13 +99,25 @@ mod tests {
     }
 
     #[test]
-    fn is_owner_repo_needs_exactly_one_slash() {
+    fn is_owner_repo_uses_the_releases_checker_grammar() {
         assert!(is_owner_repo("owner/repo"));
+        assert!(is_owner_repo("owner-name/repo.name_v2"));
         assert!(!is_owner_repo("owner"));
         assert!(!is_owner_repo("owner/repo/extra"));
         assert!(!is_owner_repo("/repo"));
         assert!(!is_owner_repo("owner/"));
         assert!(!is_owner_repo("owner /repo"));
+        // Segments the releases checker rejects, the config load
+        // must reject too: a `?` would rewrite the request URL,
+        // a dot-only segment names no repository, and `!`, `#`
+        // or `:` are not repository-name characters.
+        assert!(!is_owner_repo("owner/repo?per_page=1"));
+        assert!(!is_owner_repo("../repo"));
+        assert!(!is_owner_repo("owner/.."));
+        assert!(!is_owner_repo("owner/."));
+        assert!(!is_owner_repo("owner/repo!"));
+        assert!(!is_owner_repo("owner/repo#frag"));
+        assert!(!is_owner_repo("owner:foo/repo"));
     }
 
     #[test]
