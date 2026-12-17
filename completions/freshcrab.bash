@@ -344,7 +344,7 @@ _freshcrab() {
             fi
             case "${prev}" in
                 --watcher)
-                    COMPREPLY=($(compgen -f "${cur}"))
+                    COMPREPLY=($(compgen -W "muse external" -- "${cur}"))
                     return 0
                     ;;
                 --step)

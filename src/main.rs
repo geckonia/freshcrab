@@ -629,38 +629,9 @@ fn main() -> ExitCode {
             _ => {}
         }
         // A watcher liveness report names a backend, never a
-        // queue item: `--watcher` takes `muse` or `external`
-        // and refuses a target or any per-item flag, and a
-        // progress report needs its target.
-        match watcher {
-            Some(watcher) => {
-                if !matches!(watcher.as_str(), "muse" | "external") {
-                    eprintln!("--watcher {watcher:?} is not a handover backend (muse | external)");
-                    return ExitCode::from(2);
-                }
-                if target.is_some() {
-                    eprintln!("--watcher reports watcher liveness; it names no queue item");
-                    return ExitCode::from(2);
-                }
-                if step.is_some()
-                    || branch_project.is_some()
-                    || gate_stamp_tree.is_some()
-                    || *pending_filing
-                    || instance.is_some()
-                {
-                    eprintln!(
-                        "--watcher reports watcher liveness; --step, --branch-project, --gate-stamp-tree, --pending-filing and --instance name a queue item, not a watcher"
-                    );
-                    return ExitCode::from(2);
-                }
-            }
-            None => {
-                if target.is_none() {
-                    eprintln!("heartbeat needs a target or --watcher <backend>");
-                    return ExitCode::from(2);
-                }
-            }
-        }
+        // queue item — Clap enforces the contract (the allowed
+        // values, either a target or --watcher, no per-item
+        // flag with --watcher), so nothing is re-checked here.
         heartbeat_args = Some((
             target.clone(),
             step.clone(),
@@ -1561,7 +1532,7 @@ fn main() -> ExitCode {
             let backend = match watcher.as_str() {
                 "muse" => freshcrab::config::AgentBackend::Muse,
                 "external" => freshcrab::config::AgentBackend::External,
-                _ => unreachable!("--watcher validated at detection"),
+                _ => unreachable!("--watcher values are validated by Clap"),
             };
             let handover_dir = match Queue::open_read(&queue_path) {
                 Ok(store) => match store.data_dir() {

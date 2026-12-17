@@ -1125,6 +1125,10 @@ fn heartbeat_help_lists_the_flags() {
     ] {
         assert!(stdout.contains(flag), "help missing {flag}:\n{stdout}");
     }
+    assert!(
+        stdout.contains("[possible values: muse, external]"),
+        "help must advertise the allowed watcher values:\n{stdout}"
+    );
 }
 
 #[test]
@@ -1302,7 +1306,14 @@ fn heartbeat_watcher_unknown_backend_exits_two() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("not a handover backend"), "{stderr}");
+    assert!(
+        stderr.contains("invalid value 'bogus' for '--watcher <backend>'"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("[possible values: muse, external]"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1316,7 +1327,7 @@ fn heartbeat_watcher_with_target_exits_two() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("names no queue item"), "{stderr}");
+    assert!(stderr.contains("cannot be used with"), "{stderr}");
 }
 
 #[test]
@@ -1329,7 +1340,35 @@ fn heartbeat_without_target_or_watcher_exits_two() {
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(stderr.contains("needs a target or --watcher"), "{stderr}");
+    assert!(
+        stderr.contains("required arguments were not provided"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("<target|--watcher <backend>>"), "{stderr}");
+}
+
+#[test]
+fn heartbeat_watcher_with_per_item_flag_exits_two() {
+    // A liveness report names a watcher, never a queue item:
+    // each per-item flag is refused with --watcher.
+    for extra in [
+        vec!["--step", "build"],
+        vec!["--branch-project", "home:alice:branches:foo"],
+        vec!["--gate-stamp-tree", "abc123"],
+        vec!["--pending-filing"],
+        vec!["--instance", "default"],
+    ] {
+        let dir = heartbeat_fixture("watcher-per-item-flag", "[]", "[]");
+        let mut args = vec!["heartbeat", "--watcher", "muse"];
+        args.extend(extra.iter().copied());
+        let out = freshcrab().current_dir(&dir).args(&args).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "args: {args:?}");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            stderr.contains("cannot be used with"),
+            "args: {args:?} stderr: {stderr}"
+        );
+    }
 }
 
 #[test]
