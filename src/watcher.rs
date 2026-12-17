@@ -537,7 +537,15 @@ impl<'a> Watcher<'a> {
                         reason: format!("pinned at {pin}; candidate {upstream_version} not queued"),
                     };
                     dry_note(&note);
+                    // The registry note rides the feed in `notes`
+                    // below; it prints here too, so the dry-run plan
+                    // names both suppressions — a pin that ate the
+                    // tracked candidate must not hide that the track
+                    // also passed over a newer candidate.
                     let mut notes: Vec<WatcherNote> = registry_note.into_iter().collect();
+                    for note in &notes {
+                        dry_note(note);
+                    }
                     notes.push(note);
                     return Ok(PackageCheck {
                         entry: None,
@@ -593,7 +601,7 @@ impl<'a> Watcher<'a> {
     /// (see `PackageOverride`): a skipped package is never probed
     /// and yields a note, never an entry; a pinned or tracked
     /// package notes instead of queueing; a lockstep entry survives
-    /// only when its partner also yields a candidate in this sweep.
+    /// only when its partner also has a surviving entry in this sweep.
     /// In dry-run the sweep's queue decisions print only after the
     /// lockstep filter has run, so a dropped entry never prints a
     /// "would queue" — each suppression prints its skip reason.
@@ -745,7 +753,7 @@ impl<'a> Watcher<'a> {
         }
         // Lockstep: an entry survives only when its partner also
         // has an entry in this sweep. Iterate to a fixed point, so a
-        // chain (A with B, B with C, C with no candidate) drops B
+        // chain (A with B, B with C, C with no surviving entry) drops B
         // first and then A — one pass would keep A on B's pre-drop
         // entry. A dropped entry notes the missing partner; the
         // package was checked, so its coverage is untouched.
@@ -765,7 +773,9 @@ impl<'a> Watcher<'a> {
                 notes.push(WatcherNote {
                     package: entry.package.clone(),
                     override_applied: OverrideKind::Lockstep,
-                    reason: format!("lockstep partner {partner} has no candidate in this sweep"),
+                    reason: format!(
+                        "lockstep partner {partner} has no surviving entry in this sweep"
+                    ),
                 });
                 dropped = true;
                 false
@@ -782,7 +792,7 @@ impl<'a> Watcher<'a> {
         // The dry-run plan reports sweep queue decisions only now,
         // once every filter has run: a "would queue" printed when
         // the candidate was found lies when lockstep then drops the
-        // entry (A requires B, B has no candidate — the sweep
+        // entry (A requires B, B has no surviving entry — the sweep
         // removes A but the dry run still said it would queue A).
         // Each surviving entry prints its queue decision; each
         // suppression prints its skip reason, in the same package
@@ -2209,6 +2219,48 @@ mod tests {
     }
 
     #[test]
+    fn registry_note_survives_alongside_a_pin_in_dry_run() {
+        // The pin suppresses the tracked PyPI candidate, but the
+        // track also passed over a newer Anitya candidate: the
+        // dry-run plan names both suppressions, not just the pin.
+        // Repology agrees with the tracked version, so the
+        // candidate confirms and reaches the pin; Anitya disagrees,
+        // so it is the registry note.
+        let http = sweep_http(&[("python3-requests", "1.9", "2.0")])
+            .with(
+                "https://pypi.org/pypi/requests/json",
+                r#"{"info": {"version": "2.0"}}"#,
+            )
+            .with(
+                "https://release-monitoring.org/api/v2/projects/?name=python3-requests",
+                r#"{"items": [{"name": "python3-requests", "version": "2.1", "versions": ["2.1"]}], "items_per_page": 25, "page": 1, "total_items": 1}"#,
+            );
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let dry_run = dry();
+        let watcher = watcher_with_http(http, dry_run);
+        let overrides = overrides_for(
+            "package_overrides:\n  python3-requests:\n    track:\n      registry: pypi\n    pin: 1.9\n",
+        );
+        let (entries, coverage) = watcher.check_packages(&["python3-requests"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 2);
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Track);
+        assert!(
+            coverage.notes[0].reason.contains("anitya") && coverage.notes[0].reason.contains("2.1"),
+            "note names the ignored candidate: {}",
+            coverage.notes[0].reason
+        );
+        assert_eq!(coverage.notes[1].override_applied, OverrideKind::Pin);
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would-skip python3-requests: pinned at 1.9; candidate 2.0 not queued",
+                "[dry-run] would-skip python3-requests: track registry pypi ignored candidate 2.1 from anitya (newer than Factory 1.9)",
+            ]
+        );
+    }
+
+    #[test]
     fn pinned_package_yields_a_note_not_an_entry() {
         let http = sweep_http(&[("foo", "1.9", "2.0")]);
         let http: &'static FakeHttpClient = Box::leak(Box::new(http));
@@ -2352,7 +2404,7 @@ mod tests {
         assert_eq!(coverage.notes.len(), 1);
         assert_eq!(
             dry_run.plan(),
-            vec!["[dry-run] would-skip foo: lockstep partner bar has no candidate in this sweep"]
+            vec!["[dry-run] would-skip foo: lockstep partner bar has no surviving entry in this sweep"]
         );
     }
 
@@ -2378,8 +2430,8 @@ mod tests {
         assert_eq!(
             dry_run.plan(),
             vec![
-                "[dry-run] would-skip a: lockstep partner b has no candidate in this sweep",
-                "[dry-run] would-skip b: lockstep partner c has no candidate in this sweep",
+                "[dry-run] would-skip a: lockstep partner b has no surviving entry in this sweep",
+                "[dry-run] would-skip b: lockstep partner c has no surviving entry in this sweep",
             ]
         );
     }
@@ -2403,6 +2455,39 @@ mod tests {
             vec![
                 "[dry-run] would queue: bar 1.9 -> 2.0 (source: repology)",
                 "[dry-run] would queue: foo 1.9 -> 2.0 (source: repology)",
+            ]
+        );
+    }
+
+    #[test]
+    fn lockstep_partner_suppressed_by_a_pin_has_no_surviving_entry() {
+        // The partner DID have a candidate — the pin ate it — so
+        // the lockstep note must not claim it had none: it has no
+        // surviving entry. Both suppressions show in the dry run.
+        let overrides = overrides_for(
+            "packages:\n  - foo\n  - bar\npackage_overrides:\n  foo:\n    lockstep_with: bar\n  bar:\n    pin: 1.9\n",
+        );
+        let http = sweep_http(&[("foo", "1.9", "2.0"), ("bar", "1.9", "2.0")]);
+        let http: &'static FakeHttpClient = Box::leak(Box::new(http));
+        let dry_run = dry();
+        let watcher = watcher_with_http(http, dry_run);
+        let (entries, coverage) = watcher.check_packages(&["foo", "bar"], &overrides);
+        assert!(entries.is_empty());
+        assert_eq!(coverage.notes.len(), 2);
+        assert_eq!(coverage.notes[0].package, "bar");
+        assert_eq!(coverage.notes[0].override_applied, OverrideKind::Pin);
+        assert_eq!(coverage.notes[1].package, "foo");
+        assert_eq!(coverage.notes[1].override_applied, OverrideKind::Lockstep);
+        assert!(
+            coverage.notes[1].reason.contains("no surviving entry"),
+            "note describes the missing entry, not a missing candidate: {}",
+            coverage.notes[1].reason
+        );
+        assert_eq!(
+            dry_run.plan(),
+            vec![
+                "[dry-run] would-skip bar: pinned at 1.9; candidate 2.0 not queued",
+                "[dry-run] would-skip foo: lockstep partner bar has no surviving entry in this sweep",
             ]
         );
     }

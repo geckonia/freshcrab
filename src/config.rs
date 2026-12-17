@@ -202,7 +202,7 @@ pub struct PackageOverride {
     /// newer than this yields a note, not an entry.
     pub pin: Option<String>,
     /// The partner package a candidate is valid only with: an
-    /// entry only when the partner also yields a candidate in the
+    /// entry only when the partner also has a surviving entry in the
     /// same sweep.
     pub lockstep_with: Option<String>,
     /// Skip the package: the reason it never yields an entry. The
@@ -2057,7 +2057,7 @@ const TRACK_REGISTRIES: &[&str] = &["repology", "anitya", "pypi", "distrowatch"]
 /// that pass, so a typo'd override name fails load instead of
 /// silently never applying. With an empty `packages` list the
 /// load cannot know the Factory list, so any valid name passes
-/// and a partner with no candidate in the sweep notes at runtime.
+/// and a partner with no surviving entry in the sweep notes at runtime.
 fn validate_package_overrides(
     map: &serde_yaml::Mapping,
     packages: &[String],
@@ -4592,6 +4592,9 @@ mod tests {
             ]
         );
         assert!(load_config_text("github_repos:\n  - just-a-name\n").is_err());
+        assert!(load_config_text("github_repos:\n  - owner/repo?per_page=1\n").is_err());
+        assert!(load_config_text("github_repos:\n  - ../repo\n").is_err());
+        assert!(load_config_text("github_repos:\n  - owner/..\n").is_err());
         assert!(load_config_text("github_repos:\n  - owner/\n").is_err());
         assert!(load_config_text("github_repos:\n  - /repo\n").is_err());
         assert!(load_config_text("github_repos:\n  - a/b/c\n").is_err());
@@ -5388,7 +5391,7 @@ mod tests {
         assert!(cfg.package_override("missing").is_none());
         // With no watch list, any valid lockstep partner loads: the
         // load cannot know the Factory list, so the sweep notes at
-        // runtime when the partner has no candidate.
+        // runtime when the partner has no surviving entry.
         let cfg = load_config_text("package_overrides:\n  foo:\n    lockstep_with: baz\n").unwrap();
         assert_eq!(
             cfg.package_overrides[0].lockstep_with.as_deref(),
@@ -5542,6 +5545,27 @@ mod tests {
         // A bad repo shape.
         assert!(load_config_text(
             "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: not-a-repo\n"
+        )
+        .is_err());
+        // Repo segments the releases checker would reject fail
+        // load too: the same grammar, enforced at config load —
+        // a `?` would rewrite the checker's request URL, a
+        // dot-only segment names no repository, `!` is not a
+        // repository-name character.
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: owner/repo?per_page=1\n"
+        )
+        .is_err());
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: ../repo\n"
+        )
+        .is_err());
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: owner/..\n"
+        )
+        .is_err());
+        assert!(load_config_text(
+            "package_overrides:\n  foo:\n    track:\n      forge: github\n      repo: owner/repo!\n"
         )
         .is_err());
         // tag_prefix and tag_regex are alternatives.
