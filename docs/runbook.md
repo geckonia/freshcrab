@@ -753,6 +753,45 @@ filings from another host fall outside the cap.
 
 Dispatch needs a complete reviewer-discovery record on the filing instance: the gate fails closed on any unknown item, any leg that is not Known, and any leg that drops rows. The discovery polls every open request on the instance and classifies each against the queued packages, so requests whose target names no package — delete requests targeting a bare project, and similar — read UNKNOWN and block dispatch, and a large open-request set can exceed the row and detail budgets derived from the queued-package count. The Gitea arm needs a token (GEECTL_GITEA_TOKEN or GEECTL_GITEA_TOKEN_FILE); without one its leg reads UNKNOWN and blocks dispatch the same way.
 
+## Follow a worker
+
+Open the running updater’s **Worker Activity** on its item page. Pause
+updates to inspect a step; resume continues from the last sequence.
+For example, with the run ID shown on that page:
+
+```sh
+curl -G "$dashboard/api/item/log" --data-urlencode kind=updater \
+  --data-urlencode instance=default --data-urlencode package=foo \
+  --data-urlencode "run_id=$run_id" --data-urlencode after=0 --data-urlencode limit=100
+```
+
+Reuse `next` as `after` **for that run only**. Pin the exact instance
+(`instance=` for an unstamped entry). Drain `more` pages even when
+`terminal` is true: the old run can still be read during a retry.
+Pages contain at most 200 reports. `gap` flags missing history for a
+known run, including after a daemon restart, expiry or eviction. If a
+finished run has expired or been evicted, the API returns 409 instead;
+reload the item. The daemon keeps 32 runs in memory, 256 reports each
+(under 256 KiB/run). History expires after an hour of inactivity, but
+live receivers keep their sequence. While filing is pending, each
+confirmation that the worker has stopped resets the timer. Final
+routing also starts a fresh hour of retention. When all slots
+are occupied by live or parked workers, new runs lack a stream. Up to
+32 additional exit markers let polling stop even without history.
+
+OpenCode needs a current worker image. Live heartbeat invocations send
+only fixed step names through a best-effort, nonblocking Unix datagram
+socket in `/work`. If a send fails, the worker tries once to signal
+loss on a separate socket. At exit the daemon reads up to 1,024 queued
+datagrams and checks for overflow. Detected loss sets `gap` for the
+rest of the run, even at the latest cursor. If both sockets are
+unreachable, loss may go undetected. Times are daemon receipt times
+in Unix seconds. A report proves neither a successful
+heartbeat write nor a passed gate; an ended run need not have succeeded.
+The worker can stop before filing, for example at the daily SR cap.
+No console replay. Muse and external workers have only the stored
+heartbeat and item history. Hidden tabs stop polling.
+
 ## Report progress with `freshcrab heartbeat`
 
 The live executor reports progress on the item it holds while it
