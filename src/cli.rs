@@ -4,7 +4,7 @@
 //! here, and the man-page / shell-completion generator drives the
 //! same definition (see `cli_command`), so the two can never drift.
 
-use clap::{CommandFactory, Parser};
+use clap::{ArgGroup, CommandFactory, Parser};
 
 /// Automatic updater and validator for openSUSE Tumbleweed/Factory.
 #[derive(Debug, Parser)]
@@ -256,33 +256,34 @@ pub enum Commands {
     },
 
     /// report progress on a locked queue item: the live executor calls this per step (and at least every 10 minutes inside a long step); dry-run by default, pass --live before heartbeat to write (--live is a top-level flag, not a heartbeat flag). With --watcher, report watcher liveness instead: touch the backend's liveness file, no queue item involved
+    #[command(group(ArgGroup::new("heartbeat_subject").args(["target", "watcher"]).required(true)))]
     Heartbeat {
         /// the package (updater entry) or reference (review record) whose lock reports progress
         #[arg(value_name = "target")]
         target: Option<String>,
 
         /// the handover backend whose watcher reports liveness (`muse` or `external`): touches `<handover-dir>/<backend>.alive` instead of reporting on a queue item — no target, no step, no refs
-        #[arg(long, value_name = "backend")]
+        #[arg(long, value_name = "backend", value_parser = ["muse", "external"])]
         watcher: Option<String>,
 
         /// the pipeline step reached: branch, bump, build, validate, file for updater entries; comment, request-changes, accept, follow-up for review records
-        #[arg(long, value_name = "step")]
+        #[arg(long, value_name = "step", conflicts_with = "watcher")]
         step: Option<String>,
 
         /// the branch project the worker resolved
-        #[arg(long, value_name = "project")]
+        #[arg(long, value_name = "project", conflicts_with = "watcher")]
         branch_project: Option<String>,
 
         /// the gate-stamp tree key for the tree under work
-        #[arg(long, value_name = "tree")]
+        #[arg(long, value_name = "tree", conflicts_with = "watcher")]
         gate_stamp_tree: Option<String>,
 
         /// a filing is pending for this item
-        #[arg(long)]
+        #[arg(long, conflicts_with = "watcher")]
         pending_filing: bool,
 
         /// the instance the item lives on: the reference carries no host and the entry identity is (package, instance), so the same ref or package on two instances is two items — without this, an ambiguous target is refused
-        #[arg(long, value_name = "instance")]
+        #[arg(long, value_name = "instance", conflicts_with = "watcher")]
         instance: Option<String>,
     },
 
@@ -553,6 +554,65 @@ mod tests {
             }
             _ => panic!("expected the heartbeat subcommand"),
         }
+    }
+
+    #[test]
+    fn heartbeat_watcher_muse_parsed() {
+        // The other watcher form: the Muse backend.
+        let cli = Cli::try_parse_from(["freshcrab", "heartbeat", "--watcher", "muse"]).unwrap();
+        match cli.command {
+            Some(Commands::Heartbeat {
+                target, watcher, ..
+            }) => {
+                assert_eq!(target, None);
+                assert_eq!(watcher.as_deref(), Some("muse"));
+            }
+            _ => panic!("expected the heartbeat subcommand"),
+        }
+    }
+
+    #[test]
+    fn heartbeat_watcher_unknown_backend_rejected() {
+        // Clap knows the allowed values, so an unknown backend
+        // is a parse error, not a runtime refusal.
+        assert!(Cli::try_parse_from(["freshcrab", "heartbeat", "--watcher", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn heartbeat_watcher_with_target_rejected() {
+        // A liveness report names a backend, never a queue item.
+        assert!(
+            Cli::try_parse_from(["freshcrab", "heartbeat", "foo", "--watcher", "muse"]).is_err()
+        );
+    }
+
+    #[test]
+    fn heartbeat_watcher_with_per_item_flags_rejected() {
+        // Every per-item flag conflicts with --watcher: the
+        // report names a watcher, not a queue item.
+        for extra in [
+            vec!["--step", "build"],
+            vec!["--branch-project", "home:alice:branches:foo"],
+            vec!["--gate-stamp-tree", "abc123"],
+            vec!["--pending-filing"],
+            vec!["--instance", "default"],
+        ] {
+            let mut args = vec!["freshcrab", "heartbeat", "--watcher", "muse"];
+            args.extend(extra.iter().copied());
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "--watcher with {:?} must be rejected",
+                extra
+            );
+        }
+    }
+
+    #[test]
+    fn heartbeat_without_target_or_watcher_rejected() {
+        // A heartbeat is either a progress report (a target)
+        // or a liveness report (--watcher): neither is a
+        // parse error.
+        assert!(Cli::try_parse_from(["freshcrab", "heartbeat"]).is_err());
     }
 
     #[test]

@@ -121,15 +121,15 @@ _arguments "${_arguments_options[@]}" : \
 ;;
 (heartbeat)
 _arguments "${_arguments_options[@]}" : \
-'--watcher=[the handover backend whose watcher reports liveness (\`muse\` or \`external\`)\: touches \`<handover-dir>/<backend>.alive\` instead of reporting on a queue item — no target, no step, no refs]:backend:_default' \
-'--step=[the pipeline step reached\: branch, bump, build, validate, file for updater entries; comment, request-changes, accept, follow-up for review records]:step:_default' \
-'--branch-project=[the branch project the worker resolved]:project:_default' \
-'--gate-stamp-tree=[the gate-stamp tree key for the tree under work]:tree:_default' \
-'--instance=[the instance the item lives on\: the reference carries no host and the entry identity is (package, instance), so the same ref or package on two instances is two items — without this, an ambiguous target is refused]:instance:_default' \
+'--watcher=[the handover backend whose watcher reports liveness (\`muse\` or \`external\`)\: touches \`<handover-dir>/<backend>.alive\` instead of reporting on a queue item — no target, no step, no refs]:backend:(muse external)' \
+'(--watcher)--step=[the pipeline step reached\: branch, bump, build, validate, file for updater entries; comment, request-changes, accept, follow-up for review records]:step:_default' \
+'(--watcher)--branch-project=[the branch project the worker resolved]:project:_default' \
+'(--watcher)--gate-stamp-tree=[the gate-stamp tree key for the tree under work]:tree:_default' \
+'(--watcher)--instance=[the instance the item lives on\: the reference carries no host and the entry identity is (package, instance), so the same ref or package on two instances is two items — without this, an ambiguous target is refused]:instance:_default' \
 '*--packages=[check only these packages (overrides the config list). Repeatable; each use takes one package. Global\: available after a subcommand too (\`status --packages foo\`)]:pkg:_default' \
 '(--maintainer)--packages-file=[check only the packages listed in the file (one per line, \`#\` comments, blank lines skipped). Combines with --packages; conflicts with --maintainer. Global\: available after a subcommand too]:path:_default' \
 '(--packages --packages-file)--maintainer=[check only the packages LOGIN maintains on OBS (membership search, role maintainer). Conflicts with --packages and --packages-file. Global\: available after a subcommand too]:login:_default' \
-'--pending-filing[a filing is pending for this item]' \
+'(--watcher)--pending-filing[a filing is pending for this item]' \
 '-h[Print help]' \
 '--help[Print help]' \
 '::target -- the package (updater entry) or reference (review record) whose lock reports progress:_default' \

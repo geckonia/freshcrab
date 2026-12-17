@@ -92,7 +92,8 @@ complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-verdict" -l t
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-verdict" -l touches-secrecy -d 'the finding touches secrecy (FIXABLE only)'
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-verdict" -l borderline -d 'the grade is borderline: escalate to a human for the grade instead of recording (FIXABLE only)'
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand record-verdict" -s h -l help -d 'Print help'
-complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l watcher -d 'the handover backend whose watcher reports liveness (`muse` or `external`): touches `<handover-dir>/<backend>.alive` instead of reporting on a queue item — no target, no step, no refs' -r
+complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l watcher -d 'the handover backend whose watcher reports liveness (`muse` or `external`): touches `<handover-dir>/<backend>.alive` instead of reporting on a queue item — no target, no step, no refs' -r -f -a "muse\t''
+external\t''"
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l step -d 'the pipeline step reached: branch, bump, build, validate, file for updater entries; comment, request-changes, accept, follow-up for review records' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l branch-project -d 'the branch project the worker resolved' -r
 complete -c freshcrab -n "__fish_freshcrab_using_subcommand heartbeat" -l gate-stamp-tree -d 'the gate-stamp tree key for the tree under work' -r
