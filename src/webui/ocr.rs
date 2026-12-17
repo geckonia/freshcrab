@@ -1,0 +1,295 @@
+//! Store-only OCR detail. Classify the original entry, never the clipped display copy.
+use super::{escape_html, Config, QueueEntry, Serialize};
+use crate::live_executor::LOG_FILE;
+use crate::queue::{VerdictProof, OCR_REVIEW_STEP};
+use crate::worker::{
+    public_escalation_reason as safe_reason, sensitive_evidence, valid_gate_stamp_tree, OcrFinding,
+    OcrGrade, OcrSummary, OcrVerdictKind,
+};
+use std::fmt::Write;
+
+fn withhold_evidence(entry: &QueueEntry) -> bool {
+    let (Some(verdict), Some(filing)) = (&entry.ocr_verdict, &entry.pending_filing) else {
+        return true;
+    };
+    entry.ocr_evidence_sensitive()
+        || entry.spawn_record.is_some()
+        || !valid_gate_stamp_tree(verdict.tree())
+        || filing.tree != verdict.tree()
+        || !entry.stored_stamp_proves_tree(filing)
+}
+
+pub(super) fn reason(entry: &QueueEntry) -> Option<&str> {
+    entry.escalation_reason.as_deref().map(safe_reason)
+}
+
+fn scrub(text: &mut String) {
+    let public = safe_reason(text);
+    if public != text {
+        *text = public.to_owned();
+    }
+}
+
+// Match the UUID and numeric fallback from new_run_id_with_prefix.
+fn generated_run_id(run: &str) -> bool {
+    if run.len() == 36
+        && run.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            14 => b == b'4',
+            19 => matches!(b, b'8' | b'9' | b'a' | b'b'),
+            _ => b.is_ascii_hexdigit() && !b.is_ascii_uppercase(),
+        })
+    {
+        return true;
+    }
+    let mut parts = run.split('-');
+    matches!(parts.next(), Some("opencode" | "muse" | "external"))
+        && (0..3).all(|_| {
+            parts
+                .next()
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+        && parts.next().is_none()
+}
+
+// A filename alone cannot distinguish a crash pointer from a finding excerpt.
+fn crash_log_matches(config: &Config, run: &str, evidence: &str) -> bool {
+    let Some(agent) = &config.agent else {
+        return false;
+    };
+    let root = std::path::Path::new(&agent.workdir_root);
+    root.is_absolute()
+        && !root
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        && run.len() <= 64
+        && generated_run_id(run)
+        && root.join(run).join(LOG_FILE).to_str() == Some(evidence)
+        && evidence
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b))
+        && !sensitive_evidence(evidence)
+}
+
+pub(super) fn safe_record(entry: &QueueEntry, config: &Config) -> QueueEntry {
+    let mut record = entry.clone();
+    record.ocr_verdict = entry
+        .ocr_verdict
+        .as_ref()
+        .map(|v| OcrSummary::bounded(v, withhold_evidence(entry)).verdict);
+    if let Some(summary) = &mut record.blocked_ocr {
+        let clipped = OcrSummary::bounded(&summary.verdict, true);
+        summary.verdict = clipped.verdict;
+        summary.truncated |= clipped.truncated;
+    }
+    if let Some(handoff) = &mut record.handoff {
+        let crash_run = handoff.crash_log_run_id.take();
+        let safe_crash = crash_run.as_deref().is_some_and(|run| {
+            !entry.ocr_evidence_sensitive()
+                && entry.pending_filing.is_none()
+                && entry.spawn_record.is_none()
+                && handoff.kind == crate::queue::HandoffKind::Llm
+                && handoff.tried.is_empty()
+                && handoff.options.is_empty()
+                && !handoff.unknown.contains("OCR NO-GO")
+                && crash_log_matches(config, run, &handoff.evidence)
+        });
+        if handoff.step == OCR_REVIEW_STEP
+            || handoff.evidence.contains("OCR NO-GO")
+            || entry.blocked_ocr.is_some()
+            || ((entry.ocr_verdict.is_some() || crash_run.is_some()) && !safe_crash)
+        {
+            handoff.evidence = "[withheld]".into();
+        }
+        handoff.tried.iter_mut().for_each(scrub);
+        scrub(&mut handoff.unknown);
+        scrub(&mut handoff.fingerprint);
+        handoff.options.iter_mut().for_each(scrub);
+    }
+    for decision in [
+        &mut record.handoff_decision,
+        &mut record.graduation_decision,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        scrub(&mut decision.fingerprint);
+        scrub(&mut decision.decision);
+    }
+    record.escalation_reason = reason(entry).map(str::to_owned);
+    for event in &mut record.events {
+        event.blocker.iter_mut().for_each(scrub);
+        event.ask.iter_mut().for_each(scrub);
+        event.next.iter_mut().for_each(scrub);
+        event.options.iter_mut().for_each(scrub);
+    }
+    for marker in [
+        &mut record.escalation_pending,
+        &mut record.escalation_notified,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        scrub(&mut marker.reason);
+        scrub(&mut marker.fingerprint);
+        marker.options.iter_mut().for_each(scrub);
+    }
+    record
+}
+
+#[derive(Serialize)]
+pub(super) struct View {
+    verdict: &'static str,
+    binding: &'static str,
+    grader: Option<String>,
+    tree: Option<String>,
+    findings: Vec<OcrFinding>,
+    truncated: bool,
+}
+
+impl View {
+    pub(super) fn new(entry: &QueueEntry) -> Self {
+        let filing = entry.pending_filing.as_ref();
+        let proof = filing.map(|f| entry.ocr_verdict_proof(f));
+        let blocked = entry.blocked_ocr.as_ref().filter(|_| filing.is_none());
+        let Some(source) = blocked.map(|b| &b.verdict).or(entry.ocr_verdict.as_ref()) else {
+            return Self {
+                verdict: "Missing",
+                binding: "No OCR verdict recorded",
+                grader: None,
+                tree: None,
+                findings: vec![],
+                truncated: false,
+            };
+        };
+        let (binding, bound_proof) = if entry.spawn_record.is_some() {
+            ("Previous run · new review pending", None)
+        } else if !valid_gate_stamp_tree(source.tree()) {
+            ("Unverifiable · invalid reviewed tree", None)
+        } else if proof == Some(VerdictProof::WrongTree)
+            || entry
+                .gate_stamp
+                .as_ref()
+                .is_some_and(|s| !s.tree.is_empty() && s.tree != source.tree())
+        {
+            let mismatch = if blocked.is_some() {
+                "Tree mismatch · blocked tree differs from stored stamp, no pending filing"
+            } else {
+                "Tree mismatch · superseded review"
+            };
+            (mismatch, None)
+        } else if let Some(filing) = filing {
+            if entry.stored_stamp_proves_tree(filing) {
+                ("Stored stamp matches the filing tree", proof)
+            } else {
+                ("Unverifiable · missing build or review proof", None)
+            }
+        } else {
+            ("Unverifiable · last review, no pending filing", None)
+        };
+        let verdict = match bound_proof {
+            Some(VerdictProof::CleanGo) => "GO",
+            Some(VerdictProof::GoWithNits) if filing.is_some_and(|f| entry.ocr_nits_waived(f)) => {
+                "GO · nits waived"
+            }
+            Some(VerdictProof::GoWithNits) => "GO · outstanding nits",
+            _ if source.kind() == OcrVerdictKind::NoGo => "BLOCK",
+            _ => "Unproved · recorded GO",
+        };
+        let summary = OcrSummary::bounded(source, blocked.is_some() || withhold_evidence(entry));
+        let mut findings = summary.verdict.findings().to_vec();
+        findings.sort_by(|a, b| {
+            (&a.file, a.grade == OcrGrade::Nit, a.line).cmp(&(
+                &b.file,
+                b.grade == OcrGrade::Nit,
+                b.line,
+            ))
+        });
+        Self {
+            verdict,
+            binding,
+            grader: Some(summary.verdict.grader().into()),
+            tree: Some(summary.verdict.tree().into()).filter(|s: &String| !s.trim().is_empty()),
+            findings,
+            truncated: summary.truncated || blocked.is_some_and(|b| b.truncated),
+        }
+    }
+
+    pub(super) fn render(&self, out: &mut String) {
+        out.push_str(
+            r#"<article aria-labelledby="ocr-title">
+<h2 id="ocr-title">OCR Findings</h2>"#,
+        );
+        write!(
+            out,
+            "<p><strong>{}</strong> · {}</p>",
+            self.verdict, self.binding
+        )
+        .unwrap();
+        if let Some(grader) = &self.grader {
+            write!(out, "<p>Reviewed tree: <code translate=\"no\">{}</code><br>Grader: <code translate=\"no\">{}</code></p>",
+                wrappable(self.tree.as_deref().unwrap_or("Unknown")), wrappable(grader)).unwrap();
+        }
+        out.push_str(
+            "<small>Stored review only. The submitter checks the live tree before filing.</small>",
+        );
+        for group in self
+            .findings
+            .chunk_by(|a, b| a.file == b.file && a.grade == b.grade)
+        {
+            let first = &group[0];
+            let file = if first.file.trim().is_empty() {
+                "Unknown file"
+            } else {
+                &first.file
+            };
+            write!(
+                out,
+                "<h3><code translate=\"no\">{}</code> · {:?}</h3><ul>",
+                wrappable(file),
+                first.grade
+            )
+            .unwrap();
+            for f in group {
+                let line = if f.line == 0 {
+                    "Unknown line".into()
+                } else {
+                    format!("Line {}", f.line)
+                };
+                let evidence = if f.evidence.trim().is_empty() {
+                    "Evidence unavailable"
+                } else {
+                    &f.evidence
+                };
+                write!(out, "<li><b>{line}</b> — {}</li>", wrappable(evidence)).unwrap();
+            }
+            out.push_str("</ul>");
+        }
+        if self.truncated {
+            out.push_str("<p>Review truncated. Some findings or text are omitted.</p>");
+        }
+        out.push_str("</article>\n");
+    }
+}
+
+// Permit breaks in long hashes and paths without changing the copied text.
+fn wrappable(text: &str) -> String {
+    let mut html = String::new();
+    let mut start = 0;
+    let mut run = 0;
+    for (i, ch) in text.char_indices() {
+        if ch.is_whitespace() {
+            run = 0;
+            continue;
+        }
+        if run == 16 {
+            html.push_str(&escape_html(&text[start..i]));
+            html.push_str("<wbr>");
+            start = i;
+            run = 0;
+        }
+        run += 1;
+    }
+    html.push_str(&escape_html(&text[start..]));
+    html
+}
