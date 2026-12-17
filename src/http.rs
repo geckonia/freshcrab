@@ -658,13 +658,37 @@ pub trait HttpClient {
 }
 
 fn public_pypi(url: &str) -> bool {
-    let Some(name) = url
-        .strip_prefix(crate::collectors::pypi::PYPI_API)
-        .and_then(|s| s.strip_prefix('/'))
-        .and_then(|s| s.strip_suffix("/json"))
-    else {
+    // The origin (scheme, host, port) and the no-userinfo /
+    // no-query / no-fragment policy come from the `url` crate:
+    // a lookalike host, a userinfo, a query, or a dot segment
+    // no longer needs a hand-rolled prefix to be caught. The
+    // path shape and the package-name charset stay as explicit
+    // checks on the raw path, so a percent-encoded name still
+    // reads as written. The host match is case-insensitive and
+    // the default port is the same origin, as DNS says.
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("pypi.org")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return false;
+    }
+    let mut segments = parsed.path().split('/');
+    if segments.next() != Some("") || segments.next() != Some("pypi") {
+        return false;
+    }
+    let Some(name) = segments.next() else {
+        return false;
+    };
+    if segments.next() != Some("json") || segments.next().is_some() {
+        return false;
+    }
     (1..=200).contains(&name.len())
         && name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name
@@ -2101,11 +2125,23 @@ mod tests {
     #[test]
     fn revalidates_only_public_package_json() {
         assert!(public_pypi("https://pypi.org/pypi/foo-1.0/json"));
+        // An empty userinfo is normalized away by the parser, so
+        // `https://@pypi.org/...` is still the pypi.org origin:
+        // the host is genuinely pypi.org, no credentials ride
+        // along, and no raw spelling is retained for a trust
+        // decision — so it stays accepted, unlike a non-empty
+        // userinfo below.
+        assert!(public_pypi("https://@pypi.org/pypi/foo/json"));
+        // The origin is what matters: the host match is
+        // case-insensitive and the default port is the same origin.
+        assert!(public_pypi("https://PYPI.ORG/pypi/foo/json"));
+        assert!(public_pypi("https://pypi.org:443/pypi/foo/json"));
         for url in [
             "https://u@pypi.org/pypi/foo/json",
             "https://pypi.org/pypi/foo/json?token=x",
             "https://pypi.org/pypi/../foo/json",
             "https://pypi.org.example/pypi/foo/json",
+            "https://pypi.org:8443/pypi/foo/json",
         ] {
             assert!(!public_pypi(url));
         }

@@ -33,7 +33,7 @@
 use crate::ident::last_segment_package;
 use crate::sources::ForgeKind;
 use crate::target::Target;
-use crate::url::{validate_https_base, HttpsBaseError};
+use crate::url::{raw_authority, validate_https_base, HttpsBaseError};
 use crate::validate::{
     is_email_like, is_owner_repo, is_project_key, no_whitespace, trimmed_nonempty,
 };
@@ -1947,7 +1947,7 @@ fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
     }
     let base = trimmed.trim_end_matches('/');
     let lower = base.to_ascii_lowercase();
-    let Some(rest) = lower
+    let Some(_) = lower
         .strip_prefix("https://")
         .or_else(|| lower.strip_prefix("http://"))
     else {
@@ -1955,19 +1955,28 @@ fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
             "ui_base_url: expected an http:// or https:// URL, got {raw:?}"
         )));
     };
-    // The authority segment must be non-empty: `https:///evil` has
-    // no host, and the link line would point at a path the scheme
-    // only pretends to name.
-    let authority = rest.split('/').next().unwrap_or_default();
-    if authority.is_empty() {
+    // The authority structure comes from the `url` crate: a
+    // non-numeric port is not a host, where the old split
+    // accepted it. WHATWG skips extra slashes after the scheme,
+    // so the authority must be non-empty on the raw spelling:
+    // `https:///evil` has no host, and the link line would point
+    // at a path the scheme only pretends to name.
+    let parsed = url::Url::parse(base).map_err(|_| {
+        ConfigError(format!(
+            "ui_base_url: expected a host after the scheme, got {raw:?}"
+        ))
+    })?;
+    let authority = raw_authority(base);
+    if authority.is_empty() || parsed.host_str().is_none_or(|host| host.is_empty()) {
         return Err(ConfigError(format!(
             "ui_base_url: expected a host after the scheme, got {raw:?}"
         )));
     }
     // No userinfo: `https://user@host` names a host the authority
     // only pretends to — `is_http_base` rejects it, so the config
-    // check must too.
-    if authority.contains('@') {
+    // check must too. The parser normalizes an empty userinfo
+    // away, so the raw authority carries the check as well.
+    if authority.contains('@') || !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(ConfigError(format!(
             "ui_base_url: expected a host with no userinfo, got {raw:?}"
         )));
@@ -3399,7 +3408,8 @@ fn validate_github_repos_by_host(
 /// `obs`, `gitea`, `bugwarden`, `github`, `gitlab`, `jira`, with
 /// an optional `:instance` label after the name. Only `obs`,
 /// `gitea`, `github`, and `gitlab` take an instance; the label must
-/// be non-empty with no colon or whitespace. Duplicate entries
+/// be non-empty with no colon or whitespace, and a bare host (no
+/// userinfo, path, or backslash). Duplicate entries
 /// (same forge, same instance) are dropped, first-seen order kept.
 /// `github` and `gitlab` take one host per entry, and any number of
 /// entries: each host polls with its own token, so a second host
@@ -3440,6 +3450,27 @@ fn validate_forges(forges: Vec<String>) -> Result<Vec<ForgeEntry>, ConfigError> 
                 if !matches!(name, "obs" | "gitea" | "github" | "gitlab") {
                     return Err(ConfigError(format!(
                         "invalid forges entry {forge:?}: only obs, gitea, github and gitlab entries take an instance label"
+                    )));
+                }
+                // A label is a bare host: userinfo or a path in it
+                // would build a base that polls the wrong host — a
+                // `user@` label sends the bearer token to the host
+                // after the `@`, and a `/` or `\` builds a path
+                // under a host the label only pretends to name.
+                // The normalizer's own tolerance (a trailing slash,
+                // the API suffix) is already folded in, so the
+                // check reads the normalized host, not the raw
+                // label.
+                let kind: ForgeKind = name.parse().map_err(|_| {
+                    ConfigError(format!(
+                        "invalid forges entry {forge:?}: expected one of obs, gitea, bugwarden, github, gitlab, jira"
+                    ))
+                })?;
+                let normalized = kind.normalize_host(label);
+                let bare = normalized.trim_end_matches('/');
+                if bare.contains('@') || bare.contains('/') || bare.contains('\\') {
+                    return Err(ConfigError(format!(
+                        "invalid forges entry {forge:?}: the instance after ':' must be a bare host (no userinfo, path, or backslash)"
                     )));
                 }
                 label.to_string()
@@ -3999,8 +4030,25 @@ mod tests {
         // (or inject lines into) the link line.
         assert!(load_config_text("ui_base_url: https://user@host.example\n").is_err());
         assert!(load_config_text("ui_base_url: https://user:pass@host.example\n").is_err());
+        // An empty userinfo is normalized away by the parser:
+        // `https://@host` keeps the `@` in the stored spelling.
+        assert!(load_config_text("ui_base_url: https://@host.example\n").is_err());
+        // A backslash before `@` in the raw authority is a path
+        // separator to the parser, not part of the host.
+        assert!(load_config_text("ui_base_url: https://host.example\\@evil.example\n").is_err());
+        // A backslash anywhere is rejected, not only before `@`:
+        // in the path, and trailing after the host.
+        assert!(load_config_text("ui_base_url: https://host.example/a\\b\n").is_err());
+        assert!(load_config_text("ui_base_url: https://host.example\\\n").is_err());
         assert!(load_config_text("ui_base_url: https://host.example/<x>\n").is_err());
         assert!(load_config_text("ui_base_url: 'https://host.example/\"q\"'\n").is_err());
+        // A non-numeric port is not a host: the `url` crate
+        // rejects it where the old split accepted it.
+        assert!(load_config_text("ui_base_url: https://host.example:abc\n").is_err());
+        // A `://` in the path is not a scheme delimiter: the
+        // retained raw prefix check rejects it before the
+        // authority split ever runs.
+        assert!(load_config_text("ui_base_url: https:example.org/path://other\n").is_err());
     }
 
     #[test]
@@ -4225,6 +4273,30 @@ mod tests {
             .unwrap();
         // OBS and Gitea stay multi-instance.
         load_config_text("forges:\n  - obs:api.opensuse.org\n  - obs:other.example.com\n").unwrap();
+    }
+
+    #[test]
+    fn forges_reject_userinfo_and_path_labels() {
+        // A label is a bare host: a `user@` label would send the
+        // bearer token to the host after the `@`, and a `/` or `\`
+        // builds a path under a host the label only pretends to
+        // name. The same rule covers every forge that takes an
+        // instance label.
+        for entry in [
+            "github:api.github.com@evil.example",
+            "gitlab:gitlab.example.com@evil.example",
+            "obs:api.opensuse.org@evil.example",
+            "github:ghe.example.com/evil",
+            "github:ghe.example.com\\evil",
+        ] {
+            assert!(
+                load_config_text(&format!("forges:\n  - {entry}\n")).is_err(),
+                "{entry} must not load"
+            );
+        }
+        // The normalizer's own tolerance stays: a trailing slash
+        // and the API suffix spell the same host.
+        load_config_text("forges:\n  - github:github.com//api/v3\n").unwrap();
     }
 
     #[test]

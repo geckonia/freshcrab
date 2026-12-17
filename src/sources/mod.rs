@@ -540,7 +540,11 @@ pub(crate) fn parse_failure_description(e: &serde_json::Error, response: &str) -
 /// the scheme strip and the suffix strip, so a case-variant
 /// `Https://` label strips the same way as `https://`: it reaches
 /// the cloud host instead of surviving with its scheme and being
-/// rejected as an `http://` label by the poll guard.
+/// rejected as an `http://` label by the poll guard. The `url`
+/// crate does not cover this: it normalizes the authority (drops
+/// an explicit default port and userinfo), while a label keeps its
+/// literal spelling, and the cloud-name mapping and the deliberate
+/// `http://` passthrough are label policy, not URL parsing.
 fn normalize_host(
     host: &str,
     api_suffix: &str,
@@ -561,13 +565,21 @@ fn normalize_host(
 /// `normalize_host` strips `https://` only, so an `http://` label
 /// survives normalization with its scheme — and must never be
 /// silently upgraded to https (a bearer token over plain http) nor
-/// baked into a broken base URL. The poll fails loudly instead;
-/// config load rejects the same spelling first, so a
-/// directly-constructed source is the only way here.
-pub(crate) fn reject_schemed_host(host: &str, forge: ForgeKind) -> Result<(), SourceError> {
+/// baked into a broken base URL. A label is a bare host: userinfo
+/// or a path in it would build a base that polls the wrong host —
+/// a `user@` label sends the bearer token to the host after the
+/// `@`. The poll fails loudly instead; config load rejects the
+/// same spellings first, so a directly-constructed source is the
+/// only way here.
+pub(crate) fn reject_non_bare_host(host: &str, forge: ForgeKind) -> Result<(), SourceError> {
     if host.contains("://") {
         return Err(SourceError::Down(format!(
             "{forge} host label carries an http:// scheme; use the bare host (https only)"
+        )));
+    }
+    if host.contains('@') || host.contains('/') || host.contains('\\') {
+        return Err(SourceError::Down(format!(
+            "{forge} host label must be a bare host (no userinfo, path, or backslash)"
         )));
     }
     Ok(())

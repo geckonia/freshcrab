@@ -472,6 +472,7 @@ dependencies = [
  "tempfile",
  "time",
  "ureq",
+ "url",
  "zstd",
 ]
 

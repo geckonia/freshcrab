@@ -8629,18 +8629,29 @@ pub fn day_key(ts: u64) -> String {
 /// None when malformed or not a real date (a bad month, a day past
 /// the month's end, a year outside 0-9999).
 pub fn parse_day(value: &str) -> Option<u64> {
-    let (year, rest) = value.split_once('-')?;
-    let (month, day) = rest.split_once('-')?;
-    let year: i64 = year.parse().ok()?;
-    let month: u32 = month.parse().ok()?;
-    let day: u32 = day.parse().ok()?;
-    if !(0..=9999).contains(&year) || !(1..=12).contains(&month) || day == 0 {
+    // The date comes from the `time` crate: month/day validity
+    // and leap years are its parser's job, not a hand-rolled
+    // split. The shape is checked first — `Date::parse` accepts
+    // a trailing time, and an unpadded month/day never was
+    // `YYYY-MM-DD` — and pre-1970 days still read as no day.
+    // The shape check pins the calendar-date form: the parser
+    // also accepts ISO week dates, and `2026-W01-1` is ten bytes
+    // that resolve to 2025-12-29, which is not a `YYYY-MM-DD`
+    // day.
+    let bytes = value.as_bytes();
+    let is_calendar_date = bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit());
+    if !is_calendar_date {
         return None;
     }
-    if day > crate::observer::days_in_month(year as u32, month) {
-        return None;
-    }
-    let days = crate::observer::days_from_civil(year, month, day);
+    let date =
+        time::Date::parse(value, &time::format_description::well_known::Iso8601::DATE).ok()?;
+    let days = date.to_julian_day() - crate::observer::UNIX_EPOCH_JULIAN_DAY;
     if days < 0 {
         return None;
     }
@@ -12250,6 +12261,12 @@ mod tests {
         assert_eq!(parse_day("2026-12-11T00:00:00Z"), None);
         assert_eq!(parse_day("1960-01-01"), None);
         assert_eq!(parse_day("10000-01-01"), None);
+        // An unpadded month/day never was `YYYY-MM-DD`: the
+        // `time` parser requires the documented shape.
+        assert_eq!(parse_day("2026-1-5"), None);
+        // An ISO week date is ten bytes too, but not a calendar
+        // date: `2026-W01-1` resolves to 2025-12-29.
+        assert_eq!(parse_day("2026-W01-1"), None);
     }
 
     #[test]

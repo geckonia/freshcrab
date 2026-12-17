@@ -12,7 +12,10 @@
 /// any path are stripped (`https://api.opensuse.org` and
 /// `api.opensuse.org` both give `api.opensuse.org`). The registry
 /// labels its clients by host, so the host is what a polled
-/// handle's label maps through.
+/// handle's label maps through. The `url` crate does not cover
+/// this: it normalizes the authority (drops an explicit default
+/// port, userinfo, and case), while this returns the literal
+/// authority spelling.
 pub fn url_host(url: &str) -> &str {
     let without_scheme = match url.split_once("://") {
         Some((_, rest)) => rest,
@@ -36,9 +39,26 @@ pub enum HttpsBaseError {
     NotBareHost,
 }
 
+/// The authority of a URL as written: the text after `://` up to
+/// the first `/` — the parser treats a backslash as a path
+/// separator too, so a `\` in the raw authority is rejected by
+/// the callers, not by this split. The `url` crate does not cover
+/// this: it normalizes an empty userinfo away (`https://@host`
+/// parses with an empty username), so a check on the parsed URL
+/// alone cannot see the `@` the raw spelling carries — the
+/// validators read the authority from the spelling, through here,
+/// instead of repeating the split.
+pub fn raw_authority(url: &str) -> &str {
+    let rest = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    match rest.split_once('/') {
+        Some((authority, _)) => authority,
+        None => rest,
+    }
+}
+
 /// Validate an `https://` base URL: the scheme check is
 /// case-insensitive (RFC 3986); `http://` is rejected explicitly
-/// — the loader never upgrades it to https. A trailing slash is
+/// — the loader never upgrades it to https. Trailing slashes are
 /// stripped. An empty value reads as unnamed and validates to
 /// empty. Returns the normalized `https://host` spelling.
 pub fn validate_https_base(raw: &str) -> Result<String, HttpsBaseError> {
@@ -53,10 +73,38 @@ pub fn validate_https_base(raw: &str) -> Result<String, HttpsBaseError> {
     if !lower.starts_with("https://") {
         return Err(HttpsBaseError::NotHttps);
     }
-    let host = trimmed["https://".len()..].trim_end_matches('/');
+    // The authority structure comes from the `url` crate: a
+    // non-numeric or out-of-range port, an unclosed IPv6 bracket,
+    // or a backslash path is not a bare host — the hand-rolled
+    // split accepted all of them. The returned spelling is
+    // reconstructed from the input, so the host keeps its case;
+    // the checks on it catch what the parser normalizes away (a
+    // `https:///evil` input parses with host `evil`, a tab/newline
+    // is stripped by the parser, an empty userinfo
+    // (`https://@host`) parses with an empty username, and a
+    // backslash is a path separator to the parser — each still
+    // fails here).
+    // Trailing slashes are stripped before parsing: the prior
+    // normalization collapsed `https://host//` to the bare host,
+    // and the parsed path check below would reject the untrimmed
+    // `//` path before the trim at the end could normalize it.
+    // A slash before a real segment is not trailing, so
+    // `https://host//jira` still parses with a path and fails.
+    let normalized = trimmed.trim_end_matches('/');
+    let parsed = url::Url::parse(normalized).map_err(|_| HttpsBaseError::NotBareHost)?;
+    if parsed.scheme() != "https"
+        || parsed.host_str().is_none_or(|host| host.is_empty())
+        || (parsed.path() != "/" && !parsed.path().is_empty())
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(HttpsBaseError::NotBareHost);
+    }
+    let host = &normalized["https://".len()..];
     if host.is_empty()
+        || host.contains('@')
         || host.contains(char::is_whitespace)
-        || host.chars().any(|c| matches!(c, '/' | '?' | '#'))
+        || host.chars().any(|c| matches!(c, '/' | '\\' | '?' | '#'))
     {
         return Err(HttpsBaseError::NotBareHost);
     }
@@ -82,19 +130,47 @@ pub fn strip_api_suffix<'a>(base: &'a str, api_suffix: &str) -> &'a str {
 /// link line, or point it at a host the authority only pretends
 /// to name.
 pub fn is_http_base(url: &str) -> bool {
+    // The scheme and authority structure come from the `url`
+    // crate: a non-numeric or out-of-range port is not a base —
+    // the hand-rolled split accepted it. The raw spelling must
+    // carry `://` right after the scheme first: WHATWG accepts
+    // `https:example.org/path` as HTTPS, so without that the
+    // `split_once` below finds the `://` in the path instead of
+    // after the scheme. WHATWG skips extra slashes after the
+    // scheme, so `https:///evil` parses with host `evil`: the
+    // authority must be non-empty on the raw spelling. The parser
+    // normalizes an empty userinfo away, so the raw authority
+    // carries the `@` check as well, and a backslash is a path
+    // separator to the parser, so it is rejected outright. The
+    // link-line policy (no userinfo, query, fragment, whitespace,
+    // backslash, quote/angle) stays as explicit checks: a path is
+    // allowed, so the policy cannot come from the parsed shape
+    // alone.
     let lower = url.to_ascii_lowercase();
-    let Some(rest) = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-    else {
+    if !(lower.starts_with("http://") || lower.starts_with("https://")) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    let authority = rest.split('/').next().unwrap_or_default();
-    !authority.is_empty()
-        && !authority.contains('@')
-        && !url
-            .chars()
-            .any(|c| c.is_whitespace() || matches!(c, '?' | '#' | '"' | '<' | '>'))
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    let authority = raw_authority(url);
+    if authority.is_empty()
+        || authority.contains('@')
+        || parsed.host_str().is_none_or(|host| host.is_empty())
+    {
+        return false;
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return false;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return false;
+    }
+    !url.chars()
+        .any(|c| c.is_whitespace() || matches!(c, '\\' | '?' | '#' | '"' | '<' | '>'))
 }
 
 /// Canonicalize a URL for the dedup key: lowercased scheme and
@@ -106,7 +182,10 @@ pub fn is_http_base(url: &str) -> bool {
 /// in the path and a non-numeric port rides in the host.
 /// Spellings it cannot parse — no `://`, a non-http(s) scheme, an
 /// empty authority, userinfo — key in trailing-slash-trimmed form,
-/// without canonicalization.
+/// without canonicalization. The `url` crate does not cover this:
+/// WHATWG inserts `/` before an empty path (`https://host?Q=1`
+/// becomes `https://host/?Q=1`) and rejects non-numeric ports,
+/// while the dedup key keeps both spellings as written.
 pub fn canonical_url(url: &str) -> String {
     let trimmed = url.trim_end_matches('/');
     let Some((scheme, rest)) = trimmed.split_once("://") else {
@@ -174,6 +253,22 @@ mod tests {
             validate_https_base("https://example.atlassian.net/"),
             Ok("https://example.atlassian.net".to_string())
         );
+        // The prior normalization strips trailing slashes: several
+        // of them collapse to the bare host, like one does.
+        assert_eq!(
+            validate_https_base("https://example.atlassian.net//"),
+            Ok("https://example.atlassian.net".to_string())
+        );
+        assert_eq!(
+            validate_https_base("https://example.atlassian.net///"),
+            Ok("https://example.atlassian.net".to_string())
+        );
+        // Slashes before a real segment are still a path, never a
+        // trailing slash to normalize away.
+        assert_eq!(
+            validate_https_base("https://example.atlassian.net//jira"),
+            Err(HttpsBaseError::NotBareHost)
+        );
         assert_eq!(
             validate_https_base("HTTPS://EXAMPLE.ATLASSIAN.NET"),
             Ok("https://EXAMPLE.ATLASSIAN.NET".to_string())
@@ -202,6 +297,38 @@ mod tests {
         );
         assert_eq!(
             validate_https_base("https://example.atlassian.net/a b"),
+            Err(HttpsBaseError::NotBareHost)
+        );
+        // The `url` crate backs the check: a non-numeric or
+        // out-of-range port, an unclosed bracket, and a backslash
+        // path are not bare hosts — the old split accepted them.
+        assert_eq!(
+            validate_https_base("https://example.atlassian.net:abc"),
+            Err(HttpsBaseError::NotBareHost)
+        );
+        assert_eq!(
+            validate_https_base("https://example.atlassian.net:99999"),
+            Err(HttpsBaseError::NotBareHost)
+        );
+        assert_eq!(
+            validate_https_base("https://[::1"),
+            Err(HttpsBaseError::NotBareHost)
+        );
+        assert_eq!(
+            validate_https_base("https://example.atlassian.net\\jira"),
+            Err(HttpsBaseError::NotBareHost)
+        );
+        // An empty userinfo is normalized away by the parser, so
+        // the raw spelling must reject it: `https://@host` keeps
+        // the `@` while the parsed host is bare.
+        assert_eq!(
+            validate_https_base("https://@example.atlassian.net"),
+            Err(HttpsBaseError::NotBareHost)
+        );
+        // A trailing backslash is a path separator to the parser,
+        // so the raw spelling must reject it too.
+        assert_eq!(
+            validate_https_base("https://example.atlassian.net\\"),
             Err(HttpsBaseError::NotBareHost)
         );
     }
@@ -238,6 +365,27 @@ mod tests {
         assert!(!is_http_base("https://api.example.com?a=b"));
         assert!(!is_http_base("https://api.example.com/a b"));
         assert!(!is_http_base("api.example.com"));
+        assert!(!is_http_base("https:///evil"));
+        // A non-numeric port is not a base: the parser rejects it.
+        assert!(!is_http_base("https://api.example.com:abc"));
+        // A `://` in the path is not a scheme delimiter:
+        // `https:example.org/path://other` parses as HTTPS with
+        // host `example.org`, but the raw spelling carries no
+        // authority after the scheme.
+        assert!(!is_http_base("https:example.org/path://other"));
+        // An empty userinfo is normalized away by the parser, so
+        // the raw authority must reject `@` itself.
+        assert!(!is_http_base("https://@api.example.com"));
+        // A backslash is a path separator to the parser, so a
+        // backslash before `@` in the raw authority must not pass
+        // as a bare host, and no backslash may appear at all.
+        assert!(!is_http_base("https://api.example.com\\@evil.example"));
+        assert!(!is_http_base("https://api.example.com\\evil"));
+        assert!(!is_http_base("https://api.example.com\\"));
+        // The `@` check is scoped to the authority only: a path
+        // segment may carry `@`. A future over-broadening to a
+        // whole-URL `@` check must fail here.
+        assert!(is_http_base("https://api.example.com/@user"));
     }
 
     #[test]
