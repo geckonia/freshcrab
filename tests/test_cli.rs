@@ -1074,13 +1074,17 @@ fn heartbeat_fixture(name: &str, entries: &str, reviews: &str) -> std::path::Pat
         "freshcrab-test-cli-heartbeat-{name}"
     ))
     .unwrap();
+    write_heartbeat_fixture(&dir, entries, reviews);
+    dir
+}
+
+fn write_heartbeat_fixture(dir: &std::path::Path, entries: &str, reviews: &str) {
     std::fs::write(
         dir.join("queue.json"),
         format!("{{\"entries\": {entries}, \"reviews\": {reviews}}}"),
     )
     .unwrap();
     std::fs::write(dir.join("config.yaml"), "").unwrap();
-    dir
 }
 
 const LOCKED_ENTRY: &str = r#"{"package": "foo", "factory_version": "1.9", "upstream_version": "2.0", "status": "pending", "created_at": "1000", "updated_at": "1000", "lock": {"locked_by": "worker-1", "locked_at": "1000", "last_progress_at": "1000"}}"#;
@@ -1201,13 +1205,38 @@ fn heartbeat_live_on_unlocked_entry_exits_one() {
     assert!(stderr.contains("not locked"), "{stderr}");
 }
 
+/// Bind the `.steps` listener for the heartbeat fixture: through
+/// `/proc/self/fd` on Linux (long workdirs still fit `sockaddr_un`),
+/// directly in the directory elsewhere — macOS has no procfs, and
+/// the fixture directory is short by construction, so the file
+/// lands at the same `dir/.steps` the worker sends to either way.
+fn bind_steps_socket(dir: &std::path::Path) -> std::os::unix::net::UnixDatagram {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let mount = std::fs::File::open(dir).unwrap();
+        std::os::unix::net::UnixDatagram::bind(format!(
+            "/proc/self/fd/{}/.steps",
+            mount.as_raw_fd()
+        ))
+        .unwrap()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::os::unix::net::UnixDatagram::bind(dir.join(".steps")).unwrap()
+    }
+}
+
 #[test]
 fn live_heartbeat_reports_steps_on_the_worker_mount() {
-    use std::os::fd::AsRawFd;
-    use std::os::unix::net::UnixDatagram;
-    let dir = heartbeat_fixture("step-stream", &format!("[{LOCKED_ENTRY}]"), "[]");
-    let mount = std::fs::File::open(&dir).unwrap();
-    let socket = UnixDatagram::bind(format!("/proc/self/fd/{}/.steps", mount.as_raw_fd())).unwrap();
+    // The listener binds in this directory, and the worktree
+    // fixture path is already over the macOS sockaddr_un limit —
+    // build the fixture in a short workdir so the listener can
+    // bind there.
+    let workdir_root = freshcrab::test_support::ShortWorkdir::new("hb-step");
+    let dir = workdir_root.path();
+    write_heartbeat_fixture(dir, &format!("[{LOCKED_ENTRY}]"), "[]");
+    let socket = bind_steps_socket(dir);
     socket
         .set_read_timeout(Some(std::time::Duration::from_secs(2)))
         .unwrap();

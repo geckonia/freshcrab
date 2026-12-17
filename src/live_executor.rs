@@ -2225,8 +2225,8 @@ mod tests {
 
     #[test]
     fn execute_live_spawns_and_parks() {
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let agent = opencode_agent(dir.path());
+        let workdir_root = crate::test_support::ShortWorkdir::new("exec");
+        let agent = opencode_agent(workdir_root.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
         let plan = factory_plan();
@@ -2331,8 +2331,8 @@ mod tests {
         // in-container geectl resolves the same instance the
         // daemon's gateway view uses — never the literal
         // `default`.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let agent = opencode_agent(dir.path());
+        let workdir_root = crate::test_support::ShortWorkdir::new("exec");
+        let agent = opencode_agent(workdir_root.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
         let mut plan = factory_plan();
@@ -2364,8 +2364,8 @@ mod tests {
         // worker context carries that alias. The view's resolution
         // is stamped the way `from_instance_clients` stamps real
         // views.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let agent = opencode_agent(dir.path());
+        let workdir_root = crate::test_support::ShortWorkdir::new("exec");
+        let agent = opencode_agent(workdir_root.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
         let mut plan = factory_plan();
@@ -2400,8 +2400,8 @@ mod tests {
         // URLs. The pin rides `GEECTL_OBS_URL` in the spec, and
         // the context carries the same URL. A context file from
         // before the pin still parses, with an empty URL.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let agent = opencode_agent(dir.path());
+        let workdir_root = crate::test_support::ShortWorkdir::new("exec");
+        let agent = opencode_agent(workdir_root.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
         let mut plan = factory_plan();
@@ -2449,8 +2449,8 @@ mod tests {
         // another URL spawns with instance `default` — and the
         // spec's env passthrough carries no plain OBS variables:
         // the resolved instance is not the default instance.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let agent = opencode_agent(dir.path());
+        let workdir_root = crate::test_support::ShortWorkdir::new("exec");
+        let agent = opencode_agent(workdir_root.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
         let plan = factory_plan();
@@ -2497,8 +2497,8 @@ mod tests {
         // the agent reads — the record was parked on the entry
         // by the crash path or a Stuck stop, and the next spawn
         // delivers it instead of writing nulls.
-        let dir = crate::test_support::test_tempdir().unwrap();
-        let agent = opencode_agent(dir.path());
+        let workdir_root = crate::test_support::ShortWorkdir::new("exec");
+        let agent = opencode_agent(workdir_root.path());
         let (spawner, spawned) = FakeSpawner::new("deadbeef-container-id");
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
         let plan = factory_plan();

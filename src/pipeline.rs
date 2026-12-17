@@ -21367,7 +21367,7 @@ pub(crate) mod tests {
             crate::worker_log::ReportSockets::test(receiver)
         ));
         entry.spawn_record = Some(SpawnRecord::new(
-            "rollback-run",
+            "run-1",
             "c1",
             "c1",
             workdir.to_str().unwrap(),
@@ -23291,8 +23291,11 @@ pub(crate) mod tests {
         completion.tokens_out = Some(500_000);
         completion.model = Some("anthropic/claude-opus-4-1".to_string());
         write_completion(&workdir, &completion);
-        let workdir2 = dir.join("run-2");
-        std::fs::create_dir_all(&workdir2).unwrap();
+        // The listener binds in this workdir, and the worktree
+        // fixture path is already over the macOS sockaddr_un limit,
+        // so use a short workdir and the listener can bind there.
+        let workdir2 = crate::test_support::ShortWorkdir::new("cap-run-2");
+        let workdir2 = workdir2.path();
         let mut second = leap_entry();
         second.instance = "second".to_string();
         second.status = "in_progress".to_string();
