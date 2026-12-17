@@ -85,6 +85,7 @@
 //! lab tool, and a single-threaded accept loop with socket
 //! timeouts bounds what one slow client can hold up.
 
+mod item_log;
 mod spend;
 
 use std::collections::{BTreeMap, HashSet};
@@ -779,6 +780,25 @@ fn handle_connection(
         deadline,
     ) {
         Ok(request) => {
+            if request.path == "/api/item/log" {
+                // A poll can retry the same cursor if its socket is full.
+                if stream.set_nonblocking(true).is_err() {
+                    return;
+                }
+                let snapshot = state
+                    .read_published()
+                    .map(|p| p.snapshot)
+                    .or_else(|| snapshot_for_at(&state.queue, &mut fallback.queue, now_unix()));
+                let response = match snapshot {
+                    Some(snapshot) => item_log::handle(&snapshot, &request),
+                    None => Response::service_unavailable(
+                        true,
+                        "no queue snapshot yet, try again after the first cycle",
+                    ),
+                };
+                respond(stream, &response);
+                return;
+            }
             // The published state first: the daemon seeds it at
             // startup and re-publishes at each cycle end, so a
             // read renders the daemon's state as-is even while a
@@ -2116,6 +2136,7 @@ fn route(
             | "/api/budget"
             | "/item"
             | "/api/item"
+            | "/api/item/log"
             | "/activity"
             | "/api/activity"
             | "/api/priority"
@@ -2229,6 +2250,7 @@ fn route(
             Err(ItemLookupError::Ambiguous) => Response::ambiguous_item(false),
             Err(ItemLookupError::BadRequest) => Response::bad_request(false),
         },
+        "/api/item/log" => item_log::handle(snapshot, request),
         "/api/item" => match item_from_query(snapshot, &request.query) {
             Ok(Some(Item::Updater(entry))) => Response::json(&serde_json::json!({
                 "kind": "updater",
@@ -2268,6 +2290,21 @@ enum ItemLookupError {
     Ambiguous,
 }
 
+fn updater_by_identity<'a>(
+    snapshot: &'a QueueSnapshot,
+    package: &str,
+    instance: Option<&str>,
+) -> Result<Option<Item<'a>>, ItemLookupError> {
+    let mut matches = snapshot.entries.iter().filter(|entry| {
+        entry.package == package && instance.is_none_or(|pin| entry.instance == pin)
+    });
+    let first = matches.next();
+    if matches.next().is_some() {
+        return Err(ItemLookupError::Ambiguous);
+    }
+    Ok(first.map(Item::Updater))
+}
+
 /// Find the item an `/item` or `/api/item` query names:
 /// `kind=updater&package=<package>&instance=<instance>` or
 /// `kind=review&ref=<reference>&instance=<instance>`. `Ok(None)`
@@ -2295,18 +2332,11 @@ fn item_from_query<'a>(
     match kind {
         "updater" => {
             let package = get("package").ok_or(ItemLookupError::BadRequest)?;
-            let matches: Vec<&QueueEntry> = snapshot
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.package == package && (instance.is_empty() || entry.instance == instance)
-                })
-                .collect();
-            match matches.as_slice() {
-                [] => Ok(None),
-                [entry] => Ok(Some(Item::Updater(entry))),
-                _ => Err(ItemLookupError::Ambiguous),
-            }
+            updater_by_identity(
+                snapshot,
+                package,
+                get("instance").filter(|pin| !pin.is_empty()),
+            )
         }
         "review" => {
             let reference = get("ref").ok_or(ItemLookupError::BadRequest)?;
@@ -3966,6 +3996,7 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
             out.push_str("</dl>\n");
             ocr::View::new(entry).render(&mut out);
             let entry = &ocr::safe_record(entry, config);
+            item_log::render(&mut out, &item);
             if let Some(link) = forge_link_entry(entry) {
                 out.push_str(&format!(
                     "<p>Forge: <a href=\"{}\">{}</a></p>\n",
@@ -4056,6 +4087,7 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                 );
             }
             out.push_str("</dl>\n");
+            item_log::render(&mut out, &item);
             if let Some(link) =
                 submission_url(&record.reference, &record.instance, &record.instance_url)
             {
@@ -6512,6 +6544,246 @@ mod tests {
         );
         assert!(html.contains("&lt;b&gt;evil&lt;/b&gt;"), "got: {html}");
         assert!(!html.contains("<b>evil</b>"), "got: {html}");
+    }
+
+    #[test]
+    #[ignore = "requires Playwright and Chromium"]
+    fn worker_log_browser() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut snapshot = canned_snapshot();
+        let config = canned_config();
+        let entry = snapshot
+            .entries
+            .iter_mut()
+            .find(|e| e.package == "alpha")
+            .unwrap();
+        entry.instance.clear();
+        entry.spawn_record = Some(crate::queue::SpawnRecord::new(
+            "browser-run",
+            "removed",
+            "worker",
+            "/missing",
+        ));
+        assert!(crate::worker_log::listen(dir.path(), "browser-run"));
+        let html = route_test(&get("/item?kind=updater&package=alpha"), &snapshot, &config);
+        std::fs::write(dir.path().join("item.html"), html.body).unwrap();
+        crate::worker_log::send(dir.path(), Some("branch"));
+        crate::worker_log::send(dir.path(), Some("build"));
+        std::fs::remove_file(dir.path().join(".steps")).unwrap();
+        crate::worker_log::send(dir.path(), Some("validate"));
+        crate::worker_log::stopped("browser-run");
+        let log = route_test(
+            &get("/api/item/log?kind=updater&package=alpha&instance=&run_id=browser-run&after=0"),
+            &snapshot,
+            &config,
+        );
+        std::fs::write(dir.path().join("log.json"), log.body).unwrap();
+        crate::worker_log::abandon("browser-run");
+        assert!(std::process::Command::new("python3")
+            .arg("tests/worker_log_browser.py")
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
+    fn worker_log_retains_only_public_steps_after_container_removal() {
+        use crate::worker_log;
+        let snapshot = canned_snapshot();
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let id = "test-worker-log-retention";
+        assert!(worker_log::listen(dir.path(), id));
+        for step in [
+            "branch",
+            "bump",
+            "<script>private-secret",
+            "build",
+            "validate",
+        ] {
+            worker_log::send(dir.path(), Some(step));
+        }
+        // Force a failed send even when the background reader keeps up.
+        std::fs::remove_file(dir.path().join(".steps")).unwrap();
+        worker_log::send(dir.path(), Some("file"));
+        drop(dir);
+        let entry = snapshot
+            .entries
+            .iter()
+            .find(|e| e.package == "alpha")
+            .unwrap();
+        worker_log::finish(entry, id);
+        let config = canned_config();
+        for path in ["/item", "/api/item", "/api/item/log"] {
+            let response = route_test(
+                &get(&format!("{path}?kind=updater&package=alpha&run_id={id}")),
+                &snapshot,
+                &config,
+            );
+            assert_eq!(response.status, 200);
+            assert!(!response.body.contains("private-secret"));
+            if path == "/api/item/log" {
+                let page: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+                assert_eq!(page["terminal"], true);
+                assert_eq!(page["gap"], true);
+                assert_eq!(page["events"][3]["step"], "validate");
+                assert_eq!(page["next"], 4);
+                let caught_up = route_test(
+                    &get(&format!(
+                        "{path}?kind=updater&package=alpha&run_id={id}&after=4"
+                    )),
+                    &snapshot,
+                    &config,
+                );
+                let page: serde_json::Value = serde_json::from_str(&caught_up.body).unwrap();
+                assert_eq!(page["gap"], true);
+                assert_eq!(page["events"], serde_json::json!([]));
+                assert_eq!(page["next"], 4);
+            }
+        }
+        worker_log::abandon(id);
+    }
+
+    #[test]
+    fn worker_log_labels_unsupported_backends() {
+        let mut snapshot = canned_snapshot();
+        let entry = snapshot
+            .entries
+            .iter_mut()
+            .find(|e| e.package == "alpha")
+            .unwrap();
+        entry.lock = Some(crate::queue::ItemLock::new("worker", 123));
+        let config = canned_config();
+        let html = route_test(&get("/item?kind=updater&package=alpha"), &snapshot, &config).body;
+        assert!(html.contains("Heartbeat only: 123"));
+        let mut spawn = crate::queue::SpawnRecord::new("muse-run", "id", "name", "/missing");
+        spawn.backend = crate::config::AgentBackend::Muse;
+        snapshot
+            .entries
+            .iter_mut()
+            .find(|e| e.package == "alpha")
+            .unwrap()
+            .spawn_record = Some(spawn);
+        let response = route_test(
+            &get("/api/item/log?kind=updater&package=alpha&run_id=muse-run"),
+            &snapshot,
+            &config,
+        );
+        let page: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(page["source"], "heartbeat only");
+        assert_eq!(page["heartbeat"], 123);
+        assert_eq!(page["events"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn worker_log_follows_one_run_and_drains_terminal_pages() {
+        use crate::queue::SpawnRecord;
+        use crate::worker_log::{Event, Sample};
+        let mut snapshot = canned_snapshot();
+        let config = canned_config();
+        let log = |s: &QueueSnapshot, suffix: &str| {
+            route_test(
+                &get(&format!(
+                    "/api/item/log?kind=updater&package=alpha&run_id=run-a{suffix}"
+                )),
+                s,
+                &config,
+            )
+        };
+        let body = |s: &QueueSnapshot, suffix: &str| {
+            let response = log(s, suffix);
+            assert_eq!(response.status, 200);
+            serde_json::from_str::<serde_json::Value>(&response.body).unwrap()
+        };
+        let entry = snapshot
+            .entries
+            .iter_mut()
+            .find(|e| e.package == "alpha")
+            .unwrap();
+        entry.spawn_record = Some(SpawnRecord::new(
+            "run-a",
+            "private-id",
+            "container",
+            "/removed",
+        ));
+        entry.instance.clear();
+        let restart = body(&snapshot, "&after=12");
+        assert_eq!(restart["gap"], true);
+        assert_eq!(restart["next"], 12);
+        assert_eq!(restart["terminal"], false);
+        crate::worker_log::stopped("run-a");
+        let exited = body(&snapshot, "&after=12");
+        assert_eq!(exited["terminal"], true);
+        assert_eq!(exited["gap"], true);
+        crate::worker_log::abandon("run-a");
+        let sample = Sample {
+            events: (5..=260)
+                .map(|seq| Event {
+                    seq,
+                    time: seq,
+                    step: "build",
+                    severity: "info",
+                    message: "Worker reported step",
+                })
+                .collect(),
+            last: 260,
+            ..Sample::default()
+        };
+        crate::worker_log::publish_test("run-a", sample);
+        let first = body(&snapshot, "&limit=9999");
+        assert_eq!(first["events"].as_array().unwrap().len(), 200);
+        assert_eq!(first["gap"], true);
+        assert_eq!(first["next"], 204);
+        assert_eq!(first["more"], true);
+        assert!(!first.to_string().contains("private-id"));
+        assert_eq!(body(&snapshot, "&after=999")["gap"], true);
+        for suffix in ["&limit=0", "&after=-1", "&after=1&after=2", "&run_id=run-b"] {
+            assert_eq!(log(&snapshot, suffix).status, 400);
+        }
+        let html = route_test(&get("/item?kind=updater&package=alpha"), &snapshot, &config).body;
+        assert!(html.contains("data-next=\"204\""));
+        assert!(html.contains("Pause Updates"));
+        assert!(html.contains("visibilitychange"));
+        let entry = snapshot
+            .entries
+            .iter_mut()
+            .find(|e| e.package == "alpha")
+            .unwrap();
+        entry.spawn_record = None;
+        crate::worker_log::finish(entry, "run-a");
+        let last = body(&snapshot, "&after=204");
+        assert_eq!(last["terminal"], true);
+        assert_eq!(last["events"][0]["seq"], 205);
+        assert_eq!(last["gap"], false);
+        assert_eq!(last["next"], 260);
+        assert_eq!(
+            body(&snapshot, "&after=260")["events"],
+            serde_json::json!([])
+        );
+        snapshot
+            .entries
+            .iter_mut()
+            .find(|e| e.package == "alpha")
+            .unwrap()
+            .spawn_record = Some(SpawnRecord::new("run-b", "id", "new", "/gone"));
+        assert_eq!(body(&snapshot, "&after=204"), last);
+        assert_eq!(
+            route_test(
+                &get("/api/item/log?kind=updater&package=alpha&run_id=missing"),
+                &snapshot,
+                &config
+            )
+            .status,
+            409
+        );
+        assert!(html.contains("data-instance=\"\""));
+        let mut other = test_entry("alpha", UpdateKind::Routine);
+        other.instance = "other".into();
+        snapshot.entries.push(other);
+        assert_eq!(body(&snapshot, "&instance=&after=204"), last);
+        assert_eq!(log(&snapshot, "&instance=other").status, 409);
+        crate::worker_log::abandon("run-a");
+        assert_eq!(route_test(&get("/"), &snapshot, &config).status, 200);
     }
 
     #[test]
@@ -10551,8 +10823,88 @@ mod tests {
     }
 
     #[test]
+    fn log_backpressure_does_not_hold_the_next_dashboard_request() {
+        fn fill(stream: &mut TcpStream) {
+            let mut filled = 0;
+            loop {
+                match stream.write(&[0; 65536]) {
+                    Ok(n) if n > 0 => filled += n,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    other => panic!("unexpected write: {other:?}"),
+                }
+                assert!(filled < 64 * 1024 * 1024);
+            }
+        }
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut entry = test_entry("slow", UpdateKind::Routine);
+        entry.spawn_record = Some(crate::queue::SpawnRecord::new(
+            "slow-log", "removed", "worker", "/missing",
+        ));
+        queue
+            .add(entry, DedupChecks::none(), &crate::test_support::live())
+            .unwrap();
+        let state = UiState {
+            queue: Arc::new(Mutex::new(queue)),
+            observer: test_observer(path.to_str().unwrap()),
+            config_path: path.to_string_lossy().into_owned(),
+            dry_run_override: None,
+            published: ArcSwap::from_pointee(PublishedState::default()),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut slow = TcpStream::connect(addr).unwrap();
+        slow.write_all(b"GET /api/item/log?kind=updater&package=slow&run_id=slow-log HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        let (mut full, _) = listener.accept().unwrap();
+        full.set_nonblocking(true).unwrap();
+        fill(&mut full);
+        full.set_nonblocking(false).unwrap();
+        full.set_write_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut dashboard = TcpStream::connect(addr).unwrap();
+        dashboard
+            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        dashboard
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut fallback = FallbackCache::default();
+            let mut config = Config::default();
+            let mut cache = ConfigCache::default();
+            let mut scan = ScanCache::default();
+            handle_connection(
+                &mut full,
+                &state,
+                &mut fallback,
+                &mut config,
+                &mut cache,
+                &mut scan,
+            );
+            assert!(fallback.budget.is_none());
+            // A delayed ACK can briefly free space even though the peer never reads.
+            fill(&mut full);
+            let (mut next, _) = listener.accept().unwrap();
+            handle_connection(
+                &mut next,
+                &state,
+                &mut fallback,
+                &mut config,
+                &mut cache,
+                &mut scan,
+            );
+        });
+        let mut response = String::new();
+        dashboard.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
+        server.join().unwrap();
+        drop(slow);
+    }
+
+    #[test]
     fn server_serves_the_dashboard_over_loopback() {
-        // The one test that binds a port: it pins the socket path
+        // Pin the socket path
         // (spawn, accept, handle, respond) the port-free handler
         // tests cannot reach. Loopback only, ephemeral port.
         let path = crate::test_support::test_tmp_root()
@@ -10560,9 +10912,16 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
         let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let mut smoke = test_entry("smoke", UpdateKind::Routine);
+        smoke.spawn_record = Some(crate::queue::SpawnRecord::new(
+            "smoke-run",
+            "removed",
+            "worker",
+            "/missing",
+        ));
         queue
             .add(
-                test_entry("smoke", UpdateKind::Routine),
+                smoke,
                 DedupChecks::none(),
                 &crate::dry_run::DryRun::new(false),
             )
@@ -10604,6 +10963,35 @@ mod tests {
             "got: {}",
             sanitize_for_log(&response)
         );
+        {
+            // A cycle owns both stores. The published item still follows fresh reports.
+            let queue = state.queue.lock().unwrap();
+            let observer = state.observer.lock().unwrap();
+            state.publish(&queue, &observer, None, CycleStatus::default());
+            let dir = crate::test_support::test_tempdir().unwrap();
+            assert!(crate::worker_log::listen(dir.path(), "smoke-run"));
+            let poll = || {
+                let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                stream.write_all(b"GET /api/item/log?kind=updater&package=smoke&run_id=smoke-run HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+                let mut response = String::new();
+                stream.read_to_string(&mut response).unwrap();
+                assert!(response.starts_with("HTTP/1.1 200 OK"), "{response}");
+                serde_json::from_str::<serde_json::Value>(
+                    response.split_once("\r\n\r\n").unwrap().1,
+                )
+                .unwrap()
+            };
+            assert_eq!(poll()["next"], 0);
+            crate::worker_log::send(dir.path(), Some("build"));
+            crate::worker_log::stopped("smoke-run");
+            let last = poll();
+            assert_eq!(last["events"][0]["step"], "build");
+            assert_eq!(last["terminal"], true);
+            crate::worker_log::abandon("smoke-run");
+        }
         drop(state);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.lock", path.display()));
