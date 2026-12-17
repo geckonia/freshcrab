@@ -147,6 +147,36 @@ Reservations are separate. Ledger
 spend includes estimates and overshoot, so subtracting metered costs
 cannot recover unattributed estimates.
 
+Open `/item?kind=updater&package=foo` and check **OCR Findings** before
+acting on a review. Add `&instance=default` if the package is ambiguous.
+The same snapshot data is available as `ocr` alongside `item`:
+
+```sh
+curl -sS 'http://127.0.0.1:8080/api/item?kind=updater&package=foo' | jq .ocr
+```
+
+For example, **GO · outstanding nits** on `foo.spec` line 42 means the
+fix loop still has work. **BLOCK** is a NO-GO. Compare the reviewed tree
+with the pending filing: mismatched findings describe another tree.
+**Unproved · recorded GO** means the stored GO does not establish a
+current review for this filing. Even a matching stored review
+does not authorize filing: the dashboard never rechecks the live tree.
+Line numbers refer to source files, not diff offsets.
+
+The dashboard shows up to 50 findings and 1,024 bytes of evidence per
+finding, marking truncation. Both views, including the raw record, show
+evidence only for routine filings with a matching review and stored build
+and review proof. CVEs and disclosure markers suppress evidence. Refreshing
+into or out of a security, hotfix or CVE update clears the previous verdict.
+Escalation notifications omit NO-GO findings. A blocked completion without
+a filing keeps only a display summary when the verdict matches the valid
+completion tree. This replaces any prior verdict without stamping the tree.
+The latest BLOCK can therefore differ from the stored stamp.
+The next spawn or gate reset clears the summary.
+After a routine run crashes, its agent-log pointer can still appear beside
+an older verdict if the run ID and configured work directory match it.
+Older records may have no summary.
+
 The default config watches only the packages the acting user maintains
 on OBS (direct or through a group), except the exclusions. To watch all
 of Factory instead, set `watch_all_packages: true` — a full run then
