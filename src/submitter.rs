@@ -2659,7 +2659,7 @@ fn build_forward_input(
                     }
                     crate::obs_gateway::ScmsyncBinding::Unproven => {
                         eprintln!(
-                            "warning: no Gitea endpoint to match scmsync URL endpoint {url_endpoint} for {}/{}; git leg abstains",
+                            "warning: no provable Gitea endpoint to match scmsync URL endpoint {url_endpoint} for {}/{}; git leg abstains",
                             candidate.devel_project, candidate.package
                         );
                         return Ok(None);
