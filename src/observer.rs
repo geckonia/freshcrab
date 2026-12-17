@@ -187,7 +187,32 @@ impl TokenUsage {
     /// a micro-dollar. A sub-micro cost reads as zero whole micros
     /// with its remainder carried, never dropped.
     pub fn cost_micros_with_carry(self, price: &ModelPrice, carry: u64) -> Option<(u64, u64)> {
-        let input = (self.input as u128).checked_mul(price.input_per_million_micros as u128)?;
+        PricedUsage::from(self).cost_micros_with_carry(price, carry)
+    }
+}
+
+/// Cache reads and writes share the input price. Fold them before subtracting
+/// the estimate, but narrow only after pricing the remaining tokens.
+#[derive(Clone, Copy)]
+struct PricedUsage {
+    input: u128,
+    output: u64,
+}
+
+impl From<TokenUsage> for PricedUsage {
+    fn from(tokens: TokenUsage) -> Self {
+        Self {
+            input: tokens.input.into(),
+            output: tokens.output,
+        }
+    }
+}
+
+impl PricedUsage {
+    fn cost_micros_with_carry(self, price: &ModelPrice, carry: u64) -> Option<(u64, u64)> {
+        let input = self
+            .input
+            .checked_mul(price.input_per_million_micros as u128)?;
         let output = (self.output as u128).checked_mul(price.output_per_million_micros as u128)?;
         let numerator = input.checked_add(output)?.checked_add(carry as u128)?;
         let whole = numerator.checked_div(MICROS_PER_MILLION as u128)?;
@@ -237,10 +262,14 @@ impl TokenSplit {
     /// `CompletionFile::to_token_usage`.
     pub fn to_token_usage(self) -> TokenUsage {
         TokenUsage {
-            input: self
-                .input
-                .saturating_add(self.cache_read)
-                .saturating_add(self.cache_write),
+            input: u64::try_from(self.priced_usage().input).unwrap_or(u64::MAX),
+            output: self.output,
+        }
+    }
+
+    fn priced_usage(self) -> PricedUsage {
+        PricedUsage {
+            input: self.input as u128 + self.cache_read as u128 + self.cache_write as u128,
             output: self.output,
         }
     }
@@ -344,6 +373,160 @@ pub struct TokenAttribution {
     pub cache_read: u64,
     pub cache_write: u64,
     pub cost_micros: u64,
+    /// Old ledgers omitted this evidence. New exact rows must persist `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overflow: Option<bool>,
+    /// A confirmed overflow can coexist with an unverifiable legacy contribution.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub overflow_unknown: bool,
+}
+
+impl TokenAttribution {
+    pub(crate) fn overflow_status(&self) -> Option<bool> {
+        self.overflow.or_else(|| {
+            // Legacy rows may combine independently priced splits. A large
+            // combined input is evidence of ambiguity, not proof of clipping.
+            let counters = [
+                self.input,
+                self.output,
+                self.cache_read,
+                self.cache_write,
+                self.cost_micros,
+            ];
+            self.input
+                .checked_add(self.cache_read)?
+                .checked_add(self.cache_write)?;
+            (!counters.contains(&u64::MAX)).then_some(false)
+        })
+    }
+
+    fn accumulate(&mut self, split: TokenSplit, cost: u64, overflow: Option<bool>) {
+        let prior = self.overflow_status();
+        let unknown = prior.is_none() || overflow.is_none();
+        self.overflow = match (prior, overflow) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), Some(false)) => Some(false),
+            _ => None,
+        };
+        for (counter, delta) in [
+            (&mut self.input, split.input),
+            (&mut self.output, split.output),
+            (&mut self.cache_read, split.cache_read),
+            (&mut self.cache_write, split.cache_write),
+            (&mut self.cost_micros, cost),
+        ] {
+            *counter = counter.checked_add(delta).unwrap_or_else(|| {
+                self.overflow = Some(true);
+                u64::MAX
+            });
+        }
+        self.overflow_unknown |= unknown && self.overflow == Some(true);
+    }
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct PackageTotal<'a> {
+    pub package: &'a str,
+    pub input: u64,
+    pub output: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cost_micros: u64,
+}
+
+impl PackageTotal<'_> {
+    fn checked_add(mut self, row: &TokenAttribution) -> Option<Self> {
+        self.input = self.input.checked_add(row.input)?;
+        self.output = self.output.checked_add(row.output)?;
+        self.cache_read = self.cache_read.checked_add(row.cache_read)?;
+        self.cache_write = self.cache_write.checked_add(row.cache_write)?;
+        self.cost_micros = self.cost_micros.checked_add(row.cost_micros)?;
+        Some(self)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PackageTotals<'a> {
+    pub exact: Vec<PackageTotal<'a>>,
+    pub overflow: Vec<&'a str>,
+    pub unknown: Vec<&'a str>,
+    pub has_unknown: bool,
+}
+
+/// One snapshot period. Keep names with inexact totals available for drill-down.
+pub(crate) fn package_totals<'a>(
+    rows: impl IntoIterator<Item = &'a TokenAttribution>,
+) -> PackageTotals<'a> {
+    let mut totals = BTreeMap::new();
+    for row in rows {
+        let package = row.package.as_str();
+        let (total, unknown) = totals.entry(package).or_insert_with(|| {
+            (
+                Some(PackageTotal {
+                    package,
+                    ..Default::default()
+                }),
+                false,
+            )
+        });
+        let status = row.overflow_status();
+        *unknown |= row.overflow_unknown || status.is_none();
+        if status == Some(true) {
+            *total = None;
+        }
+        *total = total.take().and_then(|value| value.checked_add(row));
+    }
+    let mut result = PackageTotals::default();
+    for (name, (total, unknown)) in totals {
+        // Overflow wins the single listing, but not the coverage warning.
+        result.has_unknown |= unknown;
+        match total {
+            None => result.overflow.push(name),
+            Some(_) if unknown => result.unknown.push(name),
+            Some(value) => result.exact.push(value),
+        }
+    }
+    // Stable sort preserves exact package order for ties.
+    result
+        .exact
+        .sort_by_key(|row| std::cmp::Reverse(row.cost_micros));
+    result
+}
+
+#[test]
+fn package_totals_preserve_recorded_cost_and_token_splits() {
+    let row = TokenAttribution {
+        package: "foo".into(),
+        step: "build".into(),
+        model: "a".into(),
+        backend: "local".into(),
+        input: 5,
+        output: 3,
+        cache_read: 2,
+        cache_write: 1,
+        cost_micros: 1,
+        overflow: Some(false),
+        overflow_unknown: false,
+    };
+    let mut other = TokenAttribution {
+        step: "review".into(),
+        model: "b".into(),
+        cost_micros: 999_999,
+        ..row.clone()
+    };
+    assert_eq!(
+        package_totals([&row, &other]).exact,
+        [PackageTotal {
+            package: "foo",
+            input: 10,
+            output: 6,
+            cache_read: 4,
+            cache_write: 2,
+            cost_micros: 1_000_000,
+        }]
+    );
+    other.cache_write = u64::MAX;
+    assert_eq!(package_totals([&row, &other]).overflow, ["foo"]);
 }
 
 /// Merge attribution rows on the (package, step, model,
@@ -359,11 +542,17 @@ fn merge_attribution_rows<'a>(
         merged
             .entry(key)
             .and_modify(|existing: &mut TokenAttribution| {
-                existing.input = existing.input.saturating_add(row.input);
-                existing.output = existing.output.saturating_add(row.output);
-                existing.cache_read = existing.cache_read.saturating_add(row.cache_read);
-                existing.cache_write = existing.cache_write.saturating_add(row.cache_write);
-                existing.cost_micros = existing.cost_micros.saturating_add(row.cost_micros);
+                existing.accumulate(
+                    TokenSplit {
+                        input: row.input,
+                        output: row.output,
+                        cache_read: row.cache_read,
+                        cache_write: row.cache_write,
+                    },
+                    row.cost_micros,
+                    row.overflow_status(),
+                );
+                existing.overflow_unknown |= row.overflow_unknown;
             })
             .or_insert_with(|| row.clone());
     }
@@ -1341,22 +1530,32 @@ impl Observer {
     /// LLM tokens); a nonzero spend for an unpriced model, or an
     /// empty model name, is an error.
     fn cost_of(&self, model: &str, tokens: TokenUsage) -> Result<u64, BudgetError> {
-        self.cost_of_with_carry(model, tokens, 0)
-            .map(|(whole, _)| whole)
+        let cost = self
+            .cost_of_with_carry(model, tokens.into(), 0)?
+            .map(|(whole, _)| whole);
+        Self::require_cost(model, cost)
+    }
+
+    fn require_cost(model: &str, cost: Option<u64>) -> Result<u64, BudgetError> {
+        cost.ok_or_else(|| {
+            BudgetError(format!(
+                "token cost for model {model:?} overflows: refusing to account it"
+            ))
+        })
     }
 
     /// The monetary cost of `tokens` at `model`'s price, with a
     /// carried fractional remainder folded in: the whole micros and
     /// the new remainder. Zero-token records cost nothing and leave
-    /// the carry untouched.
+    /// the carry untouched. Only numeric overflow returns `Ok(None)`.
     fn cost_of_with_carry(
         &self,
         model: &str,
-        tokens: TokenUsage,
+        tokens: PricedUsage,
         carry: u64,
-    ) -> Result<(u64, u64), BudgetError> {
-        if tokens.total() == 0 {
-            return Ok((0, carry));
+    ) -> Result<Option<(u64, u64)>, BudgetError> {
+        if tokens.input == 0 && tokens.output == 0 {
+            return Ok(Some((0, carry)));
         }
         if model.is_empty() {
             return Err(BudgetError(
@@ -1368,11 +1567,7 @@ impl Observer {
                 "no price configured for model {model:?}: price every model the daemon uses, or the spend cannot be accounted"
             )));
         };
-        tokens.cost_micros_with_carry(&price, carry).ok_or_else(|| {
-            BudgetError(format!(
-                "token cost for model {model:?} overflows: refusing to account it"
-            ))
-        })
+        Ok(tokens.cost_micros_with_carry(&price, carry))
     }
 
     /// Check whether an action unit estimated at `estimate` tokens
@@ -1814,18 +2009,19 @@ impl Observer {
             }
             self.prune_expired_reservations(now_unix());
             let estimate = self.action_unit_estimate();
-            let actual = split.to_token_usage();
-            let overshoot = TokenUsage {
-                input: actual.input.saturating_sub(estimate.input),
+            let actual = split.priced_usage();
+            let overshoot = PricedUsage {
+                input: actual.input.saturating_sub(estimate.input.into()),
                 output: actual.output.saturating_sub(estimate.output),
             };
-            cost = 0;
-            if overshoot.total() != 0 {
-                cost = self.record_spend_inner_at(BudgetClient::Obs, model, overshoot, today)?;
+            cost = Some(0);
+            if overshoot.input != 0 || overshoot.output != 0 {
+                cost =
+                    self.try_record_spend_inner_at(BudgetClient::Obs, model, overshoot, today)?;
             }
             self.record_attribution_inner_at(package, step, backend, model, split, today)?;
             match self.save_if_unmodified(dry_run)? {
-                GuardedSave::Written => return Ok(cost),
+                GuardedSave::Written => return Self::require_cost(model, cost),
                 GuardedSave::Changed => {
                     if attempt == OBSERVER_SAVE_ATTEMPTS {
                         break;
@@ -1866,15 +2062,15 @@ impl Observer {
                 self.reload_ledger()?;
             }
             self.prune_expired_reservations(now_unix());
-            cost = self.record_spend_inner_at(
+            cost = self.try_record_spend_inner_at(
                 BudgetClient::Obs,
                 model,
-                split.to_token_usage(),
+                split.priced_usage(),
                 today,
             )?;
             self.record_attribution_inner_at(package, step, backend, model, split, today)?;
             match self.save_if_unmodified(dry_run)? {
-                GuardedSave::Written => return Ok(cost),
+                GuardedSave::Written => return Self::require_cost(model, cost),
                 GuardedSave::Changed => {
                     if attempt == OBSERVER_SAVE_ATTEMPTS {
                         break;
@@ -1914,7 +2110,9 @@ impl Observer {
         self.maybe_rollover_at(today)?;
         let (year, month, day) = today;
         let key = day_key_from_civil(year, month, day);
-        let cost = self.cost_of(model, split.to_token_usage())?;
+        let priced = self.cost_of_with_carry(model, split.priced_usage(), 0)?;
+        let overflow = Some(priced.is_none());
+        let cost = priced.map_or(u64::MAX, |(whole, _)| whole);
         let day = self.ledger.days.entry(key).or_default();
         if day.positions.is_empty() {
             for (i, row) in day.attribution.iter().enumerate() {
@@ -1935,11 +2133,7 @@ impl Observer {
         );
         let i = *day.positions.entry(key).or_insert(day.attribution.len());
         if let Some(row) = day.attribution.get_mut(i) {
-            row.input = row.input.saturating_add(split.input);
-            row.output = row.output.saturating_add(split.output);
-            row.cache_read = row.cache_read.saturating_add(split.cache_read);
-            row.cache_write = row.cache_write.saturating_add(split.cache_write);
-            row.cost_micros = row.cost_micros.saturating_add(cost);
+            row.accumulate(split, cost, overflow);
         } else {
             day.attribution.push(TokenAttribution {
                 package: package.to_string(),
@@ -1951,6 +2145,8 @@ impl Observer {
                 cache_read: split.cache_read,
                 cache_write: split.cache_write,
                 cost_micros: cost,
+                overflow,
+                overflow_unknown: false,
             });
         }
         Ok(())
@@ -2009,6 +2205,21 @@ impl Observer {
         tokens: TokenUsage,
         today: (u32, u32, u32),
     ) -> Result<u64, BudgetError> {
+        Self::require_cost(
+            model,
+            self.try_record_spend_inner_at(client, model, tokens.into(), today)?,
+        )
+    }
+
+    // Metered callers persist evidence before reporting an unrepresentable
+    // charge. Never modify spend or fractional carry for that charge.
+    fn try_record_spend_inner_at(
+        &mut self,
+        client: BudgetClient,
+        model: &str,
+        tokens: PricedUsage,
+        today: (u32, u32, u32),
+    ) -> Result<Option<u64>, BudgetError> {
         self.maybe_rollover_at(today)?;
         let (year, month, day) = today;
         let key = day_key_from_civil(year, month, day);
@@ -2017,7 +2228,9 @@ impl Observer {
         // across days — instead of truncating to zero each time.
         // The carry is ledger state, so it survives a restart.
         let carry = self.ledger.carries.get(client.name()).copied().unwrap_or(0);
-        let (cost, carry) = self.cost_of_with_carry(model, tokens, carry)?;
+        let Some((cost, carry)) = self.cost_of_with_carry(model, tokens, carry)? else {
+            return Ok(None);
+        };
         let entry = self
             .ledger
             .days
@@ -2026,11 +2239,13 @@ impl Observer {
             .clients
             .entry(client.name().to_string())
             .or_default();
-        entry.input_tokens = entry.input_tokens.saturating_add(tokens.input);
+        entry.input_tokens = entry
+            .input_tokens
+            .saturating_add(u64::try_from(tokens.input).unwrap_or(u64::MAX));
         entry.output_tokens = entry.output_tokens.saturating_add(tokens.output);
         entry.cost_micros = entry.cost_micros.saturating_add(cost);
         self.ledger.carries.insert(client.name().to_string(), carry);
-        Ok(cost)
+        Ok(Some(cost))
     }
 
     /// Persist the ledger atomically (see
@@ -4868,6 +5083,8 @@ mod tests {
             cache_read: 1,
             cache_write: 1,
             cost_micros: 5,
+            overflow: Some(false),
+            overflow_unknown: false,
         };
         let mut other = row.clone();
         other.backend = "a".into();
@@ -4896,8 +5113,380 @@ mod tests {
         assert_eq!(rows[1], other);
         assert_eq!(rows[2], max);
         let snapshot = obs.snapshot();
+        max.overflow = Some(true);
         assert_eq!(snapshot.attribution_today, vec![other, max]);
         assert_eq!(snapshot.attribution_month, snapshot.attribution_today);
+    }
+
+    #[test]
+    fn daily_counter_overflow_keeps_legacy_uncertainty_after_reload() {
+        let today = (2026, 1, 6);
+        let _clock = PinnedToday::pin_at(today);
+        let dir = tmpdir();
+        let mut obs = observer_in(dir.path(), settings(u64::MAX, u64::MAX));
+        let live = DryRun::new(false);
+        let legacy: TokenAttribution = serde_json::from_value(serde_json::json!({
+            "package":"mixed", "step":"build", "model":"test-model", "backend":"z",
+            "input":u64::MAX, "output":0, "cache_read":0, "cache_write":0, "cost_micros":1
+        }))
+        .unwrap();
+        obs.ledger
+            .days
+            .entry("2026-01-06".into())
+            .or_default()
+            .attribution
+            .push(legacy);
+        obs.save(&live).unwrap();
+        for _ in 0..2 {
+            obs.record_attributed(
+                "mixed",
+                "build",
+                "z",
+                "test-model",
+                TokenSplit {
+                    input: 1,
+                    ..Default::default()
+                },
+                &live,
+            )
+            .unwrap();
+            obs.reload_ledger().unwrap();
+            let snapshot = obs.snapshot();
+            let totals = package_totals(&snapshot.attribution_today);
+            assert_eq!(totals.overflow, ["mixed"]);
+            assert!(totals.has_unknown);
+            assert!(totals.exact.is_empty());
+        }
+    }
+
+    #[test]
+    fn legacy_attribution_keeps_ambiguous_provenance_across_writes_and_merges() {
+        let today = (2026, 1, 10);
+        let _clock = PinnedToday::pin_at(today);
+        let dir = tmpdir();
+        let mut obs = observer_in(dir.path(), settings(u64::MAX, u64::MAX));
+        let live = DryRun::new(false);
+        let legacy: TokenAttribution = serde_json::from_value(serde_json::json!({
+            "package":"old", "step":"build", "model":"test-model", "backend":"z",
+            "input":u64::MAX, "cache_read":1, "cache_write":0, "output":0, "cost_micros":1
+        }))
+        .unwrap();
+        let mut exact = legacy.clone();
+        exact.package = "exact".into();
+        exact.overflow = Some(false);
+        let mut folded = legacy.clone();
+        folded.package = "folded".into();
+        folded.input -= 1;
+        folded.cache_read = 2;
+        let mut prior = legacy.clone();
+        prior.input = 0;
+        prior.cache_read = 0;
+        prior.output = 1;
+        assert_eq!(prior.overflow_status(), Some(false));
+        obs.ledger
+            .days
+            .entry(day_key_from_civil(2026, 1, 9))
+            .or_default()
+            .attribution
+            .push(prior);
+        obs.ledger
+            .days
+            .entry(day_key_from_civil(2026, 1, 10))
+            .or_default()
+            .attribution = vec![legacy, exact, folded];
+        obs.save(&live).unwrap();
+        obs.reload_ledger().unwrap();
+        obs.record_attributed(
+            "old",
+            "build",
+            "z",
+            "test-model",
+            TokenSplit {
+                output: 1,
+                ..Default::default()
+            },
+            &live,
+        )
+        .unwrap();
+        obs.reload_ledger().unwrap();
+        let snapshot = obs.snapshot();
+        for rows in [&snapshot.attribution_today, &snapshot.attribution_month] {
+            let totals = package_totals(rows);
+            assert_eq!(totals.unknown, ["folded", "old"]);
+            assert!(totals.overflow.is_empty());
+            assert_eq!(totals.exact.len(), 1);
+            assert_eq!(totals.exact[0].package, "exact");
+            assert_eq!(totals.exact[0].input, u64::MAX);
+        }
+    }
+
+    #[test]
+    fn merging_independently_priced_rows_does_not_reprice_combined_input() {
+        let mut first: TokenAttribution = serde_json::from_value(serde_json::json!({
+            "package":"pkg", "step":"build", "model":"test-model", "backend":"z",
+            "input":u64::MAX - 1, "cache_read":0, "cache_write":0, "output":0, "cost_micros":1
+        }))
+        .unwrap();
+        let mut second = first.clone();
+        second.input = 0;
+        second.cache_read = 2;
+        for marker in [None, Some(false)] {
+            first.overflow = marker;
+            second.overflow = marker;
+            let merged = merge_attribution_rows([&first, &second]);
+            let reloaded: TokenAttribution =
+                serde_json::from_value(serde_json::to_value(&merged[0]).unwrap()).unwrap();
+            assert_eq!(reloaded.overflow, Some(false));
+            assert_eq!(package_totals([&reloaded]).exact[0].cost_micros, 2);
+        }
+    }
+
+    #[test]
+    fn rejected_metered_cost_keeps_overflow_evidence_without_charging_the_ledger() {
+        let dir = tmpdir();
+        let mut config = settings(u64::MAX, u64::MAX);
+        config
+            .model_prices
+            .get_mut("test-model")
+            .unwrap()
+            .input_per_million_micros = 2_000_000;
+        let mut obs = observer_in(dir.path(), config);
+        let live = DryRun::new(false);
+        let split = TokenSplit {
+            input: u64::MAX,
+            cache_read: 1,
+            ..Default::default()
+        };
+        let small = TokenSplit {
+            input: 1,
+            ..Default::default()
+        };
+        obs.record_external_metered("ok", "build", "z", "test-model", small, &live)
+            .unwrap();
+        assert!(obs
+            .record_external_metered("missing", "build", "z", "missing", split, &live)
+            .is_err());
+        assert!(obs
+            .record_external_metered("external", "build", "z", "test-model", split, &live)
+            .unwrap_err()
+            .0
+            .contains("overflows"));
+        assert!(obs
+            .record_attributed("collect", "build", "z", "test-model", split, &live)
+            .unwrap_err()
+            .0
+            .contains("overflows"));
+        obs.reload_ledger().unwrap();
+        assert_eq!(obs.spent_today(), (1, 2));
+        let snapshot = obs.snapshot();
+        for rows in [&snapshot.attribution_today, &snapshot.attribution_month] {
+            let totals = package_totals(rows);
+            assert_eq!(totals.overflow, ["collect", "external"]);
+            assert_eq!(totals.exact.len(), 1);
+            assert_eq!(totals.exact[0].package, "ok");
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[0].cost_micros, u64::MAX);
+        }
+    }
+
+    #[test]
+    fn attributed_cost_can_overflow_when_the_overshoot_fits() {
+        let (_dir, mut obs) = observer_with_estimate(0, 1);
+        let split = TokenSplit {
+            output: u64::MAX / 2 + 1,
+            ..Default::default()
+        };
+        let cost = obs
+            .record_attributed(
+                "pkg",
+                "build",
+                "z",
+                "test-model",
+                split,
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(cost, u64::MAX - 1);
+        obs.reload_ledger().unwrap();
+        assert_eq!(obs.spent_today().1, cost);
+        let snapshot = obs.snapshot();
+        assert_eq!(
+            package_totals(&snapshot.attribution_today).overflow,
+            ["pkg"]
+        );
+    }
+
+    #[test]
+    fn wide_metered_input_prices_the_full_split_when_the_charge_fits() {
+        let dir = tmpdir();
+        let mut config = settings(u64::MAX, u64::MAX);
+        config
+            .model_prices
+            .get_mut("test-model")
+            .unwrap()
+            .input_per_million_micros = 500_000;
+        let mut obs = observer_in(dir.path(), config);
+        let split = TokenSplit {
+            input: u64::MAX,
+            cache_read: 1,
+            cache_write: 1,
+            output: 1,
+        };
+        let live = DryRun::new(false);
+        let cost = obs
+            .record_external_metered("pkg", "build", "z", "test-model", split, &live)
+            .unwrap();
+        assert_eq!(cost, (1_u64 << 63) + 2);
+        obs.reload_ledger().unwrap();
+        assert_eq!(obs.spent_today(), (u64::MAX, cost));
+        assert_eq!(obs.ledger.carries[BudgetClient::Obs.name()], 500_000);
+        let snapshot = obs.snapshot();
+        let totals = package_totals(&snapshot.attribution_today);
+        assert_eq!(totals.exact[0].cost_micros, cost);
+        assert_eq!(totals.exact[0].input, u64::MAX);
+        assert_eq!(totals.exact[0].cache_write, 1);
+    }
+
+    #[test]
+    fn wide_metered_input_subtracts_estimate_before_narrowing() {
+        let (_dir, mut obs) = observer_with_estimate(1, 0);
+        let split = TokenSplit {
+            input: u64::MAX,
+            cache_write: 1,
+            ..Default::default()
+        };
+        let cost = obs
+            .record_attributed(
+                "pkg",
+                "build",
+                "z",
+                "test-model",
+                split,
+                &DryRun::new(false),
+            )
+            .unwrap();
+        assert_eq!(cost, u64::MAX);
+        obs.reload_ledger().unwrap();
+        assert_eq!(obs.spent_today(), (u64::MAX, u64::MAX));
+        assert_eq!(
+            package_totals(&obs.snapshot().attribution_today).overflow,
+            ["pkg"]
+        );
+    }
+
+    #[test]
+    fn wide_metered_input_rejects_unrepresentable_cost_before_accumulation() {
+        let today = (2026, 1, 10);
+        let _clock = PinnedToday::pin_at(today);
+        let dir = tmpdir();
+        let mut obs = observer_in(dir.path(), settings(u64::MAX, u64::MAX));
+        let live = DryRun::new(false);
+        let lossy = TokenSplit {
+            input: u64::MAX,
+            cache_read: 1,
+            ..Default::default()
+        };
+        obs.ledger
+            .carries
+            .insert(BudgetClient::Obs.name().into(), 123_456);
+        for result in [
+            obs.record_external_metered("new", "build", "z", "test-model", lossy, &live),
+            obs.record_attributed("collect", "build", "z", "test-model", lossy, &live),
+        ] {
+            assert!(result.unwrap_err().0.contains("overflows"));
+        }
+        obs.reload_ledger().unwrap();
+        assert_eq!(obs.spent_today(), (0, 0));
+        assert_eq!(obs.ledger.carries[BudgetClient::Obs.name()], 123_456);
+        let snapshot = obs.snapshot();
+        assert_eq!(snapshot.attribution_today[0].overflow, Some(true));
+        assert_eq!(
+            package_totals(&snapshot.attribution_month).overflow,
+            ["collect", "new"]
+        );
+
+        let exact = TokenSplit {
+            input: u64::MAX - 1,
+            ..lossy
+        };
+        obs.record_attribution_inner_at("exact", "build", "z", "test-model", exact, today)
+            .unwrap();
+        // A pre-existing zero-cost row isolates pricing loss from counter overflow.
+        let existing = &mut obs
+            .ledger
+            .days
+            .get_mut(&day_key_from_civil(2026, 1, 10))
+            .unwrap()
+            .attribution[0];
+        existing.input = 0;
+        existing.cache_read = 0;
+        existing.cost_micros = 0;
+        existing.overflow = Some(false);
+        obs.record_attribution_inner_at("new", "build", "z", "test-model", lossy, today)
+            .unwrap();
+        let snapshot = obs.snapshot();
+        let PackageTotals {
+            exact: totals,
+            overflow,
+            ..
+        } = package_totals(&snapshot.attribution_today);
+        assert_eq!(overflow, ["collect", "new"]);
+        assert_eq!(totals.len(), 1);
+        assert_eq!(
+            (totals[0].package, totals[0].cost_micros),
+            ("exact", u64::MAX)
+        );
+    }
+
+    #[test]
+    fn daily_overflow_survives_reload_and_month_merge_distinguishes_exact_max() {
+        let today = (2026, 1, 10);
+        let _clock = PinnedToday::pin_at(today);
+        let dir = tmpdir();
+        let mut obs = observer_in(dir.path(), settings(u64::MAX, u64::MAX));
+        let live = DryRun::new(false);
+        let split = TokenSplit {
+            input: 1,
+            ..Default::default()
+        };
+        obs.record_attributed("pkg", "build", "z", "test-model", split, &live)
+            .unwrap();
+        let key = day_key_from_civil(2026, 1, 10);
+        let row = &mut obs.ledger.days.get_mut(&key).unwrap().attribution[0];
+        row.cost_micros = u64::MAX;
+        let mut prior = row.clone();
+        prior.cost_micros = 1;
+        obs.ledger
+            .days
+            .entry(day_key_from_civil(2026, 1, 9))
+            .or_default()
+            .attribution
+            .push(prior);
+        obs.save(&live).unwrap();
+        obs.reload_ledger().unwrap();
+        let snapshot = obs.snapshot();
+        assert_eq!(
+            package_totals(&snapshot.attribution_today).exact[0].cost_micros,
+            u64::MAX
+        );
+        assert_eq!(snapshot.attribution_month.len(), 1);
+        assert_eq!(snapshot.attribution_month[0].overflow, Some(true));
+        assert_eq!(
+            package_totals(&snapshot.attribution_month).overflow,
+            ["pkg"]
+        );
+
+        obs.record_attributed("pkg", "build", "z", "test-model", split, &live)
+            .unwrap();
+        obs.reload_ledger().unwrap();
+        let snapshot = obs.snapshot();
+        let daily = &snapshot.attribution_today[0];
+        assert_eq!((daily.input, daily.cost_micros), (2, u64::MAX));
+        assert_eq!(daily.overflow, Some(true));
+        assert_eq!(
+            package_totals(&snapshot.attribution_today).overflow,
+            ["pkg"]
+        );
     }
 
     #[test]
