@@ -19346,11 +19346,67 @@ mod tests {
 
     #[test]
     fn collect_muse_completed_valid_files() {
+        struct InspectNext<'a> {
+            state: &'a crate::webui::UiState,
+            called: std::cell::Cell<bool>,
+        }
+        impl ContainerInspector for InspectNext<'_> {
+            fn inspect(&self, container: &str) -> Result<ContainerState, String> {
+                assert_eq!(container, "container-2");
+                self.called.set(true);
+                let during = self.state.read_published().unwrap();
+                let first = during
+                    .snapshot
+                    .entries
+                    .iter()
+                    .find(|e| e.package == "foo")
+                    .unwrap();
+                assert!(first.spawn_record.is_none());
+                assert!(first.pending_filing.is_some());
+                Err("second container unavailable".into())
+            }
+
+            fn kill(&self, _: &str) -> Result<(), String> {
+                unreachable!()
+            }
+        }
         let (dir, mut queue, dry, workdir, completion, verdict) =
             muse_valid_setup("muse-valid", "completed", false);
+        let mut second = leap_entry();
+        second.package = "bar".into();
+        queue.add(second, DedupChecks::none(), &dry).unwrap();
+        queue
+            .record_spawn_for(
+                "bar",
+                "",
+                SpawnRecord::new("run-2", "container-2", "worker-2", "/unused"),
+                &dry,
+            )
+            .unwrap();
+        queue.lock_entry("bar", "worker", now_unix(), &dry).unwrap();
+        let state = crate::webui::watch_test_cycle(queue, &dir.join("queue.json"));
+        let mut queue = state.queue.lock().unwrap();
         write_muse_completion(&workdir, &completion);
         write_muse_verdict(&workdir, &verdict);
-        let report = muse_collect(&mut queue, &dry, &mut None);
+        let gateway = leap_gateway();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry);
+        let inspector = InspectNext {
+            state: &state,
+            called: std::cell::Cell::new(false),
+        };
+        let report = collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert!(inspector.called.get());
+        assert!(queue.find("bar").unwrap().spawn_record.is_some());
         assert_eq!(report.filed, 0);
         assert_eq!(report.escalated, 0);
         assert_eq!(report.stuck, 0);
