@@ -578,7 +578,9 @@ pub struct ReviewRecord {
     /// `stale` means verdicts exist but none for the current
     /// head — the approval (or other verdict) belongs to an
     /// older head. Set at ingest and refreshed on re-poll
-    /// alongside `reviews`.
+    /// alongside `reviews`; a first ingest with no read and an
+    /// outstanding ask reads `asked_pending` instead (see
+    /// `apply_listing_asks_on_first_ingest`).
     #[serde(default)]
     pub review_state: String,
     /// One entry per reviewer holding a submitted verdict, latest
@@ -1395,6 +1397,25 @@ impl ReviewRecord {
             action_history: Vec::new(),
             created_at: now.clone(),
             updated_at: now,
+        }
+    }
+
+    /// Reconcile the listing's asks into a record whose review
+    /// state was never read: a first ingest — or a rebind reset,
+    /// which stores the incoming record fresh under a new key —
+    /// with an outstanding ask reads `asked_pending`, the same
+    /// reconciliation the refresh applies when no fresh verdict
+    /// was read (see `refresh_polled_review_state`). A read that
+    /// happened already accounts for the asks in its collapsed
+    /// state, so only a missing state is reconciled here. A
+    /// missing state with no asks stays missing: it is
+    /// incomplete evidence, not a verdict of `none` — nothing
+    /// may record a definite state for a review nobody read.
+    fn apply_listing_asks_on_first_ingest(&mut self) {
+        if self.review_state.is_empty()
+            && (!self.asked_reviewers.is_empty() || !self.asked_teams.is_empty())
+        {
+            self.review_state = "asked_pending".to_string();
         }
     }
 
@@ -4073,6 +4094,9 @@ impl<'a> ReviewQueue<'a> {
                         "{now}: self-filed cooldown carried across the rebind"
                     ));
                 }
+                // A rebind stores the incoming record fresh, so
+                // the first-ingest ask reconciliation applies.
+                record.apply_listing_asks_on_first_ingest();
                 self.records.push(record);
                 self.rebuild_index();
                 return true;
@@ -4385,6 +4409,11 @@ impl<'a> ReviewQueue<'a> {
                 false
             }
             None => {
+                // First ingest: the listing's asks are
+                // authoritative even when the review read did
+                // not happen (see
+                // `apply_listing_asks_on_first_ingest`).
+                record.apply_listing_asks_on_first_ingest();
                 self.records.push(record);
                 let i = self.records.len() - 1;
                 self.index.insert(
@@ -47320,6 +47349,30 @@ mod tests {
         // The carried marker still suppresses a re-emit for the
         // same period.
         assert!(!q.notify_cooldown_expired_for("default", "obs:123", 1000 + 90_000));
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_rebind_applies_listing_asks_on_first_ingest() {
+        // The rebind stores the incoming record fresh under the
+        // new key: a first ingest with an outstanding ask and no
+        // read reads `asked_pending`, the same as a plain first
+        // ingest.
+        let path = tmp_path("upsert-rebind-first-ingest-asks");
+        let mut store = Queue::open(&path).unwrap();
+        let (notifier, _client) = test_notifier();
+        let mut q = ReviewQueue::with_notifier(&mut store, notifier);
+        let mut record = review_record("github:123");
+        record.instance_url = "https://api.github.com".to_string();
+        q.upsert(record);
+        let mut rebound = review_record("github:123");
+        rebound.instance_url = "https://github.example.org".to_string();
+        rebound.asked_reviewers = vec!["carol".to_string()];
+        assert!(q.upsert(rebound));
+        let record = q.find("default", "github:123").unwrap();
+        assert_eq!(record.review_state, "asked_pending");
+        assert_eq!(record.asked_reviewers, vec!["carol".to_string()]);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
     }

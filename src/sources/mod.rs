@@ -772,6 +772,18 @@ pub trait ForgeSource {
     /// empty forge — in a [`PollPage`] that says whether the poll
     /// truncated (the list may omit open items).
     fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError>;
+
+    /// Poll for the listing only, without the detail reads: the
+    /// items carry the listing's fields (head, asks, assignees)
+    /// with empty review/check states. Reviewer discovery
+    /// classifies rows off the list alone, so it polls this way
+    /// instead of spending the detail budget on enrichment it
+    /// never reads. The default polls fully: a source whose poll
+    /// reads no detail polls the same either way, and only a
+    /// source that enriches overrides this.
+    fn poll_listing(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        self.poll(scope)
+    }
 }
 
 /// An inert source: registered so the poll report names the forge,

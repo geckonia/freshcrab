@@ -2858,6 +2858,106 @@ mod tests {
     }
 
     #[test]
+    fn ingest_applies_listing_asks_on_first_ingest_when_read_missing() {
+        // A first ingest whose review read did not happen carries
+        // the listing's asks: the record reads `asked_pending`,
+        // not an empty state — a review was asked for and nobody
+        // has read whether it arrived.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "abc1234".to_string();
+        github.asked_reviewers = vec!["carol".to_string()];
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.review_state, "asked_pending");
+        assert_eq!(stored.asked_reviewers, vec!["carol".to_string()]);
+        assert!(stored.review_sha.is_empty());
+    }
+
+    #[test]
+    fn ingest_applies_listing_team_asks_on_first_ingest_when_read_missing() {
+        // A team ask counts the same as a reviewer ask.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "abc1234".to_string();
+        github.asked_teams = vec!["reviewers".to_string()];
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert_eq!(stored.review_state, "asked_pending");
+        assert_eq!(stored.asked_teams, vec!["reviewers".to_string()]);
+    }
+
+    #[test]
+    fn ingest_keeps_missing_review_state_empty_on_first_ingest_without_asks() {
+        // No asks and no read: the state stays missing — it is
+        // incomplete evidence, never defaulted to `none`.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let mut review = ReviewQueue::new(&mut queue);
+        let mut github = submission(
+            github_handle("github.com", "geckonia", "freshcrab", 12),
+            ForgeKind::GitHub,
+        );
+        github.target = "geckonia/freshcrab".to_string();
+        github.head = "abc1234".to_string();
+        let report = ingest_poll_items(
+            &mut review,
+            &[github],
+            &labels(),
+            &label_hosts(),
+            &Config::default(),
+            &[],
+            &live(),
+            &HashSet::new(),
+        )
+        .unwrap();
+        assert_eq!(report.upserted, 1);
+        let stored = review
+            .record("default", "github:geckonia/freshcrab#12")
+            .unwrap();
+        assert!(stored.review_state.is_empty());
+        assert!(stored.review_sha.is_empty());
+    }
+
+    #[test]
     fn ingest_refreshes_github_head_and_review_state_without_resetting_classification() {
         // A head move and a review-state change on re-poll update
         // the record in place; the classification the record

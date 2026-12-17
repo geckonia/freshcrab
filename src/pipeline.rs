@@ -3843,12 +3843,15 @@ struct PolledForgeRows {
 /// capped at the discovery row cap: the poll fetches at most the
 /// rows the legs can keep. The rows are `ReviewRow`s built from
 /// the polled items, so the classifiers read the asks off the
-/// list instead of a per-row detail read. `None` when the forge
-/// is not configured: the caller skips the arm and the leg stays
-/// `Known`. A poll failure is kept as the listing error — the leg
-/// reads UNKNOWN from it, never an empty list — and is logged
-/// loudly here, once per run: the leg's own no-identity reason
-/// does not name why the poll failed.
+/// list instead of a per-row detail read — and the poll itself is
+/// listing-only (`poll_listing`): discovery never reads a review
+/// or check state, so it must not spend the detail budget on
+/// enrichment. `None` when the forge is not configured: the
+/// caller skips the arm and the leg stays `Known`. A poll failure
+/// is kept as the listing error — the leg reads UNKNOWN from it,
+/// never an empty list — and is logged loudly here, once per run:
+/// the leg's own no-identity reason does not name why the poll
+/// failed.
 /// Poll one forge's rows for the reviewer-discovery legs, in
 /// `scope`. The GitHub scope names the in-scope repos: the poll
 /// admits only those before any fetch, so an out-of-scope repo
@@ -3861,7 +3864,7 @@ fn poll_forge_rows<S: ForgeSource>(
     scope: PollScope,
 ) -> Option<PolledForgeRows> {
     let source = source?;
-    let polled = match source.poll(&scope) {
+    let polled = match source.poll_listing(&scope) {
         Ok(page) => PolledForgeRows {
             rows: Ok(page.items.iter().map(ReviewRow::from).collect()),
             truncated: page.truncated,
@@ -7948,6 +7951,54 @@ mod discovery_tests {
                     {"iid": 9, "project_id": 42, "title": "third", "state": "opened", "author": {"username": "octocat"}, "assignees": [], "reviewers": [{"username": "carol"}], "references": {"short": "!9", "relative": "!9", "full": "group/project!9"}}
                 ]"#,
             )
+    }
+
+    #[test]
+    fn discovery_poll_reads_no_detail() {
+        // Reviewer discovery classifies rows off the list alone:
+        // the poll it drives must fetch no review or check-run
+        // URL, so the enrichment page budget is untouched — and
+        // the rows still carry the listing's asks.
+        let http = FakeHttpClient::new()
+            .with("https://api.github.com/user", r#"{"login": "octocat"}"#)
+            .with(
+                "https://api.github.com/repos/geckonia/freshcrab/pulls?state=open&per_page=100",
+                r#"[
+            {"number": 12, "title": "fix the thing", "state": "open", "head": {"sha": "aaa1111"}, "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [{"login": "carol"}], "requested_teams": [{"slug": "reviewers"}]},
+            {"number": 13, "title": "another", "state": "open", "head": {"sha": "bbb2222"}, "user": {"login": "dave"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}
+        ]"#,
+            );
+        let source = GitHubSource::new(
+            &http,
+            "github.com",
+            &["geckonia/freshcrab".to_string()],
+            Some("tok-secret".to_string()),
+        );
+        let polled = poll_forge_rows(
+            Some(&source),
+            PollScope {
+                repositories: vec!["geckonia/freshcrab".to_string()],
+                limit: None,
+                admit_none: false,
+            },
+        )
+        .unwrap();
+        assert!(!polled.truncated);
+        let rows = polled.rows.expect("poll rows");
+        assert_eq!(rows.len(), 2);
+        let first = rows
+            .iter()
+            .find(|row| row.reference.ends_with("#12"))
+            .unwrap();
+        assert_eq!(first.asked_direct, vec!["carol".to_string()]);
+        assert_eq!(first.asked_teams, vec!["reviewers".to_string()]);
+        assert!(
+            http.bearer_gets()
+                .iter()
+                .all(|url| !url.contains("/reviews") && !url.contains("/check-runs")),
+            "discovery poll spent detail budget: {:?}",
+            http.bearer_gets()
+        );
     }
 
     #[test]
