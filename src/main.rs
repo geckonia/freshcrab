@@ -1719,6 +1719,9 @@ fn main() -> ExitCode {
             };
         }
         let target = target.expect("heartbeat target validated at detection");
+        if dry_run.live() {
+            freshcrab::worker_log::report(step.as_deref());
+        }
         let progress = HandoffProgress {
             branch_project,
             gate_stamp_tree,

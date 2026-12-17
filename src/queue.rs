@@ -2951,6 +2951,9 @@ pub struct Queue {
     /// and refreshed after a successful save; never touched by a
     /// failed save or a `Changed` guarded save.
     loaded_entries: std::collections::HashMap<(String, String), QueueEntry>,
+    // A disk merge mutates memory before the write can fail. Keep retirements
+    // for the next successful save or reload, not the provisional merge.
+    merged_away_spawns: crate::worker_log::Parked,
     /// The review records as loaded (or as last successfully saved):
     /// the same oracle for review records, keyed by (instance,
     /// reference).
@@ -3253,6 +3256,7 @@ impl Queue {
             loaded_mtime: None,
             loaded_hash: None,
             loaded_entries: std::collections::HashMap::new(),
+            merged_away_spawns: Default::default(),
             loaded_reviews: std::collections::HashMap::new(),
             loaded_pending_cleanups: std::collections::HashSet::new(),
             entry_locks_taken: std::collections::HashSet::new(),
@@ -3303,7 +3307,14 @@ impl Queue {
     /// Load the queue state file: the store object (`entries` plus
     /// `reviews`), or a legacy bare array of updater entries.
     pub fn load(&mut self) -> Result<(), QueueError> {
+        let parked = self
+            .lock_file
+            .is_some()
+            .then(|| crate::worker_log::parked(&self.entries));
         self.load_from_text(&self.read_text()?)?;
+        if let Some(parked) = parked {
+            self.merged_away_spawns.extend(parked);
+        }
         // Only a writer needs a baseline; status and the transient disk copy never save.
         self.refresh_loaded_snapshots();
         Ok(())
@@ -3432,6 +3443,12 @@ impl Queue {
     /// a mutable load and after a successful `save` or a `Written`
     /// guarded save, never after a failed or refused write.
     fn refresh_loaded_snapshots(&mut self) {
+        if !self.merged_away_spawns.is_empty() {
+            crate::worker_log::reconcile(
+                std::mem::take(&mut self.merged_away_spawns),
+                &self.entries,
+            );
+        }
         self.loaded_entries = self
             .entries
             .iter()
@@ -3654,8 +3671,17 @@ impl Queue {
             let daemon_took = self
                 .entry_locks_taken
                 .contains(&(entry.package.clone(), entry.instance.clone()));
+            let parked = snapshot.filter(|old| {
+                self.lock_file.is_some()
+                    && old.spawn_record.is_some()
+                    && old.spawn_record == entry.spawn_record
+            });
             if Self::merge_entry_fields(entry, snapshot, disk_entry, daemon_took, now)? {
                 merged = true;
+                if let Some(old) = parked.filter(|old| old.spawn_record != entry.spawn_record) {
+                    self.merged_away_spawns
+                        .extend(crate::worker_log::parked(std::slice::from_ref(old)));
+                }
             }
         }
         for record in self.reviews.iter_mut() {
@@ -5966,6 +5992,22 @@ impl Queue {
         instance: &str,
         dry_run: &DryRun,
     ) -> Result<Option<String>, QueueError> {
+        let spawn = self.take_spawn_for(package, instance, dry_run)?;
+        if self.lock_file.is_some() {
+            if let (Some(spawn), Some(entry)) = (&spawn, self.find_for(package, instance)) {
+                crate::worker_log::finish(entry, &spawn.run_id);
+            }
+        }
+        Ok(spawn.and_then(|s| s.handover_path))
+    }
+
+    // Collection can roll this removal back if routing fails before mutation.
+    pub(crate) fn take_spawn_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        dry_run: &DryRun,
+    ) -> Result<Option<SpawnRecord>, QueueError> {
         if !dry_run.allow(&format!("clear spawn for {package}")) {
             return Ok(None);
         }
@@ -6085,7 +6127,7 @@ impl Queue {
                 );
             }
         }
-        Ok(spawn.handover_path)
+        Ok(Some(spawn))
     }
 
     /// The deferred run-worktree cleanups waiting for the reclaim
@@ -21284,6 +21326,72 @@ third"
         assert_eq!(lock.progress, progress);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn daemon_save_retires_a_spawn_cleared_by_a_mid_cycle_claim() {
+        use crate::worker_log;
+        use std::os::unix::net::UnixDatagram;
+
+        for (id, retry) in [("claim-during-cycle", false), ("claim-before-retry", true)] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let path = path.to_str().unwrap();
+            let mut daemon = Queue::open(path).unwrap();
+            add_entry(&mut daemon, "foo", UpdateKind::Routine);
+            daemon
+                .lock_entry("foo", "dispatcher", 1000, &live())
+                .unwrap();
+            daemon
+                .record_spawn_for(
+                    "foo",
+                    "",
+                    SpawnRecord::new(id, "cid", "worker", "/removed"),
+                    &live(),
+                )
+                .unwrap();
+            daemon.save(&live()).unwrap();
+            daemon.load().unwrap();
+            let (socket, worker) = UnixDatagram::pair().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            worker.set_nonblocking(true).unwrap();
+            assert!(worker_log::register(
+                id,
+                worker_log::ReportSockets::test(socket)
+            ));
+
+            let mut cli = Queue::open_read(path).unwrap();
+            cli.claim_entry_for("foo", "", "external", None, &live())
+                .unwrap();
+            assert!(cli.find("foo").unwrap().spawn_record.is_none());
+            assert_eq!(
+                cli.save_if_unmodified(&live()).unwrap(),
+                GuardedSave::Written
+            );
+            assert!(daemon.find("foo").unwrap().spawn_record.is_some());
+            if retry {
+                assert!(daemon.merge_disk_changes().unwrap());
+                assert!(daemon.find("foo").unwrap().spawn_record.is_none());
+                let bad = dir.path().join("directory");
+                std::fs::create_dir(&bad).unwrap();
+                daemon.path = bad.to_str().unwrap().into();
+                assert!(daemon.save(&live()).is_err());
+                daemon.path = path.into();
+            }
+            worker.send(b"validate").unwrap();
+            daemon.save(&live()).unwrap();
+            assert!(daemon.find("foo").unwrap().spawn_record.is_none());
+            assert!(worker.send(b"file").is_err());
+            let sample = worker_log::samples()
+                .into_iter()
+                .find(|(key, _)| key == id)
+                .unwrap()
+                .1;
+            assert!(sample.stopped);
+            assert_eq!(sample.finished_for.as_ref().unwrap().0, "foo");
+            assert_eq!(sample.events.back().unwrap().step, "validate");
+            worker_log::abandon(id);
+        }
     }
 
     #[test]

@@ -1,0 +1,621 @@
+//! Public worker reports. One datagram is one complete token, never a console line.
+use crate::queue::{now_unix, QueueEntry};
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixDatagram;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const SOCKET: &str = ".steps";
+const LOSS_SOCKET: &str = ".steps-loss";
+const DRAIN_BATCH: usize = 256;
+const FINAL_BATCH: usize = 1024;
+const MAX_RUNS: usize = 32;
+// Even pretty-printed, each event is under 512 bytes (only static strings and u64s).
+const MAX_EVENTS: usize = 256;
+const TTL: Duration = Duration::from_secs(3600);
+
+fn token(bytes: &[u8]) -> Option<&'static str> {
+    Some(match bytes {
+        b"branch" => "branch",
+        b"bump" => "bump",
+        b"build" => "build",
+        b"validate" => "validate",
+        b"file" => "file",
+        b"heartbeat" => "heartbeat",
+        _ => return None,
+    })
+}
+
+/// A report is an observation of worker intent, not confirmation of a queue write.
+pub fn report(step: Option<&str>) {
+    if std::env::var_os("FRESHCRAB_STEP_REPORTS").as_deref() == Some("1".as_ref()) {
+        // Podman sets HOME to the mounted per-run directory.
+        if let Some(home) = std::env::var_os("HOME") {
+            send(Path::new(&home), step);
+        }
+    }
+}
+
+pub(crate) fn send(dir: &Path, step: Option<&str>) {
+    let Some(step) = token(step.unwrap_or("heartbeat").as_bytes()) else {
+        return;
+    };
+    if let Ok(socket) = UnixDatagram::unbound() {
+        if socket.set_nonblocking(true).is_ok()
+            && socket.send_to(step.as_bytes(), dir.join(SOCKET)).is_err()
+        {
+            // A full step queue cannot accept its own loss marker.
+            let _ = socket.send_to(b"!", dir.join(LOSS_SOCKET));
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct Event {
+    pub seq: u64,
+    pub time: u64,
+    pub step: &'static str,
+    pub severity: &'static str,
+    pub message: &'static str,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Sample {
+    pub events: VecDeque<Event>,
+    pub last: u64,
+    pub stopped: bool,
+    pub unavailable: bool,
+    pub lost: bool,
+    pub finished_for: Option<(String, String, String)>,
+}
+
+impl Sample {
+    fn push(&mut self, step: &'static str) {
+        self.last += 1;
+        if self.events.len() == MAX_EVENTS {
+            self.events.pop_front();
+        }
+        self.events.push_back(Event {
+            seq: self.last,
+            time: now_unix(),
+            step,
+            severity: "info",
+            message: if step == "heartbeat" {
+                "Worker checked in"
+            } else {
+                "Worker reported step"
+            },
+        });
+    }
+}
+
+pub(crate) struct ReportSockets {
+    steps: UnixDatagram,
+    loss: UnixDatagram,
+}
+
+#[cfg(test)]
+impl ReportSockets {
+    pub(crate) fn test(steps: UnixDatagram) -> Self {
+        let loss = UnixDatagram::unbound().unwrap();
+        loss.set_nonblocking(true).unwrap();
+        Self { steps, loss }
+    }
+}
+
+struct Run {
+    id: String,
+    socket: Option<ReportSockets>,
+    updated: Instant,
+    sample: Arc<Sample>,
+}
+
+impl Run {
+    fn drain(&mut self, terminal: bool) {
+        let Some(socket) = &self.socket else { return };
+        let last = self.sample.last;
+        drain_steps(&mut self.sample, terminal, |buf| socket.steps.recv(buf));
+        if !self.sample.lost && socket.loss.recv(&mut [0]).is_ok() {
+            Arc::make_mut(&mut self.sample).lost = true;
+        }
+        if last != self.sample.last {
+            self.updated = Instant::now();
+        }
+    }
+}
+
+fn drain_steps(
+    sample: &mut Arc<Sample>,
+    terminal: bool,
+    mut recv: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+) {
+    // Longer than every accepted token: truncation cannot yield a valid prefix.
+    let mut bytes = [0; 16];
+    let limit = if terminal { FINAL_BATCH } else { DRAIN_BATCH };
+    for _ in 0..limit {
+        let n = match recv(&mut bytes) {
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => return,
+            Err(_) => {
+                Arc::make_mut(sample).lost = true;
+                return;
+            }
+        };
+        if let Some(step) = token(&bytes[..n]) {
+            Arc::make_mut(sample).push(step);
+        }
+    }
+    // A live writer must not monopolize the registry lock at shutdown.
+    if terminal && !matches!(recv(&mut bytes), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+    {
+        Arc::make_mut(sample).lost = true;
+    }
+}
+
+static RUNS: Mutex<VecDeque<Run>> = Mutex::new(VecDeque::new());
+
+fn maintain(runs: &mut VecDeque<Run>, now: Instant) {
+    runs.retain_mut(|run| {
+        if now.saturating_duration_since(run.updated) >= TTL {
+            if run.socket.is_none() {
+                return false;
+            }
+            if !run.sample.events.is_empty() {
+                Arc::make_mut(&mut run.sample).events.clear();
+            }
+        }
+        run.drain(false);
+        true
+    });
+}
+
+fn reserve(runs: &mut VecDeque<Run>) -> bool {
+    if runs.iter().filter(|r| !r.sample.unavailable).count() >= MAX_RUNS {
+        let Some(index) = runs
+            .iter()
+            .position(|r| !r.sample.unavailable && r.sample.finished_for.is_some())
+        else {
+            return false;
+        };
+        runs.remove(index);
+    }
+    true
+}
+
+fn ensure_drain(started: &Mutex<bool>, spawn: impl FnOnce() -> bool) -> bool {
+    let Ok(mut running) = started.lock() else {
+        return false;
+    };
+    if !*running {
+        *running = spawn();
+    }
+    *running
+}
+
+pub(crate) fn bind(dir: &Path) -> Option<ReportSockets> {
+    static STARTED: Mutex<bool> = Mutex::new(false);
+    if !ensure_drain(&STARTED, || {
+        std::thread::Builder::new()
+            .name("worker-reports".into())
+            .spawn(|| loop {
+                std::thread::sleep(Duration::from_millis(100));
+                let Ok(mut runs) = RUNS.lock() else { return };
+                maintain(&mut runs, Instant::now());
+            })
+            .is_ok()
+    }) {
+        return None;
+    }
+    {
+        let runs = RUNS.lock().ok()?;
+        if runs
+            .iter()
+            .filter(|r| !r.sample.unavailable && r.sample.finished_for.is_none())
+            .count()
+            >= MAX_RUNS
+        {
+            return None;
+        }
+    }
+    // The host workdir can exceed sockaddr_un even though /work is short.
+    let directory = std::fs::File::open(dir).ok()?;
+    let bind_one = |name| {
+        let path = format!("/proc/self/fd/{}/{name}", directory.as_raw_fd());
+        let socket = UnixDatagram::bind(&path).ok()?;
+        if socket.set_nonblocking(true).is_err() {
+            let _ = std::fs::remove_file(path);
+            return None;
+        }
+        Some(socket)
+    };
+    let steps = bind_one(SOCKET)?;
+    let Some(loss) = bind_one(LOSS_SOCKET) else {
+        let _ = std::fs::remove_file(dir.join(SOCKET));
+        return None;
+    };
+    Some(ReportSockets { steps, loss })
+}
+
+pub(crate) fn register(id: &str, socket: ReportSockets) -> bool {
+    let Ok(mut runs) = RUNS.lock() else {
+        return false;
+    };
+    if !reserve(&mut runs) {
+        return false;
+    }
+    runs.push_back(Run {
+        id: id.into(),
+        socket: Some(socket),
+        updated: Instant::now(),
+        sample: Arc::default(),
+    });
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn listen(dir: &Path, id: &str) -> bool {
+    bind(dir).is_some_and(|socket| register(id, socket))
+}
+
+pub(crate) fn unlink(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(SOCKET));
+    let _ = std::fs::remove_file(dir.join(LOSS_SOCKET));
+}
+
+pub(crate) fn abandon(id: &str) {
+    if let Ok(mut runs) = RUNS.lock() {
+        runs.retain(|run| run.id != id);
+    }
+}
+
+fn close(run: &mut Run, now: Instant) {
+    if !run.sample.stopped {
+        run.drain(true);
+        run.socket = None;
+        Arc::make_mut(&mut run.sample).stopped = true;
+    }
+    // Filing may stay cap-held for hours after the container exits.
+    run.updated = now;
+}
+
+pub(crate) fn stopped(id: &str) {
+    let Ok(mut runs) = RUNS.lock() else { return };
+    if let Some(run) = runs.iter_mut().find(|r| r.id == id) {
+        close(run, Instant::now());
+    } else if !id.is_empty()
+        && id.len() <= 96
+        && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        // Even after restart or capacity refusal, a confirmed exit ends polling.
+        if runs.iter().filter(|r| r.sample.unavailable).count() >= MAX_RUNS {
+            if let Some(index) = runs.iter().position(|r| r.sample.unavailable) {
+                runs.remove(index);
+            }
+        }
+        runs.push_back(Run {
+            id: id.into(),
+            socket: None,
+            updated: Instant::now(),
+            sample: Arc::new(Sample {
+                stopped: true,
+                unavailable: true,
+                ..Sample::default()
+            }),
+        });
+    }
+}
+
+type Identity = (String, String, String);
+pub(crate) type Parked = HashMap<String, Option<Identity>>;
+
+fn identity(entry: &QueueEntry) -> Option<Identity> {
+    (entry.package.len() + entry.instance.len() + entry.created_at.len() <= 1024).then(|| {
+        (
+            entry.package.clone(),
+            entry.instance.clone(),
+            entry.created_at.clone(),
+        )
+    })
+}
+
+// Only previously parked receivers are candidates: a new launch may not yet
+// have a queue record, and a provisional clear may still roll back.
+pub(crate) fn parked(entries: &[QueueEntry]) -> Parked {
+    let tracked = samples();
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let id = &entry.spawn_record.as_ref()?.run_id;
+            tracked
+                .iter()
+                .any(|(key, s)| key == id && s.finished_for.is_none())
+                .then(|| (id.clone(), identity(entry)))
+        })
+        .collect()
+}
+
+pub(crate) fn reconcile(mut before: Parked, entries: &[QueueEntry]) {
+    for spawn in entries.iter().filter_map(|e| e.spawn_record.as_ref()) {
+        before.remove(&spawn.run_id);
+    }
+    if !before.is_empty() {
+        if let Ok(mut runs) = RUNS.lock() {
+            retire_removed(&mut runs, before, Instant::now());
+        }
+    }
+}
+
+fn retire_removed(runs: &mut VecDeque<Run>, mut removed: Parked, now: Instant) {
+    runs.retain_mut(|run| match removed.remove(&run.id) {
+        None => true,
+        Some(None) => false,
+        Some(Some(key)) => {
+            close(run, now);
+            Arc::make_mut(&mut run.sample).finished_for = Some(key);
+            true
+        }
+    });
+}
+
+pub(crate) fn finish(entry: &QueueEntry, id: &str) {
+    let Some(key) = identity(entry) else {
+        abandon(id);
+        return;
+    };
+    let Ok(mut runs) = RUNS.lock() else { return };
+    let Some(run) = runs.iter_mut().find(|r| r.id == id) else {
+        return;
+    };
+    close(run, Instant::now());
+    Arc::make_mut(&mut run.sample).finished_for = Some(key);
+}
+
+pub(crate) type Samples = Vec<(String, Arc<Sample>)>;
+
+#[cfg(test)]
+pub(crate) fn publish_test(id: &str, sample: Sample) {
+    let mut runs = RUNS.lock().unwrap();
+    assert!(reserve(&mut runs));
+    runs.push_back(Run {
+        id: id.into(),
+        socket: None,
+        updated: Instant::now(),
+        sample: Arc::new(sample),
+    });
+}
+
+pub(crate) fn samples() -> Samples {
+    RUNS.lock()
+        .map(|runs| {
+            runs.iter()
+                .rev()
+                .filter(|r| r.socket.is_some() || r.updated.elapsed() < TTL)
+                .map(|r| (r.id.clone(), r.sample.clone()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn full_step_socket_signals_loss_out_of_band() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let sockets = bind(dir.path()).unwrap();
+        let path = dir.path().join(SOCKET);
+        // The queue is private until registration. No drain thread can race this send.
+        let mut accepted = 0;
+        for _ in 0..FINAL_BATCH {
+            let sender = UnixDatagram::unbound().unwrap();
+            sender.set_nonblocking(true).unwrap();
+            match sender.send_to(b"build", &path) {
+                Ok(_) => accepted += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        send(dir.path(), Some("validate --secret"));
+        assert_eq!(
+            sockets.loss.recv(&mut [0]).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        send(dir.path(), Some("validate"));
+        let mut run = Run {
+            id: "pressure".into(),
+            socket: Some(sockets),
+            updated: Instant::now(),
+            sample: Arc::default(),
+        };
+        close(&mut run, Instant::now());
+        assert!(run.sample.lost);
+        assert_eq!(run.sample.last, accepted);
+        assert!(run.sample.events.iter().all(|e| e.step == "build"));
+    }
+
+    #[test]
+    fn terminal_burst_keeps_the_last_step() {
+        // Independent of the host's socket queue and send-buffer limits.
+        let mut sample = Arc::new(Sample::default());
+        let mut burst = std::iter::repeat_n("build", MAX_EVENTS).chain(["validate"]);
+        drain_steps(&mut sample, true, |buf| {
+            let step = burst.next().ok_or(std::io::ErrorKind::WouldBlock)?;
+            buf[..step.len()].copy_from_slice(step.as_bytes());
+            Ok(step.len())
+        });
+        assert_eq!(sample.events.back().unwrap().step, "validate");
+        assert_eq!(sample.events.len(), MAX_EVENTS);
+        assert_eq!(sample.events.front().unwrap().seq, 2);
+        assert!(!sample.lost);
+    }
+
+    #[test]
+    fn terminal_drain_is_bounded_even_for_invalid_datagrams() {
+        for extra in [0, 1] {
+            let mut sample = Arc::new(Sample::default());
+            let mut reads = 0;
+            drain_steps(&mut sample, true, |buf| {
+                reads += 1;
+                assert!(reads <= FINAL_BATCH + 1);
+                if reads > FINAL_BATCH + extra {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                buf.copy_from_slice(b"build --secret!!");
+                Ok(buf.len())
+            });
+            assert_eq!(sample.lost, extra != 0);
+            assert!(sample.events.is_empty());
+        }
+    }
+
+    #[test]
+    fn drain_start_retries_failure_then_starts_only_once() {
+        let started = Mutex::new(false);
+        assert!(!ensure_drain(&started, || false));
+        assert!(ensure_drain(&started, || true));
+        assert!(ensure_drain(&started, || panic!("duplicate drain thread")));
+    }
+
+    #[test]
+    fn finish_discards_an_unaddressable_run() {
+        let id = "unaddressable-run";
+        let entry = QueueEntry::new(
+            &"x".repeat(1025),
+            "1",
+            "2",
+            "repology",
+            &crate::target::Target::Factory,
+            crate::queue::UpdateKind::Routine,
+        );
+        let (receiver, sender) = UnixDatagram::pair().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        assert!(register(id, ReportSockets::test(receiver)));
+        stopped(id);
+        finish(&entry, id);
+        assert!(sender.send(b"build").is_err());
+        assert!(!samples().iter().any(|(key, _)| key == id));
+    }
+
+    #[test]
+    fn parked_stop_confirmations_and_final_routing_renew_retention() {
+        let start = Instant::now();
+        let mut sample = Sample::default();
+        sample.push("build");
+        let mut runs = VecDeque::from([Run {
+            id: "parked".into(),
+            socket: None,
+            updated: start,
+            sample: Arc::new(sample),
+        }]);
+        close(&mut runs[0], start);
+        close(&mut runs[0], start + TTL / 2);
+        maintain(&mut runs, start + TTL);
+        assert_eq!(runs.len(), 1, "last confirmation is only half a TTL old");
+        let routed = start + TTL;
+        retire_removed(
+            &mut runs,
+            Parked::from([("parked".into(), Some(Default::default()))]),
+            routed,
+        );
+        maintain(&mut runs, routed + (TTL - Duration::from_secs(1)));
+        assert_eq!(runs[0].sample.events[0].step, "build");
+        assert!(runs[0].sample.finished_for.is_some());
+        maintain(&mut runs, routed + TTL);
+        assert!(runs.is_empty());
+    }
+
+    #[test]
+    fn capacity_refuses_to_displace_live_receivers_and_idle_streams_resume() {
+        let start = Instant::now();
+        let mut runs = VecDeque::new();
+        let mut writers = Vec::new();
+        for i in 0..MAX_RUNS {
+            let (socket, writer) = UnixDatagram::pair().unwrap();
+            socket.set_nonblocking(true).unwrap();
+            writers.push(writer);
+            let mut sample = Sample::default();
+            sample.push("branch");
+            runs.push_back(Run {
+                id: i.to_string(),
+                socket: Some(ReportSockets::test(socket)),
+                updated: start,
+                sample: Arc::new(sample),
+            });
+        }
+        assert!(!reserve(&mut runs));
+        let expiry = start + TTL;
+        maintain(&mut runs, expiry);
+        assert!(runs.iter().all(|r| r.sample.events.is_empty()));
+        for writer in &writers {
+            writer.send(b"build").unwrap();
+        }
+        maintain(&mut runs, expiry);
+        assert_eq!(runs.len(), MAX_RUNS);
+        assert!(runs.iter().all(|r| r.sample.events[0].seq == 2));
+        retire_removed(
+            &mut runs,
+            Parked::from([("3".into(), Some(Default::default()))]),
+            expiry,
+        );
+        assert!(runs[3].socket.is_none());
+        assert!(runs[3].sample.stopped);
+        assert_eq!(runs[3].sample.events[0].seq, 2);
+        assert!(reserve(&mut runs));
+        assert_eq!(runs.len(), MAX_RUNS - 1);
+        assert!(runs.iter().all(|run| run.socket.is_some()));
+    }
+
+    #[test]
+    fn datagrams_are_complete_reports_and_survive_mount_removal() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join(SOCKET);
+        let socket = UnixDatagram::bind(&path).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let mut run = Run {
+            id: "run".into(),
+            socket: Some(ReportSockets::test(socket)),
+            updated: Instant::now(),
+            sample: Arc::default(),
+        };
+        let hostile = UnixDatagram::unbound().unwrap();
+        for bytes in [
+            b"bu".as_slice(),
+            b"ild",
+            b"\xff",
+            b"file\nbranch",
+            b"<script>secret",
+            &vec![b'x'; 8192],
+        ] {
+            hostile.send_to(bytes, &path).unwrap();
+            run.drain(false);
+        }
+        send(dir.path(), Some("build --token private"));
+        send(dir.path(), Some("branch"));
+        send(dir.path(), Some("bump"));
+        run.drain(false);
+        let held = run.sample.clone();
+        send(dir.path(), Some("build"));
+        send(dir.path(), Some("validate"));
+        send(dir.path(), Some("file"));
+        drop(dir);
+        run.drain(false);
+        assert_eq!(held.events.len(), 2);
+        assert_eq!(
+            run.sample.events.iter().map(|e| e.step).collect::<Vec<_>>(),
+            ["branch", "bump", "build", "validate", "file"]
+        );
+        let raw = serde_json::to_string(&run.sample.events).unwrap();
+        assert!(!raw.contains("private") && !raw.contains("secret"));
+        for _ in 0..1000 {
+            Arc::make_mut(&mut run.sample).push("build");
+        }
+        assert_eq!(run.sample.events.len(), MAX_EVENTS);
+        assert_eq!(run.sample.events.front().unwrap().seq, 750);
+        assert_eq!(run.sample.events.back().unwrap().seq, 1005);
+        assert!(serde_json::to_vec_pretty(&run.sample.events).unwrap().len() < 256 * 1024);
+    }
+}

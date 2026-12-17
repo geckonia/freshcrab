@@ -1202,6 +1202,83 @@ fn heartbeat_live_on_unlocked_entry_exits_one() {
 }
 
 #[test]
+fn live_heartbeat_reports_steps_on_the_worker_mount() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixDatagram;
+    let dir = heartbeat_fixture("step-stream", &format!("[{LOCKED_ENTRY}]"), "[]");
+    let mount = std::fs::File::open(&dir).unwrap();
+    let socket = UnixDatagram::bind(format!("/proc/self/fd/{}/.steps", mount.as_raw_fd())).unwrap();
+    socket
+        .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+        .unwrap();
+    let report = |step: &str| {
+        let out = freshcrab()
+            .current_dir(&dir)
+            .env("HOME", ".")
+            .env("FRESHCRAB_STEP_REPORTS", "1")
+            .args([
+                "--live",
+                "heartbeat",
+                "foo",
+                "--step",
+                step,
+                "--branch-project",
+                "private-project",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    let read = || {
+        let mut buf = [0; 128];
+        let n = socket.recv(&mut buf).unwrap();
+        buf[..n].to_vec()
+    };
+    // Watcher liveness is backend-wide, never an item heartbeat.
+    for backend in ["external", "muse"] {
+        let out = freshcrab()
+            .current_dir(&dir)
+            .env("HOME", ".")
+            .env("FRESHCRAB_STEP_REPORTS", "1")
+            .args(["--live", "heartbeat", "--watcher", backend])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(dir
+            .join("handover")
+            .join(format!("{backend}.alive"))
+            .exists());
+    }
+    for step in ["branch", "bump", "build"] {
+        report(step);
+        assert_eq!(read(), step.as_bytes());
+    }
+    // Leave the receiver unread through a burst, including a full kernel queue.
+    for _ in 0..32 {
+        report("build");
+    }
+    socket.set_nonblocking(true).unwrap();
+    let mut buf = [0; 128];
+    let mut count = 0;
+    while let Ok(n) = socket.recv(&mut buf) {
+        assert_eq!(&buf[..n], b"build");
+        count += 1;
+    }
+    assert!(count > 0);
+    socket.set_nonblocking(false).unwrap();
+    report("validate");
+    assert_eq!(read(), b"validate");
+}
+
+#[test]
 fn heartbeat_live_on_locked_entry_writes_the_report() {
     let dir = heartbeat_fixture("live-entry", &format!("[{LOCKED_ENTRY}]"), "[]");
     let queue = dir.join("queue.json");

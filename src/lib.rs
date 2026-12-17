@@ -57,6 +57,7 @@ pub mod waits;
 pub mod watcher;
 pub mod webui;
 pub mod worker;
+pub mod worker_log;
 
 /// Resolve `path` to an absolute path: an absolute path passes
 /// through unchanged; a relative one resolves against the
