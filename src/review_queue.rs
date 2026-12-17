@@ -11924,20 +11924,34 @@ fn dispatch_review_handovers_with_guard_hook(
 ) -> ReviewHandoverDispatchReport {
     let mut report = ReviewHandoverDispatchReport::default();
     // The current ruleset version, for the escalation-park check
-    // in the cleanup below: the park is over the LOADED version,
-    // so a ruleset that cannot be loaded leaves the park unproven
-    // and escalated records defer instead of dispatching on a
-    // guess — the next cycle retries them. Loaded before the
-    // cleanup, which needs it for the parked check; it needs
-    // nothing from discovery.
-    let ruleset_version = match Ruleset::load(ruleset_path) {
-        Ok(ruleset) => Some(ruleset.version),
-        Err(e) => {
-            eprintln!(
-                "review queue: review handover dispatch cannot load the ruleset ({e}): escalated records defer instead of dispatching on an unproven park"
-            );
-            None
+    // in the cleanup below and the escalated check in the loop:
+    // the park is over the LOADED version, so a ruleset that
+    // cannot be loaded leaves the park unproven and escalated
+    // records defer instead of dispatching on a guess — the
+    // next cycle retries them. Loaded only when an escalated
+    // record could need the proof — the cleanup and the loop
+    // are its only consumers — so a run with no escalated
+    // record never loads it: in particular a no-discovery run
+    // with nothing parked neither loads the ruleset nor logs a
+    // load failure. A parked record on a no-discovery run still
+    // loads it, since the cleanup's parked check needs the
+    // proof.
+    let ruleset_version = if queue
+        .reviews()
+        .iter()
+        .any(|record| record.status == "escalated")
+    {
+        match Ruleset::load(ruleset_path) {
+            Ok(ruleset) => Some(ruleset.version),
+            Err(e) => {
+                eprintln!(
+                    "review queue: review handover dispatch cannot load the ruleset ({e}): escalated records defer instead of dispatching on an unproven park"
+                );
+                None
+            }
         }
+    } else {
+        None
     };
     // Decided-review cleanup runs before discovery is required:
     // a run with no discovery record still retires a `requested`
@@ -21621,6 +21635,65 @@ mod tests {
         assert!(!handover_dir.exists());
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_without_an_escalated_record_does_not_load_the_ruleset() {
+        // Fail-first probe for the #760 nit: with no escalated
+        // record in the queue, nothing in the dispatch needs the
+        // ruleset version — the parked check (cleanup) and the
+        // escalated check (loop) are its only consumers — so a
+        // run must not load it at all. A missing ruleset file
+        // makes an attempted load observable: it logs the load
+        // failure to stderr. The visibility half below asserts
+        // the child run's stderr carries no such line.
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let handover_dir = dir.path().join("handover");
+        let path = tmp_path("dispatch-no-ruleset-load-nodiscovery");
+        let mut store = Queue::open(&path).unwrap();
+        let live = live();
+        store
+            .reviews_mut()
+            .push(dispatchable_record("obs:42", "foo", "fresh-1"));
+        store.save(&live).unwrap();
+        let ruleset_path = format!("{path}-missing-ruleset.json");
+        let report = dispatch_review_handovers(
+            &store,
+            &live,
+            None,
+            &dispatch_identities(),
+            "fresh-1",
+            &handover_dir,
+            "/srv/freshcrab/config.yaml",
+            &ruleset_path,
+            &path,
+        );
+        assert_eq!(report.dispatched, 0);
+        assert_eq!(report.deferred, 0);
+        assert_eq!(report.skipped, 0);
+        assert!(!handover_dir.exists());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn dispatch_review_handovers_without_an_escalated_record_is_silent_about_the_ruleset() {
+        // The visibility half, pinned on the bytes: there is no
+        // in-process stderr capture in std, so run the load test
+        // above in a child process - the test binary itself - and
+        // assert its stderr carries no ruleset-load line. The
+        // child runs exactly one test (--exact, qualified name)
+        // with output uncaptured, so a log line would reach its
+        // stderr. run_child_test asserts the child ran exactly
+        // one test, so a filter miss cannot pass vacuously.
+        let out = crate::test_support::run_child_test(
+            "review_queue::tests::dispatch_review_handovers_without_an_escalated_record_does_not_load_the_ruleset",
+        );
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(
+            !stderr.contains("cannot load the ruleset"),
+            "stderr was: {stderr}"
+        );
     }
 
     #[test]
