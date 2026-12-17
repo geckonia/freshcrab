@@ -3038,8 +3038,9 @@ fn scmsync_owner_repo(url: &str) -> Option<(String, String)> {
 /// fails resolving host `devel`), but an OBS scmsync URL spells a
 /// project that way, and the project name — colon included — is
 /// the owner. So a bare string whose first colon names neither a
-/// user (`@`) nor a dotted host is a path, not `host:path`, and
-/// travels verbatim. That routing is the OBS domain rule, not URL
+/// user (`@`), a dotted host, nor a bracketed host is a path, not
+/// `host:path`, and travels verbatim. That routing is the OBS domain
+/// rule, not URL
 /// parsing: everything with a scheme or a host goes through the
 /// library. A non-UTF-8 path fails closed.
 fn scmsync_path(url: &str) -> Option<Cow<'_, str>> {
@@ -3051,15 +3052,22 @@ fn scmsync_path(url: &str) -> Option<Cow<'_, str>> {
 }
 
 /// True when `url` is a bare OBS path, not a git URL: no scheme,
-/// and its first colon — if any — names neither a user nor a
-/// dotted host, so the colon is project data (`devel:foo/foo`),
-/// not a `host:path` separator.
+/// and its first colon — if any — names neither a user, a dotted
+/// host, nor a bracketed host, so the colon is project data
+/// (`devel:foo/foo`), not a `host:path` separator. A bracketed host
+/// literal is never a bare path: an OBS project name cannot contain
+/// `[`, so `[::1]:pool/foo` is a host coordinate — it goes to the
+/// library, which rejects scp-like IPv6 (git requires `ssh://`
+/// there) and parses the schemed form — instead of returning a
+/// host-prefixed owner.
 fn is_bare_obs_path(url: &str) -> bool {
-    if url.contains("://") {
+    if url.contains("://") || url.starts_with('[') {
         return false;
     }
     match url.split_once(':') {
-        Some((prefix, _)) => !prefix.contains('@') && !prefix.contains('.'),
+        Some((prefix, _)) => {
+            !prefix.contains('@') && !prefix.contains('.') && !prefix.contains('[')
+        }
         None => true,
     }
 }
@@ -8203,6 +8211,24 @@ mod tests {
         // dotted prefix names the host, not the project.
         assert_eq!(
             scmsync_owner_repo("src.opensuse.org:pool/foo"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        // Bracketed IPv6 hosts (#792): a bracketed host is never a
+        // bare path, with or without a username — the scp-like form
+        // fails closed (git requires `ssh://` for IPv6) instead of
+        // returning a host-prefixed owner, and the schemed form
+        // parses to the same owner/repo.
+        assert_eq!(scmsync_owner_repo("[::1]:pool/foo"), None);
+        assert_eq!(scmsync_owner_repo("[::1]:pool/foo.git"), None);
+        assert_eq!(scmsync_owner_repo("user@[::1]:pool/foo"), None);
+        assert_eq!(scmsync_owner_repo("git@[::1]:pool/foo"), None);
+        assert_eq!(scmsync_owner_repo("[::1]pool/foo"), None);
+        assert_eq!(
+            scmsync_owner_repo("ssh://git@[::1]:22/pool/foo"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("ssh://git@[::1]/pool/foo"),
             Some(("pool".to_string(), "foo".to_string()))
         );
         // Degenerate inputs fail closed, never a wrong pair.
