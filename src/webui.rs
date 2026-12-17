@@ -2234,6 +2234,7 @@ fn route(
                 "kind": "updater",
                 "item": ocr::safe_record(entry, config),
                 "ocr": ocr::View::new(entry),
+                "comparison": crate::filing_diff::view(entry),
             })),
             Ok(Some(Item::Reviewer(record))) => Response::json(&serde_json::json!({
                 "kind": "review",
@@ -3897,6 +3898,9 @@ fn budget_json(panel: &BudgetPanel, query: &[(String, String)]) -> serde_json::V
     })
 }
 
+#[cfg(test)]
+pub(crate) use tests::get_for_test;
+
 /// The item page (§2.4): the key fields as a readable list, the
 /// forge link, and the full record as JSON, so every field is
 /// present. Values are store-read, labelled as such.
@@ -3973,6 +3977,7 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                 "<p><a href=\"{}\">Package spend this month (all runs and instances)</a></p>\n",
                 spend::href("month", Some(&entry.package), 1)
             ));
+            out.push_str(&crate::filing_diff::view(entry).html(escape_html));
             let json = Response::pretty_json(entry);
             out.push_str("<details><summary>Full record (store-read)</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
             out.push_str(&escape_html(&json));
@@ -5267,6 +5272,10 @@ mod tests {
         route_test_with_budget(request, snapshot, &canned_budget(), config)
     }
 
+    pub(crate) fn get_for_test(path: &str, snapshot: &QueueSnapshot) -> String {
+        route_test(&get(path), snapshot, &canned_config()).body
+    }
+
     fn route_test_with_budget(
         request: &HttpRequest,
         snapshot: &QueueSnapshot,
@@ -6534,6 +6543,472 @@ mod tests {
             html.contains("&quot;package&quot;: &quot;theta&quot;"),
             "got: {html}"
         );
+    }
+
+    #[test]
+    fn comparison_cache_evicts_without_changing_the_gate() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue");
+        let mut entries = Vec::new();
+        for i in 0..18 {
+            let mut item = test_entry(&format!("pkg{i}"), UpdateKind::Routine);
+            item.instance = "obs".into();
+            item.record_gate_green(BTreeMap::from([("delta.spec".into(), "a".repeat(32))]));
+            let mut filing = test_filing();
+            filing.tree = item.gate_stamp.as_ref().unwrap().tree.clone();
+            item.pending_filing = Some(filing);
+            let record = crate::filing_diff::fixture(&item, "+".repeat(64 * 1024));
+            entries.push(item);
+            crate::filing_diff::publish(&mut entries, record);
+        }
+        assert!(crate::filing_diff::cache_update(
+            &mut entries,
+            std::iter::empty(),
+            false
+        ));
+        assert!(crate::filing_diff::store(
+            path.to_str().unwrap(),
+            "",
+            &mut entries
+        ));
+        assert!(
+            dir.path()
+                .join("queue.comparisons")
+                .metadata()
+                .unwrap()
+                .len()
+                <= 1024 * 1024
+        );
+        assert!(entries.last().unwrap().comparison.is_some());
+        assert!(entries
+            .iter()
+            .any(|e| e.comparison.is_none() && e.comparison_id.is_some()));
+        for entry in &entries {
+            assert_eq!(
+                entry.pending_filing.as_ref().unwrap().tree,
+                entry.gate_stamp.as_ref().unwrap().tree
+            );
+        }
+    }
+
+    #[test]
+    fn stale_guarded_save_preserves_a_sidecar_only_repair() {
+        check_sidecar_repair("a", "b");
+        check_sidecar_repair("b", "a");
+    }
+
+    fn check_sidecar_repair(remove: &str, keep: &str) {
+        let dry = crate::dry_run::DryRun::new(false);
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let cache = dir.path().join("queue.json.comparisons");
+        let backup = dir.path().join("only-a");
+        let open = || Queue::open_read(path.to_str().unwrap()).unwrap();
+        let mut writer = Queue::open(path.to_str().unwrap()).unwrap();
+        for package in ["a", "b"] {
+            let mut item = test_entry(package, UpdateKind::Routine);
+            item.record_gate_green(BTreeMap::from([(
+                format!("{package}.spec"),
+                "a".repeat(32),
+            )]));
+            let mut filing = test_filing();
+            filing.source_packages = vec![package.into()];
+            filing.tree = item.gate_stamp.as_ref().unwrap().tree.clone();
+            item.pending_filing = Some(filing.clone());
+            let record = crate::filing_diff::fixture(&item, format!("+edit {package}\n"));
+            writer
+                .add(item, crate::queue::DedupChecks::none(), &dry)
+                .unwrap();
+            writer.staged_comparison = Some(record);
+            writer
+                .record_pending_filing_for(package, "", filing, &dry)
+                .unwrap();
+            if package == "b" {
+                std::fs::rename(&cache, &backup).unwrap();
+                std::fs::create_dir(&cache).unwrap();
+            }
+            writer.save(&dry).unwrap();
+        }
+        std::fs::remove_dir(&cache).unwrap();
+        std::fs::rename(backup, &cache).unwrap();
+        // Simulate an older writer with no durable retry copy.
+        let _ = std::fs::remove_file(dir.path().join("queue.json.comparisons.pending"));
+        let mut stale = open();
+        let mut merging = open();
+        assert!(stale.find("a").unwrap().comparison.is_some());
+        assert!(stale.find("b").unwrap().comparison.is_none());
+        let before = std::fs::read(&path).unwrap();
+        writer.save(&dry).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(open().find("b").unwrap().comparison.is_some());
+        merging.merge_disk_changes().unwrap();
+        assert!(merging.find("b").unwrap().comparison.is_some());
+        assert!(stale.clear_pending_filing(remove, &dry));
+        assert!(matches!(
+            stale.save_if_unmodified(&dry).unwrap(),
+            crate::queue::GuardedSave::Written
+        ));
+        let restarted = open();
+        assert!(restarted.find(remove).unwrap().comparison_id.is_none());
+        assert!(restarted.find(keep).unwrap().comparison.is_some());
+        assert!(stale.find(keep).unwrap().comparison.is_some());
+        assert!(!std::fs::read_to_string(cache)
+            .unwrap()
+            .contains(&format!("+edit {remove}")));
+    }
+
+    #[test]
+    fn staged_comparison_survives_another_instances_filing() {
+        let dry = crate::dry_run::DryRun::new(false);
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = Queue::open(dir.path().join("queue").to_str().unwrap()).unwrap();
+        let mut entry = test_entry("delta", UpdateKind::Routine);
+        entry.record_gate_green(BTreeMap::from([("delta.spec".into(), "a".repeat(32))]));
+        let mut filing = test_filing();
+        filing.tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        for instance in ["other", "obs"] {
+            entry.instance = instance.into();
+            queue
+                .add(entry.clone(), crate::queue::DedupChecks::none(), &dry)
+                .unwrap();
+        }
+        entry.pending_filing = Some(filing.clone());
+        let record = crate::filing_diff::fixture(&entry, "+obs only".into());
+        queue.staged_comparison = Some(record.clone());
+        queue
+            .record_pending_filing_for("delta", "other", filing.clone(), &dry)
+            .unwrap();
+        assert!(queue
+            .find_for("delta", "other")
+            .unwrap()
+            .comparison_id
+            .is_none());
+        queue
+            .record_pending_filing_for("delta", "obs", filing, &dry)
+            .unwrap();
+        assert_eq!(
+            queue
+                .find_for("delta", "obs")
+                .unwrap()
+                .comparison
+                .as_deref(),
+            Some(&record)
+        );
+        assert!(queue.staged_comparison.is_none());
+    }
+
+    #[test]
+    fn failed_queue_publication_preserves_committed_pending_evidence() {
+        let dry = crate::dry_run::DryRun::new(false);
+        for guarded in [false, true] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue.json");
+            let cache = dir.path().join("queue.json.comparisons");
+            let pending = dir.path().join("queue.json.comparisons.pending");
+            let open = || Queue::open(path.to_str().unwrap()).unwrap();
+            let save = |q: &mut Queue| {
+                if guarded {
+                    q.save_if_unmodified(&dry).map(|result| {
+                        assert!(matches!(result, crate::queue::GuardedSave::Written));
+                    })
+                } else {
+                    q.save(&dry)
+                }
+            };
+            let mut queue = open();
+            let mut entry = test_entry("delta", UpdateKind::Routine);
+            entry.record_gate_green(BTreeMap::from([("delta.spec".into(), "a".repeat(32))]));
+            let mut filing = test_filing();
+            filing.tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+            entry.pending_filing = Some(filing.clone());
+            let a = crate::filing_diff::fixture(&entry, "+committed A".into());
+            let b = crate::filing_diff::fixture(&entry, "+replacement B".into());
+            let replace = |q: &mut Queue, record: &crate::filing_diff::Record| {
+                q.staged_comparison = Some(record.clone());
+                q.record_pending_filing_for("delta", "", filing.clone(), &dry)
+                    .unwrap();
+            };
+            queue
+                .add(entry, crate::queue::DedupChecks::none(), &dry)
+                .unwrap();
+            queue.save(&dry).unwrap();
+            std::fs::create_dir(&cache).unwrap();
+            replace(&mut queue, &a);
+            save(&mut queue).unwrap();
+            let committed = std::fs::read(&path).unwrap();
+            for remove in [false, true, false] {
+                if remove {
+                    assert!(queue.clear_pending_filing("delta", &dry));
+                } else {
+                    replace(&mut queue, &b);
+                }
+                crate::atomic::FAIL_RENAME.set(Some(path.clone()));
+                assert!(save(&mut queue).is_err());
+                assert!(crate::atomic::FAIL_RENAME.take().is_none());
+                assert_eq!(std::fs::read(&path).unwrap(), committed);
+                let recovery = std::fs::read_to_string(&pending).unwrap();
+                assert_eq!(recovery.matches("committed A").count(), 1);
+                assert_eq!(
+                    recovery.matches("replacement B").count(),
+                    usize::from(!remove)
+                );
+                drop(queue);
+                queue = open();
+                assert_eq!(queue.find("delta").unwrap().comparison.as_deref(), Some(&a));
+            }
+            replace(&mut queue, &b);
+            save(&mut queue).unwrap();
+            drop(queue);
+            queue = open();
+            assert_eq!(queue.find("delta").unwrap().comparison.as_deref(), Some(&b));
+            assert!(queue.clear_pending_filing("delta", &dry));
+            crate::atomic::FAIL_RENAME.set(Some(path.clone()));
+            assert!(save(&mut queue).is_err());
+            drop(queue);
+            queue = open();
+            assert_eq!(queue.find("delta").unwrap().comparison.as_deref(), Some(&b));
+            assert!(!std::fs::read_to_string(&pending)
+                .unwrap()
+                .contains("committed A"));
+            std::fs::remove_dir(&cache).unwrap();
+            save(&mut queue).unwrap();
+            drop(queue);
+            assert!(!pending.exists());
+            assert!(!std::fs::read_to_string(cache)
+                .unwrap()
+                .contains("committed A"));
+            assert_eq!(
+                open().find("delta").unwrap().comparison.as_deref(),
+                Some(&b)
+            );
+        }
+    }
+
+    #[test]
+    fn failed_comparison_write_retries_on_unchanged_queue() {
+        let dry = crate::dry_run::DryRun::new(false);
+        for guarded in [false, true] {
+            for reload in ["same", "reload", "restart"] {
+                let dir = crate::test_support::test_tempdir().unwrap();
+                let path = dir.path().join("queue.json");
+                let cache = dir.path().join("queue.json.comparisons");
+                let pending = dir.path().join("queue.json.comparisons.pending");
+                let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+                let mut entry = test_entry("delta", UpdateKind::Routine);
+                entry.record_gate_green(BTreeMap::from([("delta.spec".into(), "a".repeat(32))]));
+                let mut filing = test_filing();
+                filing.tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+                entry.pending_filing = Some(filing.clone());
+                let record = crate::filing_diff::fixture(&entry, "+retry evidence\n".into());
+                queue
+                    .add(entry, crate::queue::DedupChecks::none(), &dry)
+                    .unwrap();
+                queue.save(&dry).unwrap();
+                queue.staged_comparison = Some(record);
+                queue
+                    .record_pending_filing_for("delta", "", filing, &dry)
+                    .unwrap();
+                let save = |queue: &mut Queue| {
+                    if guarded {
+                        assert!(matches!(
+                            queue.save_if_unmodified(&dry).unwrap(),
+                            crate::queue::GuardedSave::Written
+                        ));
+                    } else {
+                        queue.save(&dry).unwrap();
+                    }
+                };
+                // A directory blocks just the sidecar rename, even when running as root.
+                std::fs::create_dir(&cache).unwrap();
+                save(&mut queue);
+                let bytes = std::fs::read(&path).unwrap();
+                assert!(pending.is_file());
+                std::fs::remove_dir(&cache).unwrap();
+                if reload == "restart" {
+                    drop(queue);
+                    queue = Queue::open(path.to_str().unwrap()).unwrap();
+                    assert!(queue.find("delta").unwrap().comparison.is_some());
+                } else if reload == "reload" {
+                    queue.load().unwrap();
+                }
+                save(&mut queue);
+                assert_eq!(std::fs::read(&path).unwrap(), bytes);
+                assert!(!pending.exists());
+                assert!(std::fs::read_to_string(&cache)
+                    .unwrap()
+                    .contains("+retry evidence"));
+                let restored = Queue::open_read(path.to_str().unwrap()).unwrap();
+                assert!(
+                    restored.find("delta").unwrap().comparison.is_some(),
+                    "guarded={guarded} reload={reload}"
+                );
+                queue.clear_pending_filing("delta", &dry);
+                let old = std::fs::read(&cache).unwrap();
+                std::fs::remove_file(&cache).unwrap();
+                std::fs::create_dir(&cache).unwrap();
+                save(&mut queue);
+                std::fs::remove_dir(&cache).unwrap();
+                if reload == "restart" {
+                    std::fs::write(&cache, old).unwrap();
+                    // Legacy interrupted removals have no pending marker.
+                    if !guarded {
+                        std::fs::remove_file(&pending).unwrap();
+                    }
+                    drop(queue);
+                    queue = Queue::open(path.to_str().unwrap()).unwrap();
+                }
+                save(&mut queue);
+                assert_eq!(std::fs::read_to_string(&cache).unwrap(), "[]");
+                assert!(!pending.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_survives_noop_and_same_tree_gate_runs_only() {
+        let mut item = test_entry("delta", UpdateKind::Routine);
+        let files = BTreeMap::from([
+            ("delta.spec".into(), "a".repeat(32)),
+            ("delta.changes".into(), "b".repeat(32)),
+        ]);
+        assert!(item.record_gate_green(files.clone()));
+        let mut filing = test_filing();
+        filing.tree = QueueEntry::gate_tree_key(&files);
+        item.pending_filing = Some(filing);
+        let record = crate::filing_diff::fixture(&item, "+edit\n".into());
+        crate::filing_diff::publish(std::slice::from_mut(&mut item), record);
+        let id = item.comparison_id.clone().unwrap();
+        assert!(!item.record_gate_green(BTreeMap::new()));
+        assert_eq!(item.comparison_id.as_ref(), Some(&id));
+        assert!(item.record_gate_green(files.clone()));
+        assert_eq!(item.comparison_id.as_ref(), Some(&id));
+        assert!(item.comparison.is_some());
+        for name in ["delta.spec", "delta.changes"] {
+            let mut changed = item.clone();
+            let mut next = files.clone();
+            next.insert(name.into(), "c".repeat(32));
+            assert!(changed.record_gate_green(next));
+            assert!(changed.comparison_id.is_none() && changed.comparison.is_none());
+        }
+    }
+
+    #[test]
+    fn comparison_is_snapshot_only_escaped_and_bound_after_restart() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let queue_path = path.to_str().unwrap();
+        let config = canned_config();
+        let mut snapshot = canned_snapshot();
+        let entry = snapshot
+            .entries
+            .iter_mut()
+            .find(|e| e.package == "delta")
+            .unwrap();
+        entry.instance = "obs".into();
+        assert!(entry.record_gate_green(BTreeMap::from([("delta.spec".into(), "a".repeat(32))])));
+        entry.pending_filing.as_mut().unwrap().tree =
+            entry.gate_stamp.as_ref().unwrap().tree.clone();
+        let record = crate::filing_diff::fixture(entry, "+<script>unsafe&</script>\n".into());
+        let old = serde_json::to_string(&[&entry]).unwrap();
+        assert!(!old.contains("comparison"));
+        std::fs::write(&path, old).unwrap();
+        let mut queue = Queue::open(queue_path).unwrap();
+        queue.staged_comparison = Some(record);
+        let dry = crate::dry_run::DryRun::new(false);
+        queue
+            .record_pending_filing_for("delta", "obs", entry.pending_filing.clone().unwrap(), &dry)
+            .unwrap();
+        queue.save(&dry).unwrap();
+        let id = queue
+            .find_for("delta", "obs")
+            .unwrap()
+            .comparison_id
+            .clone()
+            .unwrap();
+        queue
+            .lock_entry_for("delta", "obs", "submitter", now_unix(), &dry)
+            .unwrap();
+        queue.save(&dry).unwrap();
+        let locked = queue.find_for("delta", "obs").unwrap();
+        assert_eq!(locked.attempts, entry.attempts + 1);
+        assert_eq!(locked.comparison_id.as_ref(), Some(&id));
+        let mut retry = locked.pending_filing.clone().unwrap();
+        retry.retry_after = Some((now_unix() + 300).to_string());
+        queue
+            .record_pending_filing_for("delta", "obs", retry, &dry)
+            .unwrap();
+        queue.save(&dry).unwrap();
+        drop(queue);
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("unsafe"));
+        let load = || Queue::open_read(queue_path).unwrap().entries().to_vec();
+        snapshot.entries = load();
+        #[cfg(unix)]
+        {
+            let cache = format!("{queue_path}.comparisons");
+            let original = dir.path().join("original");
+            std::fs::rename(&cache, &original).unwrap();
+            std::os::unix::fs::symlink(&original, &cache).unwrap();
+            assert!(load()[0].comparison.is_none());
+            std::fs::remove_file(&cache).unwrap();
+            assert!(std::process::Command::new("mkfifo")
+                .arg(&cache)
+                .status()
+                .unwrap()
+                .success());
+            assert!(load()[0].comparison.is_none());
+        }
+        std::fs::remove_file(format!("{queue_path}.comparisons")).unwrap();
+        let api = get("/api/item?kind=updater&package=delta&instance=obs");
+        let html = get("/item?kind=updater&package=delta&instance=obs");
+        for _ in 0..2 {
+            let body = route_test(&api, &snapshot, &config).body;
+            let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(json["comparison"]["patch"], "+<script>unsafe&</script>\n");
+            assert!(!json["item"].to_string().contains("unsafe"));
+            let page = route_test(&html, &snapshot, &config).body;
+            assert!(page.contains("+&lt;script&gt;unsafe&amp;&lt;/script&gt;"));
+            assert!(!page.contains("<script>unsafe"));
+        }
+        let original = snapshot.entries[0].clone();
+        for change in 0..12 {
+            let mut item = original.clone();
+            match change {
+                0 => item.pending_filing.as_mut().unwrap().tree = "new".into(),
+                1 => item.gate_stamp.as_mut().unwrap().files.clear(),
+                2 => item.upstream_version = "2".into(),
+                3 => item.pending_filing.as_mut().unwrap().source_project = "replacement".into(),
+                4 => item.comparison_id = Some("different baseline".into()),
+                5 => item.factory_version = "different".into(),
+                6 => item.gate_stamp.as_mut().unwrap().tree = "different".into(),
+                7 => item.pending_filing.as_mut().unwrap().kind = "maintenance".into(),
+                8 => item.pending_filing.as_mut().unwrap().target_project = "other".into(),
+                9 => item
+                    .pending_filing
+                    .as_mut()
+                    .unwrap()
+                    .source_packages
+                    .clear(),
+                10 => item.instance = "other".into(),
+                _ => item.package = "other".into(),
+            }
+            assert!(matches!(
+                crate::filing_diff::view(&item),
+                crate::filing_diff::View::Missing { .. }
+            ));
+            if change >= 10 {
+                continue;
+            }
+            snapshot.entries[0] = item;
+            for request in [&html, &api] {
+                assert!(!route_test(request, &snapshot, &config)
+                    .body
+                    .contains("unsafe"));
+            }
+        }
+        snapshot.entries = load();
+        assert!(route_test(&api, &snapshot, &config)
+            .body
+            .contains("missing or evicted"));
     }
 
     #[test]

@@ -2504,6 +2504,8 @@ mod tests {
             handoff_decision: None,
             graduation_decision: None,
             gate_stamp: None,
+            comparison_id: None,
+            comparison: None,
             ocr_verdict: None,
             blocked_ocr: None,
             pending_filing: None,

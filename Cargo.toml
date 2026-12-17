@@ -52,6 +52,7 @@ sandogasa-rpmvercmp = "0.29"
 # SHA-256 for the review stamp keys and the gate tree key (sha2 0.11
 # is already in the lock via geectl; the direct dependency pins it).
 sha2 = "0.11"
+md5 = "0.8"
 # Base64 for the HTTP Basic auth header.
 base64 = "0.23"
 # zstd streaming decompression for the Repology database dump fallback
