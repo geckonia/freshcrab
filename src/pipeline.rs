@@ -3902,7 +3902,19 @@ fn devel_project_with_retry(
     project: &str,
     package: &str,
 ) -> Result<Option<DevelRecord>, GeectlError> {
-    crate::obs_gateway::retry_transient(|| obs.devel_project(project, package))
+    devel_project_with_retry_with_sleeper(obs, project, package, &mut std::thread::sleep)
+}
+
+/// The same lookup with an injected sleeper: tests pass a no-wait
+/// sleeper so exhausting the retries does not sleep through the
+/// 100/200 ms backoff in real time.
+fn devel_project_with_retry_with_sleeper(
+    obs: &geectl::obs::ObsClient,
+    project: &str,
+    package: &str,
+    sleep: &mut dyn FnMut(std::time::Duration),
+) -> Result<Option<DevelRecord>, GeectlError> {
+    crate::obs_gateway::retry_transient_with_sleeper(|| obs.devel_project(project, package), sleep)
 }
 
 /// The discovery budgets for a scoped run over `set_len` queued
@@ -11369,7 +11381,9 @@ mod gate_tests {
         };
         let http: &'static FlakyMetaHttp = Box::leak(Box::new(http));
         let obs = crate::test_support::test_obs_client(http);
-        let found = devel_project_with_retry(&obs, "openSUSE:Factory", "foo").unwrap();
+        let found =
+            devel_project_with_retry_with_sleeper(&obs, "openSUSE:Factory", "foo", &mut |_| {})
+                .unwrap();
         assert_eq!(
             found,
             Some(geectl::obs::DevelRecord {
@@ -11385,14 +11399,22 @@ mod gate_tests {
     fn devel_lookup_gives_up_after_three_transient_failures() {
         // Three transient failures exhaust the retries: the
         // lookup errors and the caller falls back to unscoped
-        // discovery, instead of retrying forever.
+        // discovery, instead of retrying forever. The sleeper is a
+        // no-op: the three failures are real, only the 100/200 ms
+        // backoffs are skipped.
         let http = FlakyMetaHttp {
             calls: std::sync::Mutex::new(0),
             failures: 3,
         };
         let http: &'static FlakyMetaHttp = Box::leak(Box::new(http));
         let obs = crate::test_support::test_obs_client(http);
-        assert!(devel_project_with_retry(&obs, "openSUSE:Factory", "foo").is_err());
+        assert!(devel_project_with_retry_with_sleeper(
+            &obs,
+            "openSUSE:Factory",
+            "foo",
+            &mut |_| {}
+        )
+        .is_err());
         assert_eq!(*http.calls.lock().unwrap(), 3);
     }
 

@@ -2949,19 +2949,23 @@ impl Queue {
     /// succeeds instead of failing the open, while a lock held by a
     /// live writer still errors out after the bounded wait.
     pub fn open(path: &str) -> Result<Self, QueueError> {
-        Self::open_with_retry_hook(path, &mut || {})
+        Self::open_with_retry_hook(path, &mut || {}, &mut std::thread::sleep)
     }
 
     /// Open the queue at `path`, calling `on_would_block` on every
     /// `WouldBlock` with retries remaining while taking the writer
-    /// lock: the terminal `WouldBlock` that exhausts the retry
-    /// budget errors out without invoking the hook. Production
-    /// callers pass a no-op through `open`; tests inject a hook that
-    /// drives the contention deterministically instead of depending
-    /// on a scheduling window.
+    /// lock, and sleeping between attempts through `sleep`: the
+    /// terminal `WouldBlock` that exhausts the retry budget errors
+    /// out without invoking the hook. Production callers pass a
+    /// no-op and the real sleeper through `open`; tests inject a hook
+    /// that drives the contention deterministically instead of
+    /// depending on a scheduling window, and a no-wait sleeper so
+    /// exhausting the retry budget does not sleep through it in
+    /// real time.
     fn open_with_retry_hook(
         path: &str,
         on_would_block: &mut dyn FnMut(),
+        sleep: &mut dyn FnMut(std::time::Duration),
     ) -> Result<Self, QueueError> {
         // Take the exclusive lock before reading: the open → add →
         // save sequence is a read-modify-write, and the lock is what
@@ -2987,7 +2991,7 @@ impl Queue {
                 {
                     attempt += 1;
                     on_would_block();
-                    std::thread::sleep(LOCK_RETRY_DELAY);
+                    sleep(LOCK_RETRY_DELAY);
                 }
                 Err(e) => {
                     return Err(QueueError(format!(
@@ -8839,7 +8843,8 @@ mod tests {
                 released = true;
             }
         };
-        let opened = Queue::open_with_retry_hook(&path, &mut release_on_would_block).unwrap();
+        let opened =
+            Queue::open_with_retry_hook(&path, &mut release_on_would_block, &mut |_| {}).unwrap();
         assert!(
             released,
             "retry hook must have run: the open never observed WouldBlock, so the test proved nothing about the retry"
@@ -8855,10 +8860,31 @@ mod tests {
         // errors out — the retry never waits on a live writer. The
         // holder is local: the open contends with the held queue in
         // this thread, so no holder thread or channel is needed to
-        // keep the lock held for the whole retry window.
+        // keep the lock held for the whole retry window. The open
+        // injects a no-wait sleeper: the `WouldBlock`s are real (the
+        // holder genuinely holds the lock for the whole budget), only
+        // the 10 ms backoffs are skipped, so the test pins the exact
+        // retried-`WouldBlock` count (50 hook invocations; the
+        // terminal 51st `WouldBlock` errors without invoking the
+        // hook) and the terminal error without waiting through the
+        // 50 x 10 ms budget in real time.
         let path = tmp_path();
         let holder = Queue::open(&path).unwrap();
-        assert!(Queue::open(&path).is_err());
+        let mut would_blocks = 0usize;
+        let mut count_would_block = || would_blocks += 1;
+        let err = match Queue::open_with_retry_hook(&path, &mut count_would_block, &mut |_| {}) {
+            Ok(_) => panic!("a held lock must still error out after the retry budget"),
+            Err(err) => err,
+        };
+        assert!(
+            err.to_string().contains("cannot lock queue file")
+                && err.to_string().contains("another writer holds it?"),
+            "expected a queue lock error, got: {err}"
+        );
+        assert_eq!(
+            would_blocks, LOCK_RETRY_ATTEMPTS as usize,
+            "the error must arrive after the whole retry budget, not one attempt"
+        );
         drop(holder);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));

@@ -48,7 +48,19 @@ pub(crate) fn is_transient_error(error: &GeectlError) -> bool {
 /// backoff is small next to the inner one. Bounded and fail-safe,
 /// so the layering stands — it is documented here, not hidden.
 pub(crate) fn retry_transient<T>(
+    read: impl FnMut() -> Result<T, GeectlError>,
+) -> Result<T, GeectlError> {
+    retry_transient_with_sleeper(read, &mut std::thread::sleep)
+}
+
+/// Retry a transient forge read up to three attempts, sleeping
+/// between attempts through `sleep`: production callers pass the
+/// real sleeper through `retry_transient`; tests inject a no-wait
+/// sleeper so exhausting the retries does not sleep through the
+/// 100/200 ms backoff in real time.
+pub(crate) fn retry_transient_with_sleeper<T>(
     mut read: impl FnMut() -> Result<T, GeectlError>,
+    sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<T, GeectlError> {
     let mut last_error = None;
     for attempt in 0..3 {
@@ -58,7 +70,7 @@ pub(crate) fn retry_transient<T>(
             Err(err) => return Err(err),
         }
         if attempt < 2 {
-            std::thread::sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
+            sleep(std::time::Duration::from_millis(100 * (attempt + 1)));
         }
     }
     Err(last_error.expect("three attempts leave an error"))
@@ -1797,15 +1809,18 @@ mod tests {
         // One transient failure, then success: the read is
         // attempted twice and the value returns.
         let attempts = std::sync::Mutex::new(0);
-        let value = retry_transient(|| {
-            let mut attempts = attempts.lock().unwrap();
-            *attempts += 1;
-            if *attempts == 1 {
-                Err(GeectlError::new(ErrorKind::ServerError, "flaky"))
-            } else {
-                Ok(42)
-            }
-        })
+        let value = retry_transient_with_sleeper(
+            || {
+                let mut attempts = attempts.lock().unwrap();
+                *attempts += 1;
+                if *attempts == 1 {
+                    Err(GeectlError::new(ErrorKind::ServerError, "flaky"))
+                } else {
+                    Ok(42)
+                }
+            },
+            &mut |_| {},
+        )
         .expect("retry succeeds");
         assert_eq!(value, 42);
         assert_eq!(*attempts.lock().unwrap(), 2);
@@ -1815,10 +1830,13 @@ mod tests {
     fn retry_transient_returns_a_non_transient_failure_at_once() {
         // A refusal is not retried: one attempt, the same error.
         let attempts = std::sync::Mutex::new(0);
-        let err = retry_transient::<()>(|| {
-            *attempts.lock().unwrap() += 1;
-            Err(GeectlError::new(ErrorKind::InvalidInput, "refused"))
-        })
+        let err = retry_transient_with_sleeper::<()>(
+            || {
+                *attempts.lock().unwrap() += 1;
+                Err(GeectlError::new(ErrorKind::InvalidInput, "refused"))
+            },
+            &mut |_| {},
+        )
         .expect_err("refusal returns");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert_eq!(*attempts.lock().unwrap(), 1);
@@ -1827,12 +1845,17 @@ mod tests {
     #[test]
     fn retry_transient_gives_up_after_three_transient_failures() {
         // Three transient failures exhaust the retries: the last
-        // error returns, after exactly three attempts.
+        // error returns, after exactly three attempts. The sleeper
+        // is a no-op: the three failures are real, only the 100/200 ms
+        // backoffs are skipped.
         let attempts = std::sync::Mutex::new(0);
-        let err = retry_transient::<()>(|| {
-            *attempts.lock().unwrap() += 1;
-            Err(GeectlError::new(ErrorKind::NetworkError, "down"))
-        })
+        let err = retry_transient_with_sleeper::<()>(
+            || {
+                *attempts.lock().unwrap() += 1;
+                Err(GeectlError::new(ErrorKind::NetworkError, "down"))
+            },
+            &mut |_| {},
+        )
         .expect_err("exhausted retries return");
         assert_eq!(err.kind(), ErrorKind::NetworkError);
         assert_eq!(*attempts.lock().unwrap(), 3);
