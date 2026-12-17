@@ -1487,23 +1487,68 @@ mod tests {
     /// MAX_REQUEST_BYTES / MAX_BODY_BYTES (64 KiB each).
     const CAPTURE_MAX_BYTES: usize = 64 * 1024;
 
+    /// Sets the shared shutdown flag when dropped: the client side
+    /// of a scripted test holds one, so a server blocked in its
+    /// accept loop stops waiting whether the test passes or its
+    /// first assertion fails — the flag is set on panic unwind
+    /// too, so a failing test does not wait out the server's
+    /// missing-request deadline before the scoped join returns.
+    struct ShutdownGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl ShutdownGuard {
+        /// Arm the guard and hand back the flag the server polls:
+        /// hold the guard on the client side, move the flag into
+        /// the server thread.
+        fn arm() -> (Self, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            (Self(std::sync::Arc::clone(&flag)), flag)
+        }
+    }
+
+    impl Drop for ShutdownGuard {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
     /// Accept one connection, polling the non-blocking listener
-    /// until the missing-request guard fires.
-    fn accept_with_deadline(listener: &std::net::TcpListener) -> std::net::TcpStream {
-        let start = std::time::Instant::now();
+    /// until a connection arrives, `deadline` passes, or
+    /// `shutdown` is set — a server whose client side failed
+    /// stops waiting for a request that will never come instead
+    /// of running out its missing-request deadline. Returns
+    /// `None` on shutdown.
+    fn accept_until(
+        listener: &std::net::TcpListener,
+        deadline: std::time::Instant,
+        shutdown: &std::sync::atomic::AtomicBool,
+    ) -> Option<(std::net::TcpStream, std::net::SocketAddr)> {
         loop {
             match listener.accept() {
-                Ok((socket, _)) => return socket,
+                Ok(pair) => return Some(pair),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        start.elapsed() < ACCEPTED_SOCKET_TIMEOUT,
-                        "missing test request"
-                    );
+                    if shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                        return None;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "missing test request");
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 Err(e) => panic!("{e}"),
             }
         }
+    }
+
+    /// Accept one connection, polling the non-blocking listener
+    /// until the missing-request guard fires.
+    fn accept_with_deadline(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        // No shutdown signal: this accept never stops early.
+        let never = std::sync::atomic::AtomicBool::new(false);
+        accept_until(
+            listener,
+            std::time::Instant::now() + ACCEPTED_SOCKET_TIMEOUT,
+            &never,
+        )
+        .map(|(socket, _)| socket)
+        .expect("missing test request")
     }
 
     /// Bound the I/O on a socket a scripted test server accepted.
@@ -1702,6 +1747,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/pkg", listener.local_addr().unwrap());
         std::thread::scope(|scope| {
+            let (shutdown_guard, shutdown) = ShutdownGuard::arm();
             let server = scope.spawn(move || {
                 listener.set_nonblocking(true).unwrap();
                 let start = std::time::Instant::now();
@@ -1711,30 +1757,21 @@ mod tests {
                 // It covers neither the intentional reply delay nor
                 // the reply write below — those run outside it.
                 let deadline = start + ACCEPTED_SOCKET_TIMEOUT;
-                replies
-                    .iter()
-                    .map(|(reply, delay)| {
-                        let (mut socket, _) = loop {
-                            match listener.accept() {
-                                Ok(pair) => break pair,
-                                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                                    assert!(
-                                        std::time::Instant::now() < deadline,
-                                        "missing test request"
-                                    );
-                                    std::thread::sleep(std::time::Duration::from_millis(1));
-                                }
-                                Err(e) => panic!("{e}"),
-                            }
-                        };
-                        let request =
-                            read_request_headers(&socket, deadline, ACCEPTED_SOCKET_TIMEOUT);
-                        std::thread::sleep(*delay);
-                        let (status, rest) = reply.split_once("\r\n").unwrap();
-                        let _ = write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\n{rest}");
-                        request.to_ascii_lowercase()
-                    })
-                    .collect()
+                let mut requests = Vec::new();
+                for (reply, delay) in replies {
+                    let Some((mut socket, _)) = accept_until(&listener, deadline, &shutdown) else {
+                        // The client side failed: stop waiting for
+                        // requests that will never come and return
+                        // what was read.
+                        break;
+                    };
+                    let request = read_request_headers(&socket, deadline, ACCEPTED_SOCKET_TIMEOUT);
+                    std::thread::sleep(*delay);
+                    let (status, rest) = reply.split_once("\r\n").unwrap();
+                    let _ = write!(socket, "HTTP/1.1 {status}\r\nConnection: close\r\n{rest}");
+                    requests.push(request.to_ascii_lowercase());
+                }
+                requests
             });
             let client = UreqClient {
                 agent: ureq::Agent::config_builder()
@@ -1745,7 +1782,21 @@ mod tests {
                 ..UreqClient::new()
             };
             run(&client, &url);
-            server.join().unwrap()
+            // Signal shutdown before joining: on the normal path
+            // the guard would otherwise drop only after the join,
+            // so a run that made fewer requests than scripted
+            // leaves the server waiting out the accept deadline.
+            // The count check below fails promptly instead.
+            drop(shutdown_guard);
+            let requests = server.join().unwrap();
+            assert_eq!(
+                requests.len(),
+                replies.len(),
+                "server saw {} of {} scripted requests",
+                requests.len(),
+                replies.len()
+            );
+            requests
         })
     }
 
@@ -1763,6 +1814,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/pkg", listener.local_addr().unwrap());
         std::thread::scope(|scope| {
+            let (shutdown_guard, shutdown) = ShutdownGuard::arm();
             let server = scope.spawn(move || {
                 listener.set_nonblocking(true).unwrap();
                 let start = std::time::Instant::now();
@@ -1770,23 +1822,18 @@ mod tests {
                 // shared by both (see scripted_gets_timed) — not for
                 // the reply writes below, which run outside it.
                 let deadline = start + ACCEPTED_SOCKET_TIMEOUT;
-                let accept = || loop {
-                    match listener.accept() {
-                        Ok(pair) => break pair,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(std::time::Instant::now() < deadline, "missing test request");
-                            std::thread::sleep(std::time::Duration::from_millis(1));
-                        }
-                        Err(e) => panic!("{e}"),
-                    }
-                };
                 let read_request = |socket: &std::net::TcpStream| {
                     read_request_headers(socket, deadline, ACCEPTED_SOCKET_TIMEOUT)
                         .to_ascii_lowercase()
                 };
                 let mut sockets = Vec::with_capacity(threads);
                 for _ in 0..threads {
-                    sockets.push(accept());
+                    let Some(pair) = accept_until(&listener, deadline, &shutdown) else {
+                        // The client side failed: stop waiting for
+                        // requests that will never come.
+                        break;
+                    };
+                    sockets.push(pair);
                 }
                 let mut requests = Vec::with_capacity(threads + 1);
                 for (socket, _) in &sockets {
@@ -1800,12 +1847,13 @@ mod tests {
                         "HTTP/1.1 200 OK\r\nConnection: close\r\nETag: \"a\"\r\n\r\none"
                     );
                 }
-                let (mut socket, _) = accept();
-                requests.push(read_request(&socket));
-                let _ = write!(
-                    socket,
-                    "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"a\"\r\n\r\n"
-                );
+                if let Some((mut socket, _)) = accept_until(&listener, deadline, &shutdown) {
+                    requests.push(read_request(&socket));
+                    let _ = write!(
+                        socket,
+                        "HTTP/1.1 304 Not Modified\r\nConnection: close\r\nETag: \"a\"\r\n\r\n"
+                    );
+                }
                 requests
             });
             let client = UreqClient {
@@ -1813,7 +1861,21 @@ mod tests {
                 ..UreqClient::new()
             };
             run(&client, &url);
-            server.join().unwrap()
+            // Signal shutdown before joining: on the normal path
+            // the guard would otherwise drop only after the join,
+            // so a run that made fewer requests than scripted
+            // leaves the server waiting out the accept deadline.
+            // The count check below fails promptly instead — the
+            // follow-up request is optional, so the floor is the
+            // concurrent burst itself.
+            drop(shutdown_guard);
+            let requests = server.join().unwrap();
+            assert!(
+                requests.len() >= threads,
+                "server saw {} of {threads} concurrent requests",
+                requests.len()
+            );
+            requests
         })
     }
 
@@ -2352,17 +2414,23 @@ mod tests {
     /// elapsed time pins which bound fired. The per-read inactivity
     /// cap is `cap` — the shared bound at most call sites, a short
     /// test-specific one where the pin is the inactivity mechanism
-    /// itself.
+    /// itself. The feed also receives the reader's done channel:
+    /// a peer that must drop only after the read finished waits
+    /// on it instead of sleeping past the cap — on a slow machine
+    /// the reader could otherwise still be waiting when the peer
+    /// drops, and the read would fail at EOF instead of on
+    /// inactivity.
     fn read_headers_from_peer(
         deadline: std::time::Duration,
         cap: std::time::Duration,
-        feed: impl FnOnce(std::net::TcpStream) + Send + 'static,
+        feed: impl FnOnce(std::net::TcpStream, std::sync::mpsc::Receiver<()>) + Send + 'static,
     ) -> (std::thread::Result<String>, std::time::Duration) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (reader_done_tx, reader_done_rx) = std::sync::mpsc::channel();
         let peer = std::thread::spawn(move || {
             let stream = std::net::TcpStream::connect(addr).unwrap();
-            feed(stream);
+            feed(stream, reader_done_rx);
         });
         // Bounded accept: a peer that fails to connect must fail
         // the test after the missing-request guard, not hang the
@@ -2374,6 +2442,10 @@ mod tests {
             std::thread::spawn(move || read_request_headers(&socket, start + deadline, cap));
         let result = reader.join();
         let elapsed = start.elapsed();
+        // The reader is done: release a peer waiting on its
+        // shutdown before joining it, so the join cannot wait on
+        // a peer that is waiting on this signal.
+        let _ = reader_done_tx.send(());
         let _ = peer.join();
         (result, elapsed)
     }
@@ -2402,7 +2474,7 @@ mod tests {
         let (result, _) = read_headers_from_peer(
             std::time::Duration::from_secs(10),
             ACCEPTED_SOCKET_TIMEOUT,
-            |mut stream| {
+            |mut stream, _reader_done| {
                 use std::io::Write;
                 let mut line = b"X-Big: ".to_vec();
                 line.extend(std::iter::repeat_n(b'a', 70 * 1024));
@@ -2429,7 +2501,7 @@ mod tests {
         let (result, elapsed) = read_headers_from_peer(
             std::time::Duration::from_secs(1),
             ACCEPTED_SOCKET_TIMEOUT,
-            |mut stream| {
+            |mut stream, _reader_done| {
                 use std::io::Write;
                 let _ = stream.write_all(b"GET /pkg HTTP/1.1\r\n");
                 for i in 0..10 {
@@ -2468,12 +2540,16 @@ mod tests {
         // that merely disconnects fails with the EOF panic instead
         // — so a total-deadline-only read cannot pass. The cap is
         // test-specific, so the pin stays fast instead of carrying
-        // the shared 10 s bound; the peer sleeps just past it.
+        // the shared 10 s bound. The peer waits for the reader to
+        // fail before dropping: a sleep just past the cap races a
+        // slow reader, which would see the EOF instead.
         let (result, elapsed) = read_headers_from_peer(
             std::time::Duration::from_secs(30),
             std::time::Duration::from_secs(1),
-            |stream| {
-                std::thread::sleep(std::time::Duration::from_secs(2));
+            |stream, reader_done| {
+                // Synchronized shutdown: drop only after the read
+                // failed, so the read cannot fail at EOF instead.
+                let _ = reader_done.recv();
                 drop(stream);
             },
         );
@@ -2512,15 +2588,26 @@ mod tests {
         // obtained the response; the second request goes through
         // the public `UreqClient::get`, so dropping its
         // body-error mapper fails this test instead of passing
-        // over a direct agent call. A server that never sends
-        // headers fails the first assertion, not the body one.
-        // The server thread is scoped: an early assertion failure
-        // still joins it instead of leaving it stalled behind.
+        // over a direct agent call — and that request is timed
+        // on its own, so the elapsed time pins the body timeout
+        // on the public GET itself, not the two requests
+        // combined. A server that never sends the first
+        // headers fails the first assertion, not the body one;
+        // the second request's headers have their own 300 ms
+        // deadline, shorter than the 1 s global budget, so
+        // withholding them fails the elapsed floor instead of
+        // passing as a body timeout. The server thread
+        // is scoped: an early assertion failure still joins it
+        // instead of leaving it stalled behind — and the
+        // shutdown guard drops on unwind, so the server stops
+        // waiting for the second request at once instead of
+        // running out its accept deadline.
         use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let url = format!("http://{addr}/pkg");
         std::thread::scope(|scope| {
+            let (_shutdown_guard, shutdown) = ShutdownGuard::arm();
             let server = scope.spawn(move || {
                 listener.set_nonblocking(true).unwrap();
                 // Two connections, served in turn: the first pins
@@ -2532,7 +2619,17 @@ mod tests {
                 // instead of ending at EOF.
                 let mut sockets = Vec::new();
                 for _ in 0..2 {
-                    let mut socket = accept_with_deadline(&listener);
+                    let Some((mut socket, _)) = accept_until(
+                        &listener,
+                        std::time::Instant::now() + ACCEPTED_SOCKET_TIMEOUT,
+                        &shutdown,
+                    ) else {
+                        // The client side failed its first
+                        // assertion: stop waiting for a request
+                        // that will never come instead of running
+                        // out the accept deadline.
+                        return;
+                    };
                     // No setup of its own: the production GET path
                     // (read_request_headers) configures the socket, so a
                     // dropped setup is not masked by the test (see
@@ -2559,11 +2656,18 @@ mod tests {
                 agent: ureq::Agent::config_builder()
                     .proxy(None)
                     .timeout_global(Some(std::time::Duration::from_secs(1)))
+                    // A distinct shorter header deadline: the 1 s
+                    // global budget covers the body read, but the
+                    // headers must arrive within 300 ms. A server
+                    // that withholds the second response's headers
+                    // then fails at ~300 ms — below the 900 ms
+                    // floor below — instead of passing as a body
+                    // timeout at ~1 s.
+                    .timeout_recv_response(Some(std::time::Duration::from_millis(300)))
                     .build()
                     .into(),
                 ..UreqClient::new()
             };
-            let start = std::time::Instant::now();
             // call() returns only once the response headers arrive:
             // Ok here proves the client obtained the response, so
             // the timeout below is for the body, not the headers.
@@ -2587,13 +2691,26 @@ mod tests {
             // never the point — the second request is the one that
             // exercises the public get.
             drop(response);
+            // Time the public GET on its own: the elapsed time
+            // below pins the body timeout on this request, not
+            // the two requests combined. The header phase is NOT
+            // proven by the first call() above — that proves
+            // headers only for the first connection. This
+            // request's header phase has its own 300 ms deadline
+            // (timeout_recv_response on the client), distinct
+            // from the 1 s global budget the body read runs
+            // against: a server that withholds these headers
+            // fails at ~300 ms, below the 900 ms floor, while a
+            // stalled body fails at ~1 s. The variant alone
+            // cannot tell them apart — both map to is_timeout().
+            let get_start = std::time::Instant::now();
             let err = client.get(&url).unwrap_err();
-            let elapsed = start.elapsed();
+            let get_elapsed = get_start.elapsed();
             assert!(err.is_timeout(), "stalled body failed as: {err}");
             assert!(
-                elapsed >= std::time::Duration::from_millis(900)
-                    && elapsed < std::time::Duration::from_secs(5),
-                "stalled body took {elapsed:?}, expected around the 1 s global timeout"
+                get_elapsed >= std::time::Duration::from_millis(900)
+                    && get_elapsed < std::time::Duration::from_secs(5),
+                "public GET stalled body took {get_elapsed:?}, expected around the 1 s global timeout"
             );
             server.join().unwrap()
         });
