@@ -1242,7 +1242,7 @@ fn live_heartbeat_reports_steps_on_the_worker_mount() {
         .unwrap();
     let report = |step: &str| {
         let out = freshcrab()
-            .current_dir(&dir)
+            .current_dir(dir)
             .env("HOME", ".")
             .env("FRESHCRAB_STEP_REPORTS", "1")
             .args([
@@ -1270,7 +1270,7 @@ fn live_heartbeat_reports_steps_on_the_worker_mount() {
     // Watcher liveness is backend-wide, never an item heartbeat.
     for backend in ["external", "muse"] {
         let out = freshcrab()
-            .current_dir(&dir)
+            .current_dir(dir)
             .env("HOME", ".")
             .env("FRESHCRAB_STEP_REPORTS", "1")
             .args(["--live", "heartbeat", "--watcher", backend])
