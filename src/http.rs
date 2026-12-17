@@ -2981,7 +2981,12 @@ mod tests {
         // the second request's headers have their own 300 ms
         // deadline, shorter than the 1 s global budget, so
         // withholding them fails the elapsed floor instead of
-        // passing as a body timeout. The server thread
+        // passing as a body timeout. The first request's client
+        // carries no such deadline — and its headers arrive
+        // deliberately late, 500 ms in, past the 300 ms bound —
+        // so Ok there proves the probe call is not time-boxed
+        // by it either: a probe bound by 300 ms would fail here
+        // instead of establishing the response. The server thread
         // is scoped: an early assertion failure still joins it
         // instead of leaving it stalled behind — and the
         // shutdown guard drops on unwind, so the server stops
@@ -3003,7 +3008,7 @@ mod tests {
                 // times out on the client's 1 s global timeout
                 // instead of ending at EOF.
                 let mut sockets = Vec::new();
-                for _ in 0..2 {
+                for connection in 0..2 {
                     let Some((mut socket, _)) = accept_until(
                         &listener,
                         std::time::Instant::now() + ACCEPTED_SOCKET_TIMEOUT,
@@ -3021,6 +3026,16 @@ mod tests {
                     // scripted_server_waits_for_a_slow_first_request).
                     let deadline = std::time::Instant::now() + ACCEPTED_SOCKET_TIMEOUT;
                     let _request = read_request_headers(&socket, deadline, ACCEPTED_SOCKET_TIMEOUT);
+                    // The first response's headers arrive
+                    // deliberately late: 500 ms is past the
+                    // 300 ms header deadline the stalled-body
+                    // client carries, but inside the 1 s global
+                    // budget — so the first direct call() below
+                    // only succeeds when it is not bound by
+                    // that deadline.
+                    if connection == 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                    }
                     // The header write must succeed: a synchronous
                     // write failure (the client already gone) is a loud
                     // failure, not a silent one. It does not by itself
@@ -3037,17 +3052,31 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_secs(3));
             });
+            // Two clients, one bound each: the probe client
+            // carries only the 1 s global timeout, so the first
+            // direct call() below is not time-boxed by the
+            // 300 ms header deadline — it proves the headers
+            // arrived even when they are slow. The stalled-body
+            // client carries that distinct shorter header
+            // deadline on top of the same 1 s global budget:
+            // the body read runs against the 1 s global, but
+            // the headers must arrive within 300 ms. A server
+            // that withholds the second response's headers
+            // then fails at ~300 ms — below the 900 ms floor
+            // below — instead of passing as a body timeout
+            // at ~1 s.
+            let probe_client = UreqClient {
+                agent: ureq::Agent::config_builder()
+                    .proxy(None)
+                    .timeout_global(Some(std::time::Duration::from_secs(1)))
+                    .build()
+                    .into(),
+                ..UreqClient::new()
+            };
             let client = UreqClient {
                 agent: ureq::Agent::config_builder()
                     .proxy(None)
                     .timeout_global(Some(std::time::Duration::from_secs(1)))
-                    // A distinct shorter header deadline: the 1 s
-                    // global budget covers the body read, but the
-                    // headers must arrive within 300 ms. A server
-                    // that withholds the second response's headers
-                    // then fails at ~300 ms — below the 900 ms
-                    // floor below — instead of passing as a body
-                    // timeout at ~1 s.
                     .timeout_recv_response(Some(std::time::Duration::from_millis(300)))
                     .build()
                     .into(),
@@ -3057,13 +3086,24 @@ mod tests {
             // Ok here proves the client obtained the response, so
             // the timeout below is for the body, not the headers.
             // (A server that never sends headers fails here, with
-            // a timeout from call(), not below.)
-            let response = client
+            // a timeout from call(), not below.) The probe runs
+            // on the deadline-free client and is timed: its
+            // headers arrive 500 ms in, past the 300 ms bound
+            // the stalled-body client carries — so an elapsed
+            // time at or past 300 ms is what proves this call
+            // was not cut short by that bound.
+            let probe_start = std::time::Instant::now();
+            let response = probe_client
                 .agent
                 .get(&url)
                 .header("User-Agent", USER_AGENT)
                 .call()
                 .expect("response headers not received");
+            let probe_elapsed = probe_start.elapsed();
+            assert!(
+                probe_elapsed >= std::time::Duration::from_millis(300),
+                "first direct call took {probe_elapsed:?}, expected at least the 300 ms header deadline it must outlast"
+            );
             assert_eq!(response.status(), 200);
             assert_eq!(
                 response
@@ -3082,7 +3122,7 @@ mod tests {
             // proven by the first call() above — that proves
             // headers only for the first connection. This
             // request's header phase has its own 300 ms deadline
-            // (timeout_recv_response on the client), distinct
+            // (timeout_recv_response on this client), distinct
             // from the 1 s global budget the body read runs
             // against: a server that withholds these headers
             // fails at ~300 ms, below the 900 ms floor, while a
