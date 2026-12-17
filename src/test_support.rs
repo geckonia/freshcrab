@@ -2280,13 +2280,12 @@ pub struct FakeObsGateway {
     /// pin: the dispatcher must stop at the first auth rejection,
     /// so a later package is never checked).
     pub has_open_sr_calls: std::cell::RefCell<Vec<String>>,
-    /// (scmsync URL, owner, repo) triples `maintainership` was called for, in call
+    /// (owner, repo) pairs `maintainership` was called for, in call
     /// order (test pin: the scmsync owner/repo must reach the
     /// gateway verbatim — a parser that flattens the OBS project
-    /// colon must fail the test, not pass on a canned answer —
-    /// and the URL is the endpoint the read was bound to).
+    /// colon must fail the test, not pass on a canned answer).
     pub maintainership_calls: std::cell::RefCell<Vec<(String, String)>>,
-    /// (scmsync URL, owner, repo) triples `workflow_reviewers` was called for, in
+    /// (owner, repo) pairs `workflow_reviewers` was called for, in
     /// call order (same pin as `maintainership_calls`).
     pub workflow_reviewers_calls: std::cell::RefCell<Vec<(String, String)>>,
     /// The acting login this fake authenticates as: the Basic
@@ -2434,12 +2433,12 @@ impl FakeObsGateway {
         self.resolve_changelog_target_server_calls.borrow().clone()
     }
 
-    /// (scmsync URL, owner, repo) triples `maintainership` was called for, in call order.
+    /// (owner, repo) pairs `maintainership` was called for, in call order.
     pub fn maintainership_calls(&self) -> Vec<(String, String)> {
         self.maintainership_calls.borrow().clone()
     }
 
-    /// (scmsync URL, owner, repo) triples `workflow_reviewers` was called for, in call order.
+    /// (owner, repo) pairs `workflow_reviewers` was called for, in call order.
     pub fn workflow_reviewers_calls(&self) -> Vec<(String, String)> {
         self.workflow_reviewers_calls.borrow().clone()
     }
