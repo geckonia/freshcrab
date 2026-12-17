@@ -35,7 +35,6 @@
 //! escalation, or a retry, so the run fails loudly instead of
 //! exiting 0 with the mutation in memory only.
 
-
 use crate::config::Config;
 use crate::dispatcher::forge_dispatch_key;
 use crate::dry_run::DryRun;
@@ -57,7 +56,6 @@ use crate::review_queue::{ReviewQueue, ReviewRecord};
 use crate::sources::ForgeKind;
 use crate::version::is_newer;
 use crate::worker::{OcrVerdict, MAINTENANCE_PROJECT};
-use bstr::ByteSlice;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::PrCreateOptions;
 use geectl::obs::{
@@ -2620,29 +2618,59 @@ fn build_forward_input(
     // file abstains; a failed read fails the gate.
     let mut git_package_maintainers = Vec::new();
     if let Some(url) = gateway.package_scmsync(&candidate.devel_project, &candidate.package)? {
-        let Some((owner, repo)) = crate::obs_gateway::scmsync_owner_repo(&url) else {
-            return Ok(None);
-        };
-        // The git leg reuses this gateway's Gitea instance: a
-        // scmsync URL on another endpoint must not read that
+        // The endpoint binds before any coordinate is read: a
+        // malformed explicit host abstains here, so no
+        // maintainership read can occur for it — the coordinate
+        // parse alone cannot be trusted to fail first (a
+        // `user@host` with no separator colon still parses its
+        // coordinates through the bare-path rule). A bare path
+        // names no endpoint and is read as-is, like the hygiene
+        // leg. The git leg reuses this gateway's Gitea instance:
+        // a scmsync URL on another endpoint must not read that
         // instance's maintainership for this repo — and must not
-        // 404 into an abstain that silently drops the leg. A URL
-        // naming no endpoint cannot be checked and is read as-is,
-        // like the hygiene leg. A mismatch abstains the leg, like
-        // an unparsable URL: the forward is deferred, never
-        // decided on another instance's maintainership.
-        if let (Some(url_endpoint), Some(gateway_endpoint)) = (
-            crate::obs_gateway::scmsync_endpoint(&url),
-            gateway.gitea_endpoint(),
-        ) {
-            if url_endpoint != gateway_endpoint {
+        // 404 into an abstain that silently drops the leg. A
+        // mismatch abstains the leg, like an unparsable URL: the
+        // forward is deferred, never decided on another
+        // instance's maintainership. A named URL with no provable
+        // client identity abstains the same way.
+        match crate::obs_gateway::scmsync_endpoint(&url) {
+            crate::obs_gateway::ScmsyncEndpoint::Malformed => {
                 eprintln!(
-                    "warning: scmsync URL endpoint {url_endpoint} does not match Gitea endpoint {gateway_endpoint} for {}/{}; git leg abstains",
+                    "warning: scmsync URL has a malformed endpoint for {}/{}; git leg abstains",
                     candidate.devel_project, candidate.package
                 );
                 return Ok(None);
             }
+            crate::obs_gateway::ScmsyncEndpoint::Named(url_endpoint) => {
+                // The binding is proven, never assumed: a named
+                // URL with no provable client identity abstains
+                // the same way a proven mismatch does.
+                match crate::obs_gateway::bind_scmsync_endpoint(
+                    &url_endpoint,
+                    gateway.gitea_endpoint(),
+                ) {
+                    crate::obs_gateway::ScmsyncBinding::Bound => {}
+                    crate::obs_gateway::ScmsyncBinding::Mismatch(gateway_endpoint) => {
+                        eprintln!(
+                            "warning: scmsync URL endpoint {url_endpoint} does not match Gitea endpoint {gateway_endpoint} for {}/{}; git leg abstains",
+                            candidate.devel_project, candidate.package
+                        );
+                        return Ok(None);
+                    }
+                    crate::obs_gateway::ScmsyncBinding::Unproven => {
+                        eprintln!(
+                            "warning: no Gitea endpoint to match scmsync URL endpoint {url_endpoint} for {}/{}; git leg abstains",
+                            candidate.devel_project, candidate.package
+                        );
+                        return Ok(None);
+                    }
+                }
+            }
+            crate::obs_gateway::ScmsyncEndpoint::BarePath => {}
         }
+        let Some((owner, repo)) = crate::obs_gateway::scmsync_owner_repo(&url) else {
+            return Ok(None);
+        };
         match gateway.maintainership(&owner, &repo) {
             Ok(maintainership) => {
                 project_maintainers.extend(expand_maintainers(
@@ -8266,6 +8294,9 @@ mod tests {
         gateway.package_scmsync = Ok(Some(
             "https://src.opensuse.org/devel:languages:python/foo".to_string(),
         ));
+        gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
+            "https://src.opensuse.org:443".to_string(),
+        ));
         gateway.maintainership = Ok(Maintainership {
             version: "1.0".to_string(),
             project: MaintainerInfo {
@@ -8335,7 +8366,9 @@ mod tests {
         gateway.package_scmsync = Ok(Some(
             "https://src.opensuse.org/devel:languages:python/foo".to_string(),
         ));
-        gateway.gitea_endpoint = Some("https://other.example.com:443".to_string());
+        gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
+            "https://other.example.com:443".to_string(),
+        ));
         gateway.maintainership = Ok(Maintainership {
             version: "1.0".to_string(),
             project: MaintainerInfo {
@@ -8364,6 +8397,165 @@ mod tests {
             gateway.workflow_reviewers_calls().is_empty(),
             "foreign-host workflow reviewers must not be read"
         );
+    }
+
+    /// A named scmsync endpoint with no provable client identity
+    /// abstains the git leg: the forward is deferred, and neither
+    /// the maintainership nor the workflow reviewers are read
+    /// through an unproven client. No client, a malformed client
+    /// base, and a base naming no endpoint all refuse the same
+    /// way -- none of them proves the URL's endpoint.
+    #[test]
+    fn scmsync_named_endpoint_without_client_identity_abstains_without_reading() {
+        use geectl::maintainership::{MaintainerInfo, Maintainership};
+        for client_endpoint in [
+            None,
+            Some(crate::obs_gateway::ScmsyncEndpoint::Malformed),
+            Some(crate::obs_gateway::ScmsyncEndpoint::BarePath),
+        ] {
+            let dry = live();
+            let mut queue = test_queue();
+            queue.reviews_mut().push(forward_record());
+            let mut gateway = forward_gateway();
+            gateway.source_file_by_key.insert(
+                (
+                    "openSUSE:Factory".to_string(),
+                    "foo".to_string(),
+                    "foo.spec".to_string(),
+                ),
+                "Name: foo\nVersion: 1.9\n".to_string(),
+            );
+            gateway.source_file_by_key.insert(
+                (
+                    "devel:languages:python".to_string(),
+                    "foo".to_string(),
+                    "foo.spec".to_string(),
+                ),
+                "Name: foo\nVersion: 2.0\n".to_string(),
+            );
+            gateway.source_file_by_key.insert(
+                (
+                    "devel:languages:python".to_string(),
+                    "foo".to_string(),
+                    "foo.changes".to_string(),
+                ),
+                "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                    .to_string(),
+            );
+            gateway.package_scmsync = Ok(Some(
+                "https://src.opensuse.org/devel:languages:python/foo".to_string(),
+            ));
+            gateway.gitea_endpoint = client_endpoint.clone();
+            gateway.maintainership = Ok(Maintainership {
+                version: "1.0".to_string(),
+                project: MaintainerInfo {
+                    users: vec!["carol".to_string()],
+                    groups: Vec::new(),
+                },
+                packages: BTreeMap::new(),
+            });
+            gateway.workflow_reviewers = Ok(Vec::new());
+            gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                Some("default"),
+                &dry,
+                false,
+            )
+            .expect("submitter run");
+            assert_eq!(report.forwards_filed, 0, "{client_endpoint:?}");
+            assert!(
+                gateway.maintainership_calls().is_empty(),
+                "unproven-endpoint maintainership must not be read for {client_endpoint:?}"
+            );
+            assert!(
+                gateway.workflow_reviewers_calls().is_empty(),
+                "unproven-endpoint workflow reviewers must not be read for {client_endpoint:?}"
+            );
+        }
+    }
+
+    /// A scmsync URL with a malformed explicit host abstains the
+    /// git leg before any read: the endpoint check runs before
+    /// the coordinates are used, so neither the maintainership
+    /// nor the workflow reviewers are read through any client.
+    /// `git@host/...` has no separator colon, so its coordinates
+    /// still parse through the bare-path rule — the endpoint
+    /// check, not the coordinate parse, is what stops the read.
+    /// A bracketed garbage host never parses coordinates at all,
+    /// and abstains the same way.
+    #[test]
+    fn scmsync_malformed_host_abstains_without_reading_maintainership() {
+        use geectl::maintainership::{MaintainerInfo, Maintainership};
+        for url in [
+            "git@host/devel:languages:python/foo",
+            "git@[::1]garbage/devel:languages:python/foo",
+            "https://[::1]garbage/devel:languages:python/foo",
+        ] {
+            let dry = live();
+            let mut queue = test_queue();
+            queue.reviews_mut().push(forward_record());
+            let mut gateway = forward_gateway();
+            gateway.source_file_by_key.insert(
+                (
+                    "openSUSE:Factory".to_string(),
+                    "foo".to_string(),
+                    "foo.spec".to_string(),
+                ),
+                "Name: foo\nVersion: 1.9\n".to_string(),
+            );
+            gateway.source_file_by_key.insert(
+                (
+                    "devel:languages:python".to_string(),
+                    "foo".to_string(),
+                    "foo.spec".to_string(),
+                ),
+                "Name: foo\nVersion: 2.0\n".to_string(),
+            );
+            gateway.source_file_by_key.insert(
+                (
+                    "devel:languages:python".to_string(),
+                    "foo".to_string(),
+                    "foo.changes".to_string(),
+                ),
+                "-------------------------------------------------------------------\nWed Dec 2 07:00:00 UTC 2026 - alice@example.com\n\n- Update to 2.0\n"
+                    .to_string(),
+            );
+            gateway.package_scmsync = Ok(Some(url.to_string()));
+            gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
+                "https://src.opensuse.org:443".to_string(),
+            ));
+            gateway.maintainership = Ok(Maintainership {
+                version: "1.0".to_string(),
+                project: MaintainerInfo {
+                    users: vec!["carol".to_string()],
+                    groups: Vec::new(),
+                },
+                packages: BTreeMap::new(),
+            });
+            gateway.workflow_reviewers = Ok(Vec::new());
+            gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+            let report = run_submitter(
+                &mut queue,
+                &gateway,
+                &config(Some(10)),
+                Some("default"),
+                &dry,
+                false,
+            )
+            .expect("submitter run");
+            assert_eq!(report.forwards_filed, 0, "{url}");
+            assert!(
+                gateway.maintainership_calls().is_empty(),
+                "malformed-host maintainership must not be read for {url}"
+            );
+            assert!(
+                gateway.workflow_reviewers_calls().is_empty(),
+                "malformed-host workflow reviewers must not be read for {url}"
+            );
+        }
     }
 
     /// The same URL on the gateway's own Gitea endpoint reads
@@ -8404,7 +8596,9 @@ mod tests {
         gateway.package_scmsync = Ok(Some(
             "https://src.opensuse.org/devel:languages:python/foo".to_string(),
         ));
-        gateway.gitea_endpoint = Some("https://src.opensuse.org:443".to_string());
+        gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
+            "https://src.opensuse.org:443".to_string(),
+        ));
         gateway.maintainership = Ok(Maintainership {
             version: "1.0".to_string(),
             project: MaintainerInfo {
@@ -8474,7 +8668,9 @@ mod tests {
         gateway.package_scmsync = Ok(Some(
             "http://src.opensuse.org:80/devel:languages:python/foo".to_string(),
         ));
-        gateway.gitea_endpoint = Some("https://src.opensuse.org:443".to_string());
+        gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
+            "https://src.opensuse.org:443".to_string(),
+        ));
         gateway.maintainership = Ok(Maintainership {
             version: "1.0".to_string(),
             project: MaintainerInfo {
@@ -8543,7 +8739,9 @@ mod tests {
         gateway.package_scmsync = Ok(Some(
             "https://src.opensuse.org:443/devel:languages:python/foo".to_string(),
         ));
-        gateway.gitea_endpoint = Some("https://src.opensuse.org:443".to_string());
+        gateway.gitea_endpoint = Some(crate::obs_gateway::ScmsyncEndpoint::Named(
+            "https://src.opensuse.org:443".to_string(),
+        ));
         gateway.maintainership = Ok(Maintainership {
             version: "1.0".to_string(),
             project: MaintainerInfo {

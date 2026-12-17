@@ -17665,6 +17665,7 @@ mod tests {
             None,
             DownSet::default(),
             &metrics,
+            &[],
         );
         for stage in [
             STAGE_REVIEW_COMMENT,

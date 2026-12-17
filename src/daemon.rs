@@ -841,7 +841,11 @@ fn poll_and_ingest_with_tokens(
     let scan =
         enumerate_instances().map_err(|e| format!("cannot enumerate geectl instances: {e}"))?;
     for (alias, reason) in &scan.unscannable {
-        eprintln!("instance {alias} is unscannable ({reason}): its forges are not polled");
+        eprintln!(
+            "instance {} is unscannable ({}): its forges are not polled",
+            crate::notify::strip_newlines(alias),
+            crate::notify::strip_newlines(reason)
+        );
     }
     let mut obs_backends: Vec<ObsClient> = Vec::new();
     let mut gitea_backends: Vec<GiteaClient> = Vec::new();

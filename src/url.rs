@@ -180,9 +180,10 @@ pub fn is_http_base(url: &str) -> bool {
 /// is kept, so distinct API roots stay distinct (unlike
 /// `same_api_url`, which ignores it); a query or fragment rides
 /// in the path and a non-numeric port rides in the host.
-/// Spellings it cannot parse — no `://`, a non-http(s) scheme, an
-/// empty authority, userinfo — key in trailing-slash-trimmed form,
-/// without canonicalization. The `url` crate does not cover this:
+/// A leading-zero port spelling canonicalizes to its number
+/// (`:0443` keys like `:443`). Spellings it cannot parse — no
+/// `://`, a non-http(s) scheme, an empty authority, userinfo —
+/// key in trailing-slash-trimmed form, without canonicalization. The `url` crate does not cover this:
 /// WHATWG inserts `/` before an empty path (`https://host?Q=1`
 /// becomes `https://host/?Q=1`) and rejects non-numeric ports,
 /// while the dedup key keeps both spellings as written.
@@ -217,12 +218,21 @@ pub fn canonical_url(url: &str) -> String {
         },
     };
     let host = host.to_ascii_lowercase();
+    // The port normalises to its numeric spelling: `:0443` is
+    // `:443`, so a leading-zero spelling drops like the default
+    // and keeps like its number otherwise. A digit string too
+    // large for a port rides as written, like a non-numeric one.
+    let port = port.map(|port| {
+        port.parse::<u16>()
+            .map(|port| port.to_string())
+            .unwrap_or_else(|_| port.to_string())
+    });
     let default_port = if scheme == "https" { "443" } else { "80" };
-    let port = port.filter(|p| *p != default_port);
+    let port = port.filter(|port| port != default_port);
     let mut out = format!("{scheme}://{host}");
     if let Some(port) = port {
         out.push(':');
-        out.push_str(port);
+        out.push_str(&port);
     }
     out.push_str(&path);
     out
@@ -417,6 +427,30 @@ mod tests {
         assert_eq!(
             canonical_url("http://host:8080/p"),
             "http://host:8080/p".to_string()
+        );
+    }
+
+    /// A leading-zero port canonicalizes to its numeric spelling:
+    /// `:0443` drops like `:443`, and `:08443` keeps like
+    /// `:8443` -- the parsed port is what compares, never the
+    /// original spelling.
+    #[test]
+    fn canonical_url_normalises_leading_zero_ports() {
+        assert_eq!(
+            canonical_url("https://host:0443/p"),
+            "https://host/p".to_string()
+        );
+        assert_eq!(
+            canonical_url("http://host:080/p"),
+            "http://host/p".to_string()
+        );
+        assert_eq!(
+            canonical_url("https://host:08443/p"),
+            "https://host:8443/p".to_string()
+        );
+        assert_eq!(
+            canonical_url("https://[::1]:0443/p"),
+            "https://[::1]/p".to_string()
         );
     }
 
