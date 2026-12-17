@@ -325,10 +325,10 @@ pub struct GitHubSource<'a> {
     memberships: RefCell<HashMap<(String, String, String), bool>>,
     /// The enrichment start offset for the next poll: the poll
     /// starts the detail reads at this offset modulo the retained
-    /// count, and advances it by the number of items enriched,
-    /// so a source polled repeatedly continues where the last
-    /// poll left off instead of always starting at the first
-    /// retained PR. The offset is not the index itself: with a
+    /// count, and advances it by the number of items fully
+    /// enriched, so a source polled repeatedly continues where
+    /// the last poll left off instead of always starting at the
+    /// first retained PR. The offset is not the index itself: with a
     /// shorter retained list the start wraps. The daemon rebuilds
     /// the source each cycle and re-seeds the offset from the
     /// wall clock (see `set_enrichment_start`), so the advance
@@ -1031,129 +1031,12 @@ impl<'a> GitHubSource<'a> {
         };
         (state.to_string(), entries)
     }
-}
-
-/// True when the source error is a GitHub rate limit: the fixed
-/// string `map_keyed_error` produces for a 429. The enrichment
-/// loop stops on it — a quota that is gone cannot serve the next
-/// read either, so further attempts only burn the budget.
-fn is_github_rate_limit(error: &SourceError) -> bool {
-    matches!(error, SourceError::Down(message) if message == GITHUB_RATE_LIMIT_MESSAGE)
-}
-
-/// True when the source error is a spent enrichment page budget:
-/// the fixed string the detail fetches produce when no pages
-/// remain. The enrichment loop stops on it — the budget is
-/// spent, so further attempts only run past the bound.
-fn is_github_enrichment_budget_exhausted(error: &SourceError) -> bool {
-    matches!(error, SourceError::Down(message) if message == GITHUB_ENRICHMENT_BUDGET_MESSAGE)
-}
-
-/// Note a failed detail read against the enrichment budgets: a
-/// rate limit or a spent page budget stops enrichment at once — the
-/// quota is gone or the budget is spent, so no later detail read
-/// this poll can succeed. A credential rejection (401) stops
-/// enrichment at once too: the token is dead, so no later detail
-/// read this poll can succeed either — it is global, never a
-/// per-repository denial. A forbidden (403) denies only the
-/// endpoint that failed, on the repository that failed it: a
-/// token that cannot read check runs on one repository (a 403
-/// for the check-runs endpoint) can still read reviews, and can
-/// still read check runs on another repository, so the other
-/// endpoint's reads — and the same endpoint on other repos —
-/// continue. A confirmed throttle is a rate limit, not a
-/// forbidden (`map_keyed_error` maps a rate-limited 403 to the
-/// rate-limit message), so a throttle here is a quota, not a
-/// permission; a rotated token fails the list phase first, so a
-/// credential rejection on a detail read means the token died
-/// mid-poll. The loud token path is unaffected: the list phase
-/// still propagates an auth rejection out of the poll. Any other
-/// failure spends one consecutive failure: a burst trips the fast
-/// stop, while a success resets it. The page budget is charged by
-/// the fetches themselves, so this never sees a page count — it
-/// only decides whether to stop. `endpoint_denied` is the denied
-/// set for the endpoint that failed, keyed by `owner/repo`; the
-/// caller passes its own set, so a denial silences only that
-/// endpoint on that repository for the rest of the poll.
-fn note_enrichment_error(
-    error: &SourceError,
-    failures: &mut u32,
-    stopped: &mut bool,
-    repo_key: &str,
-    endpoint_denied: &mut HashSet<String>,
-) {
-    if is_github_rate_limit(error) {
-        // The quota is gone: no later detail read this poll can
-        // succeed, so stop now instead of burning the budget.
-        *stopped = true;
-        eprintln!(
-            "github: rate limit reached: leaving the remaining review/check states unread this poll"
-        );
-    } else if is_github_enrichment_budget_exhausted(error) {
-        *stopped = true;
-        eprintln!(
-            "github: enrichment page budget reached ({GITHUB_MAX_ENRICHMENT_PAGES} pages): leaving the remaining review/check states unread this poll"
-        );
-    } else if matches!(error, SourceError::AuthRejected(_)) {
-        // A credential rejection is global: the token is dead, so
-        // no later detail read this poll can succeed. Stop
-        // enrichment at once, like a rate limit — never record it
-        // as a per-repository denial, which would keep polling
-        // other repositories with a dead token.
-        *stopped = true;
-        eprintln!(
-            "github: credentials rejected on a detail read: leaving the remaining review/check states unread this poll"
-        );
-    } else if matches!(error, SourceError::Forbidden(_)) {
-        // An endpoint-specific denial, scoped to this
-        // repository: this endpoint is denied on this repo for
-        // the rest of the poll, but the other endpoint's reads
-        // — and this endpoint on other repos — continue. The
-        // denial is recorded once and then skipped, so it spends
-        // no consecutive-failure budget.
-        endpoint_denied.insert(repo_key.to_string());
-        eprintln!(
-            "github: forbidden on a detail read for {repo_key}: leaving the remaining reads on this endpoint for this repository unread this poll"
-        );
-    } else {
-        *failures = failures.saturating_add(1);
-        if *failures >= GITHUB_MAX_ENRICHMENT_FAILURES {
-            *stopped = true;
-            eprintln!(
-                "github: enrichment failure budget reached ({GITHUB_MAX_ENRICHMENT_FAILURES} consecutive failed detail reads): leaving the remaining review/check states unread this poll"
-            );
-        }
-    }
-}
-
-impl ForgeSource for GitHubSource<'_> {
-    fn kind(&self) -> ForgeKind {
-        ForgeKind::GitHub
-    }
-
-    fn describe(&self) -> ForgeDescription {
-        ForgeDescription {
-            kind: ForgeKind::GitHub,
-            instance: self.host.clone(),
-            label: format!("github ({})", self.host),
-        }
-    }
-
-    fn health(&self) -> SourceHealth {
-        if self.token.is_none() {
-            SourceHealth::NotConfigured {
-                reason: self.no_token_reason(),
-            }
-        } else if self.repos.is_empty() {
-            SourceHealth::NotConfigured {
-                reason: "no github_repos configured".to_string(),
-            }
-        } else {
-            SourceHealth::Up
-        }
-    }
-
-    fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+    /// Poll with or without the detail reads: `enrich` reads
+    /// the reviews and check runs for the kept items; a
+    /// listing-only poll (`enrich` false) reads none of them,
+    /// so every kept item carries the listing's head and asks
+    /// with empty states, and the start does not advance.
+    fn poll_with(&self, scope: &PollScope, enrich: bool) -> Result<PollPage, SourceError> {
         let Some(token) = self.token.as_deref() else {
             return Err(SourceError::NotConfigured(self.no_token_reason()));
         };
@@ -1401,6 +1284,12 @@ impl ForgeSource for GitHubSource<'_> {
                 foreign_kept <= limit as usize
             }
         });
+        // A listing-only poll reads no detail: both guards below
+        // fail fast on `!enrich`, so every kept item carries the
+        // listing's head and asks with empty states, and the start
+        // does not advance. Reviewer discovery classifies rows off
+        // the list alone, so it must not spend the detail budget on
+        // enrichment it never reads (see `poll_listing`).
         // Enrichment runs after listing and filtering, on the kept
         // items only: the detail reads never run for a row the
         // limit dropped, and a page of slow or failing detail reads
@@ -1446,8 +1335,8 @@ impl ForgeSource for GitHubSource<'_> {
         // covers only the first ten of twelve PRs, so a poll that
         // always starts at the first retained PR leaves the tail
         // unread forever. The start advances by the number of
-        // items enriched this poll (see the tail of the loop), so
-        // successive polls continue where the last left off; the
+        // items fully enriched this poll (see the tail of the loop),
+        // so successive polls continue where the last left off; the
         // daemon seeds the start per cycle (see
         // `set_enrichment_start`), and a source polled repeatedly
         // rotates on its own. Output order stays the list order:
@@ -1465,10 +1354,22 @@ impl ForgeSource for GitHubSource<'_> {
         for (index, pending) in ordered {
             // Whether this item had at least one detail read
             // attempted this poll: the start advances only over
-            // enriched items, so a skipped item (empty head, a
-            // stopped or denied endpoint, a spent budget) does not
-            // consume a rotation step.
+            // fully enriched items, so a skipped item (empty head,
+            // a stopped or denied endpoint, a spent budget) does
+            // not consume a rotation step.
             let mut processed = false;
+            // Whether this item's detail reads were cut short by
+            // the spent page budget: its reviews read used the
+            // last page, or a read failed on the spent budget, so
+            // its checks were never read. Such an item does not
+            // move the start (see the tail of the loop): advancing
+            // past it would leave its skipped check unread, and
+            // the same item would land last — and skip the same
+            // check — on every poll. A failed read that is not a
+            // spent budget still counts: failures are transient
+            // per poll, so the next poll retries the item in
+            // rotation order.
+            let mut budget_cut_short = false;
             // The denial key for this item's repository: an
             // endpoint denial scopes to the repository that
             // failed it, never to the whole poll.
@@ -1478,11 +1379,19 @@ impl ForgeSource for GitHubSource<'_> {
             // it — so the item carries that head as the SHA the
             // state belongs to. A failed read carries no SHA: the
             // record keeps its last-known state at ingest.
-            let (review_state, reviews, review_sha) = if pending.head.is_empty()
+            // Whether the page budget ran out before this item's
+            // reviews read: a skip on a spent budget cuts the
+            // item's detail short (see `budget_cut_short`).
+            let reviews_budget_spent = enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES;
+            let (review_state, reviews, review_sha) = if !enrich
+                || pending.head.is_empty()
                 || enrichment_stopped
                 || reviews_denied.contains(&repo_key)
-                || enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES
+                || reviews_budget_spent
             {
+                if reviews_budget_spent {
+                    budget_cut_short = true;
+                }
                 (String::new(), Vec::new(), String::new())
             } else {
                 processed = true;
@@ -1515,15 +1424,27 @@ impl ForgeSource for GitHubSource<'_> {
                             &repo_key,
                             &mut reviews_denied,
                         );
+                        if is_github_enrichment_budget_exhausted(&error) {
+                            budget_cut_short = true;
+                        }
                         (String::new(), Vec::new(), String::new())
                     }
                 }
             };
-            let (check_state, checks, check_sha) = if pending.head.is_empty()
+            // Whether the page budget ran out before this item's
+            // check read: the reviews read used the last page,
+            // so the checks were never read (see
+            // `budget_cut_short`).
+            let checks_budget_spent = enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES;
+            let (check_state, checks, check_sha) = if !enrich
+                || pending.head.is_empty()
                 || enrichment_stopped
                 || checks_denied.contains(&repo_key)
-                || enrichment_pages >= GITHUB_MAX_ENRICHMENT_PAGES
+                || checks_budget_spent
             {
+                if checks_budget_spent {
+                    budget_cut_short = true;
+                }
                 (String::new(), Vec::new(), String::new())
             } else {
                 processed = true;
@@ -1551,6 +1472,9 @@ impl ForgeSource for GitHubSource<'_> {
                             &repo_key,
                             &mut checks_denied,
                         );
+                        if is_github_enrichment_budget_exhausted(&error) {
+                            budget_cut_short = true;
+                        }
                         (String::new(), Vec::new(), String::new())
                     }
                 }
@@ -1576,19 +1500,160 @@ impl ForgeSource for GitHubSource<'_> {
                 checks,
                 check_sha,
             });
-            if processed {
+            if processed && !budget_cut_short {
                 enriched_items += 1;
             }
         }
         let items: Vec<SourceItem> = slots.into_iter().flatten().collect();
         // The next poll continues where this one left off: the
-        // start moves past the items enriched this poll, wrapping
-        // around the list, so every item refreshes over successive
-        // polls while the page cap stays fixed.
+        // start moves past the items fully enriched this poll,
+        // wrapping around the list, so every item refreshes over
+        // successive polls while the page cap stays fixed. An item
+        // whose detail reads the spent budget cut short does not
+        // move the start: the next poll retries it first, with a
+        // fresh budget, instead of advancing past it and skipping
+        // the same check again on every poll.
         if count > 0 {
             *self.enrichment_start.borrow_mut() = (start + enriched_items as usize) % count;
         }
         Ok(PollPage { items, truncated })
+    }
+}
+
+/// True when the source error is a GitHub rate limit: the fixed
+/// string `map_keyed_error` produces for a 429. The enrichment
+/// loop stops on it — a quota that is gone cannot serve the next
+/// read either, so further attempts only burn the budget.
+fn is_github_rate_limit(error: &SourceError) -> bool {
+    matches!(error, SourceError::Down(message) if message == GITHUB_RATE_LIMIT_MESSAGE)
+}
+
+/// True when the source error is a spent enrichment page budget:
+/// the fixed string the detail fetches produce when no pages
+/// remain. The enrichment loop stops on it — the budget is
+/// spent, so further attempts only run past the bound.
+fn is_github_enrichment_budget_exhausted(error: &SourceError) -> bool {
+    matches!(error, SourceError::Down(message) if message == GITHUB_ENRICHMENT_BUDGET_MESSAGE)
+}
+
+/// Note a failed detail read against the enrichment budgets: a
+/// rate limit or a spent page budget stops enrichment at once — the
+/// quota is gone or the budget is spent, so no later detail read
+/// this poll can succeed. A credential rejection (401) stops
+/// enrichment at once too: the token is dead, so no later detail
+/// read this poll can succeed either — it is global, never a
+/// per-repository denial. A forbidden (403) denies only the
+/// endpoint that failed, on the repository that failed it: a
+/// token that cannot read check runs on one repository (a 403
+/// for the check-runs endpoint) can still read reviews, and can
+/// still read check runs on another repository, so the other
+/// endpoint's reads — and the same endpoint on other repos —
+/// continue. A confirmed throttle is a rate limit, not a
+/// forbidden (`map_keyed_error` maps a rate-limited 403 to the
+/// rate-limit message), so a throttle here is a quota, not a
+/// permission; a rotated token fails the list phase first, so a
+/// credential rejection on a detail read means the token died
+/// mid-poll. The loud token path is unaffected: the list phase
+/// still propagates an auth rejection out of the poll. Any other
+/// failure spends one consecutive failure: a burst trips the fast
+/// stop, while a success resets it. The page budget is charged by
+/// the fetches themselves, so this never sees a page count — it
+/// only decides whether to stop. `endpoint_denied` is the denied
+/// set for the endpoint that failed, keyed by `owner/repo`; the
+/// caller passes its own set, so a denial silences only that
+/// endpoint on that repository for the rest of the poll.
+fn note_enrichment_error(
+    error: &SourceError,
+    failures: &mut u32,
+    stopped: &mut bool,
+    repo_key: &str,
+    endpoint_denied: &mut HashSet<String>,
+) {
+    if is_github_rate_limit(error) {
+        // The quota is gone: no later detail read this poll can
+        // succeed, so stop now instead of burning the budget.
+        *stopped = true;
+        eprintln!(
+            "github: rate limit reached: leaving the remaining review/check states unread this poll"
+        );
+    } else if is_github_enrichment_budget_exhausted(error) {
+        *stopped = true;
+        eprintln!(
+            "github: enrichment page budget reached ({GITHUB_MAX_ENRICHMENT_PAGES} pages): leaving the remaining review/check states unread this poll"
+        );
+    } else if matches!(error, SourceError::AuthRejected(_)) {
+        // A credential rejection is global: the token is dead, so
+        // no later detail read this poll can succeed. Stop
+        // enrichment at once, like a rate limit — never record it
+        // as a per-repository denial, which would keep polling
+        // other repositories with a dead token.
+        *stopped = true;
+        eprintln!(
+            "github: credentials rejected on a detail read: leaving the remaining review/check states unread this poll"
+        );
+    } else if matches!(error, SourceError::Forbidden(_)) {
+        // An endpoint-specific denial, scoped to this
+        // repository: this endpoint is denied on this repo for
+        // the rest of the poll, but the other endpoint's reads
+        // — and this endpoint on other repos — continue. The
+        // denial is recorded once and then skipped, so it spends
+        // no consecutive-failure budget.
+        endpoint_denied.insert(repo_key.to_string());
+        eprintln!(
+            "github: forbidden on a detail read for {repo_key}: leaving the remaining reads on this endpoint for this repository unread this poll"
+        );
+    } else {
+        *failures = failures.saturating_add(1);
+        if *failures >= GITHUB_MAX_ENRICHMENT_FAILURES {
+            *stopped = true;
+            eprintln!(
+                "github: enrichment failure budget reached ({GITHUB_MAX_ENRICHMENT_FAILURES} consecutive failed detail reads): leaving the remaining review/check states unread this poll"
+            );
+        }
+    }
+}
+
+impl ForgeSource for GitHubSource<'_> {
+    fn poll(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        self.poll_with(scope, true)
+    }
+
+    /// Poll for the listing only, without the detail reads: the
+    /// items carry the listing's fields (head, asks, assignees)
+    /// with empty review/check states. Reviewer discovery
+    /// classifies rows off the list alone (see
+    /// `crate::pipeline::poll_forge_rows`), so it polls this way
+    /// instead of spending the enrichment page budget on detail
+    /// it never reads. A source with no detail reads polls the
+    /// same either way (see the trait default).
+    fn poll_listing(&self, scope: &PollScope) -> Result<PollPage, SourceError> {
+        self.poll_with(scope, false)
+    }
+
+    fn kind(&self) -> ForgeKind {
+        ForgeKind::GitHub
+    }
+
+    fn describe(&self) -> ForgeDescription {
+        ForgeDescription {
+            kind: ForgeKind::GitHub,
+            instance: self.host.clone(),
+            label: format!("github ({})", self.host),
+        }
+    }
+
+    fn health(&self) -> SourceHealth {
+        if self.token.is_none() {
+            SourceHealth::NotConfigured {
+                reason: self.no_token_reason(),
+            }
+        } else if self.repos.is_empty() {
+            SourceHealth::NotConfigured {
+                reason: "no github_repos configured".to_string(),
+            }
+        } else {
+            SourceHealth::Up
+        }
     }
 }
 
@@ -1833,6 +1898,20 @@ mod tests {
             .map(|n| {
                 format!(
                     r#"{{"user": {{"login": "reviewer{n}"}}, "state": "COMMENTED", "submitted_at": "2026-12-16T09:00:00Z", "id": {n}}}"#
+                )
+            })
+            .collect();
+        format!("[{}]", rows.join(","))
+    }
+
+    /// Approvals bound to one head, for the partial-read
+    /// rotation test: every row approves `head`, so the
+    /// collapse reads `approved` for the item.
+    fn many_reviews_for_head_json(count: u64, head: &str) -> String {
+        let rows: Vec<String> = (1..=count)
+            .map(|n| {
+                format!(
+                    r#"{{"user": {{"login": "reviewer{n}"}}, "state": "APPROVED", "submitted_at": "2026-12-16T09:00:00Z", "id": {n}, "commit_id": "{head}"}}"#
                 )
             })
             .collect();
@@ -2360,6 +2439,38 @@ mod tests {
     }
 
     #[test]
+    fn poll_listing_reads_no_detail() {
+        // Reviewer discovery classifies rows off the list
+        // alone: the listing poll must fetch no review or
+        // check-run URL, and the items carry the listing's
+        // asks with empty states.
+        let http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            pulls_json(),
+        );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll_listing(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 2);
+        let first = page
+            .items
+            .iter()
+            .find(|item| item.handle.ends_with("#12"))
+            .unwrap();
+        assert_eq!(first.head, "aaa1111");
+        assert_eq!(first.asked_reviewers, vec!["carol".to_string()]);
+        assert_eq!(first.asked_teams, vec!["reviewers".to_string()]);
+        assert!(first.review_state.is_empty());
+        assert!(first.check_state.is_empty());
+        assert!(
+            http.bearer_gets()
+                .iter()
+                .all(|url| !url.contains("/reviews") && !url.contains("/check-runs")),
+            "listing poll spent detail budget: {:?}",
+            http.bearer_gets()
+        );
+    }
+
+    #[test]
     fn poll_bounds_enrichment_on_failures() {
         // With no canned detail responses every detail read fails:
         // the listing still finishes for both repos, and the
@@ -2754,6 +2865,87 @@ mod tests {
             .filter(|url| url.contains("/reviews") || url.contains("/check-runs"))
             .count();
         assert_eq!(detail_total - detail_after_first, 20);
+    }
+
+    #[test]
+    fn poll_rotates_past_partial_detail_read_on_spent_budget() {
+        // Ten items. Items 1..9 cost two pages each (reviews +
+        // checks) and item 10's reviews cost the last two pages
+        // of the 20-page budget, so its checks are skipped on the
+        // first poll. The start must NOT advance past item 10:
+        // advancing by the full item count wraps the start back
+        // to 0, item 10 lands last on every poll, and its checks
+        // are skipped forever. The next poll retries item 10
+        // first, with a fresh budget, and reads its checks.
+        let mut http = FakeHttpClient::new().with(&user_url(), user_json()).with(
+            &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+            &many_pulls_with_heads_json(10),
+        );
+        for number in 1..=9u64 {
+            http = http
+                .with(
+                    &reviews_url("geckonia", "freshcrab", number),
+                    &many_reviews_for_head_json(1, &format!("head{number}")),
+                )
+                .with(
+                    &check_runs_url("geckonia", "freshcrab", &format!("head{number}")),
+                    success_check_runs_json(),
+                );
+        }
+        // Item 10's reviews span two pages: the first is full,
+        // so the second is read and lands on page 20 — the
+        // checks then have no budget left.
+        http = http
+            .with(
+                &reviews_url("geckonia", "freshcrab", 10),
+                &many_reviews_for_head_json(100, "head10"),
+            )
+            .with(
+                &reviews_url_page("geckonia", "freshcrab", 10, 2),
+                &many_reviews_for_head_json(1, "head10"),
+            )
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "head10"),
+                success_check_runs_json(),
+            );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let first = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(first.items.len(), 10);
+        let tenth = first
+            .items
+            .iter()
+            .find(|item| item.handle.ends_with("#10"))
+            .unwrap();
+        assert_eq!(tenth.review_state, "approved");
+        assert!(tenth.check_state.is_empty());
+        let detail = |gets: &[String]| {
+            gets.iter()
+                .filter(|url| url.contains("/reviews") || url.contains("/check-runs"))
+                .count()
+        };
+        assert_eq!(detail(&http.bearer_gets()), 20);
+        // The next poll retries item 10 first and reads its
+        // checks; item 9 is now the one whose checks run out
+        // of budget.
+        // Output order stays the list order: the rotation
+        // shows in which items were read, not in the order the
+        // items are returned.
+        let second = source.poll(&PollScope::default()).unwrap();
+        let tenth = second
+            .items
+            .iter()
+            .find(|item| item.handle.ends_with("#10"))
+            .unwrap();
+        assert_eq!(tenth.review_state, "approved");
+        assert!(!tenth.check_state.is_empty());
+        let ninth = second
+            .items
+            .iter()
+            .find(|item| item.handle.ends_with("#9"))
+            .unwrap();
+        assert!(!ninth.review_state.is_empty());
+        assert!(ninth.check_state.is_empty());
+        assert_eq!(detail(&http.bearer_gets()), 40);
     }
 
     #[test]
