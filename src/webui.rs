@@ -137,9 +137,32 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 const CONNECTION_TIMEOUT_SECS: u64 = 10;
 /// The dashboard page size (§2.3): 100 rows, the cut disclosed.
 const PAGE_SIZE: usize = 100;
-/// The page stylesheet, shared by the dashboard and the activity
-/// page: one look for both, defined once.
-const PAGE_STYLE: &str = "body{font-family:sans-serif;margin:1em;max-width:1200px}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:4px 8px;text-align:left;vertical-align:top}th{background:#eee}.store-read{color:#555}.banner{background:#fdd;padding:8px;border:1px solid #c00}code{font-size:90%}";
+// Unmodified css/pico.jade.min.css from npm @picocss/pico@2.1.1 (MIT).
+const PAGE_STYLE: &str = include_str!("vendor/pico-2.1.1/pico.jade.min.css");
+
+fn page_start(title: &str) -> String {
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#13171f">
+<title>freshcrab {title}</title><style>{PAGE_STYLE}</style></head>
+<body class="container"><header id="top"><nav aria-label="Site"><div>
+<a href="#main">Skip to Content</a> · <a href="/" aria-label="freshcrab dashboard"><strong translate="no">
+<svg width="32" height="26" viewBox="0 0 48 38" aria-hidden="true" fill="currentColor">
+<path d="M12 17C5 19 0 13 3 4l5 6 6-7c3 6 2 10-2 14Zm24 0c7 2 12-4 9-13l-5 6-6-7c-3 6-2 10 2 14Z"/>
+<path d="M13 21 6 20l-4 4m12 2-7 1-3 5m15-3-6 3-1 4m23-15 7-1 4 4m-12 2 7 1 3 5m-15-3 6 3 1 4" stroke="currentColor" fill="none" stroke-width="3" stroke-linecap="round"/>
+<rect x="10" y="13" width="28" height="19" rx="9"/><circle cx="19" cy="21" r="2" fill="var(--pico-background-color)"/><circle cx="29" cy="21" r="2" fill="var(--pico-background-color)"/>
+</svg> freshcrab</strong></a> · <a href="/activity">Activity</a>
+</div></nav></header>
+<main id="main" tabindex="-1">
+"##
+    )
+}
+
+const PAGE_END: &str = "</main><footer><a href=\"#top\">Back to Top ↑</a></footer></body></html>\n";
 /// The store-read label: every value on the page comes from the
 /// queue store as of the last poll, never from a fresh forge read.
 /// The dashboard is a view over stored state, and the label says
@@ -2125,7 +2148,7 @@ fn route(
                     snapshot,
                     panel,
                     config,
-                    &ListQuery::from_query(&request.query),
+                    &ListQuery::from_dashboard(&request.query),
                     present.as_ref(),
                     &dashboard.cycle,
                     dashboard.poll.as_ref(),
@@ -2309,12 +2332,14 @@ const ACTIVITY_VALUES: &[&str] = &[
 /// Every filter is optional; an empty value means "any".
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct ListQuery {
+    tab: Option<&'static str>,
     queue: Option<String>,
     state: Option<String>,
     instance: Option<String>,
     kind: Option<String>,
     text: Option<String>,
     needs_human: bool,
+    in_progress: bool,
     page: usize,
     /// The day filter (`day=YYYY-MM-DD`): only items active on
     /// that UTC day. Parsed once, as the day-start epoch.
@@ -2328,6 +2353,24 @@ struct ListQuery {
 }
 
 impl ListQuery {
+    fn from_dashboard(query: &[(String, String)]) -> Self {
+        Self {
+            tab: query
+                .iter()
+                .find(|(key, _)| key == "tab")
+                .and_then(|(_, value)| {
+                    DASHBOARD_TABS
+                        .iter()
+                        .find(|(id, _)| id == value)
+                        .map(|&(id, _)| id)
+                }),
+            in_progress: query
+                .iter()
+                .any(|(key, value)| key == "progress" && value == "1"),
+            ..Self::from_query(query)
+        }
+    }
+
     fn from_query(query: &[(String, String)]) -> Self {
         let mut list = Self {
             page: 1,
@@ -2391,6 +2434,9 @@ impl ListQuery {
         if self.needs_human {
             parts.push("human=1".to_string());
         }
+        if self.in_progress {
+            parts.push("progress=1".to_string());
+        }
         if let Some(day) = self.day {
             parts.push(format!("day={}", day_key(day)));
         }
@@ -2413,6 +2459,8 @@ struct QueueRow {
     /// The handle: a package name for an updater entry, a review
     /// ref for a review record.
     handle: String,
+    #[serde(skip)]
+    entry_index: Option<usize>,
     /// The title: the package for an entry, the record title.
     title: String,
     /// The author, for the text search (empty for entries, which
@@ -2582,6 +2630,7 @@ fn entry_row(entry: &QueueEntry, snapshot: &QueueSnapshot, config: &Config, now:
         config.effective_priority_with_override(&entry.package, entry.kind.default_priority());
     QueueRow {
         handle: entry.package.clone(),
+        entry_index: None,
         title: entry.package.clone(),
         author: String::new(),
         instance: entry.instance.clone(),
@@ -2624,6 +2673,7 @@ fn record_row(record: &ReviewRecord, config: &Config, now: u64) -> QueueRow {
         config.effective_priority_with_override(&record.reference, default);
     QueueRow {
         handle: record.reference.clone(),
+        entry_index: None,
         title: record.title.clone(),
         author: record.author.clone(),
         instance: record.instance.clone(),
@@ -2688,11 +2738,34 @@ fn filtered_sorted_rows_at(
     query: &ListQuery,
     now: u64,
 ) -> Vec<QueueRow> {
+    let mut rows = dashboard_rows(snapshot, config, query, now);
+    apply_status_and_sort(&mut rows, query);
+    rows
+}
+
+fn matches_status(row: &QueueRow, query: &ListQuery) -> bool {
+    query.state.as_ref().is_none_or(|state| row.state == *state)
+        && (!query.in_progress || row.lock_holder.is_some())
+        && (!query.needs_human
+            || matches!(row.state.as_str(), "blocked" | "escalated")
+            || row.cooldown_expired)
+}
+
+fn dashboard_rows(
+    snapshot: &QueueSnapshot,
+    config: &Config,
+    query: &ListQuery,
+    now: u64,
+) -> Vec<QueueRow> {
     let mut rows: Vec<QueueRow> = snapshot
         .entries
         .iter()
-        .filter(|entry| list_day_matches_entry(entry, query))
-        .map(|entry| entry_row(entry, snapshot, config, now))
+        .enumerate()
+        .filter(|(_, entry)| list_day_matches_entry(entry, query))
+        .map(|(index, entry)| QueueRow {
+            entry_index: Some(index),
+            ..entry_row(entry, snapshot, config, now)
+        })
         .chain(
             snapshot
                 .reviews
@@ -2706,11 +2779,6 @@ fn filtered_sorted_rows_at(
     rows.retain(|row| {
         if let Some(queue) = &query.queue {
             if row.queue != queue.as_str() {
-                return false;
-            }
-        }
-        if let Some(state) = &query.state {
-            if row.state != *state {
                 return false;
             }
         }
@@ -2730,11 +2798,13 @@ fn filtered_sorted_rows_at(
                 return false;
             }
         }
-        !query.needs_human
-            || row.state == "blocked"
-            || row.state == "escalated"
-            || row.cooldown_expired
+        true
     });
+    rows
+}
+
+fn apply_status_and_sort(rows: &mut Vec<QueueRow>, query: &ListQuery) {
+    rows.retain(|row| matches_status(row, query));
     rows.sort_by(|a, b| {
         a.priority
             .rank()
@@ -2742,7 +2812,6 @@ fn filtered_sorted_rows_at(
             .then_with(|| updated_at_secs(&a.updated_at).cmp(&updated_at_secs(&b.updated_at)))
             .then_with(|| a.handle.cmp(&b.handle))
     });
-    rows
 }
 
 /// One page of rows (§2.3): 100 rows, the cut disclosed by the
@@ -2787,11 +2856,37 @@ fn duration_text(secs: u64) -> String {
     }
 }
 
-/// An age: how long ago an epoch-seconds timestamp was, or
-/// "just now" within a few seconds.
+fn utc_time(timestamp: &str) -> String {
+    if timestamp.parse::<u64>().is_err() {
+        return escape_html(timestamp);
+    }
+    let iso = format_cycle_time(timestamp);
+    if let Some((date, clock)) = iso.strip_suffix('Z').and_then(|s| s.split_once('T')) {
+        return format!(
+            "<time datetime=\"{iso}\"><span>{date}</span> <span>{clock} UTC</span></time>"
+        );
+    }
+    escape_html(timestamp)
+}
+
+fn grouped_tokens(tokens: u64) -> String {
+    let mut digits = tokens.to_string();
+    let mut index = digits.len();
+    while index > 3 {
+        index -= 3;
+        digits.insert(index, ',');
+    }
+    digits
+}
+
 fn age_text(updated_at: &str, now: u64) -> String {
-    let diff = now.saturating_sub(updated_at_secs(updated_at));
-    if diff < 5 {
+    let Ok(updated) = updated_at.parse::<u64>() else {
+        return "Unknown".to_string();
+    };
+    let diff = now.saturating_sub(updated);
+    if diff >= 30 * DAY_SECS {
+        day_key(updated)
+    } else if diff < 5 {
         "just now".to_string()
     } else {
         format!("{} ago", duration_text(diff))
@@ -2825,8 +2920,77 @@ fn forge_link_entry(entry: &QueueEntry) -> Option<String> {
     submission_url(&format!("obs:{sr_id}"), "", "")
 }
 
-/// The dashboard page (§2.3 + §2.4): the filter form, the list,
-/// and the store-read sections below it. `present` is the set of
+const DASHBOARD_TABS: &[(&str, &str)] = &[
+    ("queue", "Queue"),
+    ("budget", "Budget"),
+    ("cycle", "Cycle"),
+    ("held", "Held filings"),
+    ("escalated", "Escalated"),
+    ("in-progress", "In progress"),
+    ("parked", "Parked"),
+    ("orphaned", "Orphaned"),
+];
+
+/// Presets replace status filters but keep the rest of the search.
+fn status_summary(rows: &[QueueRow], query: &ListQuery) -> String {
+    let mut out = String::from("<nav id=\"summary\" aria-label=\"Filter by status\"><ol>");
+    for (tone, label, state, icon) in [
+        (
+            "all",
+            "All Updates",
+            None,
+            "M2 7l10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5",
+        ),
+        (
+            "human",
+            "Needs Human",
+            None,
+            "M5 21v-2a7 6 0 0 1 14 0v2M16 7a4 4 0 1 1-8 0 4 4 0 1 1 8 0",
+        ),
+        (
+            "blocked",
+            "Blocked",
+            Some("blocked"),
+            "M8 3h8l5 5v8l-5 5H8l-5-5V8zM8 12h8",
+        ),
+        (
+            "progress",
+            "Has Lock",
+            None,
+            "M12 3a9 9 0 1 1-9 9M4 8l.1-.2M7 4.5l.2-.1",
+        ),
+        (
+            "pending",
+            "Pending",
+            Some("pending"),
+            "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
+        ),
+    ] {
+        let preset = ListQuery {
+            needs_human: tone == "human",
+            in_progress: tone == "progress",
+            state: state.map(String::from),
+            ..query.clone()
+        };
+        let count = rows
+            .iter()
+            .filter(|row| matches_status(row, &preset))
+            .count();
+        let current = if preset == *query {
+            " aria-current=\"true\""
+        } else {
+            ""
+        };
+        let url = escape_html(&preset.to_query_string(1));
+        out.push_str(&format!(
+            r#"<li><a href="/{url}"{current}><span><svg width="20" height="20" aria-hidden="true" viewBox="0 0 24 24" stroke="currentColor" fill="none" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="{icon}"/></svg> {label}</span> <strong>{count}</strong></a></li>"#
+        ));
+    }
+    out.push_str("</ol></nav>");
+    out
+}
+
+/// The selected dashboard view. `present` is the set of
 /// instance names still configured (for the orphaned section);
 /// None when the instance scan failed, in which case the
 /// orphaned section says so instead of guessing. The section
@@ -2843,64 +3007,120 @@ fn render_dashboard(
     cycle: &CycleStatus,
     poll: Option<&PollSummary>,
 ) -> String {
-    // One instant for the whole render: the rows carry their ages
-    // from the `now` the row builders ran on, and the loop prints
-    // the stored age — it reads no clock, so two rows with the
-    // same updated_at can never render different ages across a
-    // minute boundary mid-page.
-    let now = now_unix();
-    let rows = filtered_sorted_rows_at(snapshot, config, query, now);
-    let total = rows.len();
-    let (page_rows, page) = paginate(rows, query.page);
-    let shown = page_rows.len();
-    let mut out = String::new();
+    let tab = query.tab.unwrap_or("queue");
+    let mut out = page_start(tab);
+    out.push_str("<h1>Update Dashboard</h1><nav aria-label=\"Dashboard\"><ol>");
+    let filters = escape_html(&query.to_query_string(query.page.max(1)));
+    for &(id, label) in DASHBOARD_TABS {
+        let href = format!("/{filters}&amp;tab={id}");
+        if id == tab {
+            out.push_str(&format!(
+                "<li><a href=\"{href}\" aria-current=\"page\"><strong>{label}</strong></a></li>"
+            ));
+        } else {
+            out.push_str(&format!("<li><a href=\"{href}\">{label}</a></li>"));
+        }
+    }
+    out.push_str("</ol></nav>");
     out.push_str(&format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>freshcrab queue</title>\n<style>{PAGE_STYLE}</style></head>\n<body>\n"
-    ));
-    out.push_str("<h1>freshcrab queue</h1>\n");
-    out.push_str("<p><a href=\"/activity\">Activity</a> &mdash; % rejected by us / % rejected to us over the last 30 days.</p>\n");
-    out.push_str(&format!(
-        "<p class=\"store-read\">Store-read snapshot as of {} &mdash; budget as of {} &mdash; {}.</p>\n",
-        escape_html(&format_cycle_time(&snapshot.snapshot_at.to_string())),
-        escape_html(&format_cycle_time(&panel.snapshot_at.to_string())),
+        "<p><small>Queue: {} · Budget: {}<br>Store-read snapshot: {}.</small></p>\n",
+        utc_time(&snapshot.snapshot_at.to_string()),
+        utc_time(&panel.snapshot_at.to_string()),
         STORE_READ_NOTE
     ));
+    let spent = panel.snapshot.spent_month.0;
+    let cap = panel.snapshot.month_caps.0;
+    out.push_str(&format!(
+        "<p>Monthly Tokens <strong>{} / {}</strong>",
+        grouped_tokens(spent),
+        format_cap_with(cap, grouped_tokens)
+    ));
+    if panel.degraded.is_some() {
+        out.push_str("<br><mark>Warning</mark> Budget observer degraded. Usage is unverified.");
+    } else if let Some(max) = cap.filter(|&n| n > 0) {
+        out.push_str(&format!(
+            "<progress aria-label=\"Monthly tokens used\" value=\"{}\" max=\"{max}\"></progress>",
+            spent.min(max)
+        ));
+    }
+    out.push_str("</p>");
+    if config.kill_switch {
+        out.push_str("<p><mark>Warning</mark> Kill switch is ON &mdash; the daemon is paused (kill_switch in config.yaml).</p>\n");
+    } else if panel.config_warning.is_some() {
+        // The config did not load, so the kill-switch state is
+        // unknown (defaults read false): say so where the banner
+        // would be, instead of silently hiding it.
+        out.push_str("<p><mark>Warning</mark> Kill switch state unknown &mdash; config unreadable, showing defaults (kill_switch in config.yaml).</p>\n");
+    }
+    if tab == "queue" {
+        out.push_str(&format!(
+            "<section id=\"queue\" aria-label=\"Queue\" data-page-size=\"{PAGE_SIZE}\">"
+        ));
+    } else {
+        out.push_str(&format!("<section id=\"{tab}\">"));
+    }
+    match tab {
+        "budget" => out.push_str(&render_budget_panel(panel)),
+        "cycle" => out.push_str(&render_cycle(cycle, poll, panel)),
+        "held" => out.push_str(&render_held_section(snapshot)),
+        "escalated" => out.push_str(&render_escalated_section(snapshot)),
+        "in-progress" => out.push_str(&render_in_progress_section(snapshot)),
+        "parked" => out.push_str(&render_parked_section(snapshot)),
+        "orphaned" => {
+            // An unreadable config makes the present set incomplete.
+            let present = if panel.config_warning.is_some() {
+                None
+            } else {
+                present
+            };
+            out.push_str(&render_orphaned_section(snapshot, present));
+        }
+        _ => render_queue(&mut out, snapshot, config, query),
+    }
+    out.push_str("</section>");
+    out.push_str(PAGE_END);
+    out
+}
+
+fn render_cycle(cycle: &CycleStatus, poll: Option<&PollSummary>, panel: &BudgetPanel) -> String {
+    let mut out = String::from("<h2>Cycle</h2><div id=\"cycle-state\">");
     // The daemon status, as-is: whether a cycle is running, when
     // the last one finished, and what its poll produced — an
     // empty queue is a state to display, not an error.
     match (cycle.in_progress, cycle.started_at, cycle.finished_at) {
         (true, Some(started), Some(finished)) => {
             out.push_str(&format!(
-                "<p class=\"store-read\">Cycle in progress since {} &mdash; last cycle finished at {}.</p>\n",
+                "<p>Cycle in progress since {} &mdash; last cycle finished at {}.</p>\n",
                 escape_html(&format_cycle_time(&started.to_string())),
                 escape_html(&format_cycle_time(&finished.to_string()))
             ));
         }
         (true, Some(started), None) => {
             out.push_str(&format!(
-                "<p class=\"store-read\">Cycle in progress since {}.</p>\n",
+                "<p>Cycle in progress since {}.</p>\n",
                 escape_html(&format_cycle_time(&started.to_string()))
             ));
         }
         (true, None, Some(finished)) => {
             out.push_str(&format!(
-                "<p class=\"store-read\">Cycle in progress &mdash; last cycle finished at {}.</p>\n",
+                "<p>Cycle in progress &mdash; last cycle finished at {}.</p>\n",
                 escape_html(&format_cycle_time(&finished.to_string()))
             ));
         }
         (true, None, None) => {
-            out.push_str("<p class=\"store-read\">Cycle in progress.</p>\n");
+            out.push_str("<p>Cycle in progress.</p>\n");
         }
         (false, _, Some(finished)) => {
             out.push_str(&format!(
-                "<p class=\"store-read\">Last cycle finished at {}.</p>\n",
+                "<p>Last cycle finished at {}.</p>\n",
                 escape_html(&format_cycle_time(&finished.to_string()))
             ));
         }
         (false, _, None) => {
-            out.push_str("<p class=\"store-read\">No cycle completed yet.</p>\n");
+            out.push_str("<p>No cycle completed yet.</p>\n");
         }
     }
+    out.push_str("</div><div id=\"poll-state\">");
     match poll {
         Some(poll) => {
             let forges = if poll.polled_forges == 1 {
@@ -2909,7 +3129,7 @@ fn render_dashboard(
                 format!("{} forges", poll.polled_forges)
             };
             out.push_str(&format!(
-                "<p class=\"store-read\">Last poll: {} items from {} ({} down, {} unconfigured, {} truncated, {} malformed); ingest: {} new, {} updated, {} skipped, {} out of scope, {} marked terminal.</p>\n",
+                "<p>Last poll: {} items from {} ({} down, {} unconfigured, {} truncated, {} malformed); ingest: {} new, {} updated, {} skipped, {} out of scope, {} marked terminal.</p>\n",
                 poll.items,
                 forges,
                 poll.skipped_down,
@@ -2924,28 +3144,52 @@ fn render_dashboard(
             ));
         }
         None => {
-            out.push_str("<p class=\"store-read\">No poll recorded for the last cycle.</p>\n");
+            out.push_str("<p>No poll recorded for the last cycle.</p>\n");
         }
     }
-    if config.kill_switch {
-        out.push_str("<p class=\"banner\">Kill switch is ON &mdash; the daemon is paused (kill_switch in config.yaml).</p>\n");
-    } else if panel.config_warning.is_some() {
-        // The config did not load, so the kill-switch state is
-        // unknown (defaults read false): say so where the banner
-        // would be, instead of silently hiding it.
-        out.push_str("<p class=\"banner\">Kill switch state unknown &mdash; config unreadable, showing defaults (kill_switch in config.yaml).</p>\n");
-    }
-    out.push_str("<form method=\"get\" action=\"/\">\n");
+    out.push_str("</div>");
+    out.push_str(&render_dispatch(panel));
+    out
+}
+
+fn render_queue(out: &mut String, snapshot: &QueueSnapshot, config: &Config, query: &ListQuery) {
+    let mut rows = dashboard_rows(snapshot, config, query, now_unix());
+    out.push_str("<h2>Update Queue</h2>");
+    out.push_str(&status_summary(&rows, query));
+    apply_status_and_sort(&mut rows, query);
+    let total = rows.len();
+    let (page_rows, page) = paginate(rows, query.page);
+    let shown = page_rows.len();
+
+    out.push_str(
+        "<form method=\"get\" action=\"/\" autocomplete=\"off\" aria-label=\"Filter queue\"><div class=\"grid\">\n",
+    );
+    out.push_str(&format!(
+        "<label>Search <input type=\"search\" spellcheck=\"false\" placeholder=\"Handle, title or author…\" name=\"q\" value=\"{}\"></label>\n",
+        escape_html(query.text.as_deref().unwrap_or(""))
+    ));
     out.push_str(&format!(
         "<label>Queue <select name=\"queue\">{}</select></label>\n",
         select_options(QUEUE_FILTER_VALUES, query.queue.as_deref())
     ));
+    out.push_str("</div><div class=\"grid\"><button type=\"submit\">Filter</button><a href=\"/\">Reset</a></div>\n");
+    let advanced = query.state.is_some()
+        || query.instance.is_some()
+        || query.kind.is_some()
+        || query.in_progress
+        || query.needs_human
+        || query.day.is_some()
+        || query.activity.is_some();
     out.push_str(&format!(
-        "<label>State <input name=\"state\" value=\"{}\"></label>\n",
+        "<details{}><summary>More Filters</summary><div class=\"grid\">",
+        if advanced { " open" } else { "" }
+    ));
+    out.push_str(&format!(
+        "<label>State <input spellcheck=\"false\" name=\"state\" value=\"{}\"></label>\n",
         escape_html(query.state.as_deref().unwrap_or(""))
     ));
     out.push_str(&format!(
-        "<label>Instance <input name=\"instance\" value=\"{}\"></label>\n",
+        "<label>Instance <input spellcheck=\"false\" name=\"instance\" value=\"{}\"></label>\n",
         escape_html(query.instance.as_deref().unwrap_or(""))
     ));
     out.push_str(&format!(
@@ -2953,45 +3197,67 @@ fn render_dashboard(
         select_options(KIND_FILTER_VALUES, query.kind.as_deref())
     ));
     out.push_str(&format!(
-        "<label>Search <input name=\"q\" value=\"{}\"></label>\n",
-        escape_html(query.text.as_deref().unwrap_or(""))
+        "</div><label><input type=\"checkbox\" name=\"progress\" value=\"1\"{}> Has Lock</label>\n",
+        if query.in_progress { " checked" } else { "" }
     ));
     out.push_str(&format!(
         "<label><input type=\"checkbox\" name=\"human\" value=\"1\"{}> Needs a human</label>\n",
         if query.needs_human { " checked" } else { "" }
     ));
     out.push_str(&format!(
-        "<label>Day <input type=\"date\" name=\"day\" value=\"{}\"></label>\n",
+        "<div class=\"grid\"><label>Day <input type=\"date\" name=\"day\" value=\"{}\"></label>\n",
         escape_html(query.day.map(day_key).as_deref().unwrap_or(""))
     ));
     out.push_str(&format!(
         "<label>Activity <select name=\"activity\">{}</select></label>\n",
         select_options(ACTIVITY_VALUES, query.activity.as_deref())
     ));
-    out.push_str("<button type=\"submit\">Filter</button>\n</form>\n");
-    out.push_str(&format!("<p>{shown} of {total} shown (page {page})</p>\n"));
-    out.push_str("<table><thead><tr><th>Handle</th><th>Title</th><th>Queue</th><th>State</th><th>Phase</th><th>Ask</th><th>Kind</th><th>Priority</th><th>Updated</th><th>Lock</th><th>Cooldown</th><th>Grace</th></tr></thead>\n<tbody>\n");
+    out.push_str("</div><button type=\"submit\">Apply Filters</button></details></form>\n");
+    out.push_str(&format!(
+        "<p>Queue rows as of <span id=\"queue-time\">{}</span></p>\n\
+         <p id=\"queue-count\" tabindex=\"-1\">{shown} of {total} shown (page {page})</p>\n",
+        utc_time(&snapshot.snapshot_at.to_string())
+    ));
+    out.push_str("<p><small>Scroll horizontally for more columns. Expand Updated for queue details.</small></p>\
+        <div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"Queue items\">\
+        <table class=\"striped\"><thead><tr><th>Handle</th><th>Version / Title</th><th>State</th><th>Phase / Ask</th><th>Updated</th></tr></thead>\n<tbody>\n");
     for row in &page_rows {
+        let key = escape_html(&row_href(row));
+        let age = escape_html(&row.age);
+        let version = match row.entry_index {
+            Some(index) => format!(
+                "<code translate=\"no\">{} <span>→</span> <b>{}</b></code>",
+                escape_html(&snapshot.entries[index].factory_version),
+                escape_html(&snapshot.entries[index].upstream_version)
+            ),
+            None => escape_html(&row.title),
+        };
         out.push_str(&format!(
-            "<tr><td><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}{}</td><td>{} ({})</td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
-            escape_html(&row_href(row)),
+            "<tr data-row-key=\"{key}\"><td translate=\"no\"><a href=\"{key}\">{}</a><br><small>{} {}</small></td>\
+             <td>{version}</td><td><strong>{}</strong>{}{}</td>\
+             <td>{}<br><small>{}</small></td>\
+             <td><details data-disclosure=\"queue-details\"><summary aria-label=\"{age} — time and queue details for {}\">{age}</summary>\
+             <dl><dt>Updated (UTC)</dt><dd>{}</dd><dt>Kind</dt><dd>{}</dd><dt>Priority</dt><dd>{}{}</dd>\
+             <dt>Lock</dt><dd>{}</dd><dt>Cooldown</dt><dd>{}</dd><dt>Grace</dt><dd>{}</dd></dl></details></td></tr>\n",
             escape_html(&row.handle),
-            escape_html(&row.title),
             escape_html(row.queue),
+            escape_html(&row.instance),
             escape_html(&row.state),
+            if row.lock_holder.is_some() { "<br><small>Has lock</small>" } else { "" },
+            if row.cooldown_expired { "<br><small>Cooldown expired</small>" } else { "" },
             escape_html(&phase_text(row)),
             escape_html(&ask_text(row)),
+            escape_html(&row.handle),
+            utc_time(&row.updated_at),
             escape_html(&row.kind),
             escape_html(row.priority.as_str()),
             if row.priority_overridden { " (override)" } else { "" },
-            escape_html(&format_cycle_time(&row.updated_at)),
-            escape_html(&row.age),
             escape_html(&lock_text(row)),
             escape_html(&cooldown_text(row)),
             escape_html(&remaining_text(row.grace_remaining_secs)),
         ));
     }
-    out.push_str("</tbody></table>\n");
+    out.push_str("</tbody></table></div>\n<div id=\"queue-empty\">");
     if page_rows.is_empty() {
         if total > 0 {
             out.push_str(&format!(
@@ -3001,7 +3267,7 @@ fn render_dashboard(
             out.push_str("<p>No items match these filters.</p>\n");
         }
     }
-    out.push_str("<p>");
+    out.push_str("</div><p id=\"queue-pages\">");
     if page > 1 {
         out.push_str(&format!(
             "<a href=\"/{}\">Previous</a> ",
@@ -3015,23 +3281,6 @@ fn render_dashboard(
         ));
     }
     out.push_str("</p>\n");
-    out.push_str(&render_budget_panel(panel));
-    out.push_str(&render_held_section(snapshot));
-    out.push_str(&render_escalated_section(snapshot));
-    out.push_str(&render_in_progress_section(snapshot));
-    out.push_str(&render_parked_section(snapshot));
-    // The orphaned section reads the present set: on an
-    // unreadable config it is partial (hosts known only via
-    // config are missing), so the section says unknown instead
-    // of listing false orphans.
-    let present = if panel.config_warning.is_some() {
-        None
-    } else {
-        present
-    };
-    out.push_str(&render_orphaned_section(snapshot, present));
-    out.push_str("</body></html>\n");
-    out
 }
 
 /// The item-page link for one row: entries link by package,
@@ -3136,10 +3385,12 @@ fn render_held_section(snapshot: &QueueSnapshot) -> String {
     }
     out.push_str("<ul>\n");
     for (entry, filing) in held {
-        let filing_json = serde_json::to_string(filing).unwrap_or_else(|_| "{}".to_string());
+        let filing_json = serde_json::to_string_pretty(filing).unwrap_or_else(|_| "{}".to_string());
         out.push_str(&format!(
-            "<li><a href=\"{}\">{}</a> &mdash; held, pending filing: <code>{}</code></li>\n",
+            "<li><a href=\"{}\">{}</a> &mdash; held, pending filing: \
+             <pre tabindex=\"0\" role=\"region\" aria-label=\"Pending filing for {}\" translate=\"no\">{}</pre></li>\n",
             escape_html(&item_href_updater(entry)),
+            escape_html(&entry.package),
             escape_html(&entry.package),
             escape_html(&filing_json),
         ));
@@ -3383,8 +3634,7 @@ impl BudgetPanel {
 /// Render the budget panel (§2.5) as HTML: the month and today
 /// lines, the pacing line, live reservations, the review-action
 /// caps with cap-reached marking, the daily SR cap, the degraded
-/// warning when the observer is degraded, and the last-cycle
-/// dispatch. The money wording mirrors `render_budget_section`
+/// warning when the observer is degraded. The money wording mirrors `render_budget_section`
 /// in status.rs, so the dashboard and `freshcrab status` can
 /// never disagree about the numbers.
 fn render_budget_panel(panel: &BudgetPanel) -> String {
@@ -3396,7 +3646,8 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
     ));
     let (spent_tokens, spent_micros) = snapshot.spent_month;
     let (token_cap, money_cap) = snapshot.month_caps;
-    let cap_tokens = format_cap_with(token_cap, |cap| cap.to_string());
+    let spent_tokens = grouped_tokens(spent_tokens);
+    let cap_tokens = format_cap_with(token_cap, grouped_tokens);
     let cap_money = format_cap_with(money_cap, format_micros);
     out.push_str(&format!(
         "<p>month {spent_tokens}/{cap_tokens} tokens, {}/{cap_money}</p>\n",
@@ -3404,7 +3655,8 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
     ));
     let (today_tokens, today_micros) = snapshot.spent_today;
     let (allowance_tokens, allowance_micros) = snapshot.daily_allowances;
-    let allowance_tokens = format_cap_with(allowance_tokens, |allowance| allowance.to_string());
+    let today_tokens = grouped_tokens(today_tokens);
+    let allowance_tokens = format_cap_with(allowance_tokens, grouped_tokens);
     let allowance_money = format_cap_with(allowance_micros, format_micros);
     out.push_str(&format!(
         "<p>today {today_tokens}/{allowance_tokens} tokens, {}/{allowance_money}</p>\n",
@@ -3412,7 +3664,7 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
     ));
     let (pacing_tokens, pacing_micros, days_remaining) = snapshot.pacing;
     if pacing_tokens.is_some() || pacing_micros.is_some() {
-        let pacing_tokens = format_cap_with(pacing_tokens, |remaining| remaining.to_string());
+        let pacing_tokens = format_cap_with(pacing_tokens, grouped_tokens);
         let pacing_money = format_cap_with(pacing_micros, format_micros);
         let days = if days_remaining == 1 {
             "1 day".to_string()
@@ -3428,7 +3680,8 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
         out.push_str("<p>live reservations: none</p>\n");
     } else {
         out.push_str(&format!(
-            "<p>live reservations: {reserved_tokens} tokens ({})</p>\n",
+            "<p>live reservations: {} tokens ({})</p>\n",
+            grouped_tokens(reserved_tokens),
             format_micros(reserved_micros)
         ));
     }
@@ -3446,8 +3699,8 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
                 escape_html(&row.step),
                 escape_html(&row.model),
                 escape_html(&row.backend),
-                row.input.saturating_add(row.output),
-                row.cache_read.saturating_add(row.cache_write),
+                grouped_tokens(row.input.saturating_add(row.output)),
+                grouped_tokens(row.cache_read.saturating_add(row.cache_write)),
                 format_micros(row.cost_micros),
             ));
         }
@@ -3462,8 +3715,8 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
                 escape_html(&row.step),
                 escape_html(&row.model),
                 escape_html(&row.backend),
-                row.input.saturating_add(row.output),
-                row.cache_read.saturating_add(row.cache_write),
+                grouped_tokens(row.input.saturating_add(row.output)),
+                grouped_tokens(row.cache_read.saturating_add(row.cache_write)),
                 format_micros(row.cost_micros),
             ));
         }
@@ -3506,16 +3759,21 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
     out.push_str(&format!("<p>Daily SR cap: {sr}</p>\n"));
     if let Some(degraded) = &panel.degraded {
         out.push_str(&format!(
-            "<p class=\"banner\">warning: budget ledger degraded: {}</p>\n",
+            "<p><mark>warning: budget ledger degraded: {}</mark></p>\n",
             escape_html(degraded)
         ));
     }
     if let Some(warning) = &panel.config_warning {
         out.push_str(&format!(
-            "<p class=\"banner\">warning: {}</p>\n",
+            "<p><mark>warning: {}</mark></p>\n",
             escape_html(warning)
         ));
     }
+    out
+}
+
+fn render_dispatch(panel: &BudgetPanel) -> String {
+    let mut out = String::new();
     match &panel.last_cycle {
         Some(dispatch) => {
             out.push_str(&format!(
@@ -3601,19 +3859,20 @@ fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
 /// forge link, and the full record as JSON, so every field is
 /// present. Values are store-read, labelled as such.
 fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> String {
-    let mut out = String::new();
-    out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>freshcrab item</title>\n<style>body{font-family:sans-serif;margin:1em;max-width:1200px}.store-read{color:#555}dt{font-weight:bold}dd{margin:0 0 4px 1em}</style></head>\n<body>\n");
-    out.push_str("<p><a href=\"/\">&larr; queue</a></p>\n");
+    let mut out = page_start("item");
     out.push_str(&format!(
-        "<p class=\"store-read\">Store-read snapshot as of {} &mdash; {}.</p>\n",
-        escape_html(&format_cycle_time(&snapshot.snapshot_at.to_string())),
+        "<p>Store-read snapshot as of {} &mdash; {}.</p>\n",
+        utc_time(&snapshot.snapshot_at.to_string()),
         STORE_READ_NOTE
     ));
     match item {
         Item::Updater(entry) => {
             let (priority, overridden) = config
                 .effective_priority_with_override(&entry.package, entry.kind.default_priority());
-            out.push_str(&format!("<h1>{}</h1>\n", escape_html(&entry.package)));
+            out.push_str(&format!(
+                "<h1 translate=\"no\">{}</h1>\n",
+                escape_html(&entry.package)
+            ));
             out.push_str("<dl>\n");
             item_field(
                 &mut out,
@@ -3667,9 +3926,9 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                 ));
             }
             let json = Response::pretty_json(entry);
-            out.push_str("<h2>Full record (store-read)</h2>\n<pre>");
+            out.push_str("<details><summary>Full record (store-read)</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
             out.push_str(&escape_html(&json));
-            out.push_str("</pre>\n");
+            out.push_str("</pre></details>\n");
         }
         Item::Reviewer(record) => {
             let default = if record.hotfix {
@@ -3680,7 +3939,7 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
             let (priority, overridden) =
                 config.effective_priority_with_override(&record.reference, default);
             out.push_str(&format!(
-                "<h1>{} {}</h1>\n",
+                "<h1 translate=\"no\">{} {}</h1>\n",
                 escape_html(&record.instance),
                 escape_html(&record.reference)
             ));
@@ -3754,12 +4013,12 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                 ));
             }
             let json = Response::pretty_json(record);
-            out.push_str("<h2>Full record (store-read)</h2>\n<pre>");
+            out.push_str("<details><summary>Full record (store-read)</summary>\n<pre tabindex=\"0\" role=\"region\" aria-label=\"Full record\" translate=\"no\">");
             out.push_str(&escape_html(&json));
-            out.push_str("</pre>\n");
+            out.push_str("</pre></details>\n");
         }
     }
-    out.push_str("</body></html>\n");
+    out.push_str(PAGE_END);
     out
 }
 
@@ -4343,7 +4602,10 @@ fn breakdown_table(title: &str, map: &BTreeMap<String, u64>) -> String {
     }
     let mut rows: Vec<(&String, &u64)> = map.iter().collect();
     rows.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
-    out.push_str("<table><thead><tr><th>Reason</th><th>Count</th></tr></thead>\n<tbody>\n");
+    out.push_str(&format!(
+        "<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"{}\"><table><thead><tr><th>Reason</th><th>Count</th></tr></thead>\n<tbody>\n",
+        escape_html(title)
+    ));
     for (name, count) in rows {
         out.push_str(&format!(
             "<tr><td>{}</td><td>{}</td></tr>\n",
@@ -4351,7 +4613,7 @@ fn breakdown_table(title: &str, map: &BTreeMap<String, u64>) -> String {
             count
         ));
     }
-    out.push_str("</tbody></table>\n");
+    out.push_str("</tbody></table></div>\n");
     out
 }
 
@@ -4370,12 +4632,12 @@ fn render_activity_graph(per_day: &[DayActivity]) -> String {
     if per_day.is_empty() {
         return "<p>No days in range.</p>\n".to_string();
     }
-    const WIDTH: f64 = 720.0;
-    const HEIGHT: f64 = 240.0;
-    const LEFT: f64 = 36.0;
+    const WIDTH: f64 = 480.0;
+    const HEIGHT: f64 = 184.0;
+    const LEFT: f64 = 80.0;
     const RIGHT: f64 = 8.0;
-    const TOP: f64 = 12.0;
-    const BOTTOM: f64 = 28.0;
+    const TOP: f64 = 22.0;
+    const BOTTOM: f64 = 40.0;
     let plot_w = WIDTH - LEFT - RIGHT;
     let plot_h = HEIGHT - TOP - BOTTOM;
     let n = per_day.len();
@@ -4389,71 +4651,104 @@ fn render_activity_graph(per_day: &[DayActivity]) -> String {
     let y = |pct: f64| -> f64 { TOP + (100.0 - pct.clamp(0.0, 100.0)) / 100.0 * plot_h };
     // One polyline per contiguous run of defined points; a
     // single defined day renders as a dot, not a line.
-    fn polyline(points: &[(f64, f64)], color: &str) -> String {
+    fn polyline(points: &[(f64, f64)], color: &str, dash: &str) -> String {
         match points {
             [] => String::new(),
-            [(x, y)] => format!("<circle cx=\"{x:.1}\" cy=\"{y:.1}\" r=\"3\" fill=\"{color}\"/>\n"),
-            _ => {
+            [(x, y)] => {
+                let shape = match dash {
+                    "none" => "<circle r=\"6\"/>",
+                    "10 5" => "<rect x=\"-4\" y=\"-4\" width=\"8\" height=\"8\"/>",
+                    _ => "<path d=\"M0 -3 3 0 0 3 -3 0Z\"/>",
+                };
+                format!("<g transform=\"translate({x:.1} {y:.1})\" fill=\"{color}\">{shape}</g>\n")
+            }
+            [first, .., last] => {
                 let pts: Vec<String> = points
                     .iter()
                     .map(|(x, y)| format!("{x:.1},{y:.1}"))
                     .collect();
                 format!(
-                    "<polyline points=\"{}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"2\"/>\n",
-                    pts.join(" ")
+                    "<polyline points=\"{}\" fill=\"none\" stroke=\"{color}\" stroke-width=\"3\" stroke-dasharray=\"{dash}\"/>\n{}{}",
+                    pts.join(" "),
+                    polyline(&[*first], color, dash),
+                    polyline(&[*last], color, dash)
                 )
             }
         }
     }
-    let mut out = String::new();
-    out.push_str(&format!(
-        "<svg width=\"{WIDTH}\" height=\"{HEIGHT}\" viewBox=\"0 0 {WIDTH} {HEIGHT}\" role=\"img\" aria-label=\"Per-day percentages\">\n"
-    ));
-    for pct in [0.0, 25.0, 50.0, 75.0, 100.0] {
-        let gy = y(pct);
-        out.push_str(&format!(
-            "<line x1=\"{LEFT}\" y1=\"{gy:.1}\" x2=\"{:.1}\" y2=\"{gy:.1}\" stroke=\"#ddd\"/>\n<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"10\" fill=\"#555\">{pct:.0}%</text>\n",
-            LEFT + plot_w,
-            LEFT - 4.0,
-            gy + 3.0
-        ));
-    }
-    let series: [(ActivitySeries, &str); 3] = [
-        (|d: &DayActivity| d.accepted_pct, "#2a7"),
-        (|d: &DayActivity| d.rejected_by_us_pct, "#c00"),
-        (|d: &DayActivity| d.rejected_to_us_pct, "#e80"),
+    // Separate plots keep coincident series visible, even on short runs.
+    let mut out = String::from(
+        "<p>Gaps mean unavailable.</p><div role=\"region\" aria-label=\"Daily percentage charts\">",
+    );
+    let series: [(ActivitySeries, &str, &str, &str); 3] = [
+        (
+            |d| d.accepted_pct,
+            "var(--pico-primary)",
+            "none",
+            "● Accepted (solid)",
+        ),
+        (
+            |d| d.rejected_by_us_pct,
+            "var(--pico-del-color)",
+            "10 5",
+            "■ Rejected by us (dashed)",
+        ),
+        (
+            |d| d.rejected_to_us_pct,
+            "var(--pico-contrast)",
+            "2 4",
+            "◆ Rejected to us (dotted)",
+        ),
     ];
-    for (get, color) in series {
+    for (get, color, dash, label) in series {
+        out.push_str(&format!(
+        "<h3>{label}</h3><svg width=\"100%\" fill=\"currentColor\" viewBox=\"0 0 {WIDTH} {HEIGHT}\" role=\"img\" aria-label=\"{label}. See daily table for values.\">\n"
+    ));
+        for pct in [0.0, 25.0, 50.0, 75.0, 100.0] {
+            let gy = y(pct);
+            out.push_str(&format!(
+            "<line x1=\"{LEFT}\" y1=\"{gy:.1}\" x2=\"{:.1}\" y2=\"{gy:.1}\" stroke=\"var(--pico-muted-border-color)\"/>\n",
+            LEFT + plot_w,
+        ));
+        }
         let mut run: Vec<(f64, f64)> = Vec::new();
         for (i, day) in per_day.iter().enumerate() {
             match get(day) {
                 Some(pct) => run.push((x(i), y(pct))),
                 None => {
-                    out.push_str(&polyline(&run, color));
+                    out.push_str(&polyline(&run, color, dash));
                     run.clear();
                 }
             }
         }
-        out.push_str(&polyline(&run, color));
-    }
-    if let Some(first) = per_day.first() {
-        out.push_str(&format!(
-            "<text x=\"{LEFT}\" y=\"{:.1}\" font-size=\"10\" fill=\"#555\">{}</text>\n",
-            HEIGHT - 8.0,
-            escape_html(&first.date)
-        ));
-    }
-    if n > 1 {
-        if let Some(last) = per_day.last() {
+        out.push_str(&polyline(&run, color, dash));
+        if let Some(first) = per_day.first() {
             out.push_str(&format!(
-                "<text x=\"{:.1}\" y=\"{:.1}\" font-size=\"10\" fill=\"#555\" text-anchor=\"end\">{}</text>\n",
-                LEFT + plot_w,
+                "<text x=\"{LEFT}\" y=\"{:.1}\">{}</text>\n",
                 HEIGHT - 8.0,
-                escape_html(&last.date)
+                escape_html(&first.date)
             ));
         }
+        if n > 1 {
+            if let Some(last) = per_day.last() {
+                out.push_str(&format!(
+                    "<text x=\"{:.1}\" y=\"{:.1}\" text-anchor=\"end\">{}</text>\n",
+                    LEFT + plot_w,
+                    HEIGHT - 8.0,
+                    escape_html(&last.date)
+                ));
+            }
+        }
+        for pct in [0.0, 25.0, 50.0, 75.0, 100.0] {
+            out.push_str(&format!(
+                "<text x=\"{}\" y=\"{:.1}\" text-anchor=\"end\">{pct:.0}%</text>",
+                LEFT - 10.0,
+                y(pct) + 4.0
+            ));
+        }
+        out.push_str("</svg>\n");
     }
-    out.push_str("</svg>\n");
+    out.push_str("</div>");
     out
 }
 
@@ -4493,22 +4788,21 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
     } else {
         format!("{} days ({} to {})", stats.days, stats.from, stats.to)
     };
-    let mut out = String::new();
-    out.push_str(&format!(
-        "<!DOCTYPE html>\n<html lang=\"en\">\n<head><meta charset=\"utf-8\"><title>freshcrab activity</title>\n<style>{PAGE_STYLE}</style></head>\n<body>\n"
-    ));
+    let mut out = page_start("activity");
     out.push_str(&format!(
         "<h1>Activity &mdash; {}</h1>\n",
         escape_html(&range_label)
     ));
     out.push_str(&format!(
-        "<p class=\"store-read\">Store-read snapshot as of {} &mdash; {}.</p>\n",
-        escape_html(&format_cycle_time(&snapshot.snapshot_at.to_string())),
+        "<p>Store-read snapshot as of {} &mdash; {}.</p>\n",
+        utc_time(&snapshot.snapshot_at.to_string()),
         STORE_READ_NOTE
     ));
     out.push_str("<p>[<a href=\"/activity?range=7\">7d</a>] [<a href=\"/activity?range=30\">30d</a>] [<a href=\"/activity?range=90\">90d</a>]</p>\n");
     let (link_from, link_to) = activity_link_range(query, &stats);
-    out.push_str("<form method=\"get\" action=\"/activity\">\n");
+    out.push_str(
+        "<form method=\"get\" action=\"/activity\" autocomplete=\"off\"><div class=\"grid\">\n",
+    );
     out.push_str(&format!(
         "<label>From <input type=\"date\" name=\"from\" value=\"{}\"></label>\n",
         escape_html(link_from.as_deref().unwrap_or(""))
@@ -4517,16 +4811,18 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
         "<label>To <input type=\"date\" name=\"to\" value=\"{}\"></label>\n",
         escape_html(link_to.as_deref().unwrap_or(""))
     ));
-    out.push_str("<button type=\"submit\">Show</button>\n</form>\n");
+    out.push_str("</div><button type=\"submit\">Show</button>\n</form>\n");
+    let rejection_rate = |part, total| {
+        pct_or_none(part, total).map_or_else(
+            || "unavailable".to_string(),
+            |rate| format!("{rate:.1}% ({part} of {total})"),
+        )
+    };
     out.push_str(&format!(
-        "<p>Reviewed {} &nbsp; Rejected by us {:.1}% ({} of {}) &nbsp; Rejected to us {:.1}% ({} of {})</p>\n",
+        "<p>Reviewed {} &nbsp; Rejected by us {} &nbsp; Rejected to us {}</p>\n",
         stats.reviewed,
-        stats.rejected_by_us_pct,
-        stats.rejected_by_us,
-        stats.reviewed,
-        stats.rejected_to_us_pct,
-        stats.rejected_to_us,
-        stats.forwards_decided
+        rejection_rate(stats.rejected_by_us, stats.reviewed),
+        rejection_rate(stats.rejected_to_us, stats.forwards_decided)
     ));
     out.push_str(&format!(
         "<p>Escalated {} &nbsp; SRs filed {} &nbsp; Forwards decided {} &nbsp; Cooldowns expired {}</p>\n",
@@ -4569,24 +4865,25 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
         "Escalations by reason",
         &stats.escalations_by_reason,
     ));
-    out.push_str("<h2>Per day</h2>\n");
-    out.push_str("<table><thead><tr><th>Date</th><th>Reviewed</th><th>Req-changes</th><th>Human</th><th>Forwards</th><th>Declined to us</th></tr></thead>\n<tbody>\n");
+    out.push_str("<h2>Per-day %</h2>\n");
+    out.push_str(&render_activity_graph(&stats.per_day));
+    out.push_str("<h2>Per day</h2><p>Gaps and dashes mean unavailable. Scroll the table horizontally for all columns.</p>\n");
+    out.push_str("<div class=\"overflow-auto\" tabindex=\"0\" role=\"region\" aria-label=\"Daily activity and percentages\"><table><thead><tr><th>Date</th><th>Reviewed</th><th>Req-changes</th><th>Human</th><th>Forwards</th><th>Declined to us</th><th>Accepted</th><th>Rejected by us</th><th>Rejected to us</th></tr></thead>\n<tbody>\n");
+    let pct = |value: Option<f64>| value.map_or_else(|| "—".to_string(), |v| format!("{v:.1}%"));
     for day in &stats.per_day {
         out.push_str(&format!(
-            "<tr><td>{}</td><td><a href=\"/?day={}&activity=reviewed\">{}</a></td><td><a href=\"/?day={}&activity=req-changes\">{}</a></td><td><a href=\"/?day={}&activity=human\">{}</a></td><td><a href=\"/?day={}&activity=forwards\">{}</a></td><td><a href=\"/?day={}&activity=declined-to-us\">{}</a></td></tr>\n",
+            "<tr><th scope=\"row\">{}</th><td><a href=\"/?day={}&activity=reviewed\">{}</a></td><td><a href=\"/?day={}&activity=req-changes\">{}</a></td><td><a href=\"/?day={}&activity=human\">{}</a></td><td><a href=\"/?day={}&activity=forwards\">{}</a></td><td><a href=\"/?day={}&activity=declined-to-us\">{}</a></td><td>{}</td><td>{}</td><td>{}</td></tr>\n",
             escape_html(&day.date),
             day.date, day.reviewed,
             day.date, day.req_changes,
             day.date, day.human,
             day.date, day.forwards,
-            day.date, day.declined_to_us
+            day.date, day.declined_to_us,
+            pct(day.accepted_pct), pct(day.rejected_by_us_pct), pct(day.rejected_to_us_pct)
         ));
     }
-    out.push_str("</tbody></table>\n");
-    out.push_str("<h2>Per-day %</h2>\n");
-    out.push_str(&render_activity_graph(&stats.per_day));
-    out.push_str("<p><span style=\"display:inline-block;width:12px;height:3px;background:#2a7\"></span> % accepted &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#c00\"></span> % rejected by us &nbsp; <span style=\"display:inline-block;width:12px;height:3px;background:#e80\"></span> % rejected to us</p>\n");
-    out.push_str("<p class=\"store-read\">Terminal reviews older than 90 days are pruned; counts cover recorded forward declines only.</p>\n");
+    out.push_str("</tbody></table></div>\n");
+    out.push_str("<p>Terminal reviews older than 90 days are pruned; counts cover recorded forward declines only.</p>\n");
     let json_query = match (&link_from, &link_to) {
         (Some(from), Some(to)) => format!("from={from}&to={to}"),
         (Some(from), None) => format!("from={from}"),
@@ -4598,7 +4895,7 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
     out.push_str(&format!(
         "<p><a href=\"/\">back to the queue</a> &middot; <a href=\"/api/activity?{json_query}\">JSON</a></p>\n",
     ));
-    out.push_str("</body>\n</html>\n");
+    out.push_str(PAGE_END);
     out
 }
 
@@ -5400,6 +5697,88 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_uses_relative_ages_until_a_month_and_groups_token_counts() {
+        let now = 1_700_000_000;
+        assert_eq!(age_text("1699999940", now), "1m ago");
+        assert_eq!(age_text("300", now), "1970-01-01");
+        assert_eq!(utc_time("<bad>"), "&lt;bad&gt;");
+        assert_eq!(grouped_tokens(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn summary_counts_before_pagination_and_keeps_non_status_filters() {
+        let mut snapshot = canned_snapshot();
+        for i in 0..101 {
+            snapshot
+                .entries
+                .push(test_entry(&format!("pkg-{i}"), UpdateKind::Routine));
+        }
+        let config = canned_config();
+        let html = route_test(&get("/?q=pkg-&state=pending"), &snapshot, &config).body;
+        assert!(html.contains("Pending</span> <strong>101</strong>"));
+        assert!(html.contains("100 of 101 shown (page 1)"));
+        assert_eq!(html.matches("<tr data-row-key=").count(), 100);
+        assert!(html.contains("q=pkg%2D&amp;progress=1&amp;page=1"));
+        assert!(html.contains("state=pending&amp;q=pkg%2D&amp;page=2"));
+        let locked = route_test(&get("/?progress=1"), &snapshot, &config).body;
+        assert!(locked.contains("Has Lock</span> <strong>1</strong>"));
+        assert!(locked.contains("<br><small>Has lock</small>"));
+        assert!(locked.contains("1 of 1 shown (page 1)"));
+        assert!(locked.contains("time and queue details for obs:5"));
+        assert!(locked.contains("name=\"progress\" value=\"1\" checked"));
+        let filters = route_test(
+            &get("/?queue=reviewer&kind=hotfix&activity=human&human=1"),
+            &snapshot,
+            &config,
+        )
+        .body;
+        for value in ["reviewer", "hotfix", "human"] {
+            assert!(filters.contains(&format!("<option value=\"{value}\" selected>")));
+        }
+        assert!(filters.contains("name=\"human\" value=\"1\" checked"));
+        assert!(filters.contains("<details open>"));
+        let api = route_test(&get("/api/queue?progress=1"), &snapshot, &config);
+        let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+        assert_eq!(data["total"], 116);
+        assert!(data["rows"][0].get("entry_index").is_none());
+    }
+
+    #[test]
+    fn dashboard_pages_keep_escaped_details_and_empty_states() {
+        let mut snapshot = canned_snapshot();
+        snapshot.entries[0].package = "<a&".repeat(150);
+        let config = canned_config();
+        let item = render_item(&snapshot, &config, Item::Updater(&snapshot.entries[0]));
+        let queue = route_test(&get("/"), &snapshot, &config).body;
+        for html in [&item, &queue] {
+            assert!(html.contains(&"&lt;a&amp;".repeat(150)));
+            assert!(html.contains("href=\"#main\""));
+            assert!(html.contains("width=device-width"));
+        }
+        assert!(item.contains("<summary>Full record (store-read)</summary>"));
+        assert!(queue.contains("aria-label=\"Filter by status\""));
+        assert!(queue.contains("Updated (UTC)"));
+        snapshot.entries.clear();
+        snapshot.reviews.clear();
+        let empty = route_test(&get("/"), &snapshot, &config).body;
+        assert!(empty.contains("All Updates</span> <strong>0</strong>"));
+        assert!(empty.contains("No items match these filters."));
+        let activity = route_test(&get("/activity?range=90"), &snapshot, &config).body;
+        assert!(activity.contains("aria-label=\"Daily activity and percentages\""));
+        assert!(activity.contains("Rejected by us unavailable"));
+        assert!(activity.contains("Rejected to us unavailable"));
+        assert!(!activity.contains("(0 of 0)"));
+        let api = route_test(&get("/api/activity?range=90"), &snapshot, &config);
+        let data: serde_json::Value = serde_json::from_str(&api.body).unwrap();
+        assert_eq!(data["rejected_by_us_pct"], 0.0);
+        assert_eq!(data["rejected_to_us_pct"], 0.0);
+        assert_eq!(
+            activity.matches("<td>—</td><td>—</td><td>—</td>").count(),
+            90
+        );
+    }
+
+    #[test]
     fn pagination_discloses_the_cut_at_100_rows() {
         let mut snapshot = canned_snapshot();
         for i in 0..150 {
@@ -5432,58 +5811,104 @@ mod tests {
             &CycleStatus::default(),
             None,
         );
-        assert!(html.contains("<td>expired</td>"), "got: {html}");
+        assert!(
+            html.contains("<dt>Cooldown</dt><dd>expired</dd>"),
+            "got: {html}"
+        );
     }
 
     #[test]
-    fn dashboard_labels_store_read_and_renders_sections() {
+    fn queue_identity_survives_filtering_and_distinguishes_instances() {
+        let mut snapshot = canned_snapshot();
+        let mut other = snapshot.entries[0].clone();
+        other.instance = "other&host".into();
+        snapshot.entries.push(other);
+        let config = canned_config();
+        let key = "data-row-key=\"/item?kind=updater&amp;package=alpha&amp;instance=other%26host\"";
+        for path in ["/", "/?instance=other%26host"] {
+            let html = route_test(&get(path), &snapshot, &config).body;
+            assert_eq!(html.matches(key).count(), 1);
+            let row = html
+                .split_once(key)
+                .unwrap()
+                .1
+                .split_once("</tr>")
+                .unwrap()
+                .0;
+            assert_eq!(row.matches("<td").count(), 5);
+            assert!(row.contains("<details data-disclosure=\"queue-details\"><summary"));
+        }
+    }
+
+    #[test]
+    fn dashboard_tabs_are_shareable_and_only_render_the_selected_section() {
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let present = HashSet::from(["default".to_string()]);
-        let html = render_dashboard(
+        for (tab, text) in [
+            ("queue", "15 of 15 shown (page 1)"),
+            ("budget", "Budget — 2026-12"),
+            (
+                "cycle",
+                "obs/default: 2 dispatched, 1 skipped, 0 cap-stopped",
+            ),
+            ("held", "Held filings (store-read): 1"),
+            ("escalated", "Escalated (store-read): 2"),
+            ("in-progress", "In progress (store-read): 1"),
+            ("parked", "Parked (store-read): 1"),
+            (
+                "orphaned",
+                "Orphaned (store-read): 1 orphaned on 1 missing instance(s)",
+            ),
+        ] {
+            let query = ListQuery::from_dashboard(&[("tab".into(), tab.into())]);
+            let html = render_dashboard(
+                &snapshot,
+                &canned_panel(&snapshot, &config),
+                &config,
+                &query,
+                Some(&HashSet::from(["default".into()])),
+                &CycleStatus::default(),
+                None,
+            );
+            assert!(html.contains(text), "missing {text}");
+            assert!(html.contains("Store-read snapshot:"));
+            assert!(html.contains("values reflect the last poll"));
+            assert_eq!(html.matches("aria-current=\"page\"").count(), 1);
+            assert!(html.contains(&format!("tab={tab}\" aria-current=\"page\"")));
+            assert!(html.contains(&format!("<section id=\"{tab}\"")));
+            for hook in ["queue-time", "queue-count", "queue-empty", "queue-pages"] {
+                assert_eq!(
+                    html.matches(&format!("id=\"{hook}\"")).count(),
+                    usize::from(tab == "queue")
+                );
+            }
+            for hook in ["cycle", "cycle-state", "poll-state"] {
+                assert_eq!(
+                    html.matches(&format!("id=\"{hook}\"")).count(),
+                    usize::from(tab == "cycle")
+                );
+            }
+            if tab == "cycle" {
+                assert!(html.contains("<div id=\"cycle-state\"><p>"));
+                assert!(html.contains("</div><div id=\"poll-state\"><p>"));
+                assert!(html.contains("</div><h2>Last cycle dispatch"));
+            }
+            assert_eq!(html.contains("Filter queue"), tab == "queue");
+            assert_eq!(
+                html.contains("Last cycle dispatch (store-read)"),
+                tab == "cycle"
+            );
+        }
+        let html = route_test(
+            &get("/?tab=budget&q=a%26b&progress=1&page=3"),
             &snapshot,
-            &canned_panel(&snapshot, &config),
             &config,
-            &ListQuery::default(),
-            Some(&present),
-            &CycleStatus::default(),
-            None,
-        );
-        assert!(html.contains("Store-read snapshot as of"), "got: {html}");
-        assert!(html.contains("values reflect the last poll"), "got: {html}");
-        assert!(html.contains("15 of 15 shown (page 1)"), "got: {html}");
-        assert!(
-            html.contains("<h2>Held filings (store-read): 1</h2>"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("<h2>Escalated (store-read): 2</h2>"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("<h2>In progress (store-read): 1</h2>"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("<h2>Parked (store-read): 1</h2>"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("<h2>Orphaned (store-read): 1 orphaned on 1 missing instance(s)</h2>"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("Last cycle dispatch (store-read)"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("obs/default: 2 dispatched, 1 skipped, 0 cap-stopped"),
-            "got: {html}"
-        );
-        assert!(
-            html.contains("/item?kind=updater&amp;package=alpha&amp;instance="),
-            "got: {html}"
-        );
+        )
+        .body;
+        assert!(html.contains("/?q=a%26b&amp;progress=1&amp;page=3&amp;tab=queue"));
+        let html = route_test(&get("/?tab=unknown"), &snapshot, &config).body;
+        assert!(html.contains("<section id=\"queue\" aria-label=\"Queue\" data-page-size=\"100\">"));
+        assert!(html.contains("/item?kind=updater&amp;package=alpha&amp;instance="));
     }
 
     #[test]
@@ -5530,13 +5955,13 @@ mod tests {
         );
         let age_of = |handle: &str| -> String {
             let row = html
-                .split("<tr>")
+                .split("<tr data-row-key=")
                 .find(|row| row.contains(&format!(">{handle}</a>")))
                 .unwrap_or_else(|| panic!("no row for {handle}"));
-            row.split(" ago)")
+            row.split("</summary>")
                 .next()
-                .and_then(|before| before.rsplit('(').next())
-                .map(|duration| format!("{duration} ago"))
+                .and_then(|before| before.rsplit('>').next())
+                .map(String::from)
                 .unwrap_or_else(|| panic!("no age in row for {handle}"))
         };
         assert_eq!(age_of("one"), "59s ago");
@@ -5576,18 +6001,19 @@ mod tests {
     fn budget_panel_pins_rendered_values() {
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let html = render_budget_panel(&canned_panel(&snapshot, &config));
+        let panel = canned_panel(&snapshot, &config);
+        let html = render_budget_panel(&panel);
         assert!(html.contains("<h2>Budget — 2026-12</h2>"), "got: {html}");
         assert!(
-            html.contains("month 1000/100000 tokens, $2.00/$50.00"),
+            html.contains("month 1,000/100,000 tokens, $2.00/$50.00"),
             "got: {html}"
         );
         assert!(
-            html.contains("today 100/5000 tokens, $0.20/$2.50"),
+            html.contains("today 100/5,000 tokens, $0.20/$2.50"),
             "got: {html}"
         );
         assert!(
-            html.contains("pacing 99000 tokens ($48.00) over 20 days remaining"),
+            html.contains("pacing 99,000 tokens ($48.00) over 20 days remaining"),
             "got: {html}"
         );
         assert!(html.contains("live reservations: none"), "got: {html}");
@@ -5614,6 +6040,8 @@ mod tests {
             html.contains("Daily SR cap: 0 filed today / 10"),
             "got: {html}"
         );
+        assert!(!html.contains("budget ledger degraded"), "got: {html}");
+        let html = render_dispatch(&panel);
         assert!(
             html.contains("Last cycle dispatch (store-read)"),
             "got: {html}"
@@ -5622,7 +6050,6 @@ mod tests {
             html.contains("obs/default: 2 dispatched, 1 skipped, 0 cap-stopped"),
             "got: {html}"
         );
-        assert!(!html.contains("budget ledger degraded"), "got: {html}");
     }
 
     #[test]
@@ -5698,7 +6125,7 @@ mod tests {
                 counts.cap_stopped = 3;
             }
         }
-        let html = render_budget_panel(&canned_panel(&snapshot, &config));
+        let html = render_dispatch(&canned_panel(&snapshot, &config));
         assert!(
             html.contains("obs/default: 2 dispatched, 1 skipped, 3 cap-stopped"),
             "got: {html}"
@@ -5789,7 +6216,7 @@ mod tests {
         let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
         let html = render_budget_panel(&panel);
         assert!(
-            html.contains("month 1000/unlimited tokens, $2.00/unlimited"),
+            html.contains("month 1,000/unlimited tokens, $2.00/unlimited"),
             "got: {html}"
         );
         assert!(
@@ -5822,12 +6249,14 @@ mod tests {
         assert!(
             response
                 .body
-                .contains("Store-read snapshot as of 2023-11-14T22:15:00Z"),
+                .contains("Queue: <time datetime=\"2023-11-14T22:15:00Z\">"),
             "got: {}",
             response.body
         );
         assert!(
-            response.body.contains("budget as of 2023-11-14T22:13:20Z"),
+            response
+                .body
+                .contains("Budget: <time datetime=\"2023-11-14T22:13:20Z\">"),
             "got: {}",
             response.body
         );
@@ -5869,7 +6298,7 @@ mod tests {
     fn dashboard_shows_the_budget_panel() {
         let snapshot = canned_snapshot();
         let config = canned_config();
-        let response = route_test(&get("/"), &snapshot, &config);
+        let response = route_test(&get("/?tab=budget"), &snapshot, &config);
         assert_eq!(response.status, 200);
         assert!(
             response.body.contains("<h2>Budget — 2026-12</h2>"),
@@ -5879,7 +6308,7 @@ mod tests {
         assert!(
             response
                 .body
-                .contains("pacing 99000 tokens ($48.00) over 20 days remaining"),
+                .contains("pacing 99,000 tokens ($48.00) over 20 days remaining"),
             "got: {}",
             response.body
         );
@@ -5915,7 +6344,10 @@ mod tests {
             &snapshot,
             &panel,
             &config,
-            &ListQuery::default(),
+            &ListQuery {
+                tab: Some("orphaned"),
+                ..Default::default()
+            },
             Some(&present),
             &CycleStatus::default(),
             None,
@@ -5932,7 +6364,10 @@ mod tests {
             &snapshot,
             &panel,
             &config,
-            &ListQuery::default(),
+            &ListQuery {
+                tab: Some("orphaned"),
+                ..Default::default()
+            },
             Some(&present),
             &CycleStatus::default(),
             None,
@@ -5986,7 +6421,10 @@ mod tests {
             &snapshot,
             &canned_panel(&snapshot, &config),
             &config,
-            &ListQuery::default(),
+            &ListQuery {
+                tab: Some("orphaned"),
+                ..Default::default()
+            },
             None,
             &CycleStatus::default(),
             None,
@@ -8056,7 +8494,7 @@ mod tests {
         let config = canned_config();
         let response = route_test(&get("/"), &snapshot, &config);
         assert_eq!(response.status, 200);
-        assert!(response.body.contains("<th>Ask</th>"));
+        assert!(response.body.contains(">Phase / Ask</th>"));
         assert!(response.body.contains("which path?"));
     }
 
@@ -8315,7 +8753,10 @@ mod tests {
             &snapshot,
             &canned_panel(&snapshot, &config),
             &config,
-            &ListQuery::default(),
+            &ListQuery {
+                tab: Some("cycle"),
+                ..Default::default()
+            },
             None,
             &CycleStatus {
                 in_progress: true,
@@ -8324,6 +8765,7 @@ mod tests {
             },
             Some(&poll),
         );
+        let html = html.split("<script>").next().unwrap();
         assert!(html.contains("Cycle in progress since"), "got: {html}");
         assert!(html.contains("last cycle finished at"), "got: {html}");
         assert!(
@@ -8336,7 +8778,10 @@ mod tests {
             &snapshot,
             &canned_panel(&snapshot, &config),
             &config,
-            &ListQuery::default(),
+            &ListQuery {
+                tab: Some("cycle"),
+                ..Default::default()
+            },
             None,
             &CycleStatus {
                 in_progress: true,
@@ -8345,6 +8790,7 @@ mod tests {
             },
             Some(&poll),
         );
+        let html = html.split("<script>").next().unwrap();
         assert!(html.contains("Cycle in progress"), "got: {html}");
         assert!(html.contains("last cycle finished at"), "got: {html}");
         // Running with no previous cycle: no finish line at all.
@@ -8352,7 +8798,10 @@ mod tests {
             &snapshot,
             &canned_panel(&snapshot, &config),
             &config,
-            &ListQuery::default(),
+            &ListQuery {
+                tab: Some("cycle"),
+                ..Default::default()
+            },
             None,
             &CycleStatus {
                 in_progress: true,
@@ -8361,6 +8810,7 @@ mod tests {
             },
             Some(&poll),
         );
+        let html = html.split("<script>").next().unwrap();
         assert!(html.contains("Cycle in progress since"), "got: {html}");
         assert!(!html.contains("cycle finished at"), "got: {html}");
         assert!(html.contains("1 malformed"), "got: {html}");
@@ -8368,11 +8818,15 @@ mod tests {
             &snapshot,
             &canned_panel(&snapshot, &config),
             &config,
-            &ListQuery::default(),
+            &ListQuery {
+                tab: Some("cycle"),
+                ..Default::default()
+            },
             None,
             &CycleStatus::default(),
             None,
         );
+        let html = html.split("<script>").next().unwrap();
         assert!(html.contains("No cycle completed yet."), "got: {html}");
         assert!(
             html.contains("No poll recorded for the last cycle."),
@@ -8446,13 +8900,14 @@ mod tests {
             "got: {}",
             sanitize_for_log(&response)
         );
+        let cycle = http_get("GET /?tab=cycle HTTP/1.1\r\nHost: localhost\r\n\r\n");
         assert!(
-            response.contains("Cycle in progress since"),
+            cycle.contains("Cycle in progress since"),
             "got: {}",
             sanitize_for_log(&response)
         );
         assert!(
-            response.contains("Last poll: 7 items from 1 forge"),
+            cycle.contains("Last poll: 7 items from 1 forge"),
             "got: {}",
             sanitize_for_log(&response)
         );
@@ -8932,7 +9387,7 @@ mod tests {
             sanitize_for_log(&response)
         );
         assert!(
-            response.contains("Store-read snapshot as of"),
+            response.contains("Store-read snapshot:"),
             "got: {}",
             sanitize_for_log(&response)
         );
@@ -9924,14 +10379,32 @@ mod tests {
         let stats = activity_stats(&snapshot, day0 - 2 * DAY_SECS, day0 + DAY_SECS, now);
         let svg = render_activity_graph(&stats.per_day);
         assert!(svg.contains("<svg"));
-        assert!(svg.contains("stroke=\"#2a7\""));
-        assert!(svg.contains("stroke=\"#c00\""));
+        assert_eq!(svg.matches("role=\"img\"").count(), 3);
+        assert_eq!(svg.matches("<svg width=\"100%\"").count(), 3);
+        assert!(svg.contains("stroke-dasharray=\"none\""));
+        assert!(svg.contains("stroke-dasharray=\"10 5\""));
         // % rejected to us is undefined on day 1 (no forward
-        // decided), so its line breaks: two dots, no polyline
-        // in orange.
+        // decided), so its line breaks into two isolated diamonds.
         assert_eq!(svg.matches("<polyline").count(), 2);
-        assert_eq!(svg.matches("<circle").count(), 2);
-        assert!(svg.contains("fill=\"#e80\""));
+        assert_eq!(
+            svg.matches("fill=\"var(--pico-contrast)\"><path").count(),
+            2
+        );
+    }
+
+    #[test]
+    fn activity_page_rounds_daily_percentages() {
+        let now = now_unix();
+        let mut snapshot = canned_activity_snapshot(now);
+        let mut record = test_record("obs:105", "default");
+        record.action_history = vec![
+            activity_action("accept", now),
+            activity_action("accept", now),
+            activity_action("request-changes", now),
+        ];
+        snapshot.reviews = vec![record];
+        let html = route_test(&get("/activity"), &snapshot, &canned_config()).body;
+        assert!(html.contains("<td>66.7%</td><td>33.3%</td>"));
     }
 
     #[test]
@@ -9951,6 +10424,10 @@ mod tests {
         // 5 reviewed / 3 rejected, not the 3-day totals.
         assert!(page.body.contains("Rejected by us 60.0% (3 of 5)"));
         assert!(page.body.contains("Rejected to us 50.0% (1 of 2)"));
+        assert!(page
+            .body
+            .contains("<td>100.0%</td><td>0.0%</td><td>0.0%</td>"));
+        assert!(page.body.contains("<td>50.0%</td><td>50.0%</td><td>—</td>"));
         assert!(page.body.contains("<svg"));
         assert!(page.body.contains("Per-day %"));
         let api = route_test(&get("/api/activity"), &snapshot, &config);
