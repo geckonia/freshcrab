@@ -932,7 +932,9 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
             format!("freshcrab: hotfix-priority item {reference} arrived")
         }
         NotifyEvent::BlockedEscalated { reason, .. } => {
-            format!("freshcrab: {reference} escalated — {}", esc(reason))
+            // Keep the original dedup key, including for replayed events.
+            let public = crate::worker::public_escalation_reason(reason);
+            format!("freshcrab: {reference} escalated — {}", esc(public))
         }
         NotifyEvent::HygieneCandidate { .. } => {
             format!("freshcrab: hygiene candidate {reference} — qualified for removal")
@@ -956,12 +958,15 @@ fn format_message_for(event: &NotifyEvent, slack: bool) -> String {
         NotifyEvent::BlockedEscalated { ask, options, .. } => {
             let mut lines = String::new();
             if let Some(ask) = ask {
-                lines.push_str(&format!("\nAsk: {}", esc(ask)));
+                lines.push_str(&format!(
+                    "\nAsk: {}",
+                    esc(crate::worker::public_escalation_reason(ask))
+                ));
             }
             if !options.is_empty() {
                 let joined = options
                     .iter()
-                    .map(|option| esc(option))
+                    .map(|option| esc(crate::worker::public_escalation_reason(option)))
                     .collect::<Vec<_>>()
                     .join(" | ");
                 lines.push_str(&format!("\nOptions: {joined}"));
@@ -2500,6 +2505,7 @@ mod tests {
             graduation_decision: None,
             gate_stamp: None,
             ocr_verdict: None,
+            blocked_ocr: None,
             pending_filing: None,
             testing: false,
             testing_graduation_streak: 0,
@@ -3169,6 +3175,44 @@ mod tests {
             slack.lines().last().unwrap().starts_with("https://"),
             "slack message was: {slack}"
         );
+    }
+
+    #[test]
+    fn review_escalation_withholds_legacy_ocr_details_in_both_payloads() {
+        let record = ReviewRecord::new("obs:123", "default", "obs", "t", "a", None);
+        let event = NotifyEvent::blocked_escalated(
+            &record,
+            "OCR NO-GO on tree abc: sample.spec:1 sample excerpt",
+            "snapshot",
+        );
+        let (notifier, client) = test_notifier();
+        notifier.notify(&event);
+        notifier.flush(&live());
+        let posted = client.posted();
+        assert_eq!(posted.len(), 2);
+        for (_, body) in posted {
+            assert!(body.contains("OCR NO-GO"));
+            assert!(!body.contains("sample.spec"));
+            assert!(!body.contains("sample excerpt"));
+        }
+    }
+
+    #[test]
+    fn no_go_ask_and_options_are_safe_in_both_payloads() {
+        let (notifier, client) = test_notifier();
+        let mut entry = handoff_entry();
+        let handoff = entry.handoff.as_mut().unwrap();
+        handoff.unknown = "OCR NO-GO on tree abc: sample question".into();
+        handoff.options = vec!["OCR NO-GO for foo: sample option".into(), "retry".into()];
+        notifier.notify(&NotifyEvent::blocked_package(&entry, "review requested"));
+        notifier.flush(&live());
+        let posts = client.posted();
+        assert_eq!(posts.len(), 2);
+        for (_, body) in posts {
+            assert!(!body.contains("sample question"));
+            assert!(!body.contains("sample option"));
+            assert!(body.contains("retry"));
+        }
     }
 
     #[test]

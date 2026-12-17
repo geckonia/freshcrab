@@ -40,7 +40,7 @@ use crate::sources::ForgeKind;
 use crate::target::{MaintenanceRoute, Target};
 use crate::version::{compare_evr, is_newer};
 use crate::waits::WaitState;
-use crate::worker::{OcrVerdict, OcrVerdictKind};
+use crate::worker::{OcrSummary, OcrVerdict, OcrVerdictKind};
 use fs2::FileExt;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::obs_name::valid_obs_name;
@@ -1051,6 +1051,9 @@ pub struct HandoffRecord {
     pub options: Vec<String>,
     #[serde(default)]
     pub evidence: String,
+    /// Only crash collection can bind the pointer before clearing the spawn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) crash_log_run_id: Option<String>,
     pub fingerprint: String,
     pub attempt: u32,
     pub worker: String,
@@ -1134,6 +1137,7 @@ impl HandoffRecord {
             unknown: unknown.clone(),
             options: Vec::new(),
             evidence: truncate_handoff_text(evidence),
+            crash_log_run_id: None,
             fingerprint: Self::fingerprint_for(step, &unknown),
             attempt,
             worker: truncate_handoff_text(worker),
@@ -1694,6 +1698,9 @@ pub struct QueueEntry {
     /// `ocr_verdict` field load with `None`.
     #[serde(default)]
     pub ocr_verdict: Option<OcrVerdict>,
+    /// Last blocked collection without a filing. Never consulted by the submitter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_ocr: Option<OcrSummary>,
     /// The filing the worker built and handed to the submitter queue:
     /// the SR payload (or maintenance target) the
     /// submitter files, as plain data — geectl's payload types
@@ -2028,6 +2035,7 @@ impl QueueEntry {
             graduation_decision: None,
             gate_stamp: None,
             ocr_verdict: None,
+            blocked_ocr: None,
             pending_filing: None,
             testing: false,
             testing_graduation_streak: 0,
@@ -2139,6 +2147,15 @@ impl QueueEntry {
             .as_ref()
             .is_some_and(|review| review.verdict == "PASS");
         build_green && review_pass
+    }
+
+    pub(crate) fn ocr_evidence_sensitive(&self) -> bool {
+        self.kind != UpdateKind::Routine
+            || !self.cves.is_empty()
+            || self
+                .pending_filing
+                .as_ref()
+                .is_some_and(|f| !f.cves.is_empty())
     }
 
     /// Classify the recorded OCR verdict for `filing`'s tree. The
@@ -2366,6 +2383,7 @@ impl QueueEntry {
                 // The tree moved: the recorded verdict judged the
                 // old tree, so it no longer binds this filing.
                 self.ocr_verdict = None;
+                self.blocked_ocr = None;
             }
             _ => {
                 self.gate_stamp = Some(GateStamp {
@@ -2377,6 +2395,7 @@ impl QueueEntry {
                     recorded_at: now,
                 });
                 self.ocr_verdict = None;
+                self.blocked_ocr = None;
             }
         }
         self.updated_at = now_iso();
@@ -2468,17 +2487,18 @@ impl QueueEntry {
     }
 
     /// Drop the whole stamp (a red run deletes it). Returns false
-    /// when there is no stamp. The recorded verdict goes with it:
+    /// when there is no stamp or blocked summary. The recorded verdict goes with it:
     /// it judged the stamp's tree, so a verdict without its stamp
     /// binds nothing (tree-move clearing rule — the verdict is
     /// cleared when the stamp moves, same rule as the review
     /// sub-record it sits beside).
     pub fn drop_gate_stamp(&mut self) -> bool {
-        if self.gate_stamp.is_none() {
+        if self.gate_stamp.is_none() && self.blocked_ocr.is_none() {
             return false;
         }
         self.gate_stamp = None;
         self.ocr_verdict = None;
+        self.blocked_ocr = None;
         self.updated_at = now_iso();
         true
     }
@@ -4963,6 +4983,11 @@ impl Queue {
             )) {
                 return Ok(None);
             }
+            // Same-tree routine filings reuse their proof. A restricted review
+            // must not outlive the classification that protects its findings.
+            if existing.ocr_evidence_sensitive() || entry.ocr_evidence_sensitive() {
+                existing.ocr_verdict = None;
+            }
             existing.factory_version = entry.factory_version;
             existing.upstream_version = entry.upstream_version;
             existing.source = entry.source;
@@ -4989,6 +5014,7 @@ impl Queue {
             existing.sr_id = None;
             existing.filed_at = None;
             existing.pending_filing = None;
+            existing.blocked_ocr = None;
             // A refresh is a new update: the old action intent
             // names the old version's filing, so it must not
             // survive — without the clear the submitter escalates
@@ -5794,6 +5820,7 @@ impl Queue {
                 existing.run_id
             )));
         }
+        entry.blocked_ocr = None;
         entry.spawn_record = Some(spawn);
         // A fresh spawn supersedes any earlier revoke: its window
         // starts from its own revoke, never from a previous run's.
@@ -6179,6 +6206,70 @@ impl Queue {
         }
     }
 
+    // Stage alongside the spawn: the routing save persists both or neither.
+    pub(crate) fn remember_blocked_ocr(
+        &mut self,
+        entry: &QueueEntry,
+        verdict: &OcrVerdict,
+        completion_tree: &str,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        if !dry_run.allow(&format!("record blocked OCR summary for {}", entry.package)) {
+            return Ok(());
+        }
+        verdict.validate().map_err(QueueError)?;
+        let stored = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(&entry.package, &entry.instance))
+            .ok_or_else(|| Self::no_entry_error(&entry.package, &entry.instance))?;
+        if verdict.kind() != OcrVerdictKind::NoGo
+            || verdict.tree() != completion_tree
+            || !crate::worker::valid_gate_stamp_tree(completion_tree)
+        {
+            return Err(QueueError(
+                "blocked OCR verdict does not match a valid completion tree".into(),
+            ));
+        }
+        stored.ocr_verdict = None;
+        stored.blocked_ocr = Some(OcrSummary::blocked(verdict));
+        stored.updated_at = now_iso();
+        Ok(())
+    }
+
+    // Restoring an existing run is not a new spawn: undo its staged summary too.
+    pub(crate) fn rollback_collect_spawn(
+        &mut self,
+        original: &QueueEntry,
+        dry_run: &DryRun,
+    ) -> Result<(), QueueError> {
+        let Some(spawn) = original.spawn_record.clone() else {
+            return Ok(());
+        };
+        let staged = self
+            .find_for(&original.package, &original.instance)
+            .is_some_and(|e| e.blocked_ocr.is_some());
+        self.restore_spawn_for(
+            &original.package,
+            &original.instance,
+            spawn,
+            original.revoked_at.clone(),
+            dry_run,
+        )?;
+        if !staged || !dry_run.live() {
+            return Ok(());
+        }
+        let stored = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(&original.package, &original.instance))
+            .ok_or_else(|| Self::no_entry_error(&original.package, &original.instance))?;
+        stored.blocked_ocr.clone_from(&original.blocked_ocr);
+        stored.ocr_verdict.clone_from(&original.ocr_verdict);
+        stored.updated_at.clone_from(&original.updated_at);
+        Ok(())
+    }
+
     /// Record the OCR verdict for the (package, instance) pair,
     /// bound to the tree key the caller passes.
     /// Matches strictly (see `QueueEntry::matches_identity`), so a
@@ -6220,6 +6311,7 @@ impl Queue {
         // bump happens on the human's approve, never on the
         // verdict itself.
         let is_no_go = verdict.kind() == OcrVerdictKind::NoGo;
+        entry.blocked_ocr = None;
         entry.ocr_verdict = Some(verdict);
         if is_no_go {
             entry.reset_graduation_streak();
@@ -15450,6 +15542,69 @@ mod tests {
     }
 
     #[test]
+    fn no_go_notifications_omit_findings_including_replayed_reasons() {
+        use crate::worker::{no_go_reason, ocr_no_go_handoff, OcrFinding, OcrGrade};
+        for replay in [false, true] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let mut queue = crate::test_support::tmp_queue(dir.path());
+            let mut entry = QueueEntry::new(
+                "foo",
+                "1.9",
+                "2.0",
+                "test",
+                &Target::Factory,
+                UpdateKind::Security,
+            );
+            let verdict = OcrVerdict::no_go(
+                "abc123".into(),
+                "grader".into(),
+                None,
+                "now".into(),
+                vec![OcrFinding {
+                    file: "internal.spec".into(),
+                    line: 42,
+                    evidence: "sample excerpt".into(),
+                    grade: OcrGrade::Low,
+                }],
+            )
+            .unwrap();
+            entry.handoff = Some(ocr_no_go_handoff(&entry, &verdict, "home:me"));
+            if replay {
+                entry.escalation_pending = Some(EscalationMarker {
+                    reason: "OCR NO-GO on tree abc123: internal.spec:42 sample excerpt".into(),
+                    fingerprint: "ocr-review:abc123".into(),
+                    options: vec![],
+                });
+            }
+            queue.add(entry, DedupChecks::none(), &live()).unwrap();
+            let client = Arc::new(
+                FakeHttpClient::new()
+                    .with_post("https://discord.example/hook", "")
+                    .with_post("https://slack.example/hook", ""),
+            );
+            queue.set_notifier(Notifier::with_urls(
+                Some("https://discord.example/hook".into()),
+                Some("https://slack.example/hook".into()),
+                client.clone(),
+            ));
+            if !replay {
+                queue
+                    .escalate("foo", &no_go_reason(&verdict), &live())
+                    .unwrap();
+            }
+            queue.notifier().flush(&live());
+            let posts = client.posted();
+            assert_eq!(posts.len(), 2);
+            for (_, body) in posts {
+                assert!(body.contains("OCR NO-GO"));
+                assert!(!body.contains("sample excerpt"));
+                assert!(!body.contains("internal.spec"));
+            }
+            assert!(queue.promote_delivered_notifications());
+        }
+    }
+
+    #[test]
     fn escalate_notifies_the_configured_webhooks() {
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -19605,6 +19760,127 @@ third"
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         entry.ocr_verdict = Some(go_verdict(&tree));
         entry
+    }
+
+    #[test]
+    fn blocked_ocr_replaces_proof_and_follows_stamp_lifetime() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = crate::test_support::tmp_queue(dir.path());
+        let mut entry = stamped_entry_with_verdict();
+        entry.updated_at = "0".into();
+        let tree = &entry.gate_stamp.as_ref().unwrap().tree;
+        let blocked_verdict = no_go_verdict(tree);
+        assert!(queue
+            .remember_blocked_ocr(&entry, &blocked_verdict, tree, &live())
+            .is_err());
+        queue
+            .add(entry.clone(), DedupChecks::none(), &live())
+            .unwrap();
+        let preview = DryRun::new(true);
+        queue
+            .remember_blocked_ocr(&entry, &blocked_verdict, tree, &preview)
+            .unwrap();
+        assert!(preview.plan().iter().any(|s| s.contains("blocked OCR")));
+        assert!(queue
+            .remember_blocked_ocr(&entry, &go_verdict(tree), tree, &live())
+            .is_err());
+        assert_eq!(queue.find("foo").unwrap(), &entry);
+        queue
+            .remember_blocked_ocr(&entry, &blocked_verdict, tree, &live())
+            .unwrap();
+        let mut blocked = queue.find("foo").unwrap().clone();
+        assert_ne!(blocked.updated_at, "0");
+        assert!(blocked.ocr_verdict.is_none());
+        assert!(blocked.record_gate_green(gate_files()));
+        assert_eq!(blocked.blocked_ocr.as_ref().unwrap().verdict.tree(), tree);
+        for file in ["foo.changes", "foo.spec"] {
+            let mut moved = blocked.clone();
+            let mut files = gate_files();
+            files.insert(file.into(), "e".repeat(32));
+            assert!(moved.record_gate_green(files));
+            assert!(moved.blocked_ocr.is_none());
+        }
+        assert!(blocked.drop_gate_stamp());
+        assert!(blocked.blocked_ocr.is_none());
+    }
+
+    #[test]
+    fn incoming_sensitive_refresh_requires_fresh_ocr_on_the_same_tree() {
+        for kind in [
+            UpdateKind::Security,
+            UpdateKind::Routine,
+            UpdateKind::Hotfix,
+        ] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let mut queue = crate::test_support::tmp_queue(dir.path());
+            queue
+                .add(stamped_entry_with_verdict(), DedupChecks::none(), &live())
+                .unwrap();
+            queue.mark_filed("foo", "1400001", &live()).unwrap();
+            let mut next = QueueEntry::new("foo", "2.0", "2.1", "test", &Target::Factory, kind);
+            if kind == UpdateKind::Routine {
+                next.cves.push("CVE-2026-12345".into());
+            }
+            let mut refreshed = queue
+                .add(next, DedupChecks::none(), &live())
+                .unwrap()
+                .unwrap();
+            assert!(refreshed.record_gate_green(gate_files()));
+            let mut filing = pending_filing();
+            filing.tree = refreshed.gate_stamp.as_ref().unwrap().tree.clone();
+            assert_eq!(
+                refreshed.ocr_verdict_proof(&filing),
+                VerdictProof::NoVerdict
+            );
+        }
+    }
+
+    #[test]
+    fn hotfix_review_does_not_follow_a_routine_refresh() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = crate::test_support::tmp_queue(dir.path());
+        let mut entry = stamped_entry_with_verdict();
+        entry.kind = UpdateKind::Hotfix;
+        queue.add(entry, DedupChecks::none(), &live()).unwrap();
+        queue.mark_filed("foo", "1400001", &live()).unwrap();
+        let next = QueueEntry::new(
+            "foo",
+            "2.0",
+            "2.1",
+            "test",
+            &Target::Factory,
+            UpdateKind::Routine,
+        );
+        let refreshed = queue
+            .add(next, DedupChecks::none(), &live())
+            .unwrap()
+            .unwrap();
+        assert!(refreshed.ocr_verdict.is_none());
+    }
+
+    #[test]
+    fn blocked_ocr_rejects_unbound_trees_without_displacing_proof() {
+        for tree in ["bad\nkey".to_string(), "a".repeat(64)] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let mut queue = crate::test_support::tmp_queue(dir.path());
+            let mut entry = stamped_entry_with_verdict();
+            if tree.len() < 64 {
+                entry.gate_stamp.as_mut().unwrap().tree = tree.clone();
+            }
+            queue
+                .add(entry.clone(), DedupChecks::none(), &live())
+                .unwrap();
+            let before = queue.find("foo").unwrap().clone();
+            assert!(queue
+                .remember_blocked_ocr(
+                    &entry,
+                    &no_go_verdict(&tree),
+                    &entry.gate_stamp.as_ref().unwrap().tree,
+                    &live()
+                )
+                .is_err());
+            assert_eq!(queue.find("foo").unwrap(), &before);
+        }
     }
 
     #[test]
