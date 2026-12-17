@@ -275,10 +275,17 @@ fn error_body_message(body: &str) -> Option<String> {
 /// to the next key.
 ///
 /// Read a JSON string starting at the opening quote at
-/// `chars[start]`: the content with backslash escapes collapsed
-/// to the escaped char, the index just past the closing quote,
-/// and whether the string terminated. A cut string runs to the
-/// end of the input, unterminated, with the partial content.
+/// `chars[start]`: the content with JSON escapes decoded, the
+/// index just past the closing quote, and whether the string
+/// terminated. A cut string runs to the end of the input,
+/// unterminated, with the partial content. A `\uXXXX` escape
+/// decodes to the character it names — including a surrogate
+/// pair, which decodes to the one character — so an escaped
+/// space inside the rate-limit phrase still reads as the
+/// phrase; a lone surrogate decodes to the replacement
+/// character. An escape the cap cut short stays literal: the
+/// partial content is the message as far as it arrived, and a
+/// cut escape never invents the character it names.
 fn read_prefix_string(chars: &[char], start: usize) -> (String, usize, bool) {
     let mut message = String::new();
     let mut i = start + 1;
@@ -288,8 +295,60 @@ fn read_prefix_string(chars: &[char], start: usize) -> (String, usize, bool) {
                 let Some(escaped) = chars.get(i + 1) else {
                     return (message, chars.len(), false);
                 };
-                message.push(*escaped);
-                i += 2;
+                match escaped {
+                    'u' => match read_unicode_escape(chars, i + 2) {
+                        Some((decoded, next)) => {
+                            message.push(decoded);
+                            i = next;
+                        }
+                        None => {
+                            // The cap cut the escape short, or
+                            // it is not hex: keep what arrived
+                            // literally and keep scanning — a
+                            // partial escape never invents the
+                            // character it names.
+                            message.push('\\');
+                            message.push('u');
+                            i += 2;
+                        }
+                    },
+                    '"' => {
+                        message.push('"');
+                        i += 2;
+                    }
+                    '\\' => {
+                        message.push('\\');
+                        i += 2;
+                    }
+                    '/' => {
+                        message.push('/');
+                        i += 2;
+                    }
+                    'b' => {
+                        message.push('\u{8}');
+                        i += 2;
+                    }
+                    'f' => {
+                        message.push('\u{c}');
+                        i += 2;
+                    }
+                    'n' => {
+                        message.push('\n');
+                        i += 2;
+                    }
+                    'r' => {
+                        message.push('\r');
+                        i += 2;
+                    }
+                    't' => {
+                        message.push('\t');
+                        i += 2;
+                    }
+                    _ => {
+                        message.push(*escaped);
+                        i += 2;
+                    }
+                }
             }
             '"' => return (message, i + 1, true),
             other => {
@@ -299,6 +358,40 @@ fn read_prefix_string(chars: &[char], start: usize) -> (String, usize, bool) {
         }
     }
     (message, chars.len(), false)
+}
+
+/// Decode the `\uXXXX` escape whose first hex digit is at
+/// `chars[start]`: the character and the index just past the
+/// escape. A high surrogate followed by a `\uXXXX` low
+/// surrogate decodes to the one combined character; a lone
+/// surrogate decodes to the replacement character. `None` when
+/// fewer than four hex digits follow or one is not hex — the
+/// escape is cut short or malformed, so the caller keeps it
+/// literal instead of inventing the character.
+fn read_unicode_escape(chars: &[char], start: usize) -> Option<(char, usize)> {
+    let digit = |at: usize| chars.get(at).and_then(|c| c.to_digit(16));
+    let unit = (digit(start)? << 12)
+        | (digit(start + 1)? << 8)
+        | (digit(start + 2)? << 4)
+        | digit(start + 3)?;
+    if (0xD800..0xDC00).contains(&unit)
+        && chars.get(start + 4) == Some(&'\\')
+        && chars.get(start + 5) == Some(&'u')
+    {
+        let low = (digit(start + 6)? << 12)
+            | (digit(start + 7)? << 8)
+            | (digit(start + 8)? << 4)
+            | digit(start + 9)?;
+        if (0xDC00..0xE000).contains(&low) {
+            let combined = 0x1_0000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+            return Some((char::from_u32(combined).unwrap_or('\u{FFFD}'), start + 10));
+        }
+        return Some(('\u{FFFD}', start + 4));
+    }
+    if (0xD800..0xE000).contains(&unit) {
+        return Some(('\u{FFFD}', start + 4));
+    }
+    Some((char::from_u32(unit).unwrap_or('\u{FFFD}'), start + 4))
 }
 
 fn error_message_from_prefix(body: &str) -> Option<String> {
@@ -2896,6 +2989,50 @@ mod tests {
     }
 
     #[test]
+    fn error_body_message_decodes_unicode_escape_in_truncated_message() {
+        // The message names the limit, but the space inside the
+        // phrase is a JSON Unicode escape for the space, and the cap
+        // cut the body short, so the strict parse fails and the
+        // message is recovered out of the prefix: the recovery
+        // must decode the escape, or the phrase never appears
+        // and the throttle is missed.
+        assert_eq!(
+            error_body_message(r#"{"message": "API rate\u0020limit exceeded.", "pad": ""#),
+            Some("API rate limit exceeded.".to_string())
+        );
+        // A cut escape stays literal: the partial content is the
+        // message as far as it arrived, and a cut escape never
+        // invents the character it names.
+        assert_eq!(
+            error_body_message(r#"{"message": "API rate\u00"#),
+            Some(r#"API rate\u00"#.to_string())
+        );
+        // A surrogate pair decodes to the one character, a lone
+        // high surrogate to the replacement character, and a
+        // high surrogate followed by a non-low escape to the
+        // replacement character plus the decoded escape — never
+        // to half a character.
+        assert_eq!(
+            error_body_message(r#"{"message": "A\uD83D\uDE00B", "pad": ""#),
+            Some("A\u{1F600}B".to_string())
+        );
+        assert_eq!(
+            error_body_message(r#"{"message": "A\uD83DB", "pad": ""#),
+            Some("A\u{FFFD}B".to_string())
+        );
+        assert_eq!(
+            error_body_message(r#"{"message": "A\uD83D\u0041B", "pad": ""#),
+            Some("A\u{FFFD}AB".to_string())
+        );
+        // A cut low half stays literal too: the pair never
+        // completes, so no character is invented for it.
+        assert_eq!(
+            error_body_message(r#"{"message": "x\uD83D\uDE", "pad": ""#),
+            Some(r#"x\uD83D\uDE"#.to_string())
+        );
+    }
+
+    #[test]
     fn credentialed_get_maps_plain_403_to_forbidden() {
         // A 403 with no rate-limit signal is a forbidden, not an
         // auth rejection: the credentials are fine, the permission
@@ -3154,6 +3291,41 @@ mod tests {
             assert!(err.is_rate_limited(), "{err:?}");
             assert!(!err.is_auth_rejected(), "{err:?}");
         });
+    }
+
+    #[test]
+    fn rate_limited_403_with_truncated_body_and_unicode_escape_is_a_throttle() {
+        // The message names the limit, but the space inside the
+        // phrase is a JSON Unicode escape for the space: the body is
+        // cut by the cap, so the strict parse fails and the
+        // message is recovered out of the prefix — the recovery
+        // must decode the escape, or the phrase never appears
+        // and the throttle is missed.
+        let body = format!(
+            r#"{{"message": "API rate\u0020limit exceeded.", "pad": "{}"#,
+            "x".repeat(70_000)
+        );
+        let reply = format!("403 Forbidden\r\n\r\n{body}");
+        scripted_gets(&[reply.as_str()], |client, url| {
+            let err = client.get_bearer(url, "token").unwrap_err();
+            assert!(err.is_rate_limited(), "{err:?}");
+            assert!(!err.is_auth_rejected(), "{err:?}");
+        });
+    }
+
+    #[test]
+    fn rate_limited_403_with_unicode_escape_in_message_is_a_throttle() {
+        // The whole body arrives, so the strict parse reads the
+        // message: serde decodes the escape, so the phrase
+        // appears and the 403 reads as a throttle.
+        scripted_gets(
+            &["403 Forbidden\r\n\r\n{\"message\": \"API rate\u{5c}u0020limit exceeded.\"}"],
+            |client, url| {
+                let err = client.get_bearer(url, "token").unwrap_err();
+                assert!(err.is_rate_limited(), "{err:?}");
+                assert!(!err.is_auth_rejected(), "{err:?}");
+            },
+        );
     }
 
     #[test]
