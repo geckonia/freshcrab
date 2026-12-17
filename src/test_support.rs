@@ -116,9 +116,10 @@ pub(crate) fn token_map(host: &str, token: &str) -> HostTokens {
 /// creator that has not finished, or a planted entry. An unknown
 /// entry — a legacy file, a foreign directory, a bare numeric
 /// prefix — is left alone, however old it is. Falls back to the
-/// system temp dir when the target dir cannot hold new files, so a
-/// read-only checkout still runs; panics when neither dir can hold
-/// new files.
+/// shared system-temp dir when the target dir cannot hold new files,
+/// and to the system temp dir itself when the shared dir cannot
+/// either, so a read-only checkout still runs; panics when no
+/// candidate can hold new files.
 pub fn test_tmp_root() -> std::path::PathBuf {
     static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     ROOT.get_or_init(|| {
@@ -133,7 +134,11 @@ pub fn test_tmp_root() -> std::path::PathBuf {
 
 /// Pick the test-temp root: the worktree target dir when it can hold
 /// new files and is a real directory at every component, else the
-/// shared system-temp fallback. The flag says whether the root is
+/// shared system-temp fallback, else the system temp dir itself.
+/// Each candidate is probed writable before it is used: a shared
+/// fallback that exists but cannot hold new files falls through to
+/// the system temp dir, and only when no candidate holds new files
+/// does the resolver panic. The flag says whether the root is
 /// trusted enough to sweep: only the verified worktree root is
 /// swept, never the shared fallback — a shared, predictable
 /// directory may hold entries that are not ours. Ancestors are
@@ -160,10 +165,18 @@ fn resolve_test_tmp_root_for(worktree: &Path) -> (std::path::PathBuf, bool) {
     if dir_is_writable(&base) {
         return (base, false);
     }
+    // The shared fallback exists but cannot hold new files: fall
+    // through to the system temp dir itself instead of panicking —
+    // only when that cannot hold new files either is there no root.
+    let system_temp = std::env::temp_dir();
+    if base != system_temp && dir_is_writable(&system_temp) {
+        return (system_temp, false);
+    }
     panic!(
-        "test temp root cannot be created: neither {} nor {} holds new files",
+        "test temp root cannot be created: neither {} nor {} nor {} holds new files",
         worktree.display(),
-        fallback.display()
+        fallback.display(),
+        system_temp.display()
     );
 }
 
@@ -952,12 +965,19 @@ fn open_path_components(
         ) {
             Ok(fd) => fd,
             Err(e) if create_missing && e.kind() == std::io::ErrorKind::NotFound => {
-                rustix::fs::mkdirat(
+                // A peer may have created the component between our
+                // open and our mkdir: that is a success, not a
+                // failure — open the directory the peer made instead
+                // of failing the walk and falling back.
+                match rustix::fs::mkdirat(
                     &dir,
                     component.as_c_str(),
                     rustix::fs::Mode::from_bits_truncate(0o777),
-                )
-                .ok()?;
+                ) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(_) => return None,
+                }
                 rustix::fs::openat(&dir, component.as_c_str(), flags, rustix::fs::Mode::empty())
                     .ok()?
             }
@@ -1184,8 +1204,9 @@ fn sweep_stale_test_tmp_at(
         // characters) and carries no pid, so the pid rules below
         // only fire for a dir whose name happens to start with a
         // pid: the pid is parsed from the name head, and a marked
-        // dir whose name carries no pid has no owner to probe — only
-        // the age backstop reaps it.
+        // dir whose name carries no pid has no owner to probe — the
+        // grace bounds it instead, the lock already proving the
+        // owner gone.
         let pid = name
             .to_str()
             .ok()
@@ -1425,15 +1446,19 @@ fn dir_fds_share_device(a: &rustix::fd::OwnedFd, b: &rustix::fd::OwnedFd) -> boo
 
 /// Whether the directory `dirfd` names is reapable right now, once
 /// the caller has taken its ownership lock: past the recycling
-/// grace with a dead pid, or older than any test process can live,
-/// pid or no pid. The lock already proves the creator dead, so a
-/// live pid here is a recycled one; the pid probe and the grace are
-/// the backstop, re-evaluated immediately before removal. A
-/// directory whose name carries no pid has no owner to probe: only
-/// the age backstop reaps it. The caller evaluates this twice —
-/// once to decide, once immediately before removal — so a pid
-/// recycled, or a live owner writing, between the two is seen, not
-/// swept.
+/// grace with a dead pid, past the grace with no pid to probe, or
+/// older than any test process can live, pid or no pid. The lock
+/// already proves the creator dead, so a live pid here is a
+/// recycled one; the pid probe and the grace are the backstop,
+/// re-evaluated immediately before removal. A directory whose name
+/// carries no pid — every directory the helpers actually create,
+/// a tempfile random name or a text prefix — has no owner to probe,
+/// so the grace alone bounds it: the lock is the liveness proof
+/// there, and waiting for the age backstop would leave a crashed
+/// run's fixtures piling up for a week. The caller evaluates this
+/// twice — once to decide, once immediately before removal — so a
+/// pid recycled, or a live owner writing, between the two is seen,
+/// not swept.
 #[cfg(unix)]
 fn entry_is_reapable(
     dirfd: &rustix::fd::OwnedFd,
@@ -1468,7 +1493,7 @@ fn entry_is_reapable(
     };
     match pid {
         Some(_) => (pid_dead && age > reap_grace) || age > pid_dir_max_age,
-        None => age > pid_dir_max_age,
+        None => age > reap_grace,
     }
 }
 
@@ -3956,6 +3981,21 @@ mod tests {
     /// again.
     const MOUNT_NS_READY_ENV: &str = "FRESHCRAB_TEST_TMP_MOUNT_NS_READY";
 
+    /// Marker the driver test below sets on the child process so
+    /// it creates abandoned fixtures instead of no-op'ing.
+    const ABANDONED_FIXTURE_PROBE_ENV: &str = "FRESHCRAB_TEST_ABANDONED_FIXTURE_PROBE";
+    /// Marker the driver test below sets on the child process so
+    /// it resolves the missing root instead of no-op'ing.
+    const CONCURRENT_ROOT_INIT_PROBE_ENV: &str = "FRESHCRAB_TEST_CONCURRENT_ROOT_INIT_PROBE";
+    /// Marker the driver test below sets on the child process so
+    /// the probe asserts the system-temp root instead of the
+    /// target root.
+    const SHARED_FALLBACK_UNWRITABLE_PROBE_ENV: &str =
+        "FRESHCRAB_TEST_SHARED_FALLBACK_UNWRITABLE_PROBE";
+    /// Marker the driver test below sets on the child process so
+    /// the probe runs with no writable root instead of no-op'ing.
+    const NO_WRITABLE_ROOT_PROBE_ENV: &str = "FRESHCRAB_TEST_NO_WRITABLE_ROOT_PROBE";
+
     #[test]
     fn test_tmp_root_falls_back_when_target_root_is_read_only() {
         // Runs as a child of the driver test below, with
@@ -4029,6 +4069,149 @@ mod tests {
         let ext = super::test_tempdir().unwrap();
         std::fs::write(ext.path().join("test-tmp"), b"not a directory").unwrap();
         run_fallback_probe_child(ext.path());
+    }
+
+    /// Child-process half of
+    /// `test_tmp_root_falls_back_to_system_temp_when_shared_fallback_is_not_writable`:
+    /// with the probe env set, the worktree root is unusable (a
+    /// file occupies test-tmp) and the shared fallback cannot hold
+    /// new files, so the root must be the system temp dir itself.
+    /// Standalone it pins the same root the lives-under-target
+    /// test pins.
+    #[test]
+    fn test_tmp_root_falls_back_when_shared_fallback_is_not_writable() {
+        let root = super::test_tmp_root();
+        let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
+        let system_temp = std::env::temp_dir();
+        if std::env::var_os(SHARED_FALLBACK_UNWRITABLE_PROBE_ENV).is_some() {
+            assert_eq!(
+                root,
+                system_temp,
+                "unwritable shared fallback was cached instead of the system temp dir: {}",
+                root.display()
+            );
+            return;
+        }
+        let worktree = super::cargo_target_dir().join("test-tmp");
+        assert!(
+            root == worktree || root == fallback || root == system_temp,
+            "test temp root is neither the target dir, the fallback, nor the system temp dir: {}",
+            root.display()
+        );
+    }
+
+    /// The fallback half, pinned end to end: the worktree root is
+    /// unusable (a file occupies test-tmp) and the shared fallback
+    /// dir exists but is read-only, so the resolver must fall
+    /// through to the system temp dir itself instead of panicking.
+    /// A permission flip would not fail the child as root, so the
+    /// fixture is verified read-only before the child runs: a
+    /// successful probe skips only this permission-dependent case.
+    #[cfg(unix)]
+    #[test]
+    fn test_tmp_root_falls_back_to_system_temp_when_shared_fallback_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let ext = super::test_tempdir().unwrap();
+        std::fs::write(ext.path().join("test-tmp"), b"not a directory").unwrap();
+        let tmpbase = ext.path().join("tmpbase");
+        let shared = tmpbase.join("freshcrab-test-tmp");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o555)).unwrap();
+        struct Restore<'a>(&'a std::path::Path);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(&shared);
+        if super::dir_is_writable(&shared) {
+            eprintln!("skipping: chmod 0555 did not deny writes (running as root?)");
+            return;
+        }
+        super::run_child_test_with_env(
+            "test_support::tests::test_tmp_root_falls_back_when_shared_fallback_is_not_writable",
+            &[
+                ("CARGO_TARGET_DIR", ext.path()),
+                ("TMPDIR", tmpbase.as_path()),
+                (
+                    SHARED_FALLBACK_UNWRITABLE_PROBE_ENV,
+                    std::path::Path::new("1"),
+                ),
+            ],
+        );
+    }
+
+    /// Child-process half of
+    /// `test_tmp_root_panics_when_no_candidate_holds_new_files`:
+    /// with the probe env set, the worktree root is unusable and
+    /// the system temp dir itself cannot hold new files, so
+    /// resolving the root must panic. Standalone it pins the same
+    /// root the lives-under-target test pins.
+    #[test]
+    fn test_tmp_root_panics_without_a_writable_root() {
+        if std::env::var_os(NO_WRITABLE_ROOT_PROBE_ENV).is_some() {
+            let _root = super::test_tmp_root();
+            return;
+        }
+        let root = super::test_tmp_root();
+        let worktree = super::cargo_target_dir().join("test-tmp");
+        let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
+        let system_temp = std::env::temp_dir();
+        assert!(
+            root == worktree || root == fallback || root == system_temp,
+            "test temp root is neither the target dir, the fallback, nor the system temp dir: {}",
+            root.display()
+        );
+    }
+
+    /// The boundary of the fallback chain, pinned end to end: the
+    /// worktree root is unusable (a file occupies test-tmp) and the
+    /// system temp dir itself cannot hold new files, so resolving
+    /// the root panics instead of returning a root nothing can be
+    /// written under. The child is expected to fail, so it is
+    /// spawned raw and its stderr must carry the panic message.
+    #[cfg(unix)]
+    #[test]
+    fn test_tmp_root_panics_when_no_candidate_holds_new_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let ext = super::test_tempdir().unwrap();
+        std::fs::write(ext.path().join("test-tmp"), b"not a directory").unwrap();
+        let tmpbase = ext.path().join("tmpbase");
+        std::fs::create_dir_all(&tmpbase).unwrap();
+        std::fs::set_permissions(&tmpbase, std::fs::Permissions::from_mode(0o555)).unwrap();
+        struct Restore<'a>(&'a std::path::Path);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+        let _restore = Restore(&tmpbase);
+        if super::dir_is_writable(&tmpbase) {
+            eprintln!("skipping: chmod 0555 did not deny writes (running as root?)");
+            return;
+        }
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .arg("--exact")
+            .arg("test_support::tests::test_tmp_root_panics_without_a_writable_root")
+            .arg("--nocapture")
+            .env("CARGO_TARGET_DIR", ext.path())
+            .env("TMPDIR", tmpbase.as_path())
+            .env(NO_WRITABLE_ROOT_PROBE_ENV, "1")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "resolving the root succeeded with no writable candidate\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("test temp root cannot be created"),
+            "child did not panic on the missing root\nstdout:\n{stdout}\nstderr:\n{stderr}"
+        );
     }
 
     /// Dropping a test temp dir whose root is not verifiable
@@ -4240,6 +4423,93 @@ mod tests {
         assert!(
             dead.exists(),
             "fresh dead pid subdir was reaped inside the grace"
+        );
+    }
+
+    /// Child-process half of
+    /// `sweep_reaps_real_abandoned_fixtures_after_the_grace`: with
+    /// the probe env set, create one fixture with each real helper
+    /// under the child's test-temp root and abandon both — the
+    /// `TestTempDir` is forgotten instead of dropped, the fixture
+    /// dir has no teardown by design — then exit, so the locks are
+    /// released by process death exactly as a crashed run leaves
+    /// them. Standalone this is a no-op.
+    #[test]
+    #[cfg(unix)]
+    fn create_abandoned_fixtures_probe() {
+        if std::env::var_os(ABANDONED_FIXTURE_PROBE_ENV).is_none() {
+            return;
+        }
+        let tempdir = super::test_tempdir().unwrap();
+        std::mem::forget(tempdir);
+        let fixture = super::test_tmp_fixture_dir("abandoned").unwrap();
+        assert!(fixture.is_dir(), "fixture helper created no directory");
+    }
+
+    /// The grace period, pinned on the fixtures the helpers
+    /// actually create instead of fabricated pid names: a tempfile
+    /// random name and a text-prefixed fixture name carry no pid,
+    /// so the pid probe cannot apply — the grace bounds them
+    /// because the lock proves the owner gone. Both are abandoned
+    /// by a child process that exits without cleanup, so their
+    /// locks are released by process death; the sweep keeps them
+    /// inside the grace and reaps them past it, and the reap is by
+    /// the grace, not the age backstop — 120s is far short of it.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_reaps_real_abandoned_fixtures_after_the_grace() {
+        let ext = super::test_tempdir().unwrap();
+        super::run_child_test_with_env(
+            "test_support::tests::create_abandoned_fixtures_probe",
+            &[
+                ("CARGO_TARGET_DIR", ext.path()),
+                (ABANDONED_FIXTURE_PROBE_ENV, std::path::Path::new("1")),
+            ],
+        );
+        let root = ext.path().join("test-tmp");
+        let names: Vec<String> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names.len(),
+            2,
+            "abandoned-fixture probe left {names:?} under the root"
+        );
+        for name in &names {
+            assert!(
+                name.split('-')
+                    .next()
+                    .is_some_and(|head| head.parse::<u32>().is_err()),
+                "real helper fixture carries a pid-first name: {name}"
+            );
+        }
+        assert!(
+            names.iter().any(|name| name.starts_with("abandoned-")),
+            "no text-prefixed fixture was abandoned: {names:?}"
+        );
+        super::sweep_stale_test_tmp_at(
+            &root,
+            SystemTime::now(),
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            2,
+            "real abandoned fixtures were reaped inside the grace"
+        );
+        let past_grace = SystemTime::now() + std::time::Duration::from_secs(120);
+        super::sweep_stale_test_tmp_at(
+            &root,
+            past_grace,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            0,
+            "real abandoned fixtures were not reaped past the grace"
         );
     }
 
@@ -4536,6 +4806,77 @@ mod tests {
         );
     }
 
+    /// Fifty live siblings must not stall the sweep: a held lock
+    /// is skipped with one nonblocking attempt, never retried to
+    /// the fork/exec budget — fifty retries at 100ms each would
+    /// add five seconds to first use in each new test binary.
+    /// One eligible stale sibling is still reaped in the same pass.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_skips_many_held_locks_without_waiting() {
+        let dir = super::test_tempdir().unwrap();
+        let root = dir.path();
+        // Fifty marked dirs whose locks are held by live owners:
+        // each carries a dead pid by name, so only the lock veto
+        // keeps it — and the veto must be cheap.
+        let mut held = Vec::new();
+        for i in 0..50 {
+            let live = owned_dir_under(root, &(i32::MAX - i).to_string());
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(live.join(super::TEST_TMP_OWNERSHIP_LOCK))
+                .unwrap();
+            {
+                use fs2::FileExt;
+                lock.try_lock_exclusive().unwrap();
+            }
+            held.push((live, lock));
+        }
+        // One eligible stale sibling: a free lock, a dead pid,
+        // past the grace.
+        let stale = owned_dir_under(root, &(i32::MAX - 100).to_string());
+        let started = std::time::Instant::now();
+        super::sweep_stale_test_tmp_at(
+            root,
+            SystemTime::now(),
+            std::time::Duration::ZERO,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "sweep over 50 held locks took {elapsed:?}: a held lock must be skipped, not retried"
+        );
+        assert!(!stale.exists(), "eligible stale sibling was not reaped");
+        for (live, _lock) in &held {
+            assert!(live.exists(), "live dir {live:?} was reaped");
+        }
+    }
+
+    /// The lock veto holds on the real path too: a fixture the
+    /// helpers created, whose owner still runs, is never reaped by
+    /// age — not even past the backstop.
+    #[test]
+    #[cfg(unix)]
+    fn sweep_keeps_a_real_fixture_whose_lock_is_held() {
+        let fixture = super::test_tmp_fixture_dir("held-lock-real").unwrap();
+        let far_future = SystemTime::now() + std::time::Duration::from_secs(8 * 24 * 60 * 60);
+        super::sweep_stale_test_tmp_at(
+            &super::test_tmp_root(),
+            far_future,
+            TEST_TMP_REAP_GRACE,
+            TEST_TMP_PID_DIR_MAX_AGE,
+        );
+        assert!(
+            fixture.is_dir(),
+            "real fixture with a live owner was reaped by age"
+        );
+        // Teardown: unmark and remove the fixture the test kept.
+        super::test_tmp_unmark_owned(&fixture);
+        std::fs::remove_dir(&fixture).unwrap();
+    }
+
     /// The converse: an aged, marked directory whose lock is free —
     /// the owner is gone — is reaped. The lock saves a live owner;
     /// it does not save a dead one.
@@ -4698,6 +5039,105 @@ mod tests {
         let (base, trusted) = super::resolve_test_tmp_root_for(&link);
         assert_ne!(base, link, "a symlinked worktree was used as the base");
         assert!(!trusted, "the shared fallback is trusted for sweeping");
+    }
+
+    /// Concurrent creation of the same missing root: threads racing
+    /// `create_verified_dir` on one missing path must all get the
+    /// directory — the loser of the mkdir race opens the winner's
+    /// directory instead of failing the walk and falling back.
+    #[test]
+    #[cfg(unix)]
+    fn create_verified_dir_is_safe_under_concurrent_creation() {
+        let holder = super::test_tempdir().unwrap();
+        for round in 0..8 {
+            let missing = holder.path().join(format!("missing-{round}"));
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for _ in 0..8 {
+                    handles.push(scope.spawn(|| super::create_verified_dir(&missing)));
+                }
+                for handle in handles {
+                    assert!(
+                        handle.join().unwrap().is_some(),
+                        "concurrent creation of the same missing root failed the walk"
+                    );
+                }
+            });
+            assert!(missing.is_dir(), "raced root was not created");
+        }
+    }
+
+    /// Child-process half of
+    /// `test_tmp_root_init_does_not_split_across_concurrent_processes`:
+    /// with the probe env set, resolve the test-temp root and assert
+    /// it is the worktree root — a process that lost the creation
+    /// race must open the winner's root, not fall back to the
+    /// shared temp dir. Standalone it pins the same root the
+    /// lives-under-target test pins.
+    #[test]
+    fn test_tmp_root_init_shares_the_missing_root_across_concurrent_processes() {
+        let root = super::test_tmp_root();
+        let worktree = super::cargo_target_dir().join("test-tmp");
+        let fallback = std::env::temp_dir().join("freshcrab-test-tmp");
+        let system_temp = std::env::temp_dir();
+        if std::env::var_os(CONCURRENT_ROOT_INIT_PROBE_ENV).is_some() {
+            assert_eq!(
+                root,
+                worktree,
+                "concurrent root init fell back instead of sharing the missing root: {}",
+                root.display()
+            );
+            return;
+        }
+        assert!(
+            root == worktree || root == fallback || root == system_temp,
+            "test temp root is neither the target dir, the fallback, nor the system temp dir: {}",
+            root.display()
+        );
+    }
+
+    /// Concurrent initialization of the same missing root, end to
+    /// end: eight processes resolving a root that does not exist
+    /// yet must all land on the same worktree root — none may fall
+    /// back to the shared temp dir because it lost the creation
+    /// race. All children are spawned before any is waited for, so
+    /// their initializations overlap.
+    #[test]
+    fn test_tmp_root_init_does_not_split_across_concurrent_processes() {
+        let ext = super::test_tempdir().unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let mut children = Vec::new();
+        for _ in 0..8 {
+            children.push(
+                std::process::Command::new(&exe)
+                    .arg("--exact")
+                    .arg("test_support::tests::test_tmp_root_init_shares_the_missing_root_across_concurrent_processes")
+                    .arg("--nocapture")
+                    .env("CARGO_TARGET_DIR", ext.path())
+                    .env(CONCURRENT_ROOT_INIT_PROBE_ENV, "1")
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        for child in children {
+            let out = child.wait_with_output().unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                out.status.success(),
+                "concurrent root-init child failed\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains("1 passed"),
+                "concurrent root-init child ran no test\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
+        assert!(
+            ext.path().join("test-tmp").is_dir(),
+            "concurrent root init created no shared root"
+        );
     }
 
     /// A verified directory handle names a real directory and refuses
@@ -6246,6 +6686,50 @@ mod tests {
             );
         }
         super::test_tmp_mark_owned(&leftover).unwrap();
+    }
+
+    /// Explicit cleanup still rides out a transient hold: a lock
+    /// released a few milliseconds into the call — a forked child
+    /// in its fork-to-exec window — must not fail the marking, so
+    /// the explicit path keeps the brief retry the sweep no
+    /// longer pays.
+    #[test]
+    #[cfg(unix)]
+    fn test_tmp_mark_owned_retries_a_transient_hold() {
+        let dir = super::test_tempdir().unwrap();
+        let leftover = dir.path().join("transient-hold");
+        std::fs::create_dir(&leftover).unwrap();
+        let lock_path = leftover.join(super::TEST_TMP_OWNERSHIP_LOCK);
+        std::fs::File::create_new(&lock_path).unwrap();
+        // Hold the lock on another thread and release it after
+        // 10ms: the marking must wait it out, not fail WouldBlock.
+        // flock conflicts across separate opens even in one
+        // process, so the thread stands in for the forked child.
+        let release = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let holder_release = release.clone();
+        let holder = std::thread::spawn(move || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            {
+                use fs2::FileExt;
+                file.try_lock_exclusive().unwrap();
+            }
+            holder_release.wait();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            drop(file);
+        });
+        release.wait();
+        super::test_tmp_mark_owned(&leftover).unwrap();
+        holder.join().unwrap();
+        assert!(
+            leftover.join(super::TEST_TMP_OWNERSHIP_MARKER).is_file(),
+            "marking a transiently held leftover did not publish the marker"
+        );
+        super::test_tmp_unmark_owned(&leftover);
+        std::fs::remove_dir(&leftover).unwrap();
     }
 
     /// A directory removed and recreated at the same path is not
