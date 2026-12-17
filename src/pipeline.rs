@@ -1873,6 +1873,39 @@ fn collect_handover_entry(
     Ok(routed)
 }
 
+/// What one collected run's spawn-to-collect dwell decides:
+/// record it, skip it silently, or skip it with one log line.
+/// Pure, so the silent-vs-logged distinction is testable: the
+/// end-to-end tests can only see whether a dwell observation was
+/// recorded, which cannot tell a silent skip from a logged one,
+/// nor the ordering guard from the checked arithmetic (an
+/// out-of-order duration underflows either way). Pinning the
+/// decision itself closes both gaps.
+enum SpawnToCollectTiming {
+    /// Record this many milliseconds as the dwell observation.
+    Record(u64),
+    /// Skip silently: an unparsable or out-of-order start.
+    SkipSilently,
+    /// Skip with one log line: the duration is unrepresentable.
+    SkipWithLog,
+}
+
+fn spawn_to_collect_timing(started_at: &str, now: u64) -> SpawnToCollectTiming {
+    let Ok(started) = started_at.parse::<u64>() else {
+        return SpawnToCollectTiming::SkipSilently;
+    };
+    if now < started {
+        return SpawnToCollectTiming::SkipSilently;
+    }
+    match now
+        .checked_sub(started)
+        .and_then(|secs| secs.checked_mul(1000))
+    {
+        Some(duration_ms) => SpawnToCollectTiming::Record(duration_ms),
+        None => SpawnToCollectTiming::SkipWithLog,
+    }
+}
+
 /// Record one collected run's spawn-to-collect dwell (queue dwell
 /// plus the run, from the spawn record). Called only from
 /// `route_and_clear_spawn`, once per retained clear — every collect
@@ -1893,24 +1926,19 @@ fn collect_handover_entry(
 /// next cycle re-collect the same run, so one run can record twice
 /// — a save-failure pathology, not a second run.) The
 /// seconds-to-ms conversion is checked: an unrepresentable duration
-/// skips the recording and logs once; the routing stands.
+/// skips the recording and logs once; an unparsable or out-of-order
+/// start is skipped silently; the routing stands.
 fn record_spawn_to_collect(metrics: &Metrics, spawn: &SpawnRecord, package: &str, now: u64) {
-    if let Ok(started) = spawn.started_at.parse::<u64>() {
-        if now >= started {
-            match now
-                .checked_sub(started)
-                .and_then(|secs| secs.checked_mul(1000))
-            {
-                Some(duration_ms) => {
-                    metrics.record_observation(STAGE_SPAWN_TO_COLLECT, duration_ms, now);
-                }
-                None => {
-                    eprintln!(
-                        "collect: {package}: spawn_to_collect duration overflows milliseconds; skipping"
-                    );
-                }
-            }
+    match spawn_to_collect_timing(&spawn.started_at, now) {
+        SpawnToCollectTiming::Record(duration_ms) => {
+            metrics.record_observation(STAGE_SPAWN_TO_COLLECT, duration_ms, now);
         }
+        SpawnToCollectTiming::SkipWithLog => {
+            eprintln!(
+                "collect: {package}: spawn_to_collect duration overflows milliseconds; skipping"
+            );
+        }
+        SpawnToCollectTiming::SkipSilently => {}
     }
 }
 
@@ -21499,6 +21527,40 @@ pub(crate) mod tests {
         assert!(matches!(
             collected_run_timing(1, u64::MAX),
             CollectedRunTiming::SkipWithLog
+        ));
+    }
+
+    #[test]
+    fn spawn_to_collect_timing_distinguishes_silent_skip_from_overflow() {
+        // OCR nit 1 on #821: the end-to-end tests above pin only
+        // the recording side - they cannot observe the silence, and
+        // they cannot tell the ordering guard from the checked
+        // arithmetic. Pin the decision itself: dropping the guard
+        // would turn the out-of-order case into SkipWithLog (the
+        // subtraction underflows), so the guard is load-bearing
+        // here; the unparsable case pins a malformed start to the
+        // silent arm, not the logged one.
+        assert!(matches!(
+            spawn_to_collect_timing("not-a-number", 2000),
+            SpawnToCollectTiming::SkipSilently
+        ));
+        assert!(matches!(
+            spawn_to_collect_timing("2000", 1000),
+            SpawnToCollectTiming::SkipSilently
+        ));
+        assert!(matches!(
+            spawn_to_collect_timing("1000", 2000),
+            SpawnToCollectTiming::Record(1_000_000)
+        ));
+        assert!(matches!(
+            spawn_to_collect_timing("1000", 1000),
+            SpawnToCollectTiming::Record(0)
+        ));
+        // Far-future collection: the seconds fit but the ms product
+        // does not, so this is the only logged skip.
+        assert!(matches!(
+            spawn_to_collect_timing("1", u64::MAX),
+            SpawnToCollectTiming::SkipWithLog
         ));
     }
 
