@@ -1,0 +1,104 @@
+<style>
+#worker-log{color-scheme:dark;background:var(--panel,#15252a);color:var(--text,#f1f6f5);border:1px solid var(--line,#304349);border-radius:12px;padding:16px;margin-block:16px;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+#worker-log h2{margin:0;font-size:1.2rem}
+#worker-log p{color:var(--muted,#b1c6c9);margin:8px 0}
+#worker-log .gap{color:var(--amber,#ffce73)}
+#worker-log .gap:empty{margin:0}
+#worker-log ol{list-style:none;padding:12px;margin:0;background:var(--bg,#0e191d);max-height:18rem;overflow:auto;line-height:1.6;border-radius:8px}
+#worker-log ol:empty{display:none}
+#worker-log time,#worker-log button{color:var(--mint,#73e0d0)}
+#worker-log button{font:inherit;background:transparent;min-height:44px;padding:8px 12px;border:1px solid currentColor;border-radius:8px;cursor:pointer;touch-action:manipulation}
+#worker-log button:hover{background:#20383e}
+#worker-log button:active{color:var(--text,#f1f6f5)}
+#worker-log :focus-visible{outline:3px solid var(--mint,#73e0d0);outline-offset:3px}
+</style>
+<script>
+(() => {
+    const panel = document.getElementById('worker-log');
+    const list = panel.querySelector('ol');
+    const status = panel.querySelector('[role=status]');
+    const gap = panel.querySelector('.gap');
+    const button = panel.querySelector('button');
+    const clock = new Intl.DateTimeFormat(undefined, {dateStyle:'short', timeStyle:'medium'});
+    const stamp = seconds => clock.format(new Date(seconds * 1000));
+    for (const t of list.querySelectorAll('time')) t.textContent = stamp(t.dataset.time);
+    list.scrollTop = list.scrollHeight;
+    if (panel.dataset.ended === 'true') return;
+    const url = new URL('/api/item/log', location.href);
+    url.searchParams.set('kind', 'updater');
+    url.searchParams.set('package', panel.dataset.package);
+    url.searchParams.set('instance', panel.dataset.instance);
+    url.searchParams.set('run_id', panel.dataset.run);
+    let cursor = panel.dataset.next, delay = 2000, timer, request, paused = false, ended = false;
+    let interrupted = false;
+    function interrupt() {
+        if (!request) return;
+        interrupted = true;
+        request.abort();
+    }
+    function schedule(ms) {
+        clearTimeout(timer);
+        if (ended || paused || document.hidden || request) return;
+        timer = setTimeout(poll, ms);
+    }
+    async function poll() {
+        request = new AbortController();
+        interrupted = false;
+        const timeout = setTimeout(() => request.abort(), 10000);
+        try {
+            url.searchParams.set('after', cursor);
+            const response = await fetch(url, {cache:'no-store', signal:request.signal});
+            if (interrupted) return;
+            if ([400,404,409].includes(response.status)) {
+                ended = true;
+                status.textContent = 'Run unavailable or replaced. Reload the item.';
+                return;
+            }
+            if (!response.ok) throw Error();
+            const page = await response.json();
+            if (page.run_id !== panel.dataset.run) throw Error();
+            if (interrupted || paused || document.hidden) return;
+            if (page.gap && !gap.textContent) gap.textContent = gap.dataset.message;
+            const follow = list.scrollTop + list.clientHeight >= list.scrollHeight - 4;
+            for (const event of page.events) {
+                const row = document.createElement('li');
+                const time = document.createElement('time');
+                time.textContent = stamp(event.time);
+                const step = document.createElement('strong');
+                step.textContent = event.step;
+                row.append(time, ` · ${event.severity} · `, step, ` — ${event.message}`);
+                list.append(row);
+                if (list.children.length > 200) list.firstElementChild.remove();
+            }
+            if (follow && page.events.length) list.scrollTop = list.scrollHeight;
+            cursor = page.next;
+            ended = page.terminal && !page.more;
+            delay = page.more ? 200 : 2000;
+            const label = ended ? 'Run ended' : list.children.length ? 'Following worker reports' : 'No reports yet';
+            if (status.textContent !== label) status.textContent = label;
+        } catch {
+            if (interrupted) return;
+            delay = Math.min(30000, delay * 2);
+            if (!paused && !document.hidden) status.textContent = 'Reports unavailable. Retrying…';
+        } finally {
+            clearTimeout(timeout);
+            request = null;
+            button.hidden = ended;
+            schedule(interrupted ? 0 : delay);
+        }
+    }
+    button.hidden = false;
+    button.addEventListener('click', () => {
+        paused = !paused;
+        button.textContent = paused ? 'Resume Updates' : 'Pause Updates';
+        status.textContent = paused ? 'Updates paused' : 'Resuming…';
+        if (paused) interrupt();
+        schedule(0);
+    });
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) interrupt();
+        schedule(0);
+    });
+    schedule(0);
+})();
+</script>
