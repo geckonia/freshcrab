@@ -943,6 +943,11 @@ fn poll_and_ingest_with_tokens(
         gitlab_tokens,
         jira_credentials,
     );
+    // The registry is rebuilt each cycle from the reloaded
+    // config: drop the per-forge poll stages for instances it
+    // no longer names, so retired labels do not accumulate
+    // across reloads.
+    metrics.prune_poll_stages(&registry.poll_stage_names());
     // Bugzilla's scope is the quicksearch, not the OBS package
     // list: the list names `project/package` repositories, a
     // vocabulary a `product/component` bug target never matches,

@@ -502,6 +502,20 @@ impl<'a> SourceRegistry<'a> {
         self.sources.iter().map(|s| s.kind()).collect()
     }
 
+    /// The per-forge poll stage names this registry records
+    /// (`poll:<forge>:<instance>`, one per registered source):
+    /// the live set the metrics store prunes against, so a
+    /// retired instance's stage does not survive a config reload.
+    pub fn poll_stage_names(&self) -> HashSet<String> {
+        self.sources
+            .iter()
+            .map(|source| {
+                let description = source.describe();
+                crate::metrics::poll_stage(description.kind.as_str(), &description.instance)
+            })
+            .collect()
+    }
+
     /// Poll every registered source in `scope`. A down,
     /// unconfigured, or malformed-response forge is recorded as a
     /// skip and polling continues on the others; a malformed
@@ -859,6 +873,34 @@ mod tests {
                 PollOutcome::SkippedNotConfigured { .. }
             ));
         }
+    }
+
+    #[test]
+    fn poll_stage_names_cover_the_registered_sources() {
+        let config = load_config_text(
+            "forges:\n  - github:github.com\n  - gitlab:gitlab.example\n  - bugwarden\n  - jira\n",
+        )
+        .unwrap();
+        let http = FakeHttpClient::new();
+        let registry = build_registry(
+            &config,
+            &[],
+            &[],
+            &http,
+            None,
+            &HostTokens::new(),
+            &HostTokens::new(),
+            None,
+        );
+        // The stage names come from the sources' own describe():
+        // GitHub and GitLab name the normalized host, Bugwarden
+        // its fixed host, Jira its instance label.
+        let names = registry.poll_stage_names();
+        assert_eq!(names.len(), 4);
+        assert!(names.contains("poll:github:github.com"));
+        assert!(names.contains("poll:gitlab:gitlab.example"));
+        assert!(names.contains("poll:bugwarden:bugzilla.opensuse.org"));
+        assert!(names.contains("poll:jira:jira"));
     }
 
     /// The Jira search URL the configured source requests, from the

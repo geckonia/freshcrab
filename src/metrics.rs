@@ -24,7 +24,7 @@
 //! gate dominates it.
 
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -115,17 +115,14 @@ pub fn is_step_stage(stage: &str) -> bool {
 }
 
 /// The slowest pipeline step recorded in the current cycle, from
-/// rolling per-stage records: only stages observed since the cycle
-/// started, only genuine steps, by slowest observation within
-/// this cycle. `None` when nothing qualifies.
-fn slowest_step_in(
-    stages: &BTreeMap<String, StageStats>,
-    cycle_started_unix: u64,
-) -> Option<(String, u64)> {
+/// rolling per-stage records: only stages observed in this cycle,
+/// only genuine steps, by slowest observation within this cycle.
+/// `None` when nothing qualifies.
+fn slowest_step_in(stages: &BTreeMap<String, StageStats>, cycle: u64) -> Option<(String, u64)> {
     stages
         .iter()
         .filter(|(stage, stats)| {
-            is_step_stage(stage) && stats.last_unix >= cycle_started_unix && stats.cycle_max_ms > 0
+            is_step_stage(stage) && stats.last_cycle == cycle && stats.cycle_max_ms > 0
         })
         .max_by_key(|(_, stats)| stats.cycle_max_ms)
         .map(|(stage, stats)| (stage.clone(), stats.cycle_max_ms))
@@ -153,6 +150,13 @@ pub struct StageStats {
     /// (0 until one is recorded): the rolling max above is
     /// all-time, so it cannot name this cycle's slowest step.
     pub cycle_max_ms: u64,
+    /// Cycle the most recent observation was recorded in: cycle
+    /// membership is the generation, not the wall-clock second
+    /// \u2014 a cycle completing and the next beginning within the
+    /// same second must not let the stale sample pass as this
+    /// cycle's. Internal bookkeeping, not served.
+    #[serde(skip)]
+    pub last_cycle: u64,
 }
 
 impl StageStats {
@@ -161,7 +165,7 @@ impl StageStats {
         self.total_ms.checked_div(self.count).unwrap_or(0)
     }
 
-    fn record(&mut self, duration_ms: u64, at_unix: u64, in_cycle: bool) {
+    fn record(&mut self, duration_ms: u64, at_unix: u64, cycle: u64, in_cycle: bool) {
         // Saturate, never wrap: a wrapped total would deflate the
         // average of every run recorded so far.
         self.count = self.count.saturating_add(1);
@@ -177,6 +181,7 @@ impl StageStats {
         };
         self.last_ms = duration_ms;
         self.last_unix = at_unix;
+        self.last_cycle = cycle;
     }
 }
 
@@ -201,10 +206,10 @@ pub struct MetricsSnapshot {
 }
 
 impl MetricsSnapshot {
-    /// The slowest pipeline step in this cycle, for the dashboard
-    /// header: same pick as [`Metrics::cycle_summary`].
+    /// The slowest pipeline step in this cycle: same pick as
+    /// [`Metrics::cycle_summary`], for the cycle-end log line.
     pub fn slowest_step(&self) -> Option<(String, u64)> {
-        slowest_step_in(&self.stages, self.cycle_started_unix)
+        slowest_step_in(&self.stages, self.cycle)
     }
 }
 
@@ -255,12 +260,22 @@ impl Metrics {
     /// duration and the time it was observed.
     pub fn record_observation(&self, stage: &str, duration_ms: u64, at_unix: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let in_cycle = at_unix >= inner.cycle_started_unix;
-        inner
-            .stages
-            .entry(stage.to_string())
-            .or_default()
-            .record(duration_ms, at_unix, in_cycle);
+        // Cycle membership is the generation, not the wall-clock
+        // second: an observation recorded in this cycle belongs to
+        // it even when the second did not tick. `cycle_started` is
+        // set by the first `begin_cycle` and never cleared, so only
+        // observations before the first cycle belong to no cycle.
+        // Most recording sites run inside a cycle body; observations
+        // recorded outside one (the one-shot path, the startup
+        // reclaim timer) belong to no cycle and never enter a summary.
+        let in_cycle = inner.cycle_started.is_some();
+        let cycle = inner.cycle;
+        inner.stages.entry(stage.to_string()).or_default().record(
+            duration_ms,
+            at_unix,
+            cycle,
+            in_cycle,
+        );
     }
 
     /// Time a stage: the guard records the wall-clock duration on
@@ -314,17 +329,31 @@ impl Metrics {
     /// the cycle-end log line: the one line a ticket starts from
     /// ("spinning machines takes X, the slowest step"). Queue
     /// dwell, the worker run, the cycle, pipeline, poll and
-    /// dispatch aggregates, and the UI stages never win the pick.
-    /// `None` when no cycle started or nothing qualifies.
+    /// dispatch aggregates never win the pick.
+    /// The total is the completed cycle stage's own sample — the
+    /// duration its timer recorded (and logged) on drop — not a
+    /// second elapsed measurement taken after that log line, so
+    /// the summary total matches the cycle stage's line exactly.
+    /// `None` when no cycle started, the cycle has not completed
+    /// yet, or nothing qualifies.
     pub fn cycle_summary(&self) -> Option<(u64, String, u64)> {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let started = inner.cycle_started?;
-        let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let (slowest, slowest_ms) = slowest_step_in(&inner.stages, inner.cycle_started_unix)?;
+        inner.cycle_started?;
+        let cycle = inner.stages.get(STAGE_CYCLE)?;
+        // The cycle sample must be this cycle's: the wall-clock
+        // second is too coarse \u2014 a cycle completing and the next
+        // beginning within the same second would let the stale
+        // sample pass. The generation cannot alias.
+        if cycle.last_cycle != inner.cycle {
+            return None;
+        }
+        let total_ms = cycle.last_ms;
+        let (slowest, slowest_ms) = slowest_step_in(&inner.stages, inner.cycle)?;
         Some((total_ms, slowest, slowest_ms))
     }
 
-    /// The whole store, for the dashboard and `/api/metrics`.
+    /// The whole store, as a snapshot for readers (the dashboard
+    /// and `/api/metrics` surfacing moves to #797).
     pub fn snapshot(&self) -> MetricsSnapshot {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         MetricsSnapshot {
@@ -333,6 +362,21 @@ impl Metrics {
             cycle_started_unix: inner.cycle_started_unix,
             stages: inner.stages.clone(),
         }
+    }
+
+    /// Drop the per-forge poll stages for instances the current
+    /// configuration no longer names: a removed or renamed
+    /// instance leaves its `poll:<forge>:<instance>` stage behind
+    /// otherwise, and the stage map grows one label per retired
+    /// instance across reloads. Only `poll:*` stages are pruned:
+    /// every other stage name is a fixed constant — `poll:*` is
+    /// the only dynamic stage family. Call with the live set from the
+    /// registry built off the reloaded config, each cycle.
+    pub fn prune_poll_stages(&self, live: &HashSet<String>) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .stages
+            .retain(|stage, _| !stage.starts_with("poll:") || live.contains(stage));
     }
 
     /// The rolling record for one stage, if any observation exists.
@@ -425,10 +469,11 @@ mod tests {
         let now = crate::queue::now_unix();
         metrics.record_observation(STAGE_POLL, 100, now);
         metrics.record_observation(STAGE_SPAWN, 2_500, now);
+        metrics.record_observation(STAGE_CYCLE, 2_600, now);
         let (total_ms, slowest, slowest_ms) = metrics.cycle_summary().expect("summary");
         assert_eq!(slowest, STAGE_SPAWN);
         assert_eq!(slowest_ms, 2_500);
-        assert!(total_ms < 60_000, "total_ms {total_ms}");
+        assert_eq!(total_ms, 2_600);
     }
 
     #[test]
@@ -442,6 +487,7 @@ mod tests {
         // look older than the cycle start.
         let now = crate::queue::now_unix();
         metrics.record_observation(STAGE_COLLECT, 50, now);
+        metrics.record_observation(STAGE_CYCLE, 60, now);
         let (_, slowest, slowest_ms) = metrics.cycle_summary().expect("summary");
         assert_eq!(slowest, STAGE_COLLECT);
         assert_eq!(slowest_ms, 50);
@@ -460,6 +506,7 @@ mod tests {
         metrics.record_observation(STAGE_DISPATCH, 100_000, now);
         metrics.record_observation(STAGE_COLLECT, 100, now);
         metrics.record_observation(STAGE_SPAWN, 2_500, now);
+        metrics.record_observation(STAGE_CYCLE, 101_000, now);
         let (_, slowest, slowest_ms) = metrics.cycle_summary().expect("summary");
         assert_eq!(slowest, STAGE_SPAWN);
         assert_eq!(slowest_ms, 2_500);
@@ -477,6 +524,7 @@ mod tests {
         metrics.record_observation(STAGE_WORKER_RUN, 3_600_000, now);
         metrics.record_observation(STAGE_SPAWN, 2_500, now);
         metrics.record_observation(STAGE_COLLECT, 100, now);
+        metrics.record_observation(STAGE_CYCLE, 3_700, now);
         let (_, slowest, slowest_ms) = metrics.cycle_summary().expect("summary");
         assert_eq!(slowest, STAGE_SPAWN);
         assert_eq!(slowest_ms, 2_500);
@@ -507,6 +555,7 @@ mod tests {
         metrics.record_observation(STAGE_SPAWN, 2_500, now);
         metrics.record_observation(STAGE_SPAWN, 100, now);
         metrics.record_observation(STAGE_COLLECT, 200, now);
+        metrics.record_observation(STAGE_CYCLE, 2_800, now);
         let (_, slowest, slowest_ms) = metrics.cycle_summary().expect("summary");
         assert_eq!(slowest, STAGE_SPAWN);
         assert_eq!(slowest_ms, 2_500);
@@ -519,6 +568,77 @@ mod tests {
         let now = crate::queue::now_unix();
         metrics.record_observation(STAGE_SPAWN_TO_COLLECT, 3_600_000, now);
         assert!(metrics.cycle_summary().is_none());
+    }
+
+    #[test]
+    fn cycle_summary_uses_the_completed_cycle_sample() {
+        let metrics = Metrics::new();
+        metrics.begin_cycle();
+        let now = crate::queue::now_unix();
+        metrics.record_observation(STAGE_SPAWN, 2_500, now);
+        // The total is the cycle stage's own completed sample,
+        // not a fresh elapsed measurement: it matches the
+        // recorded duration exactly, even though time passes
+        // after the sample lands.
+        metrics.record_observation(STAGE_CYCLE, 2_600, now);
+        std::thread::sleep(Duration::from_millis(5));
+        let (total_ms, slowest, slowest_ms) = metrics.cycle_summary().expect("summary");
+        assert_eq!(total_ms, 2_600);
+        assert_eq!(slowest, STAGE_SPAWN);
+        assert_eq!(slowest_ms, 2_500);
+    }
+
+    #[test]
+    fn cycle_summary_ignores_a_stale_cycle_sample() {
+        let metrics = Metrics::new();
+        let before = crate::queue::now_unix();
+        metrics.record_observation(STAGE_CYCLE, 9_999, before.saturating_sub(60));
+        metrics.begin_cycle();
+        // Only the previous cycle's sample exists: the summary
+        // waits for this cycle to complete instead of reporting
+        // the stale total.
+        assert!(metrics.cycle_summary().is_none());
+    }
+
+    #[test]
+    fn cycle_summary_ignores_a_same_second_stale_cycle_sample() {
+        let metrics = Metrics::new();
+        metrics.begin_cycle();
+        // The previous cycle's sample, stamped in the second the
+        // next cycle starts in: the wall-clock check would let it
+        // pass as the new cycle's total, the generation must not.
+        let now = crate::queue::now_unix();
+        metrics.record_observation(STAGE_SPAWN, 2_500, now);
+        metrics.record_observation(STAGE_CYCLE, 9_999, now);
+        metrics.begin_cycle();
+        // A step recorded in the new cycle must not resurrect
+        // the previous cycle's total: without the generation
+        // check the summary would report the stale 9_999 total
+        // beside the new cycle's slowest step.
+        let now = crate::queue::now_unix();
+        metrics.record_observation(STAGE_SPAWN, 100, now);
+        assert!(metrics.cycle_summary().is_none());
+        // The new cycle's own sample reports, with its own total.
+        metrics.record_observation(STAGE_CYCLE, 200, now);
+        let (total_ms, slowest, slowest_ms) = metrics.cycle_summary().expect("summary");
+        assert_eq!(total_ms, 200);
+        assert_eq!(slowest, STAGE_SPAWN);
+        assert_eq!(slowest_ms, 100);
+    }
+
+    #[test]
+    fn prune_poll_stages_drops_retired_instances() {
+        let metrics = Metrics::new();
+        let now = crate::queue::now_unix();
+        metrics.record_observation(&poll_stage("github", "github.com"), 100, now);
+        metrics.record_observation(&poll_stage("github", "old.example"), 100, now);
+        metrics.record_observation(STAGE_POLL, 100, now);
+        let live: HashSet<String> = [poll_stage("github", "github.com")].into_iter().collect();
+        metrics.prune_poll_stages(&live);
+        let snapshot = metrics.snapshot();
+        assert!(snapshot.stages.contains_key("poll:github:github.com"));
+        assert!(!snapshot.stages.contains_key("poll:github:old.example"));
+        assert!(snapshot.stages.contains_key(STAGE_POLL));
     }
 
     #[test]

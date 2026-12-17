@@ -1796,7 +1796,11 @@ fn record_spawn_to_collect(metrics: &Metrics, spawn: &SpawnRecord, package: &str
 /// Record one collected run's worker-run timing (spawn to
 /// completion, from the completion file's timestamps). Called only
 /// once the spawn cleared, so a cap-stopped collect that
-/// re-collects the same run next cycle never records it twice.
+/// re-collects the same run next cycle never records it twice:
+/// on the success path from the caller, after the routing save
+/// lands, and on a routing failure after mutation from
+/// `route_and_clear_spawn`, where the retained clear makes the run
+/// uncollectable — either way exactly once per run.
 /// The seconds-to-ms conversion is checked: a completion's
 /// timestamps are only validated nonzero and ordered, so a
 /// far-future `finished_at` would otherwise wrap the product past
@@ -1844,9 +1848,13 @@ fn record_collected_run(
 /// once per run, after the routing save landed: a cap-stopped
 /// collect re-collects the same run next cycle, so recording in
 /// `Worker::collect` would count one execution once per capped
-/// cycle. The worker run records here, from the completion; the
-/// spawn-to-collect dwell records in `route_and_clear_spawn` on
-/// the clear, so the None-completion path records it too.
+/// cycle. The worker run records here, from the completion, once
+/// the routing save lands — except on a routing failure after
+/// mutation, where the retained clear records it inside
+/// `route_and_clear_spawn` instead (the caller exits on the error
+/// before reaching here); the spawn-to-collect dwell records in
+/// `route_and_clear_spawn` on the clear, so the None-completion
+/// path records it too.
 #[allow(clippy::too_many_arguments)]
 fn route_collected_outcome(
     queue: &mut Queue,
@@ -1941,6 +1949,7 @@ fn route_collected_outcome(
         observer,
         entry,
         outcome,
+        completion,
         &mut *report,
         dry_run,
         metrics,
@@ -2044,20 +2053,24 @@ fn route_collected_outcome(
 /// `revoked_at` (see `Queue::restore_spawn_for`):
 /// `record_spawn_for` alone clears it, which would restart the
 /// attestation window instead of keeping its deadline.
-/// The spawn-to-collect dwell records
-/// here, once per retained clear: every collect path that
-/// clears a spawn flows through this function, so the dwell is
-/// recorded once per run on the normal route, the None-completion
-/// route, and the crash handoff alike — including a routing failure
-/// after mutation, which keeps the spawn cleared for the rescue to
-/// persist — and never on a cap-stopped collect (which returns
-/// before this function runs) or a rolled-back one (the spawn is
-/// restored, so the next cycle re-collects the run and records
-/// then). The sample ends at collection: the dwell reads a fresh
-/// timestamp at the recording point, not the pipeline-start clock
-/// the caller passes for its decisions, so discovery and delta
-/// watch between pipeline start and collection count toward the
-/// run's dwell.
+/// Both available timing samples record
+/// here, once per retained clear: the spawn-to-collect dwell, and
+/// the worker run when the collect carries a completion (the crash
+/// handoff has none, and a merge-Escalated outcome without a
+/// converted completion likewise carries no run to time). Every
+/// collect path that clears a spawn flows through this function,
+/// so each sample records once per run on the normal route, the
+/// None-completion route, and the crash handoff alike — including
+/// a routing failure after mutation, which keeps the spawn cleared
+/// for the rescue to persist — and never on a cap-stopped collect
+/// (which returns before this function runs) or a rolled-back one
+/// (the spawn is restored, so the next cycle re-collects the run
+/// and records then). The metered spend never records here: it
+/// commits only in the caller, after the routing save lands. The
+/// samples end at collection: the dwell reads a fresh timestamp
+/// at the recording point, not the pipeline-start clock the caller
+/// passes for its decisions, so discovery and delta watch between
+/// pipeline start and collection count toward the run's dwell.
 #[allow(clippy::too_many_arguments)]
 fn route_and_clear_spawn(
     queue: &mut Queue,
@@ -2065,6 +2078,7 @@ fn route_and_clear_spawn(
     observer: &Option<&mut Observer>,
     entry: &QueueEntry,
     outcome: WorkerOutcome,
+    completion: Option<&CompletionFile>,
     report: &mut DispatchReport,
     dry_run: &DryRun,
     metrics: Option<&Metrics>,
@@ -2097,12 +2111,20 @@ fn route_and_clear_spawn(
                 entry.package
             );
             // The clear is retained, so this run is collected and
-            // never re-collected: count it once, like the success
-            // path below. (The rollback arm restores the spawn
-            // instead, so it records nothing — the next cycle
-            // re-collects the run and records then.)
+            // never re-collected: count both available samples
+            // once, like the success path below — the caller exits
+            // on this error before its own worker-run recording,
+            // and the cleared spawn cannot be collected again.
+            // (The rollback arm restores the spawn instead, so it
+            // records nothing — the next cycle re-collects the run
+            // and records then.) The metered spend stays
+            // uncommitted: it records only in the caller, after
+            // the routing save lands.
             if let (Some(metrics), Some(spawn)) = (metrics, &spawn) {
                 record_spawn_to_collect(metrics, spawn, &entry.package, now_unix());
+            }
+            if let Some(completion) = completion {
+                record_collected_run(metrics, completion, entry, now_unix());
             }
         } else if let Some(spawn) = spawn {
             if let Err(rollback) =
@@ -2180,6 +2202,7 @@ fn route_crash_handoff(
         observer,
         entry,
         WorkerOutcome::Stuck { handoff },
+        None,
         report,
         dry_run,
         metrics,
@@ -20035,12 +20058,33 @@ mod tests {
         };
         let metrics = Metrics::new();
         let spawn = SpawnRecord::new("run-1", "c1", "c1", workdir.to_str().unwrap());
+        // A valid completion rides along: the rollback must record
+        // neither sample even when one is available — the next
+        // cycle re-collects the run and records then.
+        let completion = CompletionFile {
+            run_id: "run-1".to_string(),
+            package: "foo".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: "tree".to_string(),
+            branch_project: "home:scarabeus_iv:branches:foo".to_string(),
+            pending_filing: None,
+            verdict: None,
+            tokens_input: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 1000,
+            finished_at: 2000,
+            model: None,
+            log_tail: vec![],
+        };
         let err = route_and_clear_spawn(
             &mut queue,
             &router,
             &None,
             &entry,
             WorkerOutcome::Started { spawn },
+            Some(&completion),
             &mut report,
             &dry,
             Some(&metrics),
@@ -20063,6 +20107,10 @@ mod tests {
         assert!(
             metrics.stage(STAGE_SPAWN_TO_COLLECT).is_none(),
             "a rolled-back collect must not record the dwell — the next cycle re-collects the run and records then"
+        );
+        assert!(
+            metrics.stage(STAGE_WORKER_RUN).is_none(),
+            "a rolled-back collect must not record the worker run — the next cycle re-collects the run and records then"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -20214,6 +20262,101 @@ mod tests {
         assert_eq!(dwell.count, 1);
         let stored = reloaded.find("foo").unwrap();
         assert_eq!(stored.handoff.as_ref().unwrap().attempt, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn collect_route_save_failure_records_both_samples_without_spend() {
+        // plusky CR 6390048537: a routing failure after mutation
+        // keeps the cleared spawn (the run is collected, never
+        // re-collected), so both available samples — the
+        // spawn-to-collect dwell and the worker run — record once
+        // on the irreversible clear, while the metered spend is
+        // never committed on a failed route.
+        let (dir, mut queue, dry, workdir, mut completion) = valid_setup("mutated-route-samples");
+        completion.tokens_input = Some(1_000_000);
+        completion.tokens_cache_read = Some(2_000_000);
+        completion.tokens_cache_write = Some(0);
+        completion.tokens_out = Some(500_000);
+        completion.model = Some("anthropic/claude-opus-4-1".to_string());
+        write_completion(&workdir, &completion);
+        let queue_path = dir.join("queue.json");
+        let mut settings = ObserverSettings {
+            action_unit_model: "anthropic/claude-opus-4-1".to_string(),
+            ..ObserverSettings::default()
+        };
+        settings.model_prices.insert(
+            "anthropic/claude-opus-4-1".to_string(),
+            ModelPrice {
+                input_per_million_micros: 1000,
+                output_per_million_micros: 5000,
+            },
+        );
+        let mut observer =
+            Observer::initialize(&settings, queue_path.to_str().unwrap(), &dry).unwrap();
+        let metrics = Metrics::new();
+        let gateway = leap_gateway();
+        let executor = DryRunExecutor;
+        let worker =
+            Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry).with_metrics(&metrics);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        // A privileged container (root / DAC override) can still
+        // write under a 0555 dir, so a successful probe skips only
+        // this permission-dependent case instead of failing the suite.
+        if crate::test_support::dir_is_writable(&dir) {
+            eprintln!("skipping: chmod 0555 did not deny writes (running as root?)");
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            return;
+        }
+        let err = collect_finished_runs(
+            &mut queue,
+            &mut Some(&mut observer),
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap_err();
+        assert!(err.contains("routing failed"), "unexpected error: {err}");
+        // The routing mutated the entry before its save failed, so
+        // the retained clear counts each available sample once —
+        // the run is collected, never re-collected.
+        let dwell = metrics
+            .stage(STAGE_SPAWN_TO_COLLECT)
+            .expect("spawn_to_collect recorded on the retained clear");
+        assert_eq!(dwell.count, 1);
+        let worker_run = metrics
+            .stage(STAGE_WORKER_RUN)
+            .expect("worker_run recorded on the retained clear");
+        assert_eq!(worker_run.count, 1);
+        // The completion fixed timestamps (2000 - 1000 seconds)
+        // give exactly 1,000,000 ms.
+        assert_eq!(worker_run.last_ms, 1_000_000);
+        // No spend on a failed route: the ledger commit stays in
+        // the caller, after the routing save lands.
+        assert_eq!(observer.spent_in_current_month(), (0, 0));
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        // The routing mutated the entry before its save failed, so
+        // the spawn stays cleared — no rollback.
+        let stored = queue.find("foo").unwrap();
+        assert!(
+            stored.spawn_record.is_none(),
+            "a post-mutation save failure must not roll the spawn back"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
