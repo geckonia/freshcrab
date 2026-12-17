@@ -21528,6 +21528,344 @@ mod tests {
         let _ = fs::remove_file(format!("{path}.lock"));
     }
 
+    #[test]
+    fn upsert_refreshes_only_review_state_when_check_read_fails_on_moved_head() {
+        // The head moved and only the reviews read succeeded: the
+        // review state moves to the new head with its new verdict,
+        // while the check state — no read happened — reads `stale`,
+        // the old head's success never passing as the new head's.
+        // The check entries stay: they carry the old head's runs.
+        let path = tmp_path("upsert-mixed-refresh-review-only");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "approved".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.reviews = vec![ReviewEntry {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        record.check_state = "success".to_string();
+        record.check_sha = "aaa1111".to_string();
+        record.checks = vec![CheckEntry {
+            name: "ci".to_string(),
+            app: "github-actions".to_string(),
+            state: "success".to_string(),
+            when: None,
+            event_id: Some(1),
+        }];
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "bbb2222".to_string();
+        fresh.review_state = "approved".to_string();
+        fresh.review_sha = "bbb2222".to_string();
+        fresh.reviews = vec![ReviewEntry {
+            reviewer: "erin".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("bbb2222".to_string()),
+        }];
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "approved");
+        assert_eq!(stored.review_sha, "bbb2222");
+        assert_eq!(stored.reviews.len(), 1);
+        assert_eq!(stored.reviews[0].reviewer, "erin");
+        assert_eq!(stored.check_state, "stale");
+        assert_eq!(stored.check_sha, "aaa1111");
+        assert_eq!(stored.checks.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_refreshes_only_check_state_when_review_read_fails_on_moved_head() {
+        // The mirror direction: the head moved and only the check
+        // read succeeded — the check state moves to the new head
+        // while the review state reads `stale`, the old head's
+        // approval never passing as the new head's. The review
+        // entries stay: they carry the old head's verdict.
+        let path = tmp_path("upsert-mixed-refresh-check-only");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "approved".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.reviews = vec![ReviewEntry {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        record.check_state = "success".to_string();
+        record.check_sha = "aaa1111".to_string();
+        record.checks = vec![CheckEntry {
+            name: "ci".to_string(),
+            app: "github-actions".to_string(),
+            state: "success".to_string(),
+            when: None,
+            event_id: Some(1),
+        }];
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "bbb2222".to_string();
+        fresh.check_state = "success".to_string();
+        fresh.check_sha = "bbb2222".to_string();
+        fresh.checks = vec![CheckEntry {
+            name: "ci".to_string(),
+            app: "github-actions".to_string(),
+            state: "success".to_string(),
+            when: None,
+            event_id: Some(7),
+        }];
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "stale");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert_eq!(stored.reviews.len(), 1);
+        assert_eq!(stored.reviews[0].reviewer, "plusky");
+        assert_eq!(stored.check_state, "success");
+        assert_eq!(stored.check_sha, "bbb2222");
+        assert_eq!(stored.checks.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_falls_back_to_incoming_head_for_states_without_a_sha() {
+        // An incoming state without a SHA — no live producer
+        // emits one (the poll sets SHA = head on a successful
+        // read and leaves both empty on a failed one), but the
+        // refresh still attributes it: the incoming head is the
+        // SHA it was read at, so the stored SHAs fall back to
+        // it instead of staying empty (unknown provenance) or
+        // keeping the old head's SHA. Both directions pin the
+        // same rule.
+        let path = tmp_path("upsert-provenance-no-sha");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "approved".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.check_state = "success".to_string();
+        record.check_sha = "aaa1111".to_string();
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "bbb2222".to_string();
+        fresh.review_state = "approved".to_string();
+        fresh.reviews = vec![ReviewEntry {
+            reviewer: "erin".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("bbb2222".to_string()),
+        }];
+        fresh.check_state = "success".to_string();
+        fresh.checks = vec![CheckEntry {
+            name: "ci".to_string(),
+            app: "github-actions".to_string(),
+            state: "success".to_string(),
+            when: None,
+            event_id: Some(7),
+        }];
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "bbb2222");
+        assert_eq!(stored.review_state, "approved");
+        assert_eq!(stored.review_sha, "bbb2222");
+        assert_eq!(stored.reviews.len(), 1);
+        assert_eq!(stored.check_state, "success");
+        assert_eq!(stored.check_sha, "bbb2222");
+        assert_eq!(stored.checks.len(), 1);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_clears_evidence_when_successful_reads_come_back_empty() {
+        // A successful read that finds nothing clears the stored
+        // evidence: the approval was dismissed and the checks were
+        // cleared on the server, so the re-poll reads `none` with
+        // empty entry lists at the same head — the old approval
+        // and green check must not linger as current evidence.
+        let path = tmp_path("upsert-clear-empty-reads");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "approved".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.reviews = vec![ReviewEntry {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        record.check_state = "success".to_string();
+        record.check_sha = "aaa1111".to_string();
+        record.checks = vec![CheckEntry {
+            name: "ci".to_string(),
+            app: "github-actions".to_string(),
+            state: "success".to_string(),
+            when: None,
+            event_id: Some(1),
+        }];
+        assert!(q.upsert(record));
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "aaa1111".to_string();
+        fresh.review_state = "none".to_string();
+        fresh.review_sha = "aaa1111".to_string();
+        fresh.check_state = "none".to_string();
+        fresh.check_sha = "aaa1111".to_string();
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "none");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert!(stored.reviews.is_empty());
+        assert_eq!(stored.check_state, "none");
+        assert_eq!(stored.check_sha, "aaa1111");
+        assert!(stored.checks.is_empty());
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
+    #[test]
+    fn upsert_clears_evidence_when_successful_reads_come_back_empty_for_human_decided_record() {
+        // The same clearing on a human-decided record: the
+        // decision stays final and the record stays terminal,
+        // but the server-derived evidence still refreshes — a
+        // dismissed approval and cleared checks must not linger
+        // beside the decision.
+        let path = tmp_path("upsert-clear-empty-reads-decided");
+        let mut store = Queue::open(&path).unwrap();
+        let mut q = ReviewQueue::new(&mut store);
+        let mut record = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        record.head = "aaa1111".to_string();
+        record.review_state = "approved".to_string();
+        record.review_sha = "aaa1111".to_string();
+        record.reviews = vec![ReviewEntry {
+            reviewer: "plusky".to_string(),
+            state: "approved".to_string(),
+            when: None,
+            event_id: None,
+            commit_id: Some("aaa1111".to_string()),
+        }];
+        record.check_state = "success".to_string();
+        record.check_sha = "aaa1111".to_string();
+        record.checks = vec![CheckEntry {
+            name: "ci".to_string(),
+            app: "github-actions".to_string(),
+            state: "success".to_string(),
+            when: None,
+            event_id: Some(1),
+        }];
+        assert!(q.upsert(record));
+        assert!(q
+            .record_human_decision("default", "github:geckonia/freshcrab#12", "dismissed",)
+            .unwrap());
+        let mut fresh = ReviewRecord::new(
+            "github:geckonia/freshcrab#12",
+            "default",
+            "github",
+            "t",
+            "a",
+            None,
+        );
+        fresh.head = "aaa1111".to_string();
+        fresh.review_state = "none".to_string();
+        fresh.review_sha = "aaa1111".to_string();
+        fresh.check_state = "none".to_string();
+        fresh.check_sha = "aaa1111".to_string();
+        assert!(!q.upsert(fresh));
+        let stored = q.find("default", "github:geckonia/freshcrab#12").unwrap();
+        assert_eq!(stored.head, "aaa1111");
+        assert_eq!(stored.review_state, "none");
+        assert_eq!(stored.review_sha, "aaa1111");
+        assert!(stored.reviews.is_empty());
+        assert_eq!(stored.check_state, "none");
+        assert_eq!(stored.check_sha, "aaa1111");
+        assert!(stored.checks.is_empty());
+        assert_eq!(stored.human_decision.as_deref(), Some("dismissed"));
+        assert_eq!(stored.status, "terminal");
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(format!("{path}.lock"));
+    }
+
     fn test_notifier() -> (Notifier, Arc<FakeHttpClient>) {
         // Canned 200s, so the posts succeed and the event is marked
         // sent (without them the fake fails the post and the next

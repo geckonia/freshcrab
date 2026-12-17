@@ -2760,6 +2760,116 @@ mod tests {
     }
 
     #[test]
+    fn poll_keeps_review_state_when_check_read_fails_on_moved_head() {
+        // The head moved to `bbb2222` and only the reviews read
+        // succeeds: the review state is read at the new head while
+        // the check state stays unread — a failed check read never
+        // invents a check state, and the review read never waits
+        // for it. Each state carries its own SHA, so the two
+        // directions never share one.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                r#"[{"number": 12, "title": "fix the thing", "state": "open", "head": {"sha": "bbb2222"}, "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            )
+            .with(
+                &reviews_url("geckonia", "freshcrab", 12),
+                approved_reviews_json(),
+            )
+            .with_status(
+                &check_runs_url("geckonia", "freshcrab", "bbb2222"),
+                500,
+                "internal error",
+            );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        let item = &page.items[0];
+        assert_eq!(item.head, "bbb2222");
+        assert_eq!(item.review_state, "approved");
+        assert_eq!(item.review_sha, "bbb2222");
+        assert_eq!(item.reviews.len(), 1);
+        assert_eq!(item.reviews[0].reviewer, "erin");
+        assert!(item.check_state.is_empty());
+        assert!(item.check_sha.is_empty());
+        assert!(item.checks.is_empty());
+    }
+
+    #[test]
+    fn poll_keeps_check_state_when_review_read_fails_on_moved_head() {
+        // The mirror direction: the head moved to `bbb2222` and
+        // only the check read succeeds — the check state is read
+        // at the new head while the review state stays unread.
+        // The failed review read spends one consecutive failure
+        // only, so the check read still runs.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                r#"[{"number": 12, "title": "fix the thing", "state": "open", "head": {"sha": "bbb2222"}, "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [], "requested_teams": []}]"#,
+            )
+            .with_status(
+                &reviews_url("geckonia", "freshcrab", 12),
+                500,
+                "internal error",
+            )
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "bbb2222"),
+                success_check_runs_json(),
+            );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        let item = &page.items[0];
+        assert_eq!(item.head, "bbb2222");
+        assert!(item.review_state.is_empty());
+        assert!(item.review_sha.is_empty());
+        assert!(item.reviews.is_empty());
+        assert_eq!(item.check_state, "success");
+        assert_eq!(item.check_sha, "bbb2222");
+        assert_eq!(item.checks.len(), 1);
+        assert_eq!(item.checks[0].name, "ci");
+    }
+
+    #[test]
+    fn poll_keeps_fresh_reviewer_request_when_review_read_fails() {
+        // A reviewer freshly asked — erin has not reviewed yet —
+        // and the reviews read fails: the item carries no review
+        // state (nothing was read, so nothing may read as a
+        // verdict), but the listing's ask survives the failed
+        // read, so the queue can reconcile it into
+        // `asked_pending`. The check read is unaffected by the
+        // review failure.
+        let http = FakeHttpClient::new()
+            .with(&user_url(), user_json())
+            .with(
+                &pulls_url("geckonia", "freshcrab", GITHUB_MAX_PER_PAGE),
+                r#"[{"number": 12, "title": "fix the thing", "state": "open", "head": {"sha": "bbb2222"}, "user": {"login": "alice"}, "assignees": [], "requested_reviewers": [{"login": "erin"}], "requested_teams": []}]"#,
+            )
+            .with_status(
+                &reviews_url("geckonia", "freshcrab", 12),
+                500,
+                "internal error",
+            )
+            .with(
+                &check_runs_url("geckonia", "freshcrab", "bbb2222"),
+                success_check_runs_json(),
+            );
+        let source = new_source(&http, &["geckonia/freshcrab".to_string()]);
+        let page = source.poll(&PollScope::default()).unwrap();
+        assert_eq!(page.items.len(), 1);
+        let item = &page.items[0];
+        assert_eq!(item.head, "bbb2222");
+        assert!(item.review_state.is_empty());
+        assert!(item.review_sha.is_empty());
+        assert!(item.reviews.is_empty());
+        assert_eq!(item.asked_reviewers, vec!["erin".to_string()]);
+        assert_eq!(item.check_state, "success");
+        assert_eq!(item.check_sha, "bbb2222");
+    }
+
+    #[test]
     fn poll_discovers_pull_with_null_user() {
         // A pull request by a deleted user (`"user": null`) is
         // still a pull request: it is discovered with an empty
