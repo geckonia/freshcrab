@@ -3011,13 +3011,24 @@ fn expand_maintainers(
 /// keeps its colon: `https://src.opensuse.org/devel:foo/foo` is
 /// owner `devel:foo`, repo `foo`. A colon inside the path is never
 /// a separator — flattening it drops the project segment and the
-/// downstream repo read 404s on the mangled coordinate.
+/// downstream repo read 404s on the mangled coordinate. The colon
+/// lives in the owner position only: a colon in the last segment
+/// is malformed (`a.b/c:d` is not owner `a.b`, repo `c:d`) and
+/// fails closed, since a package name never contains one.
 fn scmsync_owner_repo(url: &str) -> Option<(String, String)> {
     let path = scmsync_path(url)?;
     let path = path.strip_suffix(".git").unwrap_or(&path);
     let mut segments = path.split('/').filter(|segment| !segment.is_empty());
     let repo = segments.next_back()?;
     let owner = segments.next_back()?;
+    // A colon in the repo is malformed, not a pair: the repo is an
+    // OBS package name, which never contains one — a colon belongs
+    // to the project (owner) position. Without this, `a.b/c:d`
+    // yields the bogus pair ("a.b", "c:d") and the git leg reads a
+    // repo that cannot exist. Fail closed instead.
+    if repo.contains(':') {
+        return None;
+    }
     Some((owner.to_string(), repo.to_string()))
 }
 
@@ -8239,6 +8250,20 @@ mod tests {
             Some(("devel:foo".to_string(), "foo".to_string()))
         );
         assert_eq!(scmsync_owner_repo("not-a-url"), None);
+        // A colon in the repo segment is malformed — a package
+        // name never contains one — and fails closed, never yields
+        // a bogus pair. One shape per URL form: bare, schemed,
+        // scp-like, and a colon project with a colon repo.
+        assert_eq!(scmsync_owner_repo("a.b/c:d"), None);
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/pool/fo:o"),
+            None
+        );
+        assert_eq!(
+            scmsync_owner_repo("git@src.opensuse.org:pool/fo:o.git"),
+            None
+        );
+        assert_eq!(scmsync_owner_repo("devel:foo/bar:baz"), None);
         // The library owns the grammar: an explicit port, a
         // multi-colon project, and a leading-slash scp-like path
         // all parse to the same owner/repo as the old splits.
