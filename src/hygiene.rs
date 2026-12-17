@@ -1001,12 +1001,15 @@ pub fn lookup_git_maintained_packages(
         }
     }
     // Group members, cached per pass: a group expanded for one
-    // project is not re-read for the next. Maintainership files,
-    // cached per endpoint and repo: one read per repo per pass
-    // even if two projects share one, and a file read through
-    // one instance never answers for another. Devel resolutions,
-    // cached per Factory package per pass: a matched file name
-    // is mapped back through the devel link at most once.
+    // project is not re-read for the next — a failed group read
+    // caches its error the same way, so it is read once, not
+    // once per project. Maintainership files, cached per
+    // endpoint and repo: one read per repo per pass even if two
+    // projects share one, and a file read through one instance
+    // never answers for another — a failed file read caches its
+    // error the same way. Devel resolutions, cached per Factory
+    // package per pass: a matched file name is mapped back
+    // through the devel link at most once.
     let mut caches = GitPassCaches {
         group_members: HashMap::new(),
         files: HashMap::new(),
@@ -1078,10 +1081,17 @@ type DevelNameCache = HashMap<String, Result<Option<(String, String)>, String>>;
 /// The per-pass caches the git leg threads through its project
 /// calls: group members, maintainership files, and devel-name
 /// resolutions. One struct keeps the call sites short and the
-/// caches together for the pass.
+/// caches together for the pass. A failed read caches like a
+/// success: the error is stored, so a failing repo or group is
+/// read once per pass, not once per project — the caller still
+/// records its own partial failure from the cached error, since
+/// each project's undetermined set differs.
 struct GitPassCaches {
-    group_members: HashMap<String, Vec<String>>,
-    files: HashMap<(String, String, String), Option<geectl::maintainership::Maintainership>>,
+    group_members: HashMap<String, Result<Vec<String>, String>>,
+    files: HashMap<
+        (String, String, String),
+        Result<Option<geectl::maintainership::Maintainership>, String>,
+    >,
     devel: DevelNameCache,
 }
 
@@ -1090,7 +1100,8 @@ struct GitPassCaches {
 /// `login` (persons, and members of listed `@`-groups). The
 /// project's packages are grouped by the repo they actually
 /// sync from and each group's file is read once (cached per
-/// endpoint and repo); the matched file names are devel names,
+/// endpoint and repo, failed reads included); the matched file
+/// names are devel names,
 /// mapped back to Factory names through the devel link. A
 /// missing file reads as no git maintainers for the group
 /// (absent, not a failure); any other failed read, an
@@ -1215,21 +1226,28 @@ fn git_maintained_packages_for_group(
         group.owner.clone(),
         group.repo.clone(),
     );
-    let file = match caches.files.get(&key) {
+    // A failed read caches its error: the next project sharing
+    // this repo records its own partial failure from the cached
+    // error instead of reading the repo again.
+    let read = match caches.files.get(&key) {
         Some(cached) => cached.clone(),
         None => {
             let read = match gitea.maintainership(&group.owner, &group.repo) {
-                Ok(file) => Some(file),
-                Err(e) if e.kind() == ErrorKind::NotFound => None,
-                Err(e) => {
-                    outcome
-                        .partial_failures
-                        .push(partial(group_packages, e.to_string()));
-                    return outcome;
-                }
+                Ok(file) => Ok(Some(file)),
+                Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.to_string()),
             };
             caches.files.insert(key, read.clone());
             read
+        }
+    };
+    let file = match read {
+        Ok(file) => file,
+        Err(error) => {
+            outcome
+                .partial_failures
+                .push(partial(group_packages, error));
+            return outcome;
         }
     };
     let Some(file) = file else {
@@ -1279,35 +1297,38 @@ fn git_maintained_packages_for_group(
     groups.sort();
     groups.dedup();
     for group_name in groups {
-        let members = match caches.group_members.get(group_name) {
-            Some(members) => members.clone(),
-            None => match obs.group_members(group_name) {
-                Ok(members) => {
-                    caches
-                        .group_members
-                        .insert(group_name.to_string(), members.clone());
-                    members
+        // A failed read caches its error: the next project
+        // expanding this group records its own partial failure
+        // from the cached error instead of reading it again.
+        let read = match caches.group_members.get(group_name) {
+            Some(cached) => cached.clone(),
+            None => {
+                let read = obs.group_members(group_name).map_err(|e| e.to_string());
+                caches
+                    .group_members
+                    .insert(group_name.to_string(), read.clone());
+                read
+            }
+        };
+        let members = match read {
+            Ok(members) => members,
+            Err(error) => {
+                // A failed group lookup keeps the direct
+                // matches already collected: only the packages
+                // this group carried are reported partial.
+                let affected = affected_factory_packages(
+                    obs,
+                    project,
+                    &file,
+                    group_name,
+                    &group_packages,
+                    &mut caches.devel,
+                );
+                if !affected.is_empty() {
+                    outcome.partial_failures.push(partial(affected, error));
                 }
-                Err(e) => {
-                    // A failed group lookup keeps the direct
-                    // matches already collected: only the packages
-                    // this group carried are reported partial.
-                    let affected = affected_factory_packages(
-                        obs,
-                        project,
-                        &file,
-                        group_name,
-                        &group_packages,
-                        &mut caches.devel,
-                    );
-                    if !affected.is_empty() {
-                        outcome
-                            .partial_failures
-                            .push(partial(affected, e.to_string()));
-                    }
-                    continue;
-                }
-            },
+                continue;
+            }
         };
         if members.iter().any(|member| member == login) {
             if let Ok(listed) = file.packages_for_group(group_name) {
@@ -3584,5 +3605,262 @@ mod tests {
         assert_eq!(scope.packages, vec!["foo".to_string()]);
         assert_eq!(scope.failures.len(), 1);
         assert_eq!(scope.failures[0].packages, vec!["foo2".to_string()]);
+    }
+    /// A failed maintainership read is cached like a success:
+    /// two devel projects sharing one repo read the file once
+    /// per pass, not once per project — while each project still
+    /// records its own undetermined packages.
+    #[test]
+    fn git_scope_failed_file_read_is_cached_across_projects() {
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = large_traditional_scope_http().with_status(
+            "https://src.opensuse.org/api/v1/repos/org/repo/raw/_maintainership.json",
+            500,
+            "boom",
+        );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "token".to_string(),
+            },
+        )
+        .unwrap();
+        let packages: Vec<String> = (0..30).map(|i| format!("pkg{i:02}")).collect();
+        let scope = lookup_git_maintained_packages(&obs, Some(&gitea), None, &packages, "alice");
+        assert!(
+            scope.packages.is_empty(),
+            "a failed file read contributes no packages: {:?}",
+            scope.packages
+        );
+        assert_eq!(
+            scope.failures.len(),
+            2,
+            "each project records its own undetermined packages: {:?}",
+            scope.failures
+        );
+        assert_eq!(
+            get_count(
+                &http,
+                "https://src.opensuse.org/api/v1/repos/org/repo/raw/_maintainership.json"
+            ),
+            1,
+            "a failed file read must be read once per pass, not once per project"
+        );
+    }
+
+    /// A failed group read is cached like a success: two devel
+    /// projects sharing one repo and one `@`-group read the group
+    /// once per pass, not once per project — while each project
+    /// still records its own undetermined packages.
+    #[test]
+    fn git_scope_failed_group_read_is_cached_across_projects() {
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let packages: Vec<String> = (0..30).map(|i| format!("pkg{i:02}")).collect();
+        let http = large_traditional_scope_http()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/org/repo/raw/_maintainership.json",
+                &maintainership_json_for(&packages, &[], &["team-x"]),
+            )
+            .with_status("https://api.opensuse.org/group/team-x", 500, "boom");
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "token".to_string(),
+            },
+        )
+        .unwrap();
+        let scope = lookup_git_maintained_packages(&obs, Some(&gitea), None, &packages, "alice");
+        assert!(
+            scope.packages.is_empty(),
+            "a failed group read contributes no packages: {:?}",
+            scope.packages
+        );
+        assert_eq!(
+            scope.failures.len(),
+            2,
+            "each project records its own undetermined packages: {:?}",
+            scope.failures
+        );
+        assert_eq!(
+            get_count(&http, "https://api.opensuse.org/group/team-x"),
+            1,
+            "a failed group read must be read once per pass, not once per project"
+        );
+        assert_eq!(
+            get_count(
+                &http,
+                "https://src.opensuse.org/api/v1/repos/org/repo/raw/_maintainership.json"
+            ),
+            1,
+            "the shared file is read once per pass"
+        );
+    }
+
+    /// The lookup work on a large traditional project is bounded
+    /// by repos and groups, not by packages: thirty packages
+    /// across two devel projects sharing one repo read the devel
+    /// index once, each package meta once, each project meta
+    /// once, and the shared file once.
+    #[test]
+    fn git_scope_large_traditional_project_bounds_package_lookups() {
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let packages: Vec<String> = (0..30).map(|i| format!("pkg{i:02}")).collect();
+        let http = large_traditional_scope_http().with(
+            "https://src.opensuse.org/api/v1/repos/org/repo/raw/_maintainership.json",
+            &maintainership_json_for(&packages, &["alice"], &[]),
+        );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "token".to_string(),
+            },
+        )
+        .unwrap();
+        let scope = lookup_git_maintained_packages(&obs, Some(&gitea), None, &packages, "alice");
+        assert_eq!(scope.packages, packages);
+        assert!(scope.failures.is_empty(), "failures: {:?}", scope.failures);
+        assert_eq!(
+            get_count(
+                &http,
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages"
+            ),
+            1,
+            "the devel index is fetched once per pass"
+        );
+        assert_eq!(
+            get_count(
+                &http,
+                "https://src.opensuse.org/api/v1/repos/org/repo/raw/_maintainership.json"
+            ),
+            1,
+            "the shared file is read once per pass"
+        );
+        for i in 0..30 {
+            assert_eq!(
+                get_count(
+                    &http,
+                    &format!("https://api.opensuse.org/source/openSUSE:Factory/pkg{i:02}/_meta")
+                ),
+                1,
+                "package pkg{i:02} meta is read once per pass"
+            );
+        }
+        for project in ["devel:bar", "devel:baz"] {
+            assert_eq!(
+                get_count(
+                    &http,
+                    &format!("https://api.opensuse.org/source/{project}/_meta")
+                ),
+                1,
+                "project {project} meta is read once per pass"
+            );
+        }
+    }
+
+    /// The fake HTTP reads for one URL, across the plain, authed
+    /// and bearer lists: the transport a call takes must not
+    /// matter to a lookup count.
+    fn get_count(http: &crate::http::FakeHttpClient, url: &str) -> usize {
+        http.gets()
+            .iter()
+            .chain(http.authed_gets().iter())
+            .chain(http.bearer_gets().iter())
+            .filter(|got| got.as_str() == url)
+            .count()
+    }
+
+    /// A `_maintainership.json` body naming every package in
+    /// `packages` with the same users and groups.
+    fn maintainership_json_for(packages: &[String], users: &[&str], groups: &[&str]) -> String {
+        let users = users
+            .iter()
+            .map(|user| format!("\"{user}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let groups = groups
+            .iter()
+            .map(|group| format!("\"{group}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        let entries = packages
+            .iter()
+            .map(|name| format!("\"{name}\": {{\"users\": [{users}], \"groups\": [{groups}]}}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(
+            "{{\"header\": {{\"document\": \"obs-maintainers\", \"version\": \"1.0\"}}, \"project\": {{\"users\": [], \"groups\": []}}, \"packages\": {{{entries}}}}}"
+        )
+    }
+
+    /// The canned HTTP state for a large traditional project:
+    /// thirty Factory packages across two devel projects sharing
+    /// one repo — the devel index, each package's devel link
+    /// (unrenamed), and each project's scmsync to the shared
+    /// repo. The maintainership file itself is canned per test.
+    fn large_traditional_scope_http() -> crate::http::FakeHttpClient {
+        use crate::http::FakeHttpClient;
+        let mut http = FakeHttpClient::new();
+        let mut index = String::new();
+        for i in 0..15 {
+            index.push_str(&format!("pkg{i:02} devel:bar\n"));
+        }
+        for i in 15..30 {
+            index.push_str(&format!("pkg{i:02} devel:baz\n"));
+        }
+        http = http.with(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+            &index,
+        );
+        for i in 0..30 {
+            let project = if i < 15 { "devel:bar" } else { "devel:baz" };
+            http = http.with(
+                &format!("https://api.opensuse.org/source/openSUSE:Factory/pkg{i:02}/_meta"),
+                &format!(
+                    "<package name=\"pkg{i:02}\" project=\"openSUSE:Factory\"><devel project=\"{project}\" package=\"pkg{i:02}\"/></package>"
+                ),
+            );
+        }
+        for project in ["devel:bar", "devel:baz"] {
+            http = http.with(
+                &format!("https://api.opensuse.org/source/{project}/_meta"),
+                &format!(
+                    "<project name=\"{project}\"><title>{project}</title><scmsync>https://src.opensuse.org/org/repo</scmsync></project>"
+                ),
+            );
+        }
+        http
     }
 }
