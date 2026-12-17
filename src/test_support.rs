@@ -2280,8 +2280,10 @@ pub struct FakeObsGateway {
     pub acting_login: Option<String>,
     /// The endpoint this fake's Gitea arm answers for, or None
     /// when it carries none: `gitea_endpoint()` answers it, so
-    /// a test that needs the endpoint check pins it here.
-    pub gitea_endpoint: Option<String>,
+    /// a test that needs the endpoint check pins it here. The
+    /// tri-state stays distinct: `Malformed` is an unparsable
+    /// client base, never the absence of a client.
+    pub gitea_endpoint: Option<crate::obs_gateway::ScmsyncEndpoint>,
     /// Per-instance fakes keyed by instance alias: a test that
     /// needs filings to reach different clients per instance
     /// pins one fake per alias here. Empty in every other test,
@@ -2577,7 +2579,7 @@ impl ObsGateway for FakeObsGateway {
     fn acting_login(&self) -> Option<String> {
         self.acting_login.clone()
     }
-    fn gitea_endpoint(&self) -> Option<String> {
+    fn gitea_endpoint(&self) -> Option<crate::obs_gateway::ScmsyncEndpoint> {
         self.gitea_endpoint.clone()
     }
     fn branch_subproject_packages(

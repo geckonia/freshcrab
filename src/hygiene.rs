@@ -1054,7 +1054,7 @@ struct GitProjectMaintained {
 /// group's file, never from the first package's repo.
 #[derive(Debug)]
 struct GitRepoGroup {
-    endpoint: Option<String>,
+    endpoint: crate::obs_gateway::ScmsyncEndpoint,
     owner: String,
     repo: String,
     packages: Vec<String>,
@@ -1200,29 +1200,59 @@ fn git_maintained_packages_for_group(
     // to: a scmsync URL on another endpoint would 404 here and read
     // as "no file" (abstain), silently dropping the git leg. A
     // URL naming no endpoint cannot be checked and is read as-is.
-    if let (Some(url_endpoint), Some(client_endpoint)) = (
-        group.endpoint.as_deref(),
-        crate::obs_gateway::scmsync_endpoint(gitea.base_url()),
-    ) {
-        // Both endpoints are normalised (lowercase scheme and
-        // host, effective port filled in), so plain equality is
-        // the comparison -- `SRC.opensuse.org` is the same
-        // endpoint as `src.opensuse.org`.
-        if url_endpoint != client_endpoint {
+    // A malformed endpoint is not a bare path: the group can carry
+    // coordinates (a `user@host` with no separator colon still
+    // parses them through the bare-path rule), so the endpoint is
+    // stored as the tri-state and refused here, before any read.
+    // A named URL reads only through a client that proves the
+    // same endpoint: a missing client identity defers the leg,
+    // exactly like a proven mismatch -- the binding is proven,
+    // never assumed.
+    match &group.endpoint {
+        crate::obs_gateway::ScmsyncEndpoint::Malformed => {
             outcome.partial_failures.push(partial(
                 group_packages.clone(),
                 format!(
-                    "scmsync URL endpoint {url_endpoint} does not match Gitea client endpoint {client_endpoint}"
+                    "malformed scmsync URL endpoint for {}/{}",
+                    group.owner, group.repo
                 ),
             ));
             return outcome;
         }
+        crate::obs_gateway::ScmsyncEndpoint::Named(url_endpoint) => {
+            match crate::obs_gateway::bind_scmsync_endpoint(
+                url_endpoint,
+                Some(crate::obs_gateway::scmsync_endpoint(gitea.base_url())),
+            ) {
+                crate::obs_gateway::ScmsyncBinding::Bound => {}
+                crate::obs_gateway::ScmsyncBinding::Mismatch(client_endpoint) => {
+                    outcome.partial_failures.push(partial(
+                        group_packages.clone(),
+                        format!(
+                            "scmsync URL endpoint {url_endpoint} does not match Gitea client endpoint {client_endpoint}"
+                        ),
+                    ));
+                    return outcome;
+                }
+                crate::obs_gateway::ScmsyncBinding::Unproven => {
+                    outcome.partial_failures.push(partial(
+                        group_packages.clone(),
+                        format!(
+                            "no Gitea client endpoint to match scmsync URL endpoint {url_endpoint} for {}/{}",
+                            group.owner, group.repo
+                        ),
+                    ));
+                    return outcome;
+                }
+            }
+        }
+        crate::obs_gateway::ScmsyncEndpoint::BarePath => {}
     }
     // The endpoint is part of the cache key: two instances may
     // serve the same owner/repo, and a file read through one
     // must never answer for the other.
     let key = (
-        group.endpoint.clone().unwrap_or_default(),
+        group.endpoint.clone().named().unwrap_or_default(),
         group.owner.clone(),
         group.repo.clone(),
     );
@@ -1612,7 +1642,13 @@ fn resolve_git_repo_groups(
     }
     let mut first_error: Option<String> = None;
     let mut unresolved_packages: Vec<String> = Vec::new();
-    let mut by_repo: BTreeMap<(String, String, String), GitRepoGroup> = BTreeMap::new();
+    // The key carries the endpoint tri-state, not its collapsed
+    // string: a malformed endpoint and a bare path both stringify
+    // to "" but must never merge into one group — the malformed
+    // package's scope would otherwise be decided by a read the
+    // bare-path package's group performs as-is.
+    let mut by_repo: BTreeMap<(crate::obs_gateway::ScmsyncEndpoint, String, String), GitRepoGroup> =
+        BTreeMap::new();
     for package in packages {
         // The scmsync URL is read under the devel name,
         // resolved through the cached devel link: a renamed
@@ -1634,11 +1670,7 @@ fn resolve_git_repo_groups(
             Ok(Some(url)) => match crate::obs_gateway::scmsync_owner_repo(&url) {
                 Some((owner, repo)) => {
                     let endpoint = crate::obs_gateway::scmsync_endpoint(&url);
-                    let key = (
-                        endpoint.clone().unwrap_or_default(),
-                        owner.clone(),
-                        repo.clone(),
-                    );
+                    let key = (endpoint.clone(), owner.clone(), repo.clone());
                     by_repo
                         .entry(key)
                         .or_insert_with(|| GitRepoGroup {
@@ -2569,6 +2601,69 @@ mod tests {
         );
     }
 
+    /// A malformed endpoint and a bare path with the same
+    /// coordinates stay separate groups: the grouping key carries
+    /// the endpoint tri-state, so a `git@host/...` package (whose
+    /// coordinates still parse) never merges into the bare-path
+    /// package's group and gets its scope decided by a read its
+    /// URL never named.
+    #[test]
+    fn resolve_git_repo_groups_keeps_malformed_and_bare_endpoints_apart() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title></project>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar1/_meta",
+                "<package name=\"bar1\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar1\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/bar2/_meta",
+                "<package name=\"bar2\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"bar2\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar1/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: git@host/org/repo\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/bar2/_scmsync.obsinfo",
+                "mtime: 1774534342\ncommit: abcdef1234567890abcdef1234567890abcdef12\nurl: org/repo\nrevision: 345ba614c05cdf125665cd2733c7ba3873b9a9a9d9f46efdad002e3844e3bbf2\n",
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: String::new(),
+            },
+        )
+        .unwrap();
+        let resolved = resolve_git_repo_groups(
+            &obs,
+            "devel:bar",
+            &["bar1".to_string(), "bar2".to_string()],
+            &mut DevelNameCache::new(),
+        )
+        .unwrap();
+        assert_eq!(resolved.groups.len(), 2);
+        let malformed = resolved
+            .groups
+            .iter()
+            .find(|group| group.endpoint == crate::obs_gateway::ScmsyncEndpoint::Malformed)
+            .expect("malformed-endpoint group");
+        assert_eq!(malformed.packages, vec!["bar1".to_string()]);
+        let bare = resolved
+            .groups
+            .iter()
+            .find(|group| group.endpoint == crate::obs_gateway::ScmsyncEndpoint::BarePath)
+            .expect("bare-path group");
+        assert_eq!(bare.packages, vec!["bar2".to_string()]);
+        assert!(resolved.unresolved_packages.is_empty());
+    }
+
     /// When no package resolves, the remembered error is the
     /// FIRST package's unparsable URL, not a later one.
     #[test]
@@ -3092,7 +3187,9 @@ mod tests {
         )
         .unwrap();
         let group = GitRepoGroup {
-            endpoint: Some("https://host.example:8443".to_string()),
+            endpoint: crate::obs_gateway::ScmsyncEndpoint::Named(
+                "https://host.example:8443".to_string(),
+            ),
             owner: "org".to_string(),
             repo: "repo".to_string(),
             packages: vec!["foo".to_string()],
@@ -3162,6 +3259,75 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert_eq!(outcome.packages, vec!["foo".to_string()]);
+    }
+
+    /// A group whose scmsync URL has a malformed explicit host
+    /// never reads its maintainership: the endpoint is
+    /// `Malformed`, not a bare path, even though the URL still
+    /// parses coordinates (`git@host/...` has no separator colon
+    /// but the bare-path rule reads owner/repo from it). The leg
+    /// records a partial failure for the group's packages.
+    #[test]
+    fn git_scope_group_with_malformed_endpoint_does_not_read_maintainership() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://src.opensuse.org/api/v1/repos/org/repo/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"foo": {"users": ["alice"], "groups": []}}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: String::new(),
+            },
+        )
+        .unwrap();
+        let group = GitRepoGroup {
+            endpoint: crate::obs_gateway::ScmsyncEndpoint::Malformed,
+            owner: "org".to_string(),
+            repo: "repo".to_string(),
+            packages: vec!["foo".to_string()],
+        };
+        let client = GiteaClient::with_base(
+            &http,
+            "https://src.opensuse.org",
+            Credentials::Bearer {
+                token: "t".to_string(),
+            },
+        )
+        .unwrap();
+        let mut caches = GitPassCaches {
+            group_members: HashMap::new(),
+            files: HashMap::new(),
+            devel: HashMap::new(),
+        };
+        let outcome = git_maintained_packages_for_group(
+            &obs,
+            &client,
+            "devel:bar",
+            &group,
+            "alice",
+            &mut caches,
+        );
+        assert!(
+            outcome.packages.is_empty(),
+            "malformed-endpoint group must not read the file: {:?}",
+            outcome.packages
+        );
+        assert_eq!(outcome.partial_failures.len(), 1);
+        assert!(
+            outcome.partial_failures[0].error.contains("malformed"),
+            "failure must name the malformed endpoint: {}",
+            outcome.partial_failures[0].error
+        );
     }
 
     /// The reverse mapping returns every matching Factory alias:
@@ -3250,7 +3416,9 @@ mod tests {
         )
         .unwrap();
         let group = GitRepoGroup {
-            endpoint: Some("https://host.example:443".to_string()),
+            endpoint: crate::obs_gateway::ScmsyncEndpoint::Named(
+                "https://host.example:443".to_string(),
+            ),
             owner: "org".to_string(),
             repo: "repo".to_string(),
             packages: vec!["foo".to_string()],
@@ -3394,6 +3562,64 @@ mod tests {
         assert_eq!(scope.packages, vec!["foo".to_string()]);
     }
 
+    /// A leading-zero port on the client side names the same
+    /// endpoint as its numeric spelling: a bare project scmsync
+    /// URL resolves through a :0443 client base, because the
+    /// parsed port is what compares, never the original
+    /// spelling.
+    #[test]
+    fn git_scope_leading_zero_port_spelling_resolves_client_side() {
+        use crate::http::FakeHttpClient;
+        use geectl::auth::Credentials;
+        use geectl::gitea::GiteaClient;
+        use geectl::obs::ObsClient;
+        let http = FakeHttpClient::new()
+            .with(
+                "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+                "foo devel:bar\n",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory/foo/_meta",
+                "<package name=\"foo\" project=\"openSUSE:Factory\"><devel project=\"devel:bar\" package=\"foo\"/></package>",
+            )
+            .with(
+                "https://api.opensuse.org/source/devel:bar/_meta",
+                "<project name=\"devel:bar\"><title>devel:bar</title><scmsync>https://host.example/org/repo</scmsync></project>",
+            )
+            .with(
+                "https://host.example:0443/api/v1/repos/org/repo/raw/_maintainership.json",
+                r#"{"header": {"document": "obs-maintainers", "version": "1.0"}, "project": {"users": [], "groups": []}, "packages": {"foo": {"users": ["alice"], "groups": []}}}"#,
+            );
+        let obs = ObsClient::with_credentials(
+            &http,
+            Credentials::Basic {
+                username: "bob".to_string(),
+                password: "secret".to_string(),
+            },
+        )
+        .unwrap();
+        let gitea = GiteaClient::with_base(
+            &http,
+            "https://host.example:0443",
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let scope =
+            lookup_git_maintained_packages(&obs, Some(&gitea), None, &["foo".to_string()], "alice");
+        assert!(
+            scope.failures.is_empty(),
+            "failures: {:?}",
+            scope
+                .failures
+                .iter()
+                .map(|failure| failure.error.clone())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(scope.packages, vec!["foo".to_string()]);
+    }
+
     /// An alias whose devel link cannot be read is a partial
     /// failure, not a silent drop: `foo` and `foo2` both
     /// devel-link to `devel:bar/bar`, the file names `bar` for
@@ -3440,7 +3666,9 @@ mod tests {
         )
         .unwrap();
         let group = GitRepoGroup {
-            endpoint: Some("https://host.example:443".to_string()),
+            endpoint: crate::obs_gateway::ScmsyncEndpoint::Named(
+                "https://host.example:443".to_string(),
+            ),
             owner: "org".to_string(),
             repo: "repo".to_string(),
             packages: vec!["foo".to_string(), "foo2".to_string()],
@@ -3514,7 +3742,9 @@ mod tests {
         )
         .unwrap();
         let group = GitRepoGroup {
-            endpoint: Some("https://host.example:443".to_string()),
+            endpoint: crate::obs_gateway::ScmsyncEndpoint::Named(
+                "https://host.example:443".to_string(),
+            ),
             owner: "org".to_string(),
             repo: "repo".to_string(),
             packages: vec!["foo".to_string()],
