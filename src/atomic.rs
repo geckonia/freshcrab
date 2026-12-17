@@ -59,6 +59,11 @@ fn write_tmp_file(path: &Path, text: &str) -> Result<PathBuf, String> {
     Ok(tmp)
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static FAIL_RENAME: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Rename a tmp file over `path` and fsync the parent directory. A
 /// parent-directory fsync failure is logged, not an error: the rename already
 /// landed and the file itself is fsynced, so the write succeeded, only the
@@ -66,6 +71,13 @@ fn write_tmp_file(path: &Path, text: &str) -> Result<PathBuf, String> {
 /// landed made the config writer exit 1 on a written config and the queue
 /// save discard notifications for a landed save.
 fn rename_tmp_file(tmp: &Path, path: &Path) -> Result<(), String> {
+    #[cfg(test)]
+    FAIL_RENAME.with_borrow_mut(|target| {
+        if target.as_deref() == Some(path) {
+            *target = None;
+            let _ = std::fs::remove_file(tmp);
+        }
+    });
     if let Err(e) = std::fs::rename(tmp, path) {
         let _ = std::fs::remove_file(tmp);
         return Err(format!("cannot replace file {path:?}: {e}"));
@@ -142,7 +154,7 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
 /// `max_bytes` is `None` when the caller enforces no size cap on the
 /// target: the size checks are skipped, but the no-follow, nonblocking
 /// and regular-file checks still apply.
-fn read_guarded_bytes(
+pub(crate) fn read_guarded_bytes(
     path: &Path,
     max_bytes: Option<u64>,
 ) -> Result<Option<(Vec<u8>, std::time::SystemTime)>, String> {
@@ -361,32 +373,27 @@ pub(crate) fn atomic_write_if_unchanged(
     expected_hash: Option<u64>,
     max_bytes: Option<u64>,
 ) -> Result<bool, String> {
-    atomic_write_if_unchanged_with_retry_hook(
+    atomic_write_if_unchanged_with_hooks(
         path,
         text,
         expected_mtime,
         expected_hash,
         max_bytes,
-        &mut || {},
-        &mut std::thread::sleep,
+        guard_lock,
+        |_| {},
     )
 }
 
-/// The guarded compare-and-replace, calling `on_would_block` on
-/// every `WouldBlock` while taking the guard lock, and sleeping
-/// between attempts through `sleep`. Production callers pass a no-op
-/// and the real sleeper through `atomic_write_if_unchanged`; tests
-/// inject a hook that drives the contention deterministically instead
-/// of depending on a scheduling window, and a no-wait sleeper so
-/// exhausting the retry budget does not sleep through it in real time.
-fn atomic_write_if_unchanged_with_retry_hook(
+/// Tests inject a no-wait guard to exercise the retry budget.
+/// `before_rename` runs only after a successful comparison, under the guard.
+pub(crate) fn atomic_write_if_unchanged_with_hooks(
     path: &Path,
     text: &str,
     expected_mtime: Option<std::time::SystemTime>,
     expected_hash: Option<u64>,
     max_bytes: Option<u64>,
-    on_would_block: &mut dyn FnMut(),
-    sleep: &mut dyn FnMut(std::time::Duration),
+    lock: impl FnOnce(&Path) -> Result<std::fs::File, String>,
+    before_rename: impl FnOnce(Option<&[u8]>),
 ) -> Result<bool, String> {
     let tmp = write_tmp_file(path, text)?;
     // The guard lock serializes check-plus-rename across writers: the
@@ -396,7 +403,7 @@ fn atomic_write_if_unchanged_with_retry_hook(
     // writers can no longer both observe the same starting version and
     // both return Written. The lock is dropped at the end of the
     // function, after the rename.
-    let _guard = guard_lock_with_retry_hook(path, on_would_block, sleep).inspect_err(|_| {
+    let _guard = lock(path).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
     // One open for both gates: the bytes and the mtime come from the
@@ -423,6 +430,7 @@ fn atomic_write_if_unchanged_with_retry_hook(
         let _ = std::fs::remove_file(&tmp);
         return Ok(false);
     }
+    before_rename(current_bytes.as_deref());
     rename_tmp_file(&tmp, path)?;
     Ok(true)
 }
@@ -438,6 +446,17 @@ mod tests {
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|ext| ext == "tmp"))
             .collect()
+    }
+
+    #[test]
+    fn injected_rename_failure_with_missing_tmp_returns_an_error() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue");
+        std::fs::write(&path, "committed").unwrap();
+        FAIL_RENAME.set(Some(path.clone()));
+        assert!(rename_tmp_file(&dir.path().join("missing.tmp"), &path).is_err());
+        assert!(FAIL_RENAME.take().is_none());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "committed");
     }
 
     // Give each write a unique slot so a later success cannot mask a lost update.
@@ -701,14 +720,14 @@ mod tests {
             }
         };
         assert!(
-            atomic_write_if_unchanged_with_retry_hook(
+            atomic_write_if_unchanged_with_hooks(
                 &path,
                 "v1",
                 Some(mtime),
                 Some(hash),
                 None,
-                &mut release_on_second_window,
-                &mut |_| {},
+                |path| guard_lock_with_retry_hook(path, &mut release_on_second_window, &mut |_| {}),
+                |_| {},
             )
             .unwrap(),
             "guarded write must win once the holder releases"
@@ -742,14 +761,14 @@ mod tests {
         let _holder = guard_lock(&path).unwrap();
         let mut would_blocks = 0usize;
         let mut count_would_block = || would_blocks += 1;
-        let err = atomic_write_if_unchanged_with_retry_hook(
+        let err = atomic_write_if_unchanged_with_hooks(
             &path,
             "v1",
             Some(mtime),
             Some(hash),
             None,
-            &mut count_would_block,
-            &mut |_| {},
+            |path| guard_lock_with_retry_hook(path, &mut count_would_block, &mut |_| {}),
+            |_| {},
         )
         .unwrap_err();
         assert!(
