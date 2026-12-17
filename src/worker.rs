@@ -271,6 +271,113 @@ pub enum OcrGrade {
     Nit,
 }
 
+/// Display only. A blocked completion without a filing must never supply gate proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcrSummary {
+    pub verdict: OcrVerdict,
+    pub truncated: bool,
+}
+
+impl OcrSummary {
+    pub(crate) fn blocked(source: &OcrVerdict) -> Self {
+        let mut summary = Self::bounded(source, true);
+        summary.verdict.model = None;
+        summary.verdict.at.clear();
+        summary
+    }
+
+    pub(crate) fn bounded(source: &OcrVerdict, withhold: bool) -> Self {
+        const LIMIT: usize = 50;
+        let mut truncated = source.findings.len() > LIMIT;
+        let mut clip = |s: &str, max: usize| {
+            let mut value = if s.len() <= max {
+                s.to_owned()
+            } else {
+                truncated = true;
+                format!("{}…", &s[..s.floor_char_boundary(max)])
+            };
+            value.retain(|c| !display_control(c));
+            value
+        };
+        // Keep a Low even if a long prefix of nits would hide the blocker.
+        let mut selected: Vec<_> = source.findings.iter().take(LIMIT).collect();
+        if source.kind() == OcrVerdictKind::NoGo
+            && selected.iter().all(|f| f.grade == OcrGrade::Nit)
+        {
+            let low = source.findings.iter().find(|f| f.grade == OcrGrade::Low);
+            if let (Some(last), Some(low)) = (selected.last_mut(), low) {
+                *last = low;
+            }
+        }
+        let findings = selected
+            .into_iter()
+            .map(|f| {
+                let hide_file = sensitive_evidence(&f.file);
+                OcrFinding {
+                    file: if hide_file {
+                        "[withheld]".into()
+                    } else {
+                        clip(&f.file, 512)
+                    },
+                    line: f.line,
+                    grade: f.grade,
+                    evidence: if withhold || hide_file || sensitive_evidence(&f.evidence) {
+                        "[withheld]".into()
+                    } else {
+                        clip(&f.evidence, 1024)
+                    },
+                }
+            })
+            .collect();
+        let grader = clip(source.grader(), 256);
+        let verdict = OcrVerdict {
+            verdict: source.kind(),
+            findings,
+            tree: clip(source.tree(), 256),
+            grader: if grader.trim().is_empty() {
+                "[unknown]".into()
+            } else {
+                grader
+            },
+            model: source.model().map(|m| clip(m, 256)),
+            at: clip(source.at(), 128),
+        };
+        Self { verdict, truncated }
+    }
+}
+
+fn display_control(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+// Scan before clipping: a disclosure marker may follow the excerpt it covers.
+pub(crate) fn sensitive_evidence(text: &str) -> bool {
+    let mut lower = text.to_ascii_lowercase();
+    lower.retain(|c| !display_control(c));
+    [
+        "withheld",
+        "redacted",
+        "confidential",
+        "sensitive",
+        "embargo",
+        "password",
+        "secret",
+        "token",
+        "authorization:",
+        "bearer ",
+        "credential",
+        "passwd",
+        "api key",
+        "private",
+        "internal",
+        "://",
+        "api_key",
+        "api-key",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
 impl OcrVerdict {
     /// A GO verdict for `tree`: zero findings by construction, and
     /// the grader named — the same validation as the other
@@ -1009,18 +1116,18 @@ pub fn muse_completion_proven(
     muse_completion_proof_failure(completion, verdict_sidecar).is_none()
 }
 
-/// The NO-GO reason: the low findings in plain text, on the
-/// verdict's tree. Shared by the opencode collect and the Muse
-/// merge, so the two backends escalate a NO-GO with the same
-/// reason.
+/// Escalation reasons leave the queue. Findings stay in the local fix-loop handoff.
 pub fn no_go_reason(verdict: &OcrVerdict) -> String {
-    let lows: Vec<String> = verdict
-        .findings()
-        .iter()
-        .filter(|f| f.grade == OcrGrade::Low)
-        .map(|f| format!("{}:{} {}", f.file, f.line, f.evidence))
-        .collect();
-    format!("OCR NO-GO on tree {}: {}", verdict.tree(), lows.join("; "))
+    format!("OCR NO-GO on tree {}", verdict.tree())
+}
+
+/// Older journal entries and unflushed notifications embed the findings verbatim.
+pub(crate) fn public_escalation_reason(reason: &str) -> &str {
+    if reason.contains("OCR NO-GO") {
+        "OCR NO-GO (see OCR findings)"
+    } else {
+        reason
+    }
 }
 
 /// The tree-mismatch reason: the sidecar graded another tree
@@ -1945,6 +2052,23 @@ impl<'a> Worker<'a> {
         // contract: without a filing there is nothing to file,
         // without a verdict nothing graded the tree.
         if completion.pending_filing.is_none() {
+            if let Some(verdict) = completion
+                .verdict
+                .as_ref()
+                .filter(|v| v.kind() == OcrVerdictKind::NoGo)
+            {
+                if let Err(error) = queue.remember_blocked_ocr(
+                    entry,
+                    verdict,
+                    &completion.gate_stamp_tree,
+                    self.dry_run,
+                ) {
+                    eprintln!(
+                        "collect: {}: cannot retain blocked OCR summary: {error}",
+                        entry.package
+                    );
+                }
+            }
             return self.escalate(
                 entry,
                 "collect",
@@ -1979,8 +2103,7 @@ impl<'a> Worker<'a> {
         // re-spawned agent receives the verdict as context.
         // The per-fingerprint cap counts re-spawns on this tree:
         // a NO-GO on a new tree is a new unknown with a fresh
-        // budget. The reason keeps the low findings in plain
-        // text, like before — the record carries the full verdict.
+        // budget.
         if verdict.kind() == OcrVerdictKind::NoGo {
             if let Err(e) = queue.record_ocr_verdict(
                 &entry.package,
@@ -7433,10 +7556,7 @@ mod tests {
                     reason.contains("OCR NO-GO"),
                     "collect must escalate on an OCR NO-GO"
                 );
-                assert!(
-                    reason.contains("foo.spec:3"),
-                    "collect must carry the low finding in the NO-GO reason"
-                );
+                assert_eq!(reason, "OCR NO-GO on tree tree-abc");
                 // The verdict is the handoff unknown: the
                 // `ocr-review` step with the tree as the
                 // question, so the fingerprint is
@@ -9184,6 +9304,45 @@ mod tests {
         let verdict = test_verdict();
         assert_eq!(verdict.kind(), OcrVerdictKind::Go);
         assert!(verdict.findings().is_empty());
+    }
+
+    #[test]
+    fn bounded_ocr_cleans_metadata_before_display_and_persistence() {
+        let mut verdict = no_go_completion().verdict.unwrap();
+        verdict.grader = "\u{1b}\u{2028}".into();
+        verdict.at = "noon\r\n".into();
+        verdict.model = Some("model\u{2029}".into());
+        verdict.tree = "bad\tkey".into();
+        verdict.findings[0].file = "foo\u{0}.spec".into();
+        for summary in [
+            OcrSummary::bounded(&verdict, false),
+            OcrSummary::blocked(&verdict),
+        ] {
+            let v = summary.verdict;
+            assert!(v.validate().is_ok());
+            assert_eq!(v.findings()[0].file, "foo.spec");
+            for value in [v.grader(), v.tree(), v.at(), v.model().unwrap_or("")] {
+                assert!(!value
+                    .chars()
+                    .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')));
+            }
+        }
+        verdict.findings[0].file = "private/sample.spec".into();
+        let summary = OcrSummary::bounded(&verdict, false);
+        assert_eq!(summary.verdict.findings()[0].file, "[withheld]");
+        assert_eq!(summary.verdict.findings()[0].evidence, "[withheld]");
+    }
+
+    #[test]
+    fn bounded_ocr_handles_an_incomplete_no_go_without_panicking() {
+        // Exercise the display boundary independently of the sidecar validator.
+        let mut verdict = test_verdict();
+        verdict.verdict = OcrVerdictKind::NoGo;
+        verdict.findings.clear();
+        assert!(verdict.validate().is_err());
+        let summary = OcrSummary::bounded(&verdict, true);
+        assert!(summary.verdict.findings().is_empty());
+        assert_eq!(summary.verdict.kind(), OcrVerdictKind::NoGo);
     }
 
     #[test]

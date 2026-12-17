@@ -2205,8 +2205,6 @@ fn route_and_clear_spawn(
     dry_run: &DryRun,
     metrics: Option<&Metrics>,
 ) -> Result<(), QueueError> {
-    let spawn = entry.spawn_record.clone();
-    let revoked_at = entry.revoked_at.clone();
     queue.clear_spawn_for(&entry.package, &entry.instance, dry_run)?;
     // The baseline is the post-clear state: the clear itself
     // takes the spawn and the revocation timestamp, so a
@@ -2242,21 +2240,17 @@ fn route_and_clear_spawn(
             // and records then.) The metered spend stays
             // uncommitted: it records only in the caller, after
             // the routing save lands.
-            if let (Some(metrics), Some(spawn)) = (metrics, &spawn) {
+            if let (Some(metrics), Some(spawn)) = (metrics, &entry.spawn_record) {
                 record_spawn_to_collect(metrics, spawn, &entry.package, now_unix());
             }
             if let Some(completion) = completion {
                 record_collected_run(metrics, completion, entry, now_unix());
             }
-        } else if let Some(spawn) = spawn {
-            if let Err(rollback) =
-                queue.restore_spawn_for(&entry.package, &entry.instance, spawn, revoked_at, dry_run)
-            {
-                eprintln!(
+        } else if let Err(rollback) = queue.rollback_collect_spawn(entry, dry_run) {
+            eprintln!(
                     "collect: {}: could not roll back the spawn record after a routing failure: {rollback}",
                     entry.package
                 );
-            }
         }
         return Err(e);
     }
@@ -2267,7 +2261,7 @@ fn route_and_clear_spawn(
     // clock: the timestamp is read fresh, per entry, so the
     // discovery and delta watch before this collect count toward
     // the dwell.
-    if let (Some(metrics), Some(spawn)) = (metrics, &spawn) {
+    if let (Some(metrics), Some(spawn)) = (metrics, &entry.spawn_record) {
         record_spawn_to_collect(metrics, spawn, &entry.package, now_unix());
     }
     Ok(())
@@ -2309,7 +2303,7 @@ fn route_crash_handoff(
     // the per-fingerprint respawn cap never trips — a persistently
     // bad completion loops stuck/pending instead of escalating.
     let unknown = stable_crash_unknown(reason);
-    let handoff = HandoffRecord::from_entry(
+    let mut handoff = HandoffRecord::from_entry(
         entry,
         HandoffKind::Llm,
         &step,
@@ -2318,6 +2312,11 @@ fn route_crash_handoff(
         &format!("{workdir}/{LOG_FILE}"),
         None,
     );
+    handoff.crash_log_run_id = entry
+        .spawn_record
+        .as_ref()
+        .filter(|spawn| spawn.workdir == workdir)
+        .map(|spawn| spawn.run_id.clone());
     route_and_clear_spawn(
         queue,
         router,
@@ -17587,7 +17586,7 @@ mod gate_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::{AgentSettings, ModelPrice, ObserverSettings};
     use crate::handover::{HandoverFile, HandoverHeartbeat};
@@ -20357,6 +20356,130 @@ mod tests {
     }
 
     #[test]
+    fn collect_block_without_filing_retains_only_display_summary_for_this_run() {
+        let (dir, queue, dry, workdir) = crashed_setup("block-no-filing");
+        assert!(queue.find("foo").unwrap().gate_stamp.is_none());
+        check_block_without_filing(dir, queue, dry, workdir);
+    }
+
+    #[test]
+    fn collect_block_on_moved_tree_displaces_previous_go_without_stamping() {
+        collect_moved_tree_block("block-moved");
+    }
+
+    pub(crate) fn collect_moved_tree_block(tag: &str) -> QueueEntry {
+        let (dir, mut queue, dry, workdir, completion) = valid_setup(tag);
+        queue
+            .record_ocr_verdict(
+                "foo",
+                "",
+                completion.verdict.unwrap(),
+                &completion.gate_stamp_tree,
+                &dry,
+            )
+            .unwrap();
+        assert_ne!(completion.gate_stamp_tree, "a".repeat(64));
+        check_block_without_filing(dir, queue, dry, workdir)
+    }
+
+    fn check_block_without_filing(
+        dir: std::path::PathBuf,
+        mut queue: Queue,
+        dry: DryRun,
+        workdir: std::path::PathBuf,
+    ) -> QueueEntry {
+        let spawn = queue.find("foo").unwrap().spawn_record.clone().unwrap();
+        let stamp = queue.find("foo").unwrap().gate_stamp.clone();
+        let tree = "a".repeat(64);
+        let completion = CompletionFile {
+            run_id: spawn.run_id.clone(),
+            package: "foo".into(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: tree.clone(),
+            branch_project: "home:me:branches:foo".into(),
+            pending_filing: None,
+            tokens_input: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 1000,
+            finished_at: 2000,
+            model: None,
+            log_tail: vec![],
+            verdict: Some(
+                OcrVerdict::no_go(
+                    tree,
+                    "ocr-run-1".into(),
+                    None,
+                    "now".into(),
+                    vec![OcrFinding {
+                        file: "foo.spec".into(),
+                        line: 3,
+                        evidence: "private details".into(),
+                        grade: OcrGrade::Low,
+                    }],
+                )
+                .unwrap(),
+            ),
+        };
+        write_completion(&workdir, &completion);
+        let gateway = leap_gateway();
+        let metrics = Metrics::new();
+        let worker = Worker::new(&gateway, &DryRunExecutor, "home:scarabeus_iv", &dry)
+            .with_metrics(&metrics);
+        let inspector = FakeInspector::new();
+        inspector.state("c1", ContainerState::Exited { exit_code: 0 });
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        let stored = queue.find("foo").unwrap();
+        assert!(stored.spawn_record.is_none());
+        assert_eq!(stored.gate_stamp, stamp);
+        assert!(stored.ocr_verdict.is_none());
+        assert!(stored.pending_filing.is_none());
+        let summary = stored.blocked_ocr.as_ref().unwrap();
+        assert_eq!(summary.verdict.tree(), completion.gate_stamp_tree);
+        assert_eq!(summary.verdict.findings()[0].line, 3);
+        assert!(!serde_json::to_string(stored)
+            .unwrap()
+            .contains("private details"));
+        let expected = stored.clone();
+        drop(queue);
+        let mut queue = tmp_queue(&dir);
+        assert_eq!(queue.find("foo").unwrap(), &expected);
+        collect_finished_runs(
+            &mut queue,
+            &mut None,
+            &test_config(),
+            &dry,
+            false,
+            &worker,
+            &inspector,
+            now_unix(),
+        )
+        .unwrap();
+        assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
+        let run = metrics.stage(STAGE_WORKER_RUN).unwrap();
+        assert_eq!(run.count, 1);
+        assert_eq!(run.last_ms, 1_000_000);
+        let mut reset = expected.clone();
+        assert!(reset.drop_gate_stamp());
+        assert!(reset.blocked_ocr.is_none());
+        queue.record_spawn_for("foo", "", spawn, &dry).unwrap();
+        assert!(queue.find("foo").unwrap().blocked_ocr.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+        expected
+    }
+
+    #[test]
     fn collect_no_go_verdict_parks_ocr_review_handoff() {
         let (dir, mut queue, dry, workdir, completion) = valid_setup("no-go");
         // Swap the GO verdict for a NO-GO on the same tree: the
@@ -20423,17 +20546,41 @@ mod tests {
 
     #[test]
     fn collect_exited_nonzero_crashes() {
-        let (dir, mut queue, dry, _workdir) = crashed_setup("exited-nonzero");
+        let (dir, mut queue, dry, _) = crashed_setup("exited-nonzero");
+        collect_nonzero_exit(&mut queue, &dry);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    pub(crate) fn crash_after_review(mut entry: QueueEntry) -> (QueueEntry, Config) {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let mut queue = tmp_queue(dir.path());
+        let dry = DryRun::new(false);
+        let config = test_config();
+        let run = "affefeed-1234-4567-89ab-0123456789ab";
+        let workdir = format!("{}/{run}", config.agent.as_ref().unwrap().workdir_root);
+        entry.lock = Some(ItemLock::new("worker", now_unix()));
+        queue.add(entry, DedupChecks::none(), &dry).unwrap();
+        queue
+            .record_spawn_for("foo", "", SpawnRecord::new(run, "c1", "c1", &workdir), &dry)
+            .unwrap();
+        collect_nonzero_exit(&mut queue, &dry);
+        drop(queue);
+        let stored = tmp_queue(dir.path()).find("foo").unwrap().clone();
+        (stored, config)
+    }
+
+    fn collect_nonzero_exit(queue: &mut Queue, dry: &DryRun) {
         let gateway = gateway_for_leap_foo();
         let executor = DryRunExecutor;
-        let worker = crash_worker(&gateway, &executor, &dry);
+        let metrics = Metrics::new();
+        let worker = crash_worker(&gateway, &executor, dry).with_metrics(&metrics);
         let inspector = FakeInspector::new();
         inspector.state("c1", ContainerState::Exited { exit_code: 1 });
         let report = collect_finished_runs(
-            &mut queue,
+            queue,
             &mut None,
             &test_config(),
-            &dry,
+            dry,
             false,
             &worker,
             &inspector,
@@ -20442,6 +20589,8 @@ mod tests {
         .unwrap();
         assert_eq!(report.stuck, 1);
         assert_eq!(report.filed, 0);
+        assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
+        assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
         let stored = queue.find("foo").unwrap();
         assert!(stored.spawn_record.is_none());
         let handoff = stored.handoff.as_ref().unwrap();
@@ -20450,7 +20599,6 @@ mod tests {
             "unexpected unknown: {}",
             handoff.unknown
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -20575,6 +20723,13 @@ mod tests {
         let dry = DryRun::new(false);
         let config = test_config();
         let mut entry = leap_entry();
+        entry.record_gate_green(std::collections::BTreeMap::from([(
+            "foo.spec".into(),
+            "a".repeat(32),
+        )]));
+        let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
+        entry.ocr_verdict =
+            Some(OcrVerdict::go(tree.clone(), "grader".into(), None, "now".into()).unwrap());
         entry.spawn_record = Some(SpawnRecord::new(
             "run-1",
             "c1",
@@ -20589,6 +20744,25 @@ mod tests {
         queue
             .add(entry.clone(), DedupChecks::none(), &dry)
             .expect("queue add");
+        queue.save(&dry).unwrap();
+        let entry = queue.find("foo").unwrap().clone();
+        let blocked = OcrVerdict::no_go(
+            tree,
+            "grader".into(),
+            None,
+            "now".into(),
+            vec![OcrFinding {
+                file: "foo.spec".into(),
+                line: 42,
+                evidence: "sample".into(),
+                grade: OcrGrade::Low,
+            }],
+        )
+        .unwrap();
+        queue
+            .remember_blocked_ocr(&entry, &blocked, blocked.tree(), &dry)
+            .unwrap();
+        assert!(queue.find("foo").unwrap().blocked_ocr.is_some());
         let router = CollectRouter::new(&config, &dry, false);
         let mut report = DispatchReport {
             dispatched: 0,
@@ -20661,6 +20835,7 @@ mod tests {
             metrics.stage(STAGE_WORKER_RUN).is_none(),
             "a rolled-back collect must not record the worker run — the next cycle re-collects the run and records then"
         );
+        assert_eq!(stored, &entry);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
