@@ -1039,6 +1039,10 @@ pub(crate) fn collect_finished_runs(
                 Some(format!("container exited with code {exit_code}"))
             }
         };
+        // Filing can stay cap-held after Podman has confirmed the worker stopped.
+        if dry_run.live() {
+            crate::worker_log::stopped(&spawn.run_id);
+        }
         if let Some(reason) = crash_reason {
             route_crash_handoff(
                 queue,
@@ -2230,11 +2234,16 @@ fn route_and_clear_spawn(
     dry_run: &DryRun,
     metrics: Option<&Metrics>,
 ) -> Result<(), QueueError> {
-    queue.clear_spawn_for(&entry.package, &entry.instance, dry_run)?;
+    let spawn = queue.take_spawn_for(&entry.package, &entry.instance, dry_run)?;
     // The baseline is the post-clear state: the clear itself
     // takes the spawn and the revocation timestamp, so a
     // pre-clear snapshot would read the clear as a mutation.
     let cleared = queue.find_for(&entry.package, &entry.instance).cloned();
+    let finish = || {
+        if let Some(spawn) = &spawn {
+            crate::worker_log::finish(entry, &spawn.run_id);
+        }
+    };
     if let Err(e) = router.route(queue, observer, entry, outcome, report) {
         let mutated = match (&cleared, queue.find_for(&entry.package, &entry.instance)) {
             (Some(baseline), Some(after)) => {
@@ -2271,7 +2280,9 @@ fn route_and_clear_spawn(
             if let Some(completion) = completion {
                 record_collected_run(metrics, completion, entry, now_unix());
             }
+            finish();
         } else if let Err(rollback) = queue.rollback_collect_spawn(entry, dry_run) {
+            finish();
             eprintln!(
                     "collect: {}: could not roll back the spawn record after a routing failure: {rollback}",
                     entry.package
@@ -2289,6 +2300,7 @@ fn route_and_clear_spawn(
     if let (Some(metrics), Some(spawn)) = (metrics, &entry.spawn_record) {
         record_spawn_to_collect(metrics, spawn, &entry.package, now_unix());
     }
+    finish();
     Ok(())
 }
 
@@ -21316,8 +21328,14 @@ pub(crate) mod tests {
         let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
         entry.ocr_verdict =
             Some(OcrVerdict::go(tree.clone(), "grader".into(), None, "now".into()).unwrap());
-        entry.spawn_record = Some(SpawnRecord::new(
+        let (receiver, sender) = std::os::unix::net::UnixDatagram::pair().unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        assert!(crate::worker_log::register(
             "run-1",
+            crate::worker_log::ReportSockets::test(receiver)
+        ));
+        entry.spawn_record = Some(SpawnRecord::new(
+            "rollback-run",
             "c1",
             "c1",
             workdir.to_str().unwrap(),
@@ -21366,12 +21384,12 @@ pub(crate) mod tests {
             outcomes: Vec::new(),
         };
         let metrics = Metrics::new();
-        let spawn = SpawnRecord::new("run-1", "c1", "c1", workdir.to_str().unwrap());
+        let spawn = entry.spawn_record.clone().unwrap();
         // A valid completion rides along: the rollback must record
         // neither sample even when one is available — the next
         // cycle re-collects the run and records then.
         let completion = CompletionFile {
-            run_id: "run-1".to_string(),
+            run_id: spawn.run_id.clone(),
             package: "foo".to_string(),
             steps: CompletedSteps::all(),
             gate_stamp_tree: "tree".to_string(),
@@ -21422,6 +21440,36 @@ pub(crate) mod tests {
             "a rolled-back collect must not record the worker run — the next cycle re-collects the run and records then"
         );
         assert_eq!(stored, &entry);
+        assert!(crate::worker_log::samples()
+            .iter()
+            .any(|(id, s)| id == "run-1" && !s.stopped && s.finished_for.is_none()));
+        // The restored receiver must still accept reports until the definitive clear.
+        sender.send(b"build").unwrap();
+        route_and_clear_spawn(
+            &mut queue,
+            &router,
+            &None,
+            &entry,
+            WorkerOutcome::Skipped {
+                reason: "already updated".into(),
+            },
+            None,
+            &mut report,
+            &dry,
+            Some(&metrics),
+        )
+        .unwrap();
+        assert_eq!(metrics.stage(STAGE_SPAWN_TO_COLLECT).unwrap().count, 1);
+        assert!(metrics.stage(STAGE_WORKER_RUN).is_none());
+        assert!(queue.find("foo").unwrap().revoked_at.is_none());
+        let (_, sample) = crate::worker_log::samples()
+            .into_iter()
+            .find(|(id, _)| id == "run-1")
+            .unwrap();
+        assert!(sample.stopped);
+        assert!(sample.finished_for.is_some());
+        assert_eq!(sample.events.back().map(|e| e.step), Some("build"));
+        crate::worker_log::abandon("run-1");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -23183,8 +23231,9 @@ pub(crate) mod tests {
         second.instance = "second".to_string();
         second.status = "in_progress".to_string();
         second.lock = Some(ItemLock::new("worker", now_unix()));
+        assert!(crate::worker_log::listen(&workdir2, "cap-held-run"));
         second.spawn_record = Some(SpawnRecord::new(
-            "run-2",
+            "cap-held-run",
             "c2",
             "c2",
             workdir2.to_str().unwrap(),
@@ -23193,7 +23242,7 @@ pub(crate) mod tests {
             .add(second, DedupChecks::none(), &dry)
             .expect("queue add");
         let mut completion2 = completion.clone();
-        completion2.run_id = "run-2".to_string();
+        completion2.run_id = "cap-held-run".to_string();
         write_completion(&workdir2, &completion2);
         let queue_path = dir.join("queue.json");
         let mut settings = ObserverSettings {
@@ -23239,6 +23288,10 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(report.cap_stopped, 1);
+        assert!(crate::worker_log::samples()
+            .iter()
+            .any(|(id, s)| id == "cap-held-run" && s.stopped && s.finished_for.is_none()));
+        crate::worker_log::abandon("cap-held-run");
         assert!(report
             .outcomes
             .iter()

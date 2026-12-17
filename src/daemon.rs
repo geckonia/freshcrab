@@ -6781,6 +6781,63 @@ mod tests {
     }
 
     #[test]
+    fn maybe_reload_queue_retires_only_externally_removed_worker_receivers() {
+        use crate::worker_log;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let id = "reload-parked";
+        let pending = "reload-in-flight";
+        let mount = dir.path().join("mount");
+        std::fs::create_dir(&mount).unwrap();
+        assert!(worker_log::listen(&mount, id));
+        assert!(worker_log::listen(dir.path(), pending));
+        queued_entry(&mut queue, "foo");
+        queue
+            .record_spawn_for(
+                "foo",
+                "",
+                crate::queue::SpawnRecord::new(id, "cid", "worker", mount.to_str().unwrap()),
+                &live(),
+            )
+            .unwrap();
+        queue.save(&live()).unwrap();
+        let sample = |id: &str| {
+            worker_log::samples()
+                .into_iter()
+                .find(|(key, _)| key == id)
+                .unwrap()
+                .1
+        };
+        maybe_reload_queue(&mut queue, true, &live());
+        assert!(!sample(id).stopped);
+        assert!(!sample(pending).stopped);
+
+        // A separate CLI changes only the persisted record, never this process's registry.
+        let mut disk: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        disk["entries"][0]["spawn_record"] = serde_json::Value::Null;
+        std::fs::write(&path, "{").unwrap();
+        maybe_reload_queue(&mut queue, true, &live());
+        assert!(!sample(id).stopped);
+        std::fs::write(&path, serde_json::to_vec(&disk).unwrap()).unwrap();
+        maybe_reload_queue(&mut queue, false, &live());
+        maybe_reload_queue(&mut queue, true, &DryRun::new(true));
+        assert!(!sample(id).stopped);
+        assert!(queue.find("foo").unwrap().spawn_record.is_some());
+        worker_log::send(&mount, Some("build"));
+        maybe_reload_queue(&mut queue, true, &live());
+        assert!(queue.find("foo").unwrap().spawn_record.is_none());
+        let retired = sample(id);
+        assert!(retired.stopped);
+        assert_eq!(retired.finished_for.as_ref().unwrap().0, "foo");
+        assert_eq!(retired.events.back().unwrap().step, "build");
+        assert!(!sample(pending).stopped);
+        worker_log::abandon(id);
+        worker_log::abandon(pending);
+    }
+
+    #[test]
     fn maybe_reload_queue_reloads_on_clean_live_save() {
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");

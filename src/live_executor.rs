@@ -1305,16 +1305,28 @@ impl UpdateExecutor for LiveExecutor {
         let text = serde_json::to_string_pretty(&context)
             .map_err(|e| format!("cannot serialize worker context for {run_id}: {e}"))?;
         atomic_write(&workdir.join(CONTEXT_FILE), &text)?;
-        let spec = self.build_spec(agent, &run_id, &workdir, &resolved)?;
+        let mut spec = self.build_spec(agent, &run_id, &workdir, &resolved)?;
+        // The socket buffers early reports; failed launches never consume a slot.
+        let reports = crate::worker_log::bind(&workdir);
+        if reports.is_some() {
+            spec.env_values
+                .push(("FRESHCRAB_STEP_REPORTS".into(), "1".into()));
+        }
         // Name the run and the workdir in a spawn failure: the
         // bare podman error omits both, while the neighboring
         // wrappers name theirs.
         let container_id = self.spawner.spawn_detached(&spec).map_err(|e| {
+            if reports.is_some() {
+                crate::worker_log::unlink(&workdir);
+            }
             format!(
                 "cannot spawn worker container for run {run_id} (workdir {}): {e}",
                 workdir.display()
             )
         })?;
+        if let Some(socket) = reports {
+            crate::worker_log::register(&run_id, socket);
+        }
         Ok(Execution::Started {
             spawn: SpawnRecord::new(
                 &run_id,
@@ -1333,6 +1345,7 @@ impl UpdateExecutor for LiveExecutor {
     /// is already on an error path. A Muse spawn carries no
     /// container id, so there is nothing to stop for it.
     fn stop_spawn(&self, spawn: &SpawnRecord) {
+        crate::worker_log::abandon(&spawn.run_id);
         let Some(container_id) = &spawn.container_id else {
             return;
         };
@@ -2198,6 +2211,18 @@ mod tests {
         );
     }
 
+    fn take_started(execution: Execution) -> SpawnRecord {
+        let Execution::Started { spawn } = execution else {
+            panic!("expected Started, got {execution:?}");
+        };
+        assert!(crate::worker_log::samples()
+            .iter()
+            .any(|(id, _)| id == &spawn.run_id));
+        // Fake workers never reach collection to release the process-wide receiver.
+        crate::worker_log::abandon(&spawn.run_id);
+        spawn
+    }
+
     #[test]
     fn execute_live_spawns_and_parks() {
         let dir = crate::test_support::test_tempdir().unwrap();
@@ -2210,11 +2235,11 @@ mod tests {
         let execution = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
-        let spawn = match execution {
-            Execution::Started { spawn } => spawn,
-            other => panic!("expected Started, got {other:?}"),
-        };
+        let spawn = take_started(execution);
         assert_uuid_shape(&spawn.run_id);
+        assert!(!crate::worker_log::samples()
+            .iter()
+            .any(|(id, _)| id == &spawn.run_id));
         assert_eq!(spawn.backend, AgentBackend::Opencode);
         assert_eq!(
             spawn.container_id,
@@ -2254,6 +2279,9 @@ mod tests {
         assert_eq!(spec.image, "localhost/freshcrab-worker:latest");
         assert_eq!(spec.container_name, spawn.container_name.unwrap());
         assert_eq!(spec.workdir_host, workdir);
+        assert!(spec
+            .env_values
+            .contains(&("FRESHCRAB_STEP_REPORTS".into(), "1".into())));
         // The container runs as the workdir owner.
         {
             use std::os::unix::fs::MetadataExt;
@@ -2321,10 +2349,7 @@ mod tests {
         let execution = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
-        let spawn = match execution {
-            Execution::Started { spawn } => spawn,
-            other => panic!("expected Started, got {other:?}"),
-        };
+        let spawn = take_started(execution);
         let workdir = Path::new(&spawn.workdir);
         let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
         let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
@@ -2359,10 +2384,7 @@ mod tests {
         let execution = executor
             .execute(&plan, view, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
-        let spawn = match execution {
-            Execution::Started { spawn } => spawn,
-            other => panic!("expected Started, got {other:?}"),
-        };
+        let spawn = take_started(execution);
         let workdir = Path::new(&spawn.workdir);
         let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
         let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
@@ -2398,10 +2420,7 @@ mod tests {
         let execution = executor
             .execute(&plan, view, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
-        let spawn = match execution {
-            Execution::Started { spawn } => spawn,
-            other => panic!("expected Started, got {other:?}"),
-        };
+        let spawn = take_started(execution);
         let workdir = Path::new(&spawn.workdir);
         let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
         let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
@@ -2448,10 +2467,7 @@ mod tests {
         let execution = executor
             .execute(&plan, &gateway, &dry, &mut |_, _| Ok(()), None, None)
             .unwrap();
-        let spawn = match execution {
-            Execution::Started { spawn } => spawn,
-            other => panic!("expected Started, got {other:?}"),
-        };
+        let spawn = take_started(execution);
         let workdir = Path::new(&spawn.workdir);
         let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
         let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
@@ -2511,10 +2527,7 @@ mod tests {
                 Some(&decision),
             )
             .unwrap();
-        let spawn = match execution {
-            Execution::Started { spawn } => spawn,
-            other => panic!("expected Started, got {other:?}"),
-        };
+        let spawn = take_started(execution);
         let workdir = Path::new(&spawn.workdir);
         let context_text = std::fs::read_to_string(workdir.join(CONTEXT_FILE)).unwrap();
         let context: WorkerContext = serde_json::from_str(&context_text).unwrap();
@@ -2584,6 +2597,11 @@ mod tests {
         entries.sort();
         assert_eq!(entries.len(), 1);
         let workdir = dir.path().join(&entries[0]);
+        assert!(!workdir.join(".steps").exists());
+        assert!(!workdir.join(".steps-loss").exists());
+        assert!(!crate::worker_log::samples()
+            .iter()
+            .any(|(id, _)| id == &entries[0]));
         assert!(workdir.join(BRIEF_FILE).is_file());
         assert!(workdir.join(CONTEXT_FILE).is_file());
     }
@@ -2684,13 +2702,17 @@ mod tests {
         let (spawner, _spawned) = FakeSpawner::new("fake-id");
         let killed = spawner.killed();
         let executor = LiveExecutor::new(Some(agent), Box::new(spawner));
+        assert!(crate::worker_log::listen(dir.path(), "rejected-run"));
         executor.stop_spawn(&SpawnRecord::new(
-            "run-1",
+            "rejected-run",
             "cid-1",
             "freshcrab-worker-run-1",
             "/srv/runs/run-1",
         ));
         assert_eq!(*killed.borrow(), vec!["cid-1".to_string()]);
+        assert!(!crate::worker_log::samples()
+            .iter()
+            .any(|(id, _)| id == "rejected-run"));
     }
 
     #[test]
