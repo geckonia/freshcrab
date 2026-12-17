@@ -13,9 +13,9 @@
 //! section: every value is store-read, from the last poll,
 //! labelled as such on every page.
 //!
-//! The budget panel (§2.5) and `GET /api/budget`:
+//! The budget panel (§2.5), `GET /budget` and `GET /api/budget`:
 //! the money control from the daemon's in-memory observer
-//! (`Observer::snapshot`, live reservations included), the
+//! (`Observer::snapshot`, live reservations and metered package usage included), the
 //! review-action caps and the daily SR cap from the queue
 //! snapshot and the config, and the last-cycle dispatch line —
 //! all rendered from one per-request panel, HTML and JSON alike.
@@ -83,6 +83,8 @@
 //! One request per connection, no keep-alive: the dashboard is a
 //! lab tool, and a single-threaded accept loop with socket
 //! timeouts bounds what one slow client can hold up.
+
+mod spend;
 
 use std::collections::{BTreeMap, HashSet};
 use std::io::{Read, Write};
@@ -2069,6 +2071,7 @@ fn route(
     if !matches!(
         request.path.as_str(),
         "/" | "/api/queue"
+            | "/budget"
             | "/api/budget"
             | "/item"
             | "/api/item"
@@ -2158,7 +2161,11 @@ fn route(
             });
             Response::json(&body)
         }
-        "/api/budget" => Response::json(&budget_json(panel)),
+        "/api/budget" => Response::json(&budget_json(panel, &request.query)),
+        "/budget" => Response::ok(
+            "text/html; charset=utf-8",
+            spend::render(panel, &request.query),
+        ),
         "/activity" => {
             let now = now_unix();
             Response::ok(
@@ -3385,7 +3392,7 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
     let snapshot = &panel.snapshot;
     let mut out = String::new();
     out.push_str(&format!(
-        "<h2>Budget — {}</h2>\n",
+        "<div id=\"budget-spend\"><h2>Budget — {}</h2>\n",
         escape_html(&snapshot.month)
     ));
     let (spent_tokens, spent_micros) = snapshot.spent_month;
@@ -3426,13 +3433,24 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
             format_micros(reserved_micros)
         ));
     }
-    // The metered-use breakdown by package and phase, same
-    // wording as `render_budget_section` in status.rs, so the
-    // dashboard and `freshcrab status` can never disagree:
-    // today's rows under today's total, the month's under the
-    // month's.
-    if !snapshot.attribution_today.is_empty() {
-        out.push_str("<h3>By package and phase today (metered use)</h3>\n<ul>\n");
+    out.push_str("<p>Package Spend (attributed metered rows only, same names combined): ");
+    for (period, label, rows) in [
+        ("today", "Today", &snapshot.attribution_today),
+        ("month", "This Month", &snapshot.attribution_month),
+    ] {
+        out.push_str(&format!("<a href=\"/budget?period={period}\">{label}</a>"));
+        if rows.is_empty() {
+            out.push_str(" (unavailable)");
+        }
+        if period == "today" {
+            out.push_str(" · ");
+        }
+    }
+    out.push_str("</p>\n");
+    if spend::inline_breakdown(&snapshot.attribution_today) {
+        out.push_str(
+            "<h3>By package and phase today (metered use, truncated to cents)</h3>\n<ul>\n",
+        );
         for row in &snapshot.attribution_today {
             out.push_str(&format!(
                 "<li>{} {} {}/{}: {} fresh + {} cached tokens ({})</li>\n",
@@ -3447,8 +3465,10 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
         }
         out.push_str("</ul>\n");
     }
-    if !snapshot.attribution_month.is_empty() {
-        out.push_str("<h3>By package and phase (metered use)</h3>\n<ul>\n");
+    if spend::inline_breakdown(&snapshot.attribution_month) {
+        out.push_str(
+            "<h3>By package and phase this month (metered use, truncated to cents)</h3>\n<ul>\n",
+        );
         for row in &snapshot.attribution_month {
             out.push_str(&format!(
                 "<li>{} {} {}/{}: {} fresh + {} cached tokens ({})</li>\n",
@@ -3463,6 +3483,7 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
         }
         out.push_str("</ul>\n");
     }
+    out.push_str("</div>\n");
     let mut kinds = String::new();
     for row in &panel.caps {
         if !kinds.is_empty() {
@@ -3537,8 +3558,11 @@ fn render_budget_panel(panel: &BudgetPanel) -> String {
 /// the HTML panel renders, so the API and the page can never
 /// disagree. Caps and allowances are `null` when unlimited; the
 /// warning is `null` unless the observer is degraded.
-fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
+fn budget_json(panel: &BudgetPanel, query: &[(String, String)]) -> serde_json::Value {
     let snapshot = &panel.snapshot;
+    let query = spend::Query::api(query);
+    let today = query.project(&snapshot.attribution_today);
+    let month = query.project(&snapshot.attribution_month);
     serde_json::json!({
         "snapshot_at": panel.snapshot_at,
         "queue_snapshot_at": panel.queue_snapshot_at,
@@ -3546,8 +3570,15 @@ fn budget_json(panel: &BudgetPanel) -> serde_json::Value {
         "spent_month": {"tokens": snapshot.spent_month.0, "micros": snapshot.spent_month.1},
         "month_caps": {"tokens": snapshot.month_caps.0, "micros": snapshot.month_caps.1},
         "spent_today": {"tokens": snapshot.spent_today.0, "micros": snapshot.spent_today.1},
-        "attribution_today": snapshot.attribution_today,
-        "attribution_month": snapshot.attribution_month,
+        "attribution_today": today.wire_rows(),
+        "attribution_month": month.wire_rows(),
+        "package_totals": {"today": today.totals, "month": month.totals},
+        "package_coverage": {
+            "scope": spend::COVERAGE,
+            "unattributed_estimates": null,
+            "today": today.meta,
+            "month": month.meta,
+        },
         "daily_allowances": {"tokens": snapshot.daily_allowances.0, "micros": snapshot.daily_allowances.1},
         "pacing": {
             "remaining_tokens": snapshot.pacing.0,
@@ -3660,6 +3691,10 @@ fn render_item(snapshot: &QueueSnapshot, config: &Config, item: Item<'_>) -> Str
                     escape_html(&link)
                 ));
             }
+            out.push_str(&format!(
+                "<p><a href=\"{}\">Package spend this month (all runs and instances)</a></p>\n",
+                spend::href("month", Some(&entry.package), 1)
+            ));
             let json = Response::pretty_json(entry);
             out.push_str("<h2>Full record (store-read)</h2>\n<pre>");
             out.push_str(&escape_html(&json));
@@ -5765,7 +5800,7 @@ mod tests {
             html.contains("warning: config unreadable: no such file (showing defaults)"),
             "got: {html}"
         );
-        let json = budget_json(&panel);
+        let json = budget_json(&panel, &[]);
         assert_eq!(
             json["config_warning"],
             "config unreadable: no such file (showing defaults)"
@@ -5808,7 +5843,7 @@ mod tests {
             BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &canned_config(), None);
         assert_eq!(panel.snapshot_at, 1_700_000_000);
         assert_eq!(panel.queue_snapshot_at, 1_700_000_100);
-        let json = budget_json(&panel);
+        let json = budget_json(&panel, &[]);
         assert_eq!(json["snapshot_at"], 1_700_000_000);
         assert_eq!(json["queue_snapshot_at"], 1_700_000_100);
         let response = route_test_with_budget(&get("/"), &snapshot, &budget, &canned_config());
@@ -7971,12 +8006,9 @@ mod tests {
         assert!(response.body.contains("which path?"));
     }
 
-    #[test]
-    fn budget_json_and_panel_carry_attribution() {
-        // The metered-use breakdown reaches both the JSON API
-        // and the rendered panel, with the fresh/cache split.
-        let row = TokenAttribution {
-            package: "foo".to_string(),
+    fn spend_row(package: &str, cost_micros: u64) -> TokenAttribution {
+        TokenAttribution {
+            package: package.into(),
             step: "build".to_string(),
             model: "test-model".to_string(),
             backend: "opencode".to_string(),
@@ -7984,22 +8016,470 @@ mod tests {
             output: 50,
             cache_read: 20,
             cache_write: 5,
-            cost_micros: 225,
+            cost_micros,
+            overflow: Some(false),
+            overflow_unknown: false,
+        }
+    }
+
+    #[test]
+    fn spend_links_combine_instances_and_escape_exact_names() {
+        let mut snapshot = canned_snapshot();
+        let name = "a+<&";
+        for (entry, instance) in snapshot.entries.iter_mut().zip(["one", "two"]) {
+            entry.package = name.into();
+            entry.instance = instance.into();
+        }
+        let config = canned_config();
+        let mut budget = canned_budget();
+        let mut second = spend_row(name, 2);
+        budget.snapshot.reserved = (10, 7);
+        second.model = "<model>".into();
+        second.step = "test".into();
+        budget.snapshot.attribution_today = vec![spend_row(name, 1)];
+        budget.snapshot.attribution_month = vec![
+            spend_row("z", 3),
+            spend_row(name, 1),
+            second,
+            spend_row("A+<&", 0),
+        ];
+        let render =
+            |url: &str| route_test_with_budget(&get(url), &snapshot, &budget, &config).body;
+        let link = "/budget?period=month&amp;package=a%2B%3C%26";
+        for instance in ["one", "two"] {
+            assert!(render(&format!(
+                "/item?kind=updater&package=a%2B%3C%26&instance={instance}"
+            ))
+            .contains(link));
+        }
+        let table = render("/budget");
+        assert!(table.contains(link), "{table}");
+        assert!(table.find("a+&lt;&amp;").unwrap() < table.find(">z</a>").unwrap());
+        assert!(table.contains("$0.000000"));
+        assert!(table.contains("10 tokens ($0.000007)"));
+        let detail = render(&link.replace("&amp;", "&"));
+        assert!(detail.contains("$0.000003"));
+        assert!(detail.contains("&lt;model&gt;"));
+        assert!(!detail.contains("<model>"));
+        assert!(!detail.contains("A+&lt;"));
+        let json: serde_json::Value = serde_json::from_str(&render("/api/budget")).unwrap();
+        let totals = &json["package_totals"];
+        assert_eq!(totals["today"][0]["cost_micros"], 1);
+        assert_eq!(totals["month"][0]["package"], name);
+        assert_eq!(totals["month"][0]["cost_micros"], 3);
+        assert_eq!(totals["month"][1]["package"], "z");
+        assert_eq!(totals["month"][2]["cost_micros"], 0);
+    }
+
+    #[test]
+    fn api_budget_preserves_complete_attribution_until_paging_is_requested() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut budget = canned_budget();
+        budget.snapshot.attribution_today = (0..26)
+            .map(|i| spend_row(&format!("pkg{i:02}"), i))
+            .collect();
+        budget.snapshot.attribution_month = budget.snapshot.attribution_today.clone();
+        budget
+            .snapshot
+            .attribution_month
+            .push(spend_row("yesterday", 99));
+        let fetch = |url: &str| {
+            let response = route_test_with_budget(&get(url), &snapshot, &budget, &config);
+            assert_eq!(response.status, 200);
+            serde_json::from_str::<serde_json::Value>(&response.body).unwrap()
         };
+        let default = fetch("/api/budget");
+        let first = fetch("/api/budget?page=1");
+        let second = fetch("/api/budget?page=2");
+        for (period, rows) in [
+            ("today", &budget.snapshot.attribution_today),
+            ("month", &budget.snapshot.attribution_month),
+        ] {
+            let key = format!("attribution_{period}");
+            assert_eq!(default["package_coverage"][period]["rows_paged"], false);
+            assert_eq!(first["package_coverage"][period]["rows_paged"], true);
+            let golden: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    serde_json::json!({
+                        "package": row.package, "step": "build", "model": "test-model",
+                        "backend": "opencode", "input": 100, "output": 50,
+                        "cache_read": 20, "cache_write": 5, "cost_micros": row.cost_micros,
+                    })
+                })
+                .collect();
+            assert_eq!(default[&key], serde_json::json!(golden));
+            assert_eq!(first[&key], serde_json::json!(&golden[..25]));
+            assert_eq!(second[&key], serde_json::json!(&golden[25..]));
+            assert_eq!(
+                default["package_totals"][period],
+                first["package_totals"][period]
+            );
+            assert_eq!(second["package_coverage"][period]["rows"], rows.len());
+        }
+    }
+
+    #[test]
+    fn oversized_budget_pages_do_not_repeat_page_one() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut budget = canned_budget();
+        budget.snapshot.attribution_month.push(spend_row("foo", 1));
+        let page = format!("page={}", usize::MAX as u128 + 1);
+        let html = route_test_with_budget(
+            &get(&format!("/budget?{page}")),
+            &snapshot,
+            &budget,
+            &config,
+        );
+        assert!(html.body.contains("Page unavailable"));
+        assert!(!html.body.contains(">foo</a>"));
+        let response = route_test_with_budget(
+            &get(&format!("/api/budget?{page}")),
+            &snapshot,
+            &budget,
+            &config,
+        );
+        let json: serde_json::Value = serde_json::from_str(&response.body).unwrap();
+        assert_eq!(json["package_coverage"]["month"]["page"], usize::MAX);
+        assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
+        assert_eq!(json["attribution_month"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn spend_pages_count_full_filtered_totals_before_slicing() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut budget = canned_budget();
+        for index in 0..26 {
+            budget
+                .snapshot
+                .attribution_month
+                .push(spend_row(&format!("pkg{index:02}"), 1));
+            let mut row = spend_row("foo", 1);
+            row.step = format!("step{index:02}");
+            budget.snapshot.attribution_month.push(row);
+        }
+        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+        let page = parse_query("period=month&page=2");
+        let json = budget_json(&panel, &page);
+        assert_eq!(json["package_totals"]["month"].as_array().unwrap().len(), 2);
+        assert_eq!(json["package_totals"]["month"][0]["package"], "pkg24");
+        let html = spend::render(&panel, &page);
+        assert!(html.contains("pkg24"));
+        assert!(!html.contains("pkg23"));
+        let detail = parse_query("package=foo&page=2");
+        let json = budget_json(&panel, &detail);
+        assert_eq!(json["package_totals"]["month"][0]["cost_micros"], 26);
+        assert_eq!(json["attribution_month"].as_array().unwrap().len(), 1);
+        let html = spend::render(&panel, &detail);
+        assert!(html.contains("$0.000026"));
+        assert!(html.contains("step25"));
+        assert!(!html.contains("step24"));
+        let past = parse_query("package=foo&page=3");
+        let json = budget_json(&panel, &past);
+        assert_eq!(json["package_coverage"]["month"]["rows"], 26);
+        assert_eq!(json["attribution_month"], serde_json::json!([]));
+        assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
+        let html = spend::render(&panel, &past);
+        assert!(html.contains("Page unavailable"));
+        assert!(!html.contains("$0.000026"));
+        assert!(
+            spend::render(&panel, &parse_query(&format!("page={}", usize::MAX)))
+                .contains("First Page")
+        );
+    }
+
+    #[test]
+    fn ambiguous_historical_attribution_is_unknown_without_changing_legacy_json() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut budget = canned_budget();
+        let legacy = serde_json::json!({
+            "package":"old", "step":"build", "model":"test-model", "backend":"z",
+            "input":u64::MAX, "cache_read":1, "cache_write":0, "output":0, "cost_micros":u64::MAX
+        });
+        budget.snapshot.attribution_month = vec![
+            serde_json::from_value(legacy.clone()).unwrap(),
+            spend_row("exact", u64::MAX),
+        ];
+        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+        let all = budget_json(&panel, &[]);
+        assert_eq!(all["attribution_month"][0], legacy);
+        assert_eq!(all["package_coverage"]["month"]["status"], "unknown");
+        assert_eq!(
+            all["package_coverage"]["month"]["unknown_packages"],
+            serde_json::json!(["old"])
+        );
+        assert_eq!(all["package_totals"]["month"].as_array().unwrap().len(), 1);
+        assert_eq!(all["package_totals"]["month"][0]["package"], "exact");
+        let filter = parse_query("package=old");
+        let json = budget_json(&panel, &filter);
+        assert_eq!(json["attribution_month"][0]["overflow_unknown"], true);
+        assert!(json["attribution_month"][0].get("overflow").is_none());
+        assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
+        let html = spend::render(&panel, &filter);
+        assert!(html.contains("<td>Unknown (legacy data)</td>"));
+        assert!(!html.contains("$18446744073709.551615"));
+        assert!(html.contains("accuracy unknown"));
+        assert!(!html.contains("Arithmetic overflow"));
+    }
+
+    #[test]
+    fn spend_overflow_preserves_distinct_counts_and_filtered_evidence() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut budget = canned_budget();
+        let mut clamped = spend_row("foo", u64::MAX);
+        clamped.overflow = Some(true);
+        budget.snapshot.attribution_month = vec![clamped, spend_row("bar", 1)];
+        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+        let all = budget_json(&panel, &[]);
+        assert_eq!(all["package_coverage"]["month"]["packages"], 2);
+        assert_eq!(all["package_coverage"]["month"]["status"], "overflow");
+        assert_eq!(
+            all["attribution_month"][0],
+            serde_json::json!({
+                "package": "foo", "step": "build", "model": "test-model",
+                "backend": "opencode", "input": 100, "output": 50,
+                "cache_read": 20, "cache_write": 5, "cost_micros": u64::MAX,
+            })
+        );
+        assert_eq!(all["package_totals"]["month"][0]["package"], "bar");
+        assert_eq!(
+            all["package_coverage"]["month"]["overflow_packages"],
+            serde_json::json!(["foo"])
+        );
+        let html = spend::render(&panel, &[]);
+        assert!(html.contains("package=foo\""));
+        assert!(html.contains("package=bar\""));
+        assert!(html.contains("$0.000001"));
+        let filter = parse_query("package=foo");
+        let json = budget_json(&panel, &filter);
+        assert_eq!(json["attribution_month"][0]["overflow"], true);
+        assert_eq!(json["package_coverage"]["month"]["status"], "overflow");
+        assert_eq!(json["package_coverage"]["month"]["packages"], 1);
+        assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
+        let detail = spend::render(&panel, &filter);
+        assert!(detail.contains("overflow; values clamped"));
+        assert!(detail.contains("<td>Unavailable (overflow)</td>"));
+        assert!(!detail.contains("$18446744073709.551615"));
+        let other = budget_json(&panel, &parse_query("package=bar"));
+        assert_eq!(other["package_totals"]["month"][0]["cost_micros"], 1);
+
+        for i in 0..24 {
+            budget
+                .snapshot
+                .attribution_month
+                .push(spend_row(&format!("pkg{i}"), 1));
+        }
+        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+        assert!(!spend::render(&panel, &[]).contains("package=foo\""));
+        let page = parse_query("page=2");
+        assert!(spend::render(&panel, &page).contains("package=foo\""));
+        assert_eq!(
+            budget_json(&panel, &page)["package_coverage"]["month"]["overflow_packages"],
+            serde_json::json!(["foo"])
+        );
+    }
+
+    #[test]
+    fn spend_preserves_both_signals_when_month_merges_the_same_key_in_either_order() {
+        let _clock = crate::observer::PinnedToday::pin_at((2026, 1, 6));
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let legacy = serde_json::json!({
+            "package":"mixed", "step":"build", "model":"test-model", "backend":"z",
+            "input":u64::MAX, "output":0, "cache_read":0, "cache_write":0, "cost_micros":1
+        });
+        let mut clamped = legacy.clone();
+        clamped["input"] = 0.into();
+        clamped["output"] = u64::MAX.into();
+        clamped["overflow"] = true.into();
+        for (monday, tuesday) in [(&legacy, &clamped), (&clamped, &legacy)] {
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let ledger = serde_json::json!({
+                "version": crate::observer::BUDGET_LEDGER_VERSION,
+                "month": "2026-01",
+                "days": {
+                    "2026-01-05": {"attribution": [monday]},
+                    "2026-01-06": {"attribution": [tuesday]},
+                },
+                "carries": {}
+            });
+            std::fs::write(dir.path().join("budget.json"), ledger.to_string()).unwrap();
+            let observer = test_observer(dir.path().join("queue.json").to_str().unwrap());
+            let mut budget = canned_budget();
+            budget.snapshot = observer.lock().unwrap().snapshot();
+            let panel =
+                BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+            let query = parse_query("period=month&package=mixed");
+            let json = budget_json(&panel, &query);
+            let coverage = &json["package_coverage"]["month"];
+            assert_eq!(coverage["rows"], 1);
+            assert_eq!(coverage["packages"], 1);
+            assert_eq!(coverage["has_overflow"], true);
+            assert_eq!(coverage["has_unknown"], true);
+            assert_eq!(coverage["overflow_packages"], serde_json::json!(["mixed"]));
+            assert_eq!(coverage["unknown_packages"], serde_json::json!([]));
+            assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
+            assert_eq!(json["attribution_month"][0]["overflow"], true);
+            assert_eq!(json["attribution_month"][0]["overflow_unknown"], true);
+            assert_eq!(json["attribution_month"][0]["cost_micros"], 2);
+            let plain = budget_json(&panel, &[]);
+            assert_eq!(plain["attribution_month"][0].as_object().unwrap().len(), 9);
+            let html = spend::render(&panel, &query);
+            assert!(html.contains("Arithmetic overflow"));
+            assert!(html.contains("Some historical rows"));
+            assert!(html.contains("overflow; values clamped; legacy data; accuracy unknown"));
+            assert!(!html.contains("$0.000002"));
+        }
+    }
+
+    #[test]
+    fn spend_preserves_legacy_warning_when_the_same_package_overflows() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut budget = canned_budget();
+        let mut legacy = spend_row("mixed", u64::MAX);
+        legacy.overflow = None;
+        let mut clamped = spend_row("mixed", 0);
+        clamped.step = "test".into();
+        clamped.overflow = Some(true);
+        let mut exact = spend_row("mixed", 1);
+        exact.step = "review".into();
+        budget.snapshot.attribution_today = vec![legacy.clone(), clamped];
+        budget.snapshot.attribution_month = vec![exact, legacy];
+        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+        for period in ["today", "month"] {
+            let query = parse_query(&format!("period={period}&package=mixed"));
+            let json = budget_json(&panel, &query);
+            let coverage = &json["package_coverage"][period];
+            assert_eq!(coverage["packages"], 1);
+            assert_eq!(coverage["has_overflow"], true);
+            assert_eq!(coverage["has_unknown"], true);
+            assert_eq!(coverage["overflow_packages"], serde_json::json!(["mixed"]));
+            assert_eq!(coverage["unknown_packages"], serde_json::json!([]));
+            let html = spend::render(&panel, &query);
+            assert!(html.contains("Arithmetic overflow"));
+            assert!(html.contains("Some historical rows"));
+        }
+    }
+
+    #[test]
+    fn spend_reports_both_inexact_conditions_before_pagination() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut budget = canned_budget();
+        let rows = &mut budget.snapshot.attribution_month;
+        rows.extend((0..25).map(|i| spend_row(&format!("pkg{i}"), 1)));
+        let mut overflow = spend_row("overflow", u64::MAX);
+        overflow.overflow = Some(true);
+        let mut unknown = spend_row("legacy", u64::MAX);
+        unknown.overflow = None;
+        rows.extend([overflow, unknown]);
+        let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+        let json = budget_json(&panel, &[]);
+        let coverage = &json["package_coverage"]["month"];
+        assert_eq!(coverage["has_overflow"], true);
+        assert_eq!(coverage["has_unknown"], true);
+        assert_eq!(coverage["overflow_packages"], serde_json::json!([]));
+        assert_eq!(coverage["unknown_packages"], serde_json::json!([]));
+        let html = spend::render(&panel, &[]);
+        assert!(html.contains("Arithmetic overflow"));
+        assert!(html.contains("Some historical rows"));
+        for package in ["legacy", "overflow"] {
+            let query = parse_query(&format!("package={package}&page=2"));
+            let json = budget_json(&panel, &query);
+            let coverage = &json["package_coverage"]["month"];
+            assert_eq!(coverage["overflow_packages"], serde_json::json!([]));
+            assert_eq!(coverage["unknown_packages"], serde_json::json!([]));
+            let html = spend::render(&panel, &query);
+            assert!(html.contains("Page unavailable"));
+            assert!(!html.contains("<table>"));
+        }
+    }
+
+    #[test]
+    fn spend_overflow_and_empty_new_month_are_not_zero() {
+        let snapshot = canned_snapshot();
+        let config = canned_config();
+        let mut budget = canned_budget();
+        budget.snapshot.attribution_month = vec![spend_row("foo", u64::MAX), spend_row("foo", 1)];
+        for status in ["overflow", "unavailable"] {
+            let panel =
+                BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
+            let json = budget_json(&panel, &[]);
+            assert_eq!(json["package_coverage"]["month"]["status"], status);
+            assert_eq!(
+                json["package_coverage"]["month"]["packages"],
+                usize::from(status == "overflow")
+            );
+            assert_eq!(json["package_totals"]["month"], serde_json::json!([]));
+            let html = spend::render(&panel, &[]);
+            assert!(html.contains(status));
+            assert!(html.contains(&budget.snapshot.month));
+            budget.snapshot.month = "2027-01".into();
+            budget.snapshot.attribution_month.clear();
+        }
+    }
+
+    #[test]
+    fn spend_routes_use_the_published_budget_while_the_cycle_holds_both_locks() {
+        let (state, _dir, _path) = decide_test_state();
+        let mut budget = canned_budget();
+        budget.snapshot.attribution_month = (0..6)
+            .map(|index| spend_row(&format!("published{index}"), 321))
+            .collect();
+        let mut published = (**state.published.load()).clone();
+        published.budget = Some(Arc::new(budget));
+        state.published.store(Arc::new(published));
+        let (_server, port) = spawn_ui_on_free_port(Arc::clone(&state), "127.0.0.1");
+        let _queue = state.queue.lock().unwrap();
+        let _observer = state.observer.lock().unwrap();
+        let dashboard = http_get(port, "/?tab=budget");
+        assert!(dashboard.contains("/budget?period=month"));
+        assert_eq!(dashboard.matches("id=\"budget-spend\"").count(), 1);
+        assert!(!dashboard.contains("published0 build"));
+        let detail = http_get(port, "/budget?period=month&package=published0");
+        assert!(detail.contains("href=\"/?tab=budget#budget-spend\""));
+        assert!(detail.contains("$0.000321"));
+        assert!(detail.contains("2023-11-14T22:13:20Z"));
+        let api = http_get(port, "/api/budget?package=published0");
+        let json: serde_json::Value =
+            serde_json::from_str(api.split_once("\r\n\r\n").unwrap().1).unwrap();
+        assert_eq!(json["snapshot_at"], 1_700_000_000);
+        assert_eq!(json["package_totals"]["month"][0]["cost_micros"], 321);
+    }
+
+    #[test]
+    fn budget_json_and_panel_carry_attribution() {
+        let row = spend_row("foo", 225);
         let mut budget = canned_budget();
         budget.snapshot.attribution_today = vec![row.clone()];
         budget.snapshot.attribution_month = vec![row];
         let snapshot = canned_snapshot();
         let config = canned_config();
         let panel = BudgetPanel::from_snapshots(&dashboard_for(&snapshot, &budget), &config, None);
-        let json = budget_json(&panel);
+        let json = budget_json(&panel, &[]);
         assert_eq!(json["attribution_today"][0]["package"], "foo");
         assert_eq!(json["attribution_today"][0]["cache_read"], 20);
         assert_eq!(json["attribution_month"][0]["step"], "build");
         let html = render_budget_panel(&panel);
-        assert!(html.contains("By package and phase today (metered use)"));
-        assert!(html.contains("By package and phase (metered use)"));
         assert!(html.contains("foo build test-model/opencode: 150 fresh + 25 cached tokens"));
+        assert!(html.contains("/budget?period=today"));
+        assert!(html.contains("/budget?period=month"));
+        for period in ["today", "month"] {
+            assert_eq!(json["package_totals"][period][0]["cost_micros"], 225);
+            let html = spend::render(
+                &panel,
+                &parse_query(&format!("period={period}&package=foo")),
+            );
+            for value in ["build", "test-model", "opencode", "$0.000225"] {
+                assert!(html.contains(value));
+            }
+        }
     }
 
     #[test]

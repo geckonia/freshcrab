@@ -760,7 +760,14 @@ pub fn run_status_json(
         "escalated": open.iter().filter(|entry| entry.status == "escalated").count(),
     });
     let budget = data.observer.as_ref().map(|observer| {
-        let snapshot = observer.snapshot();
+        let mut snapshot = observer.snapshot();
+        for row in snapshot
+            .attribution_today
+            .iter_mut()
+            .chain(&mut snapshot.attribution_month)
+        {
+            row.overflow = row.overflow_status();
+        }
         serde_json::json!({
             "month": snapshot.month,
             "spent_month": snapshot.spent_month,
@@ -1269,9 +1276,15 @@ fn attribution_row_line(row: &TokenAttribution) -> String {
         strip_newlines(&row.step),
         strip_newlines(&row.model),
         strip_newlines(&row.backend),
-        row.input.saturating_add(row.output),
-        row.cache_read.saturating_add(row.cache_write),
-        format_micros(row.cost_micros)
+        u128::from(row.input) + u128::from(row.output),
+        u128::from(row.cache_read) + u128::from(row.cache_write),
+        match row.overflow_status() {
+            Some(false) => format_micros(row.cost_micros),
+            Some(true) if row.overflow_unknown =>
+                "overflow; values clamped; legacy data; accuracy unknown".into(),
+            Some(true) => "overflow; values clamped".into(),
+            None => "legacy data; accuracy unknown".into(),
+        }
     )
 }
 
@@ -4969,6 +4982,71 @@ mod tests {
     }
 
     #[test]
+    fn status_json_and_text_agree_on_legacy_row_accuracy() {
+        let _clock = crate::observer::PinnedToday::pin();
+        let (queue_path, config_path) = budget_paths();
+        std::fs::write(&config_path, "").unwrap();
+        let (year, month, day) = crate::observer::today_utc();
+        let month = format!("{year:04}-{month:02}");
+        let day = format!("{month}-{day:02}");
+        write_attribution_ledger(&queue_path, &month, &day);
+        let path = budget_dir(&queue_path).join("budget.json");
+        let mut ledger: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let rows = ledger["days"][&day]["attribution"].as_array_mut().unwrap();
+        let mut unknown = rows[0].clone();
+        unknown["package"] = "beta".into();
+        unknown["cost_micros"] = u64::MAX.into();
+        rows.push(unknown.clone());
+        unknown["package"] = "gamma".into();
+        unknown["overflow"] = true.into();
+        rows.push(unknown.clone());
+        unknown["package"] = "mixed".into();
+        rows.push(unknown.clone());
+        unknown.as_object_mut().unwrap().remove("overflow");
+        rows.push(unknown);
+        std::fs::write(&path, serde_json::to_vec(&ledger).unwrap()).unwrap();
+        let json: serde_json::Value =
+            serde_json::from_str(&run_status_json(None, &queue_path, &config_path).unwrap())
+                .unwrap();
+        let text = run_status_on(
+            Arc::new(FakeHttpClient::new()),
+            None,
+            40,
+            &empty_scan(),
+            &queue_path,
+            &config_path,
+        )
+        .unwrap();
+        for period in ["attribution_today", "attribution_month"] {
+            let rows = &json["budget"][period];
+            assert_eq!(rows[0]["overflow"], false);
+            assert!(rows[1].get("overflow").is_none());
+            assert_eq!(rows[2]["overflow"], true);
+            assert!(rows[2].get("overflow_unknown").is_none());
+            assert_eq!(rows[3]["overflow"], true);
+            assert_eq!(rows[3]["overflow_unknown"], true);
+        }
+        for (package, label) in [
+            ("alpha", "$0.00"),
+            ("beta", "accuracy unknown"),
+            ("gamma", "values clamped"),
+            (
+                "mixed",
+                "overflow; values clamped; legacy data; accuracy unknown",
+            ),
+        ] {
+            assert!(
+                text.lines()
+                    .any(|line| line.contains(package) && line.contains(label)),
+                "{text}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(budget_dir(&queue_path));
+        let _ = std::fs::remove_file(&config_path);
+    }
+
+    #[test]
     fn status_json_lists_open_items_in_the_board_shape() {
         let (queue_path, config_path) = budget_paths();
         let now = crate::queue::now_unix();
@@ -5472,7 +5550,30 @@ mod tests {
             cache_read: 20,
             cache_write: 5,
             cost_micros: 225,
+            overflow: Some(false),
+            overflow_unknown: false,
         };
+        let wide = TokenAttribution {
+            package: "wide".into(),
+            input: u64::MAX,
+            output: 1,
+            cache_read: u64::MAX,
+            cache_write: 2,
+            cost_micros: 1_000_000,
+            ..row.clone()
+        };
+        let clamped = TokenAttribution {
+            package: "clamped".into(),
+            cost_micros: u64::MAX,
+            overflow: Some(true),
+            ..row.clone()
+        };
+        let legacy = TokenAttribution {
+            package: "legacy".into(),
+            overflow: None,
+            ..clamped.clone()
+        };
+        let rows = vec![row, wide, clamped, legacy];
         let snapshot = crate::observer::BudgetSnapshot {
             month: "2026-12".to_string(),
             spent_month: (1000, 2_000_000),
@@ -5481,8 +5582,8 @@ mod tests {
             daily_allowances: (Some(10_000), Some(5_000_000)),
             reserved: (0, 0),
             pacing: (Some(99_000), Some(48_000_000), 20),
-            attribution_today: vec![row.clone()],
-            attribution_month: vec![row],
+            attribution_today: rows.clone(),
+            attribution_month: rows,
         };
         let rendered = render_budget_section(&snapshot, "budget.json");
         assert!(
@@ -5493,6 +5594,14 @@ mod tests {
             rendered.contains("alpha build test-model/opencode: 150 fresh + 25 cached tokens"),
             "rendered was: {rendered}"
         );
+        for line in [
+            "wide build test-model/opencode: 18446744073709551616 fresh + 18446744073709551617 cached tokens ($1.00)",
+            "clamped build test-model/opencode: 150 fresh + 25 cached tokens (overflow; values clamped)",
+            "legacy build test-model/opencode: 150 fresh + 25 cached tokens (legacy data; accuracy unknown)",
+        ] {
+            assert_eq!(rendered.matches(line).count(), 2, "{rendered}");
+        }
+        assert!(!rendered.contains(&format_micros(u64::MAX)));
         assert!(
             rendered.contains("by package and phase (metered use):"),
             "rendered was: {rendered}"

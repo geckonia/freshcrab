@@ -92,6 +92,61 @@ override and the human decisions (`POST /api/decide` and `POST
 CLI), both loopback-only. In dry-run the decisions validate and
 report would-do instead of writing.
 
+Open **Package Spend** at `/budget` and select **Today** or **This Month**.
+Choose a package to see its steps, models and backends, or follow the
+spend link from an updater item. For example, to inspect `gcc`:
+
+```sh
+curl -s 'http://127.0.0.1:8080/api/budget?package=gcc' |
+  jq '{month, total: .package_totals.month, rows: .attribution_month, coverage: .package_coverage.month}'
+```
+
+Totals sum recorded metered costs in millionths of a US dollar. Exact
+names combine all instances and runs. The month includes today; never
+add the periods. Missing attribution is unavailable, not zero. Check
+`package_coverage.today` and `.month` for overflow and counts.
+If `status` is `overflow`, some matching packages lack exact totals.
+Exact totals come first, followed by `overflow_packages` and then
+`unknown_packages`, each sorted by name and limited to this page.
+All names link to their usage, including those without an exact total.
+Paged detail flags rows with clamped counters or pricing inputs as
+`overflow: true`; unpaged arrays retain their original fields.
+Older rows lack an overflow marker. A maximum counter or an input plus
+cache sum beyond that limit could reflect clamping or independently
+priced reports. These rows show `overflow_unknown: true` in paged detail
+and have no package total. Coverage reports `unknown` unless a confirmed
+overflow takes precedence. Check `has_overflow` and `has_unknown` for
+both conditions across all matching packages, even when the affected
+names are on later pages. A package with both conditions appears once
+under overflow, with both flags set. In `freshcrab status --json`, row
+`overflow` is `false` for exact values (including verifiable older rows),
+`true` for confirmed overflow, and absent when accuracy is unknown.
+If a merged row contains both confirmed overflow and unverifiable
+legacy usage, CLI JSON and paged detail report both `overflow: true`
+and `overflow_unknown: true`.
+
+Pricing combines input and cache tokens and subtracts any applicable
+estimate before narrowing to the ledger’s token counter. A combined
+count above that counter’s range can still have an exact cost.
+If a metered cost exceeds the ledger’s integer range, the package row
+records a clamped cost and an overflow marker. An unrepresentable
+ledger charge still returns an error and adds no spend. If only the
+full metered cost overflows, the observer records the representable
+overshoot normally. An unpriced model still fails without recording a row.
+
+Plain `GET /api/budget` returns the complete `attribution_today` and
+`attribution_month` arrays in snapshot order. `package_totals` shows
+the first 25 packages per period, highest cost first. Use `?page=1`,
+`?page=2`, etc. to page both the usage rows and package totals independently
+in groups of 25. `?package=gcc` also opts into paged rows, filtered by
+exact name; every valid detail page repeats the full filtered total.
+Pages beyond the last row return no rows or totals. `rows_paged` in each
+period’s coverage indicates whether the usage rows are paged.
+
+Reservations are separate. Ledger
+spend includes estimates and overshoot, so subtracting metered costs
+cannot recover unattributed estimates.
+
 The default config watches only the packages the acting user maintains
 on OBS (direct or through a group), except the exclusions. To watch all
 of Factory instead, set `watch_all_packages: true` — a full run then
