@@ -1506,13 +1506,13 @@ fn remove_run_worktree_target_skip(data_dir: &Path, run_id: &str) -> bool {
 pub(crate) fn handover_data_dir(queue: &Queue) -> Result<std::path::PathBuf, String> {
     let dir = queue
         .data_dir()
-        .map_err(|e| format!("cannot resolve queue data dir for handover dispatch: {e}"))?;
+        .map_err(|e| format!("cannot resolve queue data dir: {e}"))?;
     if dir.is_absolute() {
         return Ok(dir);
     }
     std::env::current_dir()
         .map(|cwd| cwd.join(dir))
-        .map_err(|e| format!("cannot resolve absolute queue data dir for handover dispatch: {e}"))
+        .map_err(|e| format!("cannot resolve absolute queue data dir: {e}"))
 }
 
 /// The grader string the handover file carries for a run:
