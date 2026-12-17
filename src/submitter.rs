@@ -35,6 +35,8 @@
 //! escalation, or a retry, so the run fails loudly instead of
 //! exiting 0 with the mutation in memory only.
 
+use std::borrow::Cow;
+
 use crate::config::Config;
 use crate::dispatcher::forge_dispatch_key;
 use crate::dry_run::DryRun;
@@ -56,6 +58,7 @@ use crate::review_queue::{ReviewQueue, ReviewRecord};
 use crate::sources::ForgeKind;
 use crate::version::is_newer;
 use crate::worker::{OcrVerdict, MAINTENANCE_PROJECT};
+use bstr::ByteSlice;
 use geectl::error::{ErrorKind, GeectlError};
 use geectl::gitea::PrCreateOptions;
 use geectl::obs::{
@@ -3004,41 +3007,61 @@ fn expand_maintainers(
 /// closed — the git leg cannot be resolved, so it is unknown, not
 /// absent.
 ///
-/// Only the scheme, credentials and host are stripped (plus a
-/// single scp-like `user@host:` or bare dotted-host prefix); the path segments travel
-/// verbatim, so an OBS project name keeps its colon:
-/// `https://src.opensuse.org/devel:foo/foo` is owner `devel:foo`,
-/// repo `foo`. A colon inside the path is never a separator —
-/// flattening it drops the project segment and the downstream
-/// repo read 404s on the mangled coordinate.
+/// Only the path segments travel verbatim, so an OBS project name
+/// keeps its colon: `https://src.opensuse.org/devel:foo/foo` is
+/// owner `devel:foo`, repo `foo`. A colon inside the path is never
+/// a separator — flattening it drops the project segment and the
+/// downstream repo read 404s on the mangled coordinate.
 fn scmsync_owner_repo(url: &str) -> Option<(String, String)> {
-    let path = scmsync_path(url);
-    let path = path.strip_suffix(".git").unwrap_or(path);
+    let path = scmsync_path(url)?;
+    let path = path.strip_suffix(".git").unwrap_or(&path);
     let mut segments = path.split('/').filter(|segment| !segment.is_empty());
     let repo = segments.next_back()?;
     let owner = segments.next_back()?;
     Some((owner.to_string(), repo.to_string()))
 }
 
-/// The path of a scmsync URL: the scheme and the authority
-/// (`[user@]host[:port]`) are stripped, and so is a single
-/// scp-like `user@host:` prefix — or a bare `host:` prefix whose
-/// host is a dotted name. Anything else is the path, verbatim: a
-/// bare `devel:foo/foo` has neither `@` nor a dot before its
-/// colon, so the colon stays data, not a separator, while a bare
-/// `src.opensuse.org:pool/foo` strips its host like the old
-/// parser did.
-fn scmsync_path(url: &str) -> &str {
-    if let Some((_, rest)) = url.split_once("://") {
-        // The first slash ends the authority.
-        return rest.split_once('/').map(|(_, path)| path).unwrap_or("");
+/// The path of a scmsync URL, parsed by `gix-url` — git's own URL
+/// grammar — so the scheme, userinfo, host, port and scp-like
+/// `user@host:path` forms are the library's job, not string
+/// splits. For a schemed URL a query or fragment never reaches
+/// the repo name: the library drops them, where the old splits
+/// kept `foo.git?x=1` as the repo. An scp-like path travels
+/// verbatim after the colon, query included — no real scmsync URL
+/// carries one, and the schemed form is the pinned case. An
+/// scp-like IPv6 literal fails closed the same way (gix-url splits
+/// at the first colon); git itself requires `ssh://` for IPv6, and
+/// OBS emits DNS hostnames.
+///
+/// One form never reaches the library: a bare `devel:foo/foo`.
+/// Git reads `devel` as a host there (`git ls-remote devel:foo/foo`
+/// fails resolving host `devel`), but an OBS scmsync URL spells a
+/// project that way, and the project name — colon included — is
+/// the owner. So a bare string whose first colon names neither a
+/// user (`@`) nor a dotted host is a path, not `host:path`, and
+/// travels verbatim. That routing is the OBS domain rule, not URL
+/// parsing: everything with a scheme or a host goes through the
+/// library. A non-UTF-8 path fails closed.
+fn scmsync_path(url: &str) -> Option<Cow<'_, str>> {
+    if is_bare_obs_path(url) {
+        return Some(Cow::Borrowed(url));
     }
-    if let Some((prefix, path)) = url.split_once(':') {
-        if prefix.contains('@') || prefix.contains('.') {
-            return path;
-        }
+    let parsed = gix_url::parse(bstr::BStr::new(url.as_bytes())).ok()?;
+    Some(Cow::Owned(parsed.path.to_str().ok()?.to_string()))
+}
+
+/// True when `url` is a bare OBS path, not a git URL: no scheme,
+/// and its first colon — if any — names neither a user nor a
+/// dotted host, so the colon is project data (`devel:foo/foo`),
+/// not a `host:path` separator.
+fn is_bare_obs_path(url: &str) -> bool {
+    if url.contains("://") {
+        return false;
     }
-    url
+    match url.split_once(':') {
+        Some((prefix, _)) => !prefix.contains('@') && !prefix.contains('.'),
+        None => true,
+    }
 }
 
 /// The `Version:` value of a package's spec file on the server.
@@ -8190,6 +8213,43 @@ mod tests {
             Some(("devel:foo".to_string(), "foo".to_string()))
         );
         assert_eq!(scmsync_owner_repo("not-a-url"), None);
+        // The library owns the grammar: an explicit port, a
+        // multi-colon project, and a leading-slash scp-like path
+        // all parse to the same owner/repo as the old splits.
+        assert_eq!(
+            scmsync_owner_repo("ssh://git@src.opensuse.org:22/devel:foo/foo.git"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/devel:languages:python/foo"),
+            Some(("devel:languages:python".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("git@src.opensuse.org:/pool/foo.git"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        // Deliberate divergence from the old splits, pinned: a
+        // query or fragment never reached a real scmsync URL, and
+        // the old parser kept it as part of the repo name
+        // (`foo.git?x=1`); the library drops it, so the repo is
+        // `foo`.
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/pool/foo.git?x=1"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/pool/foo.git#frag"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        // An scp-like path travels verbatim after the colon, so a
+        // query there stays part of the repo name — the library
+        // drops query/fragment only for schemed URLs. No real
+        // scmsync URL carries one; this pins the library's actual
+        // behaviour rather than the old splits'.
+        assert_eq!(
+            scmsync_owner_repo("git@src.opensuse.org:pool/foo.git?x=1"),
+            Some(("pool".to_string(), "foo.git?x=1".to_string()))
+        );
     }
 
     /// The scmsync owner/repo reaches the gateway verbatim: a
