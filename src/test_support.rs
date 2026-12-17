@@ -2175,6 +2175,7 @@ pub struct FakeObsGateway {
     pub show_request: Result<Request, GeectlError>,
     pub open_requests_for_package: Result<Vec<String>, GeectlError>,
     pub search_requests: Result<Vec<Request>, GeectlError>,
+    pub factory_packages_for_devel: Result<Vec<String>, GeectlError>,
     /// Whether a canned declined revision still carries the
     /// current tree. Defaults to carrying: a test that does not
     /// set it reads the decline as unfixed, like production
@@ -2341,6 +2342,7 @@ impl FakeObsGateway {
             show_request: Err(GeectlError::new(ErrorKind::NotFound, "no request canned")),
             open_requests_for_package: Ok(Vec::new()),
             search_requests: Ok(Vec::new()),
+            factory_packages_for_devel: Ok(Vec::new()),
             source_revision_carries_current: Ok(true),
             package_log: Ok(Vec::new()),
             package_log_calls: std::cell::RefCell::new(Vec::new()),
@@ -2712,6 +2714,14 @@ impl ObsGateway for FakeObsGateway {
 
     fn search_requests(&self, _search: &RequestSearch) -> Result<Vec<Request>, GeectlError> {
         self.search_requests.clone()
+    }
+
+    fn factory_packages_for_devel(
+        &self,
+        _devel_project: &str,
+        _devel_package: &str,
+    ) -> Result<Vec<String>, GeectlError> {
+        self.factory_packages_for_devel.clone()
     }
 
     fn source_file(

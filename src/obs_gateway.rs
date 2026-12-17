@@ -271,6 +271,21 @@ pub trait ObsGateway {
         project: &str,
         package: &str,
     ) -> Result<Option<(String, String)>, GeectlError>;
+    /// The Factory packages whose devel is this pair — the current
+    /// reverse mapping (`devel_project` answers Factory-to-devel
+    /// for one name; this answers devel-to-Factory for the pair):
+    /// the names Factory currently holds this source under. A
+    /// rename from a previous devel name leaves its forwards under
+    /// that name, invisible to a source-package search, but the
+    /// live mapping still names the pair — so a held-under-other-
+    /// name check that only reads forwards would miss it. Sorted,
+    /// deduplicated, Factory only. A failed read is an error, never
+    /// an empty list: an unread mapping must not read as unheld.
+    fn factory_packages_for_devel(
+        &self,
+        devel_project: &str,
+        devel_package: &str,
+    ) -> Result<Vec<String>, GeectlError>;
     /// Resolve the changelog target from the server, for a caller
     /// with no checkout: geectl's resolve_changelog_target_server
     /// precedence - the branch package's maintenance link origin
@@ -1303,6 +1318,26 @@ impl ObsGateway for GeectlObsGateway<'_> {
         self.obs
             .devel_project(project, package)
             .map(|record| record.map(|r| (r.project, r.package)))
+    }
+
+    fn factory_packages_for_devel(
+        &self,
+        devel_project: &str,
+        devel_package: &str,
+    ) -> Result<Vec<String>, GeectlError> {
+        // geectl searches every project; only the Factory matches
+        // name this source's Factory packages (see `devel_packages`
+        // in geectl for the same filter).
+        let mut names: Vec<String> = self
+            .obs
+            .search_packages_by_devel_package(devel_project, devel_package)?
+            .into_iter()
+            .filter(|match_| match_.project.as_str() == crate::factory::FACTORY_PROJECT)
+            .map(|match_| match_.name)
+            .collect();
+        names.sort();
+        names.dedup();
+        Ok(names)
     }
 
     fn resolve_changelog_target_server(
@@ -3409,9 +3444,7 @@ mod tests {
         .expect("gitea client");
         let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
         assert_eq!(
-            gateway
-                .workflow_reviewers("pool", "foo")
-                .unwrap(),
+            gateway.workflow_reviewers("pool", "foo").unwrap(),
             Vec::<String>::new()
         );
     }
@@ -3474,10 +3507,7 @@ mod tests {
         .expect("gitea client");
         let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
         let maintainership = gateway
-            .maintainership(
-                "devel:foo",
-                "foo",
-            )
+            .maintainership("devel:foo", "foo")
             .expect("colon owner must reach the server, not fail validation");
         assert_eq!(
             maintainership.project_maintainers(),
@@ -3524,10 +3554,7 @@ mod tests {
         let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
         assert_eq!(
             gateway
-                .workflow_reviewers(
-                    "devel:foo",
-                    "foo",
-                )
+                .workflow_reviewers("devel:foo", "foo",)
                 .expect("colon owner must reach the server, not fail validation"),
             vec!["alice".to_string(), "bob".to_string()]
         );
@@ -3568,10 +3595,7 @@ mod tests {
         let gateway = GeectlObsGateway::new(&obs).with_gitea(&gitea);
         assert_eq!(
             gateway
-                .workflow_reviewers(
-                    "devel:foo",
-                    "foo",
-                )
+                .workflow_reviewers("devel:foo", "foo",)
                 .expect("colon owner must reach the server, not fail validation"),
             Vec::<String>::new()
         );

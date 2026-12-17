@@ -2669,14 +2669,15 @@ fn forward_target_packages(
 /// Known limit: a renamed package whose Factory name exists but
 /// whose devel name is silent and unheld still resolves to the
 /// devel name — the mapping answers Factory-to-devel, never the
-/// reverse, so no read here can name the Factory package. The
-/// accepted-forward leg catches the SR-forwarded rename below
-/// (`factory_held_under_other_name` confirms the other name
-/// through the mapping), so such a candidate reads NEW-IN-FACTORY
+/// reverse, so no read here can name the Factory package. The held
+/// leg catches the rename below (`factory_held_under_other_name`
+/// confirms the other name through the mapping, and the current
+/// reverse mapping names it even when the forward came from a
+/// previous devel name), so such a candidate reads NEW-IN-FACTORY
 /// (or UNKNOWN when the first revision cannot be read) instead of
-/// filing under the devel name; only a Factory package
-/// created without an accepted forward from this source leaves no
-/// request evidence at all, and that candidate still waits for
+/// filing under the devel name; only a Factory package with no live
+/// mapping to this pair and no accepted forward from this source
+/// leaves no evidence at all, and that candidate still waits for
 /// proof under the devel name instead of filing.
 fn resolve_factory_alias(
     gateway: &dyn ObsGateway,
@@ -3258,20 +3259,28 @@ fn first_revision_by_own_accepted(
 }
 
 /// Whether Factory holds this devel source under another Factory
-/// name: an accepted forward to that name, confirmed by the
-/// mapping answering back this devel pair. The accepted leg
-/// matches forwards by the judged Factory name, so a rename —
-/// Factory/foo from this source, judged under the unheld name bar
-/// — would otherwise read `factory_ever_held` as `Some(false)`
-/// while the first revision reads `Some(true)`, and the decision
-/// would file a duplicate under bar. The mapping confirmation is
-/// the reverse lookup the alias resolver cannot do on its own: a
-/// target whose mapping is silent, gone, or remapped is stale
-/// rename history, never held evidence — so a legitimate rename
-/// re-filing under a new name still reads never-held. A confirmed
-/// target is affirmative held evidence even on a truncated page:
-/// truncation threatens only the negative claim, never a found
-/// forward.
+/// name, from two evidence sources. The accepted-forward leg: an
+/// accepted forward to that name, confirmed by the mapping
+/// answering back this devel pair. The accepted leg matches
+/// forwards by the judged Factory name, so a rename — Factory/foo
+/// from this source, judged under the unheld name bar — would
+/// otherwise read `factory_ever_held` as `Some(false)` while the
+/// first revision reads `Some(true)`, and the decision would file
+/// a duplicate under bar. The mapping confirmation is the reverse
+/// lookup the alias resolver cannot do on its own: a target whose
+/// mapping is silent, gone, or remapped is stale rename history,
+/// never held evidence — so a legitimate rename re-filing under a
+/// new name still reads never-held. A confirmed target is
+/// affirmative held evidence even on a truncated page: truncation
+/// threatens only the negative claim, never a found forward.
+/// The current-reverse-mapping leg: the Factory packages whose
+/// devel is this pair right now. A rename from a previous devel
+/// name leaves its forward under that name, invisible to the
+/// source-package search — Factory/foo forwarded from Q/foo, its
+/// devel link since changed to this pair — so the accepted leg
+/// never sees it; the live mapping still names the pair, so the
+/// source is held under foo and never reads never-held. Either
+/// leg confirming is affirmative held evidence.
 fn factory_held_under_other_name(
     gateway: &dyn ObsGateway,
     devel_project: &str,
@@ -3279,6 +3288,14 @@ fn factory_held_under_other_name(
     accepted: &[Request],
     factory_package: &str,
 ) -> Result<bool, GeectlError> {
+    // The current reverse mapping first: it needs no forward
+    // history at all, so a rename whose forward came from a
+    // previous devel name is still caught through the live mapping.
+    for name in gateway.factory_packages_for_devel(devel_project, devel_package)? {
+        if name != factory_package {
+            return Ok(true);
+        }
+    }
     let mut targets: Vec<String> = Vec::new();
     for request in accepted {
         for target in forward_target_packages(request, devel_project, devel_package) {
@@ -6019,6 +6036,77 @@ mod tests {
             "foo".to_string(),
             ("devel:languages:python".to_string(), "bar".to_string()),
         );
+        gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
+        let report = run_submitter(
+            &mut queue,
+            &gateway,
+            &config(Some(10)),
+            Some("default"),
+            &dry,
+            false,
+        )
+        .expect("submitter run");
+        assert_eq!(report.forwards_filed, 0);
+        assert_eq!(report.escalated, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        let outcome = &report.outcomes[0];
+        assert_eq!(outcome.package, "bar");
+        assert_eq!(outcome.outcome, "escalated");
+        assert!(
+            gateway.file_forward_payloads().is_empty(),
+            "nothing files under the devel name"
+        );
+        let record = queue
+            .reviews()
+            .iter()
+            .find(|record| record.reference == "obs:1001")
+            .expect("record");
+        assert_eq!(record.forward_verdict.as_deref(), Some("NEW-IN-FACTORY"));
+    }
+
+    /// A renamed package already in Factory under another name
+    /// files nothing under the devel name even with no accepted
+    /// forward to find: Factory/foo's devel link was changed to
+    /// P/bar after its last forward from Q/foo, so the
+    /// source-package search cannot return that forward — but the
+    /// current reverse mapping still names bar's Factory package
+    /// as foo, so the candidate reads NEW-IN-FACTORY (ask) instead
+    /// of DUE, and nothing is submitted against Factory/bar.
+    #[test]
+    fn forward_rename_current_mapping_without_forward_asks() {
+        let dry = live();
+        let (mut queue, mut gateway) = bar_forward_setup();
+        gateway.devel_project = Ok(None);
+        gateway.show_request =
+            Ok(parse_request(accepted_branch_to_devel_bar_request_xml()).expect("parse request"));
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "bar".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        // The first devel revision came from the accepted
+        // branch-to-devel request, so the candidate reads DUE
+        // without the other-name evidence.
+        gateway.package_log = Ok(vec![geectl::obs::HistoryEntry {
+            rev: 1,
+            vrev: 1,
+            srcmd5: Some("abc".to_string()),
+            version: Some("2.0".to_string()),
+            time: Some(1_700_000_000),
+            user: Some("alice".to_string()),
+            comment: Some("Update".to_string()),
+            request_id: Some("1001".to_string()),
+        }]);
+        // No accepted forward in the history: the last forward
+        // came from Q/foo, under another source name. The live
+        // foo mapping still answers foo back to this pair, and
+        // the current reverse mapping names foo as this source's
+        // Factory package: Factory held it, so it is not new to
+        // Factory.
+        gateway.devel_project_by_key.insert(
+            "foo".to_string(),
+            ("devel:languages:python".to_string(), "bar".to_string()),
+        );
+        gateway.factory_packages_for_devel = Ok(vec!["foo".to_string()]);
         gateway.file_forward = Ok(Some(("1400001".to_string(), Vec::new())));
         let report = run_submitter(
             &mut queue,
