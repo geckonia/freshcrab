@@ -278,14 +278,24 @@ impl<'a> Collector for RepologyCollector<'a> {
             // or table is gone, so it reads Lost (see
             // `collect_outcomes`).
             Err(error) if error.is_not_found() => Ok(None),
+            // A 400 is a fact about the request, not about Repology:
+            // the server read the request and refused it, so the
+            // request itself is bad — a malformed package name,
+            // never a service failure. It never falls back: the
+            // dump is keyed by the same name, so a fallback could
+            // only turn the error into a silent Ok(None) on a dump
+            // miss and hide the bad name. The error propagates and
+            // reads Lost at the collection boundary (see
+            // `collect_outcomes`).
+            Err(error) if error.is_bad_request() => Err(error),
             // The API failed after a real attempt (rate-limited,
             // timed out, or otherwise unreadable): the daily dump
             // is the fallback. A dump hit answers, a dump miss
             // reads None, and a dump that cannot be used leaves
             // the original API error standing — the dump never
             // converts a failed read into a wrong answer. A 404
-            // above and a parse error (after a successful GET)
-            // never fall back.
+            // above, a 400 above, and a parse error (after a
+            // successful GET) never fall back.
             Err(error)
                 if error.is_rate_limited()
                     || error.is_timeout()
@@ -618,6 +628,42 @@ mod tests {
         assert!(candidate.multi_source);
         // The seeded dump is the file used, not a re-download:
         // the API 403 is the only GET.
+        assert_eq!(http.gets().len(), 1);
+    }
+
+    #[test]
+    fn bad_request_bypasses_dump_even_when_the_dump_could_answer() {
+        // A 400 is a fact about the request, not about Repology:
+        // the dump is keyed by the same name, so falling back
+        // could only hide a malformed package name as a silent
+        // "unknown project" on a dump miss. The seeded dump holds
+        // tmux on purpose: a fallback would answer 3.8a, so the
+        // error below proves the dump is never consulted.
+        use crate::collectors::repology_limiter::utc_today;
+        use crate::http::FakeHttpClient;
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let sql = "COPY public.packages (repo, family, subrepo, name, effname, version, origversion, versionclass, maintainers, category, comment, homepage, licenses, downloads, flags, shadow, verfixed, flavors, extrafields) FROM stdin;\ndebian\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\nfedora\ttmux\t\\N\ttmux\ttmux\t3.8a\t3.8a\t1\t{}\t\\N\t\\N\t\\N\t{}\t{}\t0\tf\tf\t{}\t{}\n\\.\n";
+        let compressed = zstd::stream::encode_all(sql.as_bytes(), 3).unwrap();
+        std::fs::write(dir.path().join("repology-dump.sql.zst"), &compressed).unwrap();
+        let meta = serde_json::json!({
+            "date": utc_today(),
+            "size": compressed.len(),
+        });
+        std::fs::write(
+            dir.path().join("repology-dump.json"),
+            serde_json::to_string(&meta).unwrap(),
+        )
+        .unwrap();
+        let http = FakeHttpClient::new().with_status(
+            "https://repology.org/api/v1/project/tmux",
+            400,
+            "bad request",
+        );
+        let mut collector = RepologyCollector::with_interval(&http, Duration::ZERO);
+        collector.with_state_dir(dir.path().to_path_buf());
+        let err = collector.latest_version("tmux").unwrap_err();
+        assert!(err.is_bad_request());
+        // The API 400 is the only GET: no dump download was attempted.
         assert_eq!(http.gets().len(), 1);
     }
 

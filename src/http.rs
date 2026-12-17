@@ -1376,8 +1376,8 @@ impl HttpClient for FakeHttpClient {
         self.stall_if_stalled(url);
         self.gets.lock().unwrap().push(url.to_string());
         // The status mapping mirrors `canned`, so a test that cans a
-        // 429 exercises the same variant production reads — but the
-        // body stays bytes: a dump fixture is not UTF-8 text.
+        // 400 or a 429 exercises the same variant production reads —
+        // but the body stays bytes: a dump fixture is not UTF-8 text.
         let (status, bytes): (u16, &[u8]) =
             if let Some((status, body)) = self.bytes_responses.get(url) {
                 (*status, body)
@@ -1406,6 +1406,9 @@ impl HttpClient for FakeHttpClient {
                     Some(_) => Err(HttpError::Other(format!("http status: 416 for {url}"))),
                 }
             }
+            400 => Err(HttpError::BadRequest(format!(
+                "http status: {status} for {url}"
+            ))),
             404 => Err(HttpError::NotFound(format!(
                 "http status: {status} for {url}"
             ))),
@@ -3430,6 +3433,28 @@ mod tests {
         assert!(err.is_rate_limited());
         assert!(!err.is_auth_rejected());
         assert!(!err.is_not_found());
+    }
+
+    #[test]
+    fn fake_stream_maps_400_to_the_bad_request_variant() {
+        // The fake's `get_stream` mirrors `canned` (and the
+        // production mappers): a canned 400 reads BadRequest, not
+        // a plain failure — a caller that keys on the variant must
+        // see the same variant from the stream path as from `get`.
+        let http =
+            FakeHttpClient::new().with_status("https://example.invalid/bad", 400, "bad request");
+        // No `unwrap_err`: the streamed Ok value holds a
+        // `Box<dyn Read>`, which is not `Debug`.
+        let err = match http.get_stream("https://example.invalid/bad", None) {
+            Ok(_) => panic!("a canned 400 must not read as a stream"),
+            Err(err) => err,
+        };
+        assert!(err.is_bad_request());
+        assert!(!err.is_not_found());
+        assert!(!err.is_rate_limited());
+        // And `get` on the same canned response agrees.
+        let err = http.get("https://example.invalid/bad").unwrap_err();
+        assert!(err.is_bad_request());
     }
 
     #[test]
