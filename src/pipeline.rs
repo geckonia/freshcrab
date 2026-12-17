@@ -1925,8 +1925,9 @@ fn record_spawn_to_collect(metrics: &Metrics, spawn: &SpawnRecord, package: &str
 /// The seconds-to-ms conversion is checked: a completion's
 /// timestamps are only validated nonzero and ordered, so a
 /// far-future `finished_at` would otherwise wrap the product past
-/// `u64::MAX`. An unrepresentable or out-of-order duration skips
-/// the recording and logs once; the filing stands.
+/// `u64::MAX`. An unrepresentable duration skips the recording and
+/// logs once; an out-of-order or zero-start completion is skipped
+/// silently; the filing stands.
 fn record_collected_run(
     metrics: Option<&Metrics>,
     completion: &CompletionFile,
@@ -20661,6 +20662,50 @@ mod tests {
             "a rolled-back collect must not record the worker run — the next cycle re-collects the run and records then"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn out_of_order_completion_records_no_worker_run() {
+        // The record_collected_run doc used to claim an
+        // out-of-order duration logs once; it is skipped silently
+        // (only the unrepresentable overflow logs). Pin the
+        // recording side: no worker-run observation either way.
+        let metrics = Metrics::new();
+        let completion = CompletionFile {
+            run_id: "run-1".to_string(),
+            package: "foo".to_string(),
+            steps: CompletedSteps::all(),
+            gate_stamp_tree: "tree".to_string(),
+            branch_project: "home:scarabeus_iv:branches:foo".to_string(),
+            pending_filing: None,
+            verdict: None,
+            tokens_input: None,
+            tokens_cache_read: None,
+            tokens_cache_write: None,
+            tokens_out: None,
+            started_at: 2000,
+            finished_at: 1000,
+            model: None,
+            log_tail: vec![],
+        };
+        record_collected_run(Some(&metrics), &completion, &leap_entry(), 3000);
+        assert!(
+            metrics.stage(STAGE_WORKER_RUN).is_none(),
+            "an out-of-order completion must record no worker-run observation"
+        );
+        // Zero-start is the other silent half of the sentence:
+        // the guard's `started_at > 0` conjunct is load-bearing
+        // (checked_sub does not backstop a zero start).
+        let zero_start = CompletionFile {
+            started_at: 0,
+            finished_at: 1000,
+            ..completion
+        };
+        record_collected_run(Some(&metrics), &zero_start, &leap_entry(), 3000);
+        assert!(
+            metrics.stage(STAGE_WORKER_RUN).is_none(),
+            "a zero-start completion must record no worker-run observation"
+        );
     }
 
     #[test]
