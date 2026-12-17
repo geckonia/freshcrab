@@ -142,8 +142,11 @@ struct Row {
     shadow: bool,
 }
 
-/// Unescape one COPY text-format field: `\N` is NULL, `\\`, `\t`,
-/// `\n`, `\r`, `\b`, `\f`, `\v` are the escapes pg_dump emits.
+/// Unescape one COPY text-format field: `\N` is NULL, and the only
+/// escapes pg_dump emits are `\\`, `\t`, `\n` and `\r`. Anything
+/// else after a backslash is not an escape the format can carry, so
+/// it is passed through verbatim (backslash included) instead of
+/// silently dropping the backslash and changing the value.
 fn unescape_copy_field(field: &str) -> Option<String> {
     if field == "\\N" {
         return None;
@@ -159,11 +162,11 @@ fn unescape_copy_field(field: &str) -> Option<String> {
             Some('t') => out.push('\t'),
             Some('n') => out.push('\n'),
             Some('r') => out.push('\r'),
-            Some('b') => out.push('\u{8}'),
-            Some('f') => out.push('\u{c}'),
-            Some('v') => out.push('\u{b}'),
             Some('\\') => out.push('\\'),
-            Some(other) => out.push(other),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
             None => out.push('\\'),
         }
     }
@@ -836,6 +839,10 @@ mod tests {
         assert_eq!(unescape_copy_field("a\\\\b"), Some("a\\b".to_string()));
         assert_eq!(unescape_copy_field("a\\nb"), Some("a\nb".to_string()));
         assert_eq!(unescape_copy_field("plain"), Some("plain".to_string()));
+        // Unknown escapes are not in the format: the backslash stays.
+        assert_eq!(unescape_copy_field("a\\0b"), Some("a\\0b".to_string()));
+        assert_eq!(unescape_copy_field("a\\bb"), Some("a\\bb".to_string()));
+        assert_eq!(unescape_copy_field("a\\"), Some("a\\".to_string()));
     }
 
     #[test]
