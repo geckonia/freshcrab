@@ -2,10 +2,14 @@
 use crate::queue::{now_unix, QueueEntry};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
+#[cfg(target_os = "linux")]
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::{Duration, Instant};
 
 const SOCKET: &str = ".steps";
@@ -15,6 +19,22 @@ const FINAL_BATCH: usize = 1024;
 const MAX_RUNS: usize = 32;
 // Even pretty-printed, each event is under 512 bytes (only static strings and u64s).
 const MAX_EVENTS: usize = 256;
+// The longest `sockaddr_un` address, including the trailing NUL:
+// Linux allows 108 bytes, macOS 104. A longer address fails the
+// bind, so a direct bind must check first.
+#[cfg(not(target_os = "linux"))]
+const MAX_SUN_PATH: usize = 104;
+// The largest datagram the platform accepts: macOS caps AF_UNIX
+// datagrams at 2,048 bytes, so the 8,192-byte oversized fixture
+// never reaches the receiver there — the send itself fails first.
+#[cfg(all(test, target_os = "macos"))]
+const OVERSIZED_DATAGRAM: usize = 2048;
+#[cfg(all(test, not(target_os = "macos")))]
+const OVERSIZED_DATAGRAM: usize = 8192;
+// The OS error for a full datagram queue on macOS (ENOBUFS):
+// Linux reports WouldBlock there instead.
+#[cfg(all(test, target_os = "macos"))]
+const QUEUE_FULL_OS_ERROR: i32 = 55;
 const TTL: Duration = Duration::from_secs(3600);
 
 fn token(bytes: &[u8]) -> Option<&'static str> {
@@ -195,6 +215,20 @@ fn ensure_drain(started: &Mutex<bool>, spawn: impl FnOnce() -> bool) -> bool {
     *running
 }
 
+/// Log once per process that step reporting is unavailable: the
+/// daemon otherwise degrades silently, and an operator cannot tell
+/// a worker with no reports from an idle one. Bounded to one line
+/// so a run of long-workdir launches does not fill the log.
+fn warn_step_reports_unavailable(dir: &Path) {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if !WARNED.swap(true, Ordering::Relaxed) {
+        eprintln!(
+            "worker reports unavailable for {}: step reporting is disabled for this run (the socket address is too long or the bind failed); the worker runs without step reports",
+            dir.display()
+        );
+    }
+}
+
 pub(crate) fn bind(dir: &Path) -> Option<ReportSockets> {
     static STARTED: Mutex<bool> = Mutex::new(false);
     if !ensure_drain(&STARTED, || {
@@ -221,19 +255,37 @@ pub(crate) fn bind(dir: &Path) -> Option<ReportSockets> {
         }
     }
     // The host workdir can exceed sockaddr_un even though /work is short.
+    #[cfg(target_os = "linux")]
     let directory = std::fs::File::open(dir).ok()?;
     let bind_one = |name| {
+        // Linux routes through /proc/self/fd so long workdirs still
+        // bind; macOS has no procfs, so bind directly in the
+        // directory — but only when the address fits sockaddr_un,
+        // or the bind fails and the run is reported unavailable.
+        #[cfg(target_os = "linux")]
         let path = format!("/proc/self/fd/{}/{name}", directory.as_raw_fd());
+        #[cfg(not(target_os = "linux"))]
+        let path = {
+            let direct = dir.join(name);
+            if direct.as_os_str().as_encoded_bytes().len() >= MAX_SUN_PATH {
+                return None;
+            }
+            direct
+        };
         let socket = UnixDatagram::bind(&path).ok()?;
         if socket.set_nonblocking(true).is_err() {
-            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_file(&path);
             return None;
         }
         Some(socket)
     };
-    let steps = bind_one(SOCKET)?;
+    let Some(steps) = bind_one(SOCKET) else {
+        warn_step_reports_unavailable(dir);
+        return None;
+    };
     let Some(loss) = bind_one(LOSS_SOCKET) else {
         let _ = std::fs::remove_file(dir.join(SOCKET));
+        warn_step_reports_unavailable(dir);
         return None;
     };
     Some(ReportSockets { steps, loss })
@@ -416,6 +468,12 @@ mod tests {
             match sender.send_to(b"build", &path) {
                 Ok(_) => accepted += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                // macOS reports a full datagram queue as ENOBUFS
+                // where Linux reports WouldBlock: either means the
+                // queue stopped accepting, which is what this loop
+                // is probing for.
+                #[cfg(target_os = "macos")]
+                Err(e) if e.raw_os_error() == Some(QUEUE_FULL_OS_ERROR) => break,
                 Err(e) => panic!("{e}"),
             }
         }
@@ -588,7 +646,7 @@ mod tests {
             b"\xff",
             b"file\nbranch",
             b"<script>secret",
-            &vec![b'x'; 8192],
+            &vec![b'x'; OVERSIZED_DATAGRAM],
         ] {
             hostile.send_to(bytes, &path).unwrap();
             run.drain(false);

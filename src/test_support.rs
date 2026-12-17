@@ -2096,6 +2096,41 @@ pub(crate) fn test_tempdir_unowned_entry_names(dir: &Path) -> std::io::Result<Ve
 }
 
 /// A queue store in `dir`, for tests.
+/// A workdir whose socket address fits `sockaddr_un` on macOS
+/// (104 bytes including the NUL), removed on drop: directly under
+/// `/tmp` with a short unique name. The worktree `test-tmp` root
+/// plus the usual fixture name already exceeds the limit there,
+/// so a worker-log listener in it can never bind. Only for tests
+/// that bind a listener.
+pub struct ShortWorkdir {
+    path: std::path::PathBuf,
+}
+
+impl ShortWorkdir {
+    pub fn new(tag: &str) -> Self {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path =
+            std::path::Path::new("/tmp").join(format!("fc-{tag}-{}-{n}", std::process::id()));
+        // A stale directory from a dead run with a reused pid still
+        // holds its socket file, and binding over it fails — clear
+        // it first; a live run never shares this pid.
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+impl Drop for ShortWorkdir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
 pub fn tmp_queue(dir: &Path) -> Queue {
     let path = dir.join("queue.json");
     Queue::open(path.to_str().unwrap()).unwrap()
