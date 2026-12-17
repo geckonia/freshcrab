@@ -146,6 +146,30 @@ period’s coverage indicates whether the usage rows are paged.
 Reservations are separate. Ledger
 spend includes estimates and overshoot, so subtracting metered costs
 cannot recover unattributed estimates.
+For a held Factory submission, open the package and check **Spec and
+changelog** against the devel revision and gated tree. For example:
+
+```sh
+curl -s 'http://127.0.0.1:8080/api/item?kind=updater&package=foo&instance=obs' |
+  jq '.comparison'
+```
+
+Use your configured public OBS alias. The worker pins the devel listing
+at validation, checks the gate's branch file hashes, and reads only
+anonymous `api.opensuse.org` source bytes at those revisions for display.
+The dashboard never refreshes from a moving head. `available` shows
+zero-context unified hunks (renames as removal plus addition); check
+`truncated` before relying on the last hunk. The limits are 32 reads,
+256 KiB combined, 2,000 lines per side and 64 KiB of patch. Non-UTF-8,
+unverified, private, missing or stale evidence is `unavailable`, not a
+clean comparison. Generated `_service:` specs and changelogs are outside
+the gate tree and make the comparison unavailable. The adjacent
+`<queue>.comparisons` cache drops superseded filings on save and holds up to
+16 comparisons and 1 MiB. During publication, `<queue>.comparisons.pending`
+holds at most two generations with the same limits per generation. The queue
+digest selects the published generation. The next save recovers only records
+matching the current filing and digest. Eviction or loss does not affect filing.
+The comparison is informational and does not replace the gate.
 
 Open `/item?kind=updater&package=foo` and check **OCR Findings** before
 acting on a review. Add `&instance=default` if the package is ambiguous.
