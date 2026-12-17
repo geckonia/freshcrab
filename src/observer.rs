@@ -553,8 +553,14 @@ impl PinnedToday {
     /// pinned instant is that date at noon UTC, so the epoch
     /// readers agree with the date.
     pub(crate) fn pin_at(today: (u32, u32, u32)) -> Self {
-        let days = days_from_civil(today.0 as i64, today.1, today.2);
-        let now = (days * 86_400 + 43_200) as u64;
+        let date = time::Date::from_calendar_date(
+            today.0 as i32,
+            time::Month::try_from(today.1 as u8).expect("valid pinned month"),
+            today.2 as u8,
+        )
+        .expect("valid pinned date");
+        let days = date.to_julian_day() - UNIX_EPOCH_JULIAN_DAY;
+        let now = (days as i64 * 86_400 + 43_200) as u64;
         let prev = PINNED_NOW.with(|pinned| pinned.replace(Some(now)));
         Self { prev, today }
     }
@@ -686,20 +692,10 @@ pub(crate) fn civil_from_days(z: i64) -> (u32, u32, u32) {
     (year as u32, m, d)
 }
 
-/// Convert a (year, month, day) civil date to days since the Unix
-/// epoch: the inverse of `civil_from_days` (Howard Hinnant's
-/// algorithm), in standard-library-only form. The shared
-/// `queue::parse_day` builds on this; the fixed-date pin is the
-/// other caller.
-pub(crate) fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
-    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
+/// The Julian day number of the Unix epoch (1970-01-01): the
+/// bridge between a `time::Date` and epoch days, shared by
+/// `queue::parse_day` and the fixed-date pin.
+pub(crate) const UNIX_EPOCH_JULIAN_DAY: i32 = 2_440_588;
 
 /// Days remaining in the month, today included: the divisor the
 /// daily allowance and the budget pacing line share. A day past
@@ -744,7 +740,8 @@ fn month_key(year: u32, month: u32) -> String {
 /// True when `month` is a `YYYY-MM` key with a month of 01-12.
 /// A ledger month that fails this is corrupt, never a past month:
 /// it fails closed instead of triggering a spend-resetting
-/// rollover.
+/// rollover. A shape check, not a date parse: `time` has no
+/// year-month parser, so there is no library to delegate to.
 fn valid_month(month: &str) -> bool {
     let bytes = month.as_bytes();
     bytes.len() == 7
@@ -2771,16 +2768,23 @@ mod tests {
     }
 
     #[test]
-    fn days_from_civil_inverts_civil_from_days() {
-        // The inverse the fixed-date pin relies on: the epoch
-        // is day zero, and every day number round-trips through
-        // its civil date and back — 19_782 is the 2024 leap day,
-        // the Feb-29 path of the leap term.
+    fn civil_from_days_pins_known_dates() {
+        // The epoch is day zero, and every day number round-trips
+        // through its civil date and back through the `time`
+        // crate — 19_782 is the 2024 leap day, the Feb-29 path of
+        // the leap term.
         assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+        assert_eq!(civil_from_days(20_454), (2026, 1, 1));
         for days in [1, 365, 19_782, 20_454, 20_499, 21_000, 60_000] {
             let (year, month, day) = civil_from_days(days);
-            assert_eq!(days_from_civil(year as i64, month, day), days);
+            let date = time::Date::from_calendar_date(
+                year as i32,
+                time::Month::try_from(month as u8).unwrap(),
+                day as u8,
+            )
+            .unwrap();
+            assert_eq!((date.to_julian_day() - UNIX_EPOCH_JULIAN_DAY) as i64, days);
         }
     }
 
@@ -3941,7 +3945,11 @@ mod tests {
         // reservation inside its lease, so the commit takes the
         // normal path, not the expired-lease one.
         let dir = tmpdir();
-        let instant = (days_from_civil(2026, 1, 31) * 86_400 + 23 * 3600 + 45 * 60) as u64;
+        let days = time::Date::from_calendar_date(2026, time::Month::January, 31)
+            .unwrap()
+            .to_julian_day() as i64
+            - UNIX_EPOCH_JULIAN_DAY as i64;
+        let instant = (days * 86_400 + 23 * 3600 + 45 * 60) as u64;
         let _clock = PinnedToday::pin_at_instant(instant);
         let mut observer = observer_in(dir.path(), settings(15, 1_000_000_000));
         let dry = DryRun::new(false);

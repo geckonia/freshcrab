@@ -373,12 +373,13 @@ fn forge_web_base(
     if instance.is_empty() || instance == "default" {
         return Some(cloud_web_base.to_string());
     }
-    // The label is a host, never a path: a `/` or a `\` in it
+    // The label is a host, never a path: a `/` or a `\\` in it
     // would build a base with a path, linking under a host the
-    // label only pretends to name — `is_http_base` splits the
-    // authority on `/` and never rejects either separator (a `\`
-    // is a path separator too: WHATWG treats it as `/` in an
-    // https URL). A port in the label still links.
+    // label only pretends to name. `is_http_base` rejects a `\\`
+    // outright (a backslash is a path separator to the parser:
+    // WHATWG treats it as `/` in an https URL) but allows a path,
+    // so the `/` check here is still load-bearing and the `\\`
+    // check stays as defense-in-depth. A port in the label still links.
     if instance.contains('/') || instance.contains('\\') {
         return None;
     }

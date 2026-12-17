@@ -74,6 +74,13 @@ percent-encoding = "2"
 # own URL grammar instead of hand-rolled splits.
 gix-url = "0.31"
 bstr = "1"
+# URL parsing (src/url.rs, src/config.rs, src/http.rs): the
+# hand-rolled scheme/authority splits are replaced by the WHATWG
+# parser — host, port, userinfo, query and fragment come from it,
+# with the spelling policy (case-preserved return, no userinfo, no
+# query/fragment) as explicit checks on the parsed URL.
+# (Adds the url crate and its idna/ICU transitive dependencies.)
+url = "2"
 # open(2) flags for the completion-file read (O_NOFOLLOW,
 # O_NONBLOCK): the read refuses symlinks and never blocks on a
 # swapped-in FIFO. Already in the lock via geectl, so this adds
@@ -124,4 +131,3 @@ all = { level = "warn", priority = -1 }
 # (pedantic stays allow: as warn-as-error it blocks scaffolding with style
 # nits).
 pedantic = { level = "allow", priority = -1 }
-

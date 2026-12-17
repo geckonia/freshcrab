@@ -28,7 +28,7 @@ use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::ident::split_repository;
 use crate::sources::{
-    github_handle, parse_failure_description, parse_list_rows, reject_schemed_host,
+    github_handle, parse_failure_description, parse_list_rows, reject_non_bare_host,
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceCheck,
     SourceError, SourceHealth, SourceItem, SourceReview, MAX_POLL_PAGES,
 };
@@ -554,6 +554,13 @@ impl<'a> GitHubSource<'a> {
         if let Some(member) = self.memberships.borrow().get(&key) {
             return Ok(*member);
         }
+        // The host label must be a bare host, never a scheme,
+        // userinfo, path, or backslash — the same guard the poll
+        // runs: a directly constructed source can ask for a team
+        // membership without polling, and the read below sends a
+        // bearer <redacted> to the host the label names, so a malformed
+        // label must fail here, before any request is made.
+        reject_non_bare_host(&self.host, ForgeKind::GitHub)?;
         let url = format!(
             "{}/orgs/{}/teams/{}/memberships/{}",
             self.api_base(),
@@ -1045,11 +1052,14 @@ impl<'a> GitHubSource<'a> {
                 "no github_repos configured".to_string(),
             ));
         }
-        // An `http://` label is rejected, never silently upgraded
-        // to https: the normalizer strips `https://` only, so a
-        // schemed host reaching here is an http label, and a bearer
-        // token must never go out over plain http.
-        reject_schemed_host(&self.host, ForgeKind::GitHub)?;
+        // The host label must be a bare host, never a scheme,
+        // userinfo, path, or backslash: an `http://` label is rejected,
+        // never silently upgraded to https — the normalizer
+        // strips `https://` only, so a schemed host reaching
+        // here is an http label, and a bearer token must never
+        // go out over plain http — and a `user@` label would
+        // send the token to the host after the `@`.
+        reject_non_bare_host(&self.host, ForgeKind::GitHub)?;
         // The identity read is best-effort, never a precondition
         // of the poll: a transient user-read failure cannot fail
         // an ingest-only poll — the poll lists without an identity
@@ -4050,6 +4060,58 @@ mod tests {
             "source down: github host label carries an http:// scheme; use the bare host (https only)"
         );
         assert!(http.bearer_gets().is_empty());
+    }
+
+    #[test]
+    fn userinfo_host_label_is_rejected_without_a_request() {
+        // A `user@` label would send the bearer token to the host
+        // after the `@`: the poll fails before any request, so no
+        // bearer token goes out to a host the label only pretends
+        // to name — and no request is made at all. A path in the
+        // label is the same misrouting (wrong path, token stays on
+        // the right host) and fails the same way.
+        let http = FakeHttpClient::new();
+        for host in [
+            "api.github.com@evil.example",
+            "ghe.example.com/evil",
+            "ghe.example.com\\evil",
+        ] {
+            let source = GitHubSource::new(&http, host, &repos(), Some(TOKEN.to_string()));
+            let err = source.poll(&PollScope::default()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "source down: github host label must be a bare host (no userinfo, path, or backslash)"
+            );
+            assert!(http.bearer_gets().is_empty());
+        }
+    }
+
+    #[test]
+    fn team_membership_rejects_malformed_host_without_a_request() {
+        // The poll guard is not the only authenticated entry: a
+        // directly constructed source can ask for a team membership
+        // without polling, so the same bare-host validation runs
+        // before the membership read — no bearer <redacted> goes out
+        // to a host the label only pretends to name, and no request
+        // is made at all.
+        let http = FakeHttpClient::new();
+        for host in [
+            "http://ghe.example.com",
+            "api.github.com@evil.example",
+            "ghe.example.com/evil",
+            "ghe.example.com\\evil",
+        ] {
+            let source = GitHubSource::new(&http, host, &repos(), Some(TOKEN.to_string()));
+            let err = source
+                .is_team_member("geckonia", "reviewers", "octocat")
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("source down: github host label"),
+                "malformed host {host:?} must fail the bare-host guard, got {err}"
+            );
+            assert!(http.bearer_gets().is_empty());
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@
 use crate::error::map_keyed_error;
 use crate::http::{HttpClient, HttpError};
 use crate::sources::{
-    gitlab_handle, parse_failure_description, parse_list_rows, reject_schemed_host,
+    gitlab_handle, parse_failure_description, parse_list_rows, reject_non_bare_host,
     ForgeDescription, ForgeKind, ForgeSource, ItemKind, PollPage, PollScope, SourceError,
     SourceHealth, SourceItem, MAX_POLL_PAGES,
 };
@@ -255,11 +255,14 @@ impl ForgeSource for GitLabSource<'_> {
         let Some(token) = self.token.as_deref() else {
             return Err(SourceError::NotConfigured(self.no_token_reason()));
         };
-        // An `http://` label is rejected, never silently upgraded
-        // to https: the normalizer strips `https://` only, so a
-        // schemed host reaching here is an http label, and a bearer
-        // token must never go out over plain http.
-        reject_schemed_host(&self.host, ForgeKind::GitLab)?;
+        // The host label must be a bare host, never a scheme,
+        // userinfo, path, or backslash: an `http://` label is rejected,
+        // never silently upgraded to https — the normalizer
+        // strips `https://` only, so a schemed host reaching
+        // here is an http label, and a bearer token must never
+        // go out over plain http — and a `user@` label would
+        // send the token to the host after the `@`.
+        reject_non_bare_host(&self.host, ForgeKind::GitLab)?;
         // The identity read is best-effort, never a precondition
         // of the poll: a transient user-read failure cannot fail
         // an ingest-only poll — the poll lists without an identity
@@ -498,6 +501,30 @@ mod tests {
             "source down: gitlab host label carries an http:// scheme; use the bare host (https only)"
         );
         assert!(http.bearer_gets().is_empty());
+    }
+
+    #[test]
+    fn userinfo_host_label_is_rejected_without_a_request() {
+        // A `user@` label would send the bearer token to the host
+        // after the `@`: the poll fails before any request, so no
+        // bearer token goes out to a host the label only pretends
+        // to name — and no request is made at all. A path in the
+        // label is the same misrouting (wrong path, token stays on
+        // the right host) and fails the same way.
+        let http = FakeHttpClient::new();
+        for host in [
+            "gitlab.example.com@evil.example",
+            "gitlab.example.com/evil",
+            "gitlab.example.com\\evil",
+        ] {
+            let source = GitLabSource::new(&http, host, Some(TOKEN.to_string()));
+            let err = source.poll(&PollScope::default()).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                "source down: gitlab host label must be a bare host (no userinfo, path, or backslash)"
+            );
+            assert!(http.bearer_gets().is_empty());
+        }
     }
 
     #[test]
