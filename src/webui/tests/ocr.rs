@@ -57,7 +57,14 @@ fn stamped_entry() -> QueueEntry {
 
 #[test]
 fn proof_tracks_filing_and_stamp_without_authorizing_the_tree() {
-    let entry = stamped_entry();
+    let mut entry = stamped_entry();
+    // A creation time no finished run can match: the item page
+    // renders a finished worker run by (package, instance,
+    // created_at), and a matching run from another test would
+    // render its worker log panel (with a script tag) into this
+    // page. Live entries share the current epoch second, and the
+    // crash fixtures use 1000, so this entry gets its own second.
+    entry.created_at = "1234567890".to_string();
     let tree = entry.gate_stamp.as_ref().unwrap().tree.clone();
     let old = serde_json::to_value(&entry).unwrap();
     assert!(old.get("blocked_ocr").is_none());
