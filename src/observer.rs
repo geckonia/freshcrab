@@ -1221,7 +1221,7 @@ impl Observer {
     /// The status snapshot: the money control for the current
     /// month (see `BudgetSnapshot`).
     pub fn snapshot(&self) -> BudgetSnapshot {
-        self.snapshot_at(today_utc())
+        self.snapshot_at(now_unix())
     }
 
     /// The degradation, if the ledger could not be saved: a
@@ -1232,14 +1232,9 @@ impl Observer {
         self.degraded.as_ref()
     }
 
-    /// The status snapshot for one captured date: the
-    /// single-date-read seam — the caller captures today once,
-    /// so the month, the spend, and the allowances it reports
-    /// cannot straddle a midnight boundary. The web UI's budget
-    /// take calls this with the day of the publication's one
-    /// captured instant (see `take_budget_at`), never with a
-    /// fresh `today_utc()` read.
-    pub(crate) fn snapshot_at(&self, today: (u32, u32, u32)) -> BudgetSnapshot {
+    /// Use the same instant for calendar boundaries and reservation expiry.
+    pub(crate) fn snapshot_at(&self, now: u64) -> BudgetSnapshot {
+        let today = civil_from_days(crate::queue::day_of_epoch(now) as i64);
         let spent_month = self.spent_in_current_month_at(today);
         BudgetSnapshot {
             month: month_key(today.0, today.1),
@@ -1250,7 +1245,7 @@ impl Observer {
                 self.daily_allowance_tokens_at(today),
                 self.daily_allowance_micros_at(today),
             ),
-            reserved: self.reserved(),
+            reserved: self.reserved_at(now),
             pacing: (
                 self.settings
                     .token_cap
@@ -1317,7 +1312,10 @@ impl Observer {
     /// Expired holds are not counted: a leaked reservation stops
     /// shrinking the allowance at the end of its lease.
     pub fn reserved(&self) -> (u64, u64) {
-        let now = now_unix();
+        self.reserved_at(now_unix())
+    }
+
+    fn reserved_at(&self, now: u64) -> (u64, u64) {
         self.reservations
             .iter()
             .filter(|r| !r.is_expired(now))
@@ -2618,7 +2616,7 @@ mod tests {
         let clock = PinnedToday::pin();
         let observer = observer_in(dir.path(), settings(300_000, 3_000_000_000));
         let today = clock.today();
-        let snapshot = observer.snapshot_at(today);
+        let snapshot = observer.snapshot_at(now_unix());
         assert_eq!(snapshot.month, month_key(today.0, today.1));
         assert_eq!(
             snapshot.spent_month,
@@ -4620,7 +4618,7 @@ mod tests {
             )
             .unwrap();
         let today = clock.today();
-        let snapshot = observer.snapshot_at(today);
+        let snapshot = observer.snapshot_at(now_unix());
         let (year, month, _) = today;
         assert_eq!(snapshot.month, month_key(year, month));
         // Recorded: 800_000 in (800_000 micros) + 400_000 out
@@ -5008,7 +5006,7 @@ mod tests {
         // the month spend, while today's rows still read.
         let (dir, mut observer) = observer_with_estimate(1000, 500);
         let _dir = dir;
-        let clock = PinnedToday::pin();
+        let _clock = PinnedToday::pin();
         observer
             .record_attributed(
                 "foo",
@@ -5025,7 +5023,7 @@ mod tests {
             )
             .unwrap();
         observer.ledger.month = "2020-01".to_string();
-        let snapshot = observer.snapshot_at(clock.today());
+        let snapshot = observer.snapshot_at(now_unix());
         assert_eq!(snapshot.attribution_today.len(), 1);
         assert!(snapshot.attribution_month.is_empty());
     }

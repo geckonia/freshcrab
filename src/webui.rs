@@ -102,7 +102,7 @@ use crate::daemon::{effective_dry_run, PollSummary};
 use crate::dry_run::DryRun;
 use crate::forward::ForwardVerdict;
 use crate::notify::submission_url;
-use crate::observer::{civil_from_days, BudgetSnapshot, Observer};
+use crate::observer::{BudgetSnapshot, Observer};
 use crate::queue::{
     day_key, day_of_epoch, day_start, now_unix, parse_day, sr_filed_in_range,
     testing_graduation_fingerprint_for, ts_in_range, HandoffDecision, LastCycleDispatch, Queue,
@@ -896,7 +896,7 @@ pub(crate) struct BudgetTake {
 /// publication share it (see `publish`).
 fn take_budget_at(observer: &Observer, now: u64) -> BudgetTake {
     BudgetTake {
-        snapshot: observer.snapshot_at(civil_from_days(day_of_epoch(now) as i64)),
+        snapshot: observer.snapshot_at(now),
         degraded: observer.degraded().map(|e| e.0.clone()),
         at: now,
     }
@@ -5090,6 +5090,40 @@ mod tests {
         let ok = Response::json(&serde_json::json!({"a": 1}));
         assert_eq!(ok.content_type, "application/json");
         assert_eq!(ok.body, "{\n  \"a\": 1\n}");
+    }
+
+    #[test]
+    fn budget_take_expires_reservations_at_the_publication_instant() {
+        use crate::observer::{BudgetDecision, PinnedToday, RESERVATION_TTL_SECS};
+
+        let _clock = PinnedToday::pin_at((2026, 12, 16));
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let mut settings = canned_config().observer;
+        settings.action_unit_model = "test-model".into();
+        settings.action_unit_estimate_input_tokens = 100;
+        settings.action_unit_estimate_output_tokens = 50;
+        settings.model_prices.insert(
+            "test-model".into(),
+            crate::config::ModelPrice {
+                input_per_million_micros: 1_000_000,
+                output_per_million_micros: 2_000_000,
+            },
+        );
+        let mut observer = Observer::initialize(
+            &settings,
+            path.to_str().unwrap(),
+            &crate::dry_run::DryRun::new(true),
+        )
+        .unwrap();
+        let BudgetDecision::Proceed(hold) = observer.check_action_unit().unwrap() else {
+            panic!("expected a reservation");
+        };
+        let expiry = hold.created_secs + RESERVATION_TTL_SECS;
+        let before = take_budget_at(&observer, expiry - 1);
+        let at = take_budget_at(&observer, expiry);
+        assert_eq!(before.snapshot.reserved, (150, 200));
+        assert_eq!(at.snapshot.reserved, (0, 0));
     }
 
     /// An observer for the socket smoke tests: dry-run, so the
