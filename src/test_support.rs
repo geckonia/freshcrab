@@ -2192,6 +2192,9 @@ pub struct FakeObsGateway {
     /// `source_file`: tests that need distinct branch vs target
     /// content pin it here instead of the single canned file.
     pub source_file_by_key: BTreeMap<(String, String, String), String>,
+    pub display_listings: BTreeMap<(String, String), geectl::obs::DirectoryListing>,
+    pub public_files: BTreeMap<String, Vec<u8>>,
+    pub display_calls: std::cell::Cell<usize>,
     pub gitea_branch_files: Result<BTreeMap<String, String>, GeectlError>,
     pub gitea_file: Result<String, GeectlError>,
     /// File contents by (owner, repo, branch, path), checked before
@@ -2332,6 +2335,9 @@ impl FakeObsGateway {
             source_file: Err(GeectlError::new(ErrorKind::NotFound, "no file canned")),
             source_file_failures: std::cell::RefCell::new(0),
             source_file_by_key: BTreeMap::new(),
+            display_listings: BTreeMap::new(),
+            public_files: BTreeMap::new(),
+            display_calls: std::cell::Cell::new(0),
             gitea_branch_files: Ok(BTreeMap::new()),
             gitea_file: Err(GeectlError::new(
                 ErrorKind::NotFound,
@@ -2709,6 +2715,28 @@ impl ObsGateway for FakeObsGateway {
             return Ok(text.clone());
         }
         self.source_file.clone()
+    }
+
+    fn display_listing(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Option<geectl::obs::DirectoryListing> {
+        self.display_calls.set(self.display_calls.get() + 1);
+        self.display_listings
+            .get(&(project.into(), package.into()))
+            .cloned()
+    }
+
+    fn public_display_bytes(
+        &self,
+        file: &crate::obs_gateway::PublicDisplayFile,
+    ) -> Option<Vec<u8>> {
+        self.display_calls.set(self.display_calls.get() + 1);
+        self.public_files
+            .get(file.url())
+            .filter(|bytes| bytes.len() <= file.limit())
+            .cloned()
     }
 
     fn source_files(
