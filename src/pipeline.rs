@@ -1914,6 +1914,36 @@ fn record_spawn_to_collect(metrics: &Metrics, spawn: &SpawnRecord, package: &str
     }
 }
 
+/// What one collected run's duration decides: record it, skip it
+/// silently, or skip it with one log line. Pure, so the
+/// silent-vs-logged distinction is testable: the end-to-end test
+/// can only see whether a worker-run observation was recorded,
+/// which cannot tell a silent skip from a logged one, nor the
+/// ordering guard from the checked arithmetic (an out-of-order
+/// duration underflows either way). Pinning the decision itself
+/// closes both gaps.
+enum CollectedRunTiming {
+    /// Record this many milliseconds as the worker-run observation.
+    Record(u64),
+    /// Skip silently: an out-of-order or zero-start completion.
+    SkipSilently,
+    /// Skip with one log line: the duration is unrepresentable.
+    SkipWithLog,
+}
+
+fn collected_run_timing(started_at: u64, finished_at: u64) -> CollectedRunTiming {
+    if started_at == 0 || finished_at < started_at {
+        return CollectedRunTiming::SkipSilently;
+    }
+    match finished_at
+        .checked_sub(started_at)
+        .and_then(|secs| secs.checked_mul(1000))
+    {
+        Some(duration_ms) => CollectedRunTiming::Record(duration_ms),
+        None => CollectedRunTiming::SkipWithLog,
+    }
+}
+
 /// Record one collected run's worker-run timing (spawn to
 /// completion, from the completion file's timestamps). Called only
 /// once the spawn cleared, so a cap-stopped collect that
@@ -1937,22 +1967,17 @@ fn record_collected_run(
     let Some(metrics) = metrics else {
         return;
     };
-    if completion.started_at > 0 && completion.finished_at >= completion.started_at {
-        match completion
-            .finished_at
-            .checked_sub(completion.started_at)
-            .and_then(|secs| secs.checked_mul(1000))
-        {
-            Some(duration_ms) => {
-                metrics.record_observation(STAGE_WORKER_RUN, duration_ms, now);
-            }
-            None => {
-                eprintln!(
-                    "collect: {}: worker_run duration overflows milliseconds ({}-{}s); skipping",
-                    entry.package, completion.finished_at, completion.started_at
-                );
-            }
+    match collected_run_timing(completion.started_at, completion.finished_at) {
+        CollectedRunTiming::Record(duration_ms) => {
+            metrics.record_observation(STAGE_WORKER_RUN, duration_ms, now);
         }
+        CollectedRunTiming::SkipWithLog => {
+            eprintln!(
+                "collect: {}: worker_run duration overflows milliseconds ({}-{}s); skipping",
+                entry.package, completion.finished_at, completion.started_at
+            );
+        }
+        CollectedRunTiming::SkipSilently => {}
     }
 }
 
@@ -21179,6 +21204,39 @@ pub(crate) mod tests {
             metrics.stage(STAGE_WORKER_RUN).is_none(),
             "a zero-start completion must record no worker-run observation"
         );
+    }
+
+    #[test]
+    fn collected_run_timing_distinguishes_silent_skip_from_overflow() {
+        // OCR nits 1+3 on #817: the end-to-end test above pins only
+        // the recording side - it cannot observe the silence, and
+        // it cannot tell the ordering guard from the checked
+        // arithmetic. Pin the decision itself: dropping the guard
+        // would turn the out-of-order case into SkipWithLog (the
+        // subtraction underflows) and the zero-start case into a
+        // Record, so both guard conjuncts are load-bearing here.
+        assert!(matches!(
+            collected_run_timing(2000, 1000),
+            CollectedRunTiming::SkipSilently
+        ));
+        assert!(matches!(
+            collected_run_timing(0, 1000),
+            CollectedRunTiming::SkipSilently
+        ));
+        assert!(matches!(
+            collected_run_timing(1000, 2000),
+            CollectedRunTiming::Record(1_000_000)
+        ));
+        assert!(matches!(
+            collected_run_timing(1000, 1000),
+            CollectedRunTiming::Record(0)
+        ));
+        // Far-future finish: the seconds fit but the ms product
+        // does not, so this is the only logged skip.
+        assert!(matches!(
+            collected_run_timing(1, u64::MAX),
+            CollectedRunTiming::SkipWithLog
+        ));
     }
 
     #[test]
