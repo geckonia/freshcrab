@@ -300,17 +300,20 @@ fn guard_lock_path(path: &Path) -> PathBuf {
 /// further windows) errors, and the caller must not treat that as
 /// "the file changed" and retry silently.
 pub(crate) fn guard_lock(path: &Path) -> Result<std::fs::File, String> {
-    guard_lock_with_retry_hook(path, &mut || {})
+    guard_lock_with_retry_hook(path, &mut || {}, &mut std::thread::sleep)
 }
 
 /// Take the exclusive compare-and-replace lock for `path`, calling
 /// `on_would_block` on every `WouldBlock` before sleeping for the next
-/// attempt. Production callers pass a no-op through `guard_lock`;
-/// tests inject a hook that drives the contention deterministically
-/// instead of depending on a scheduling window.
+/// attempt, and sleeping through `sleep`. Production callers pass a
+/// no-op hook and the real sleeper through `guard_lock`; tests inject
+/// a hook that drives the contention deterministically instead of
+/// depending on a scheduling window, and a no-wait sleeper so
+/// exhausting the retry budget does not sleep through it in real time.
 fn guard_lock_with_retry_hook(
     path: &Path,
     on_would_block: &mut dyn FnMut(),
+    sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<std::fs::File, String> {
     let lock_path = guard_lock_path(path);
     let file = OpenOptions::new()
@@ -334,7 +337,7 @@ fn guard_lock_with_retry_hook(
                 Ok(()) => return Ok(file),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     on_would_block();
-                    std::thread::sleep(GUARD_LOCK_RETRY_DELAY);
+                    sleep(GUARD_LOCK_RETRY_DELAY);
                 }
                 Err(e) => {
                     return Err(format!(
@@ -365,14 +368,17 @@ pub(crate) fn atomic_write_if_unchanged(
         expected_hash,
         max_bytes,
         &mut || {},
+        &mut std::thread::sleep,
     )
 }
 
 /// The guarded compare-and-replace, calling `on_would_block` on
-/// every `WouldBlock` while taking the guard lock. Production
-/// callers pass a no-op through `atomic_write_if_unchanged`;
-/// tests inject a hook that drives the contention deterministically
-/// instead of depending on a scheduling window.
+/// every `WouldBlock` while taking the guard lock, and sleeping
+/// between attempts through `sleep`. Production callers pass a no-op
+/// and the real sleeper through `atomic_write_if_unchanged`; tests
+/// inject a hook that drives the contention deterministically instead
+/// of depending on a scheduling window, and a no-wait sleeper so
+/// exhausting the retry budget does not sleep through it in real time.
 fn atomic_write_if_unchanged_with_retry_hook(
     path: &Path,
     text: &str,
@@ -380,6 +386,7 @@ fn atomic_write_if_unchanged_with_retry_hook(
     expected_hash: Option<u64>,
     max_bytes: Option<u64>,
     on_would_block: &mut dyn FnMut(),
+    sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<bool, String> {
     let tmp = write_tmp_file(path, text)?;
     // The guard lock serializes check-plus-rename across writers: the
@@ -389,7 +396,7 @@ fn atomic_write_if_unchanged_with_retry_hook(
     // writers can no longer both observe the same starting version and
     // both return Written. The lock is dropped at the end of the
     // function, after the rename.
-    let _guard = guard_lock_with_retry_hook(path, on_would_block).inspect_err(|_| {
+    let _guard = guard_lock_with_retry_hook(path, on_would_block, sleep).inspect_err(|_| {
         let _ = std::fs::remove_file(&tmp);
     })?;
     // One open for both gates: the bytes and the mtime come from the
@@ -580,11 +587,15 @@ mod tests {
         let path = dir.path().join("state");
         let mut holder = Some(guard_lock(&path).unwrap());
         let mut released = false;
-        let acquired = guard_lock_with_retry_hook(&path, &mut || {
-            if holder.take().is_some() {
-                released = true;
-            }
-        });
+        let acquired = guard_lock_with_retry_hook(
+            &path,
+            &mut || {
+                if holder.take().is_some() {
+                    released = true;
+                }
+            },
+            &mut |_| {},
+        );
         assert!(
             released,
             "retry hook must have run: the waiter never observed WouldBlock, so the test proved nothing about the retry"
@@ -669,7 +680,9 @@ mod tests {
         // window, so the release is synchronized with the write
         // having burned a whole window. Asserting the hook ran past
         // one full window proves the write actually retried instead
-        // of succeeding on its first window.
+        // of succeeding on its first window. The sleeper is a no-op:
+        // the window is still burned in real `WouldBlock`s against
+        // the held lock; only the 10 ms backoffs are skipped.
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("ledger.json");
         std::fs::write(&path, "v0").unwrap();
@@ -695,6 +708,7 @@ mod tests {
                 Some(hash),
                 None,
                 &mut release_on_second_window,
+                &mut |_| {},
             )
             .unwrap(),
             "guarded write must win once the holder releases"
@@ -713,9 +727,13 @@ mod tests {
         // a single window's delay is transient, a lock held for the
         // budget is a wedged holder. The hook counts every
         // `WouldBlock`, so the count pins the budget: the error must
-        // arrive after exactly the budgeted attempts, however long
-        // the sleeps overshoot under load. On single-window code
+        // arrive after exactly the budgeted attempts. On single-window code
         // this fails — the error arrives after 50 attempts, not 300.
+        // The sleeper is a no-op: the 300 `WouldBlock`s are real
+        // (the holder genuinely holds the lock for the whole budget),
+        // only the 10 ms backoffs are skipped, so the test pins the
+        // exact attempt count and terminal error without waiting
+        // through the 300 x 10 ms budget in real time.
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("ledger.json");
         std::fs::write(&path, "v0").unwrap();
@@ -731,6 +749,7 @@ mod tests {
             Some(hash),
             None,
             &mut count_would_block,
+            &mut |_| {},
         )
         .unwrap_err();
         assert!(

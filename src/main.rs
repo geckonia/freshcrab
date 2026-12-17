@@ -1989,7 +1989,20 @@ fn save_failure_fails_run(final_save_succeeded: bool, save_failed: bool) -> bool
 fn guarded_save_retry(
     target: &str,
     store: &mut Queue,
+    attempt: impl FnMut(&mut Queue, u64) -> Result<GuardedSave, ExitCode>,
+) -> Result<(), ExitCode> {
+    guarded_save_retry_with_sleeper(target, store, attempt, &mut std::thread::sleep)
+}
+
+/// The guarded heartbeat save with an injected sleeper: production
+/// callers pass the real sleeper through `guarded_save_retry`; tests
+/// inject a no-wait sleeper so exhausting the retries does not sleep
+/// through the backoff in real time.
+fn guarded_save_retry_with_sleeper(
+    target: &str,
+    store: &mut Queue,
     mut attempt: impl FnMut(&mut Queue, u64) -> Result<GuardedSave, ExitCode>,
+    sleep: &mut dyn FnMut(std::time::Duration),
 ) -> Result<(), ExitCode> {
     for _ in 0..HEARTBEAT_SAVE_ATTEMPTS {
         // Fresh clock per attempt: a refused save reloads and
@@ -2006,7 +2019,7 @@ fn guarded_save_retry(
                 // Back off before retrying: the daemon save that
                 // moved the file is still in flight, and a tight
                 // spin burns the attempts before it lands.
-                std::thread::sleep(HEARTBEAT_SAVE_RETRY_DELAY);
+                sleep(HEARTBEAT_SAVE_RETRY_DELAY);
             }
         }
     }
@@ -2611,28 +2624,42 @@ mod tests {
         // is attempted exactly HEARTBEAT_SAVE_ATTEMPTS times and
         // then errors; a save that lands on the second attempt
         // succeeds after two attempts. Both heartbeat legs read
-        // this, so a change to the bound lands once.
+        // this, so a change to the bound lands once. The sleeper is
+        // a no-op: the attempts are real (the closure really reports
+        // Changed each time), only the 50 ms backoffs are skipped, so
+        // the test pins the exact attempt count without waiting
+        // through the 10 x 50 ms budget in real time.
         use std::cell::Cell;
         let path = freshcrab::test_support::tmp_path("guarded");
         let mut queue = freshcrab::queue::Queue::open(&path).unwrap();
         // The file must exist for the Changed reload to succeed.
         queue.save(&freshcrab::dry_run::DryRun::new(false)).unwrap();
         let attempts = Cell::new(0u32);
-        let result = guarded_save_retry("foo", &mut queue, |_, _| {
-            attempts.set(attempts.get() + 1);
-            Ok(GuardedSave::Changed)
-        });
+        let result = guarded_save_retry_with_sleeper(
+            "foo",
+            &mut queue,
+            |_, _| {
+                attempts.set(attempts.get() + 1);
+                Ok(GuardedSave::Changed)
+            },
+            &mut |_| {},
+        );
         assert!(result.is_err());
         assert_eq!(attempts.get(), HEARTBEAT_SAVE_ATTEMPTS);
         let attempts = Cell::new(0u32);
-        let result = guarded_save_retry("foo", &mut queue, |_, _| {
-            attempts.set(attempts.get() + 1);
-            if attempts.get() < 2 {
-                Ok(GuardedSave::Changed)
-            } else {
-                Ok(GuardedSave::Written)
-            }
-        });
+        let result = guarded_save_retry_with_sleeper(
+            "foo",
+            &mut queue,
+            |_, _| {
+                attempts.set(attempts.get() + 1);
+                if attempts.get() < 2 {
+                    Ok(GuardedSave::Changed)
+                } else {
+                    Ok(GuardedSave::Written)
+                }
+            },
+            &mut |_| {},
+        );
         assert!(result.is_ok());
         assert_eq!(attempts.get(), 2);
         let _ = std::fs::remove_file(&path);
