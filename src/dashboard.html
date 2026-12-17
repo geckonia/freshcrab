@@ -1,0 +1,285 @@
+<template id="queue-row">
+    <tr><td><a data-field="handle"></a></td><td data-field="title"></td>
+        <td data-field="queue"></td><td data-field="state"></td><td data-field="phase"></td>
+        <td data-field="ask"></td><td data-field="kind"></td><td data-field="priority"></td>
+        <td data-field="updated"></td><td data-field="lock"></td><td data-field="cooldown"></td>
+        <td data-field="grace"></td></tr>
+</template>
+<template id="queue-row-compact">
+    <tr><td translate="no"><a data-field="handle"></a><br><small data-field="location"></small></td>
+        <td data-field="version"></td>
+        <td><strong data-field="state"></strong><small data-field="flags"></small></td>
+        <td><span data-field="phase"></span><br><small data-field="ask"></small></td>
+        <td><details data-disclosure="queue-details"><summary data-field="age"></summary>
+            <dl><dt>Updated (UTC)</dt><dd><time data-field="time"></time></dd>
+                <dt>Kind</dt><dd data-field="kind"></dd><dt>Priority</dt><dd data-field="priority"></dd>
+                <dt>Lock</dt><dd data-field="lock"></dd><dt>Cooldown</dt><dd data-field="cooldown"></dd>
+                <dt>Grace</dt><dd data-field="grace"></dd></dl></details></td></tr>
+</template>
+<script>
+(() => {
+    const byId = id => document.getElementById(id);
+    const queue = byId("queue");
+    const cycle = byId("cycle-state");
+    const section = document.querySelector("section");
+    // The dashboard-only lock filter cannot be applied after API pagination.
+    const progress = new URLSearchParams(location.search).getAll("progress").includes("1");
+    const body = !progress && queue?.querySelector("tbody");
+    const note = document.createElement("p");
+    section.before(note);
+    if (!body && !cycle) {
+        note.textContent = (queue ? "The filtered queue" : "This tab") +
+            " is a page-load snapshot. Reload to update it.";
+        return;
+    }
+    note.textContent = body
+        ? "Queue rows refresh automatically. Header timestamps, spend, warnings, versions and summary counts are page-load snapshots. Reload to update them."
+        : "Cycle status and poll counters refresh automatically. Header timestamps, spend, warnings and dispatch are page-load snapshots. Reload to update them.";
+    const status = document.createElement("div");
+    status.id = "refresh-status";
+    status.setAttribute("role", "status");
+    status.setAttribute("aria-live", "polite");
+    section.before(status);
+    const compact = body && queue.querySelectorAll("thead th").length === 5;
+    const scroller = body ? body.closest(".overflow-auto") : null;
+    const template = byId(compact ? "queue-row-compact" : "queue-row");
+    const identity = href => new URL(href, location.href).searchParams.toString();
+    const rowKey = tr => identity(tr.dataset.rowKey || tr.querySelector("a").href);
+    const versions = new Map();
+    if (compact) {
+        for (const tr of body.rows) {
+            const version = tr.cells[1].querySelector("code");
+            if (version) versions.set(rowKey(tr), version);
+        }
+    }
+    let timer, pending, previous;
+
+    function utc(seconds) {
+        const date = new Date(Number(seconds) * 1000);
+        return /^\d+$/.test(seconds) && Number.isFinite(date.getTime())
+            ? date.toISOString().replace(".000Z", "Z") : null;
+    }
+
+    function displayTime(iso) {
+        return iso.replace("T", " ").replace(/Z$/, " UTC");
+    }
+
+    function duration(s) {
+        if (s == null) return "—";
+        if (s >= 86400) return Math.floor(s / 86400) + "d";
+        if (s >= 3600) return Math.floor(s / 3600) + "h";
+        if (s >= 60) return Math.floor(s / 60) + "m";
+        return s + "s";
+    }
+
+    function rowNode(row, now, existing) {
+        const kind = row.is_record ? "review&ref" : "updater&package";
+        const href = `/item?kind=${kind}=${encodeURIComponent(row.handle)}&instance=${encodeURIComponent(row.instance)}`;
+        const key = identity(href);
+        const old = existing.get(key);
+        const tr = old?.querySelector("[data-field]") ? old : template.content.firstElementChild.cloneNode(true);
+        tr.dataset.rowKey = href;
+        tr.querySelector("a").href = href;
+        const elapsed = Math.max(0, now - (Number(row.updated_at) || 0));
+        const time = utc(row.updated_at);
+        let age = !time ? "Unknown" : elapsed < 5 ? "just now" : duration(elapsed) + " ago";
+        if (compact && time && elapsed >= 30 * 86400) age = time.slice(0, 10);
+        const lock = row.lock_holder == null ? "—" : row.lock_holder +
+            (row.lock_step == null ? "" : ` — ${row.lock_step}`);
+        const values = {
+            ...row, age, time: time ? displayTime(time) : row.updated_at, lock,
+            updated: `${time ?? row.updated_at} (${age})`,
+            location: `${row.queue} ${row.instance}`,
+            version: row.is_record ? row.title : "Reload for versions",
+            flags: (row.lock_holder != null ? " · Has lock" : "") + (row.cooldown_expired ? " · Cooldown expired" : ""),
+            phase: (row.phase || "—") + (row.stale ? " (stale)" : ""),
+            ask: row.ask ?? "—", priority: row.priority + (row.priority_overridden ? " (override)" : ""),
+            cooldown: row.cooldown_expired ? "expired" : duration(row.cooldown_remaining_secs),
+            grace: duration(row.grace_remaining_secs)
+        };
+        for (const cell of tr.querySelectorAll("[data-field]")) {
+            const field = cell.dataset.field;
+            if (field === "version" && versions.has(key)) {
+                if (!cell.hasChildNodes()) cell.append(versions.get(key).cloneNode(true));
+            } else if (cell.textContent !== values[field]) {
+                cell.textContent = values[field];
+            }
+        }
+        if (compact) {
+            if (old?.querySelector("details")?.open) tr.querySelector("details").open = true;
+            tr.querySelector("summary").setAttribute("aria-label", `${age} — time and queue details for ${row.handle}`);
+            if (time) tr.querySelector("time").dateTime = time;
+            else tr.querySelector("time").removeAttribute("datetime");
+        }
+        return tr;
+    }
+
+    function visibleFocus() {
+        const focus = document.activeElement;
+        if (!body.contains(focus) && !byId("queue-pages").contains(focus)) return null;
+        const r = focus.getBoundingClientRect();
+        const box = scroller?.contains(focus) ? scroller.getBoundingClientRect() : null;
+        return r.bottom > Math.max(0, box?.top ?? 0) && r.top < Math.min(innerHeight, box?.bottom ?? innerHeight)
+            && r.right > Math.max(0, box?.left ?? 0) && r.left < Math.min(innerWidth, box?.right ?? innerWidth)
+            ? r : null;
+    }
+
+    function pagerDestination(href) {
+        const url = new URL(href);
+        const params = url.searchParams;
+        if (params.getAll("tab").length === 1 && params.get("tab") === "queue") params.delete("tab");
+        // Stable key sorting preserves the order of repeated filter values.
+        params.sort();
+        return url.href;
+    }
+
+    function renderQueue({rows, total, shown, page, snapshot_at}) {
+        const now = Math.floor(Date.now() / 1000);
+        const current = Array.from(body.rows);
+        const existing = new Map(current.map(tr => [rowKey(tr), tr]));
+        const pages = byId("queue-pages");
+        const focus = document.activeElement;
+        const index = current.indexOf(focus.closest("tr"));
+        const paging = pages.contains(focus);
+        const next = rows.map(row => rowNode(row, now, existing));
+        const links = [];
+        function link(label, number) {
+            const url = new URL(location.href);
+            url.searchParams.set("page", number);
+            let a = pages.children[links.length];
+            if (a?.textContent !== label) {
+                a = document.createElement("a");
+                a.textContent = label;
+                a.href = url;
+            } else if (pagerDestination(a.href) !== pagerDestination(url.href)) {
+                a.href = url;
+            }
+            links.push(a);
+        }
+        if (page > 1) link("Previous", page - 1);
+        if ((page - 1) * Number(queue.dataset.pageSize) + shown < total) link("Next", page + 1);
+        const stamp = byId("queue-time").querySelector("time");
+        stamp.dateTime = utc(snapshot_at);
+        stamp.textContent = displayTime(stamp.dateTime);
+        const count = byId("queue-count");
+        count.textContent = `${shown} of ${total} shown (page ${page})`;
+        byId("queue-empty").textContent = shown ? "" : total
+            ? `Page ${page} is past the end of the list — ${total} items in total.`
+            : "No items match these filters.";
+        if (current.length !== next.length || next.some((tr, i) => tr !== current[i])) {
+            body.replaceChildren(...next);
+        }
+        const changed = pages.children.length !== links.length || links.some((a, i) => a !== pages.children[i]);
+        if (changed) {
+            pages.replaceChildren();
+            for (const a of links) pages.append(a, " ");
+        }
+        if (index >= 0 || (paging && changed)) {
+            const old = current[index];
+            const target = old && (next.find(tr => rowKey(tr) === rowKey(old))
+                ?? next[Math.min(index, next.length - 1)]);
+            const control = paging ? links.find(a => a.textContent === focus.textContent)
+                : target?.querySelector(focus.matches("summary") ? "summary" : "a");
+            (control ?? count).focus({preventScroll: true});
+        }
+    }
+
+    function renderCycle({in_progress, started_at, finished_at}, poll) {
+        const last = finished_at == null ? "" : `last cycle finished at ${utc(finished_at)}`;
+        cycle.firstElementChild.textContent = in_progress
+            ? `Cycle in progress${started_at == null ? "" : " since " + utc(started_at)}${last ? " — " + last : ""}.`
+            : last ? `Last cycle finished at ${utc(finished_at)}.` : "No cycle completed yet.";
+        byId("poll-state").firstElementChild.textContent = poll
+            ? `Last poll: ${poll.items} items from ${poll.polled_forges} forge${poll.polled_forges === 1 ? "" : "s"} ` +
+              `(${poll.skipped_down} down, ${poll.skipped_not_configured} unconfigured, ${poll.truncated_forges} truncated, ` +
+              `${poll.skipped_wrong_response} malformed); ingest: ${poll.upserted} new, ${poll.updated} updated, ` +
+              `${poll.skipped_unknown} skipped, ${poll.skipped_out_of_scope} out of scope, ${poll.marked_terminal} marked terminal.`
+            : "No poll recorded for the last cycle.";
+    }
+
+    const count = n => Number.isSafeInteger(n) && n >= 0;
+    const timestamp = n => count(n) && utc(n) !== null;
+    const pollFields = ["items", "polled_forges", "skipped_down", "skipped_not_configured",
+        "truncated_forges", "skipped_wrong_response", "upserted", "updated", "skipped_unknown",
+        "skipped_out_of_scope", "marked_terminal"];
+
+    function validRow(row) {
+        return row && ["handle", "instance", "queue", "title", "state", "phase", "kind", "priority",
+            "updated_at"].every(field => typeof row[field] === "string")
+            && ["is_record", "stale", "priority_overridden", "cooldown_expired"].every(
+                field => typeof row[field] === "boolean")
+            && ["lock_holder", "lock_step", "ask"].every(
+                field => row[field] === null || typeof row[field] === "string")
+            && ["cooldown_remaining_secs", "grace_remaining_secs"].every(
+                field => row[field] === null || count(row[field]));
+    }
+
+    function update(data) {
+        if (!Array.isArray(data?.rows) || data.shown !== data.rows.length ||
+            !count(data.total) || data.total < data.shown || !count(data.page) || data.page < 1 ||
+            !timestamp(data.snapshot_at) || typeof data.cycle?.in_progress !== "boolean" ||
+            ![data.cycle.started_at, data.cycle.finished_at].every(t => t === null || timestamp(t)) ||
+            !(data.poll === null || pollFields.every(field => count(data.poll?.[field]))) ||
+            !data.rows.every(validRow)) {
+            throw new Error("Invalid queue");
+        }
+        // A timestamp cannot distinguish two publications within one second.
+        // Exclude ticking counters only from announcements, never from rendering.
+        const key = JSON.stringify([body && data.rows, body && data.total, cycle && data.cycle, cycle && data.poll],
+            (field, value) => field.endsWith("_remaining_secs") ? value != null : value);
+        const x = window.scrollX, y = window.scrollY;
+        const left = scroller?.scrollLeft, top = scroller?.scrollTop;
+        const before = body && visibleFocus();
+        if (body) renderQueue(data);
+        if (cycle) renderCycle(data.cycle, data.poll);
+        if (key !== previous || status.dataset.failed) {
+            delete status.dataset.failed;
+            status.textContent = body ? `Updated. ${data.shown} of ${data.total} items shown.`
+                : "Cycle status updated.";
+        }
+        previous = key;
+        scroller?.scrollTo({left, top, behavior: "instant"});
+        window.scrollTo({left: x, top: y, behavior: "instant"});
+        // Follow a moved control only if the user was still looking at it.
+        if (before) {
+            const focus = document.activeElement;
+            const after = focus.getBoundingClientRect();
+            if (before.top !== after.top || before.left !== after.left) {
+                focus.scrollIntoView({block: "nearest", inline: "nearest", behavior: "instant"});
+            }
+        }
+    }
+
+    async function poll() {
+        if (document.hidden || pending) return;
+        pending = new AbortController();
+        const timeout = setTimeout(() => pending.abort(), 15000);
+        try {
+            const response = await fetch("/api/queue" + location.search, {
+                cache: "no-store", signal: pending.signal, redirect: "error"
+            });
+            if (!response.ok) throw new Error("Queue unavailable");
+            const data = await response.json();
+            if (!pending.signal.aborted && !document.hidden) update(data);
+        } catch {
+            if (!document.hidden && !status.dataset.failed) {
+                const x = window.scrollX, y = window.scrollY;
+                status.dataset.failed = "true";
+                status.textContent = "Refresh failed. Showing the last snapshot. Retrying…";
+                window.scrollTo(x, y);
+            }
+        } finally {
+            clearTimeout(timeout);
+            pending = null;
+            if (!document.hidden) timer = setTimeout(poll, 5000);
+        }
+    }
+
+    document.addEventListener("visibilitychange", () => {
+        clearTimeout(timer);
+        if (document.hidden) pending?.abort();
+        else poll();
+    });
+    if (!document.hidden) timer = setTimeout(poll, 5000);
+})();
+</script>

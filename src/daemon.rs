@@ -1589,19 +1589,21 @@ pub fn run_cleanup_manual(
 /// skipped then (the next cycle retries the save instead); in
 /// dry-run nothing was persisted, so the in-memory queue is the
 /// simulation and is kept as-is.
-fn maybe_reload_queue(queue: &mut Queue, queue_clean: bool, dry_run: &DryRun) {
+fn maybe_reload_queue(queue: &mut Queue, queue_clean: bool, dry_run: &DryRun) -> bool {
     if !queue_clean {
         eprintln!(
             "queue not reloaded: the previous cycle's save failed, keeping the in-memory queue so the unsaved changes are retried"
         );
-        return;
+        return false;
     }
     if !dry_run.live() {
-        return;
+        return false;
     }
     if let Err(e) = queue.load() {
         eprintln!("cannot reload the queue ({e}): keeping the in-memory queue for this cycle");
+        return false;
     }
+    true
 }
 
 /// The effective dry-run mode for this cycle: the CLI/env override
@@ -2060,7 +2062,8 @@ pub fn run_daemon(
         let (outcome, clean) = {
             let mut queue = lock_queue(&shared_queue);
             let mut observer = lock_observer(&shared_observer);
-            maybe_reload_queue(&mut queue, queue_clean, dry_run);
+            let reloaded = maybe_reload_queue(&mut queue, queue_clean, dry_run);
+            ui_state.watch_cycle(&mut queue, reloaded);
             // The notification link line follows the reloaded config:
             // a base-URL change lands this cycle.
             queue
@@ -2081,6 +2084,7 @@ pub fn run_daemon(
                 testing,
                 queue_clean,
             );
+            queue.on_progress = None;
             // Publish the cycle-end state before releasing the
             // locks, so the dashboard always has a snapshot to
             // serve — even when no request ever lands between

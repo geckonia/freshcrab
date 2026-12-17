@@ -2788,6 +2788,7 @@ pub struct LastCycleDispatch {
 /// different generations; the review queue (`ReviewQueue`) is a view
 /// over the records in this store, not a second file.
 pub struct Queue {
+    pub(crate) on_progress: Option<ProgressHook>,
     path: String,
     /// The target file's mtime as loaded: the optimistic-concurrency stamp for
     /// the heartbeat's guarded save (`save_if_unmodified`). `None` when the
@@ -2896,6 +2897,8 @@ pub struct Queue {
     notifier: Notifier,
 }
 
+pub(crate) type ProgressHook = Box<dyn Fn(&Queue) + Send + Sync>;
+
 /// One unreadable wait cleared by `clear_unreadable_waits`.
 pub struct ClearedWait {
     /// Where the wait lived: `queue entry`, or the review record's
@@ -2993,6 +2996,12 @@ impl StatusQueue {
 }
 
 impl Queue {
+    pub(crate) fn report_progress(&self) {
+        if let Some(report) = &self.on_progress {
+            report(self);
+        }
+    }
+
     /// Open the queue at `path`. A missing file is an empty queue.
     ///
     /// The exclusive lock is held until the returned `Queue` is
@@ -3094,6 +3103,7 @@ impl Queue {
     /// open (`open_read`).
     fn empty(path: &str, lock_file: Option<std::fs::File>) -> Self {
         Queue {
+            on_progress: None,
             path: path.to_string(),
             loaded_mtime: None,
             loaded_hash: None,
@@ -3883,6 +3893,8 @@ impl Queue {
             .ok();
         self.loaded_hash = Some(crate::atomic::hash_bytes(text.as_bytes()));
         self.refresh_loaded_snapshots();
+        drop(_guard);
+        self.report_progress();
 
         Ok(())
     }
@@ -7310,6 +7322,7 @@ impl Queue {
             }
         }
         entry.updated_at = now_iso();
+        self.report_progress();
         Ok(())
     }
 

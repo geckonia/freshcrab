@@ -52,7 +52,8 @@
 //!
 //! The server thread serves the last snapshot the daemon
 //! published: the daemon seeds one at startup from the freshly
-//! loaded queue and observer, and re-publishes at the end of
+//! loaded queue and observer, refreshes the queue during worker
+//! runs and after successful saves, and re-publishes at the end of
 //! every cycle (snapshot + budget take + cycle status + poll
 //! summary), so a read always renders the daemon's state as-is —
 //! an empty queue is a state to display, not a 503 — with the
@@ -313,6 +314,25 @@ pub(crate) struct UiState {
 }
 
 impl UiState {
+    pub(crate) fn watch_cycle(self: &Arc<Self>, queue: &mut Queue, reloaded: bool) {
+        // Only a successful reload can displace an unpublished failed decision.
+        let current = self.published.load();
+        if !current.snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.entries == queue.entries() && snapshot.reviews == queue.reviews()
+        }) {
+            if !reloaded {
+                return;
+            }
+            refresh_published_snapshot(&self.published, queue);
+        }
+        let state = Arc::downgrade(self);
+        queue.on_progress = Some(Box::new(move |queue| {
+            if let Some(state) = state.upgrade() {
+                refresh_published_snapshot(&state.published, queue);
+            }
+        }));
+    }
+
     /// Publish the dashboard state at the end of a cycle (or the
     /// startup seed): a fresh snapshot and budget take from the
     /// queue and observer the daemon holds, plus the cycle's poll
@@ -399,18 +419,8 @@ impl UiState {
     }
 }
 
-/// Refresh the published queue snapshot after a live decision
-/// lands: re-take the snapshot from the queue the caller holds
-/// and swap only that half into the slot, leaving the budget
-/// take, cycle status and poll summary in place — a decision
-/// changes the queue only. The swap is an RCU update on the
-/// current publication: it always lands — a concurrent publish
-/// retries it onto the newer value instead of the refresh being
-/// silently skipped — and the publish's halves survive it. The
-/// caller holds the queue lock across the take and the swap,
-/// like the cycle-end publish, so the stored snapshot always
-/// carries the decision.
-/// A decision advances queue freshness, not the budget's accounting day.
+/// Decisions and worker progress advance only the queue. RCU preserves
+/// concurrent cycle markers and pins SR usage to the stored budget day.
 fn refresh_published_snapshot(published: &ArcSwap<PublishedState>, queue: &Queue) {
     let now = now_unix();
     published.rcu(|current| {
@@ -3078,6 +3088,7 @@ fn render_dashboard(
         _ => render_queue(&mut out, snapshot, config, query),
     }
     out.push_str("</section>");
+    out.push_str(include_str!("dashboard.html"));
     out.push_str(PAGE_END);
     out
 }
@@ -4898,6 +4909,9 @@ fn render_activity(snapshot: &QueueSnapshot, query: &ActivityQuery, now: u64) ->
     out.push_str(PAGE_END);
     out
 }
+
+#[cfg(test)]
+pub(crate) use tests::watch_test_cycle;
 
 #[cfg(test)]
 mod tests {
@@ -7125,6 +7139,10 @@ mod tests {
         std::path::PathBuf,
     ) {
         let (queue, dir, path) = decide_test_queue();
+        (seed_state(queue, &path), dir, path)
+    }
+
+    fn seed_state(queue: Mutex<Queue>, path: &std::path::Path) -> Arc<UiState> {
         let observer = test_observer(path.to_str().unwrap());
         let state = Arc::new(UiState {
             queue: Arc::new(queue),
@@ -7138,7 +7156,246 @@ mod tests {
             let observer_guard = state.observer.lock().unwrap();
             state.publish(&queue_guard, &observer_guard, None, CycleStatus::default());
         }
-        (state, dir, path)
+        state
+    }
+
+    pub(crate) fn watch_test_cycle(queue: Queue, path: &std::path::Path) -> Arc<UiState> {
+        let state = seed_state(Mutex::new(queue), path);
+        state.mark_cycle_started(now_unix());
+        state.watch_cycle(&mut state.queue.lock().unwrap(), false);
+        state
+    }
+
+    #[test]
+    fn failed_decisions_cannot_leak_through_worker_progress() {
+        for request in [
+            post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+            ),
+            post_decide(
+                "/api/review-decide",
+                r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+            ),
+        ] {
+            let (state, _dir, path) = decide_test_state();
+            let before = state.read_published().unwrap();
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            let result = route_decide_published_test(
+                &request,
+                &state,
+                &live_config(),
+                None,
+                Some(loopback_addr()),
+            );
+            assert_eq!(result.status, 500);
+            state.mark_cycle_started(now_unix());
+            let mut queue = state.queue.lock().unwrap();
+            state.watch_cycle(&mut queue, false);
+            queue.report_progress();
+            let during = state.read_published().unwrap();
+            assert_eq!(during.snapshot.entries, before.snapshot.entries);
+            assert_eq!(during.snapshot.reviews, before.snapshot.reviews);
+        }
+    }
+
+    #[test]
+    fn unpublished_queue_without_reload_does_not_publish_progress() {
+        let (state, _dir, _) = decide_test_state();
+        let mut queue = state.queue.lock().unwrap();
+        let before = state.read_published().unwrap();
+        queue
+            .lock_entry("grad-pkg", "worker", 123, &DryRun::new(false))
+            .unwrap();
+        assert_ne!(before.snapshot.entries, queue.entries());
+        state.watch_cycle(&mut queue, false);
+        queue.report_progress();
+        let after = state.read_published().unwrap();
+        assert_eq!(after.snapshot.entries, before.snapshot.entries);
+        assert_eq!(after.snapshot.reviews, before.snapshot.reviews);
+    }
+
+    #[test]
+    fn successful_reload_restores_progress_after_unpublished_changes() {
+        let (state, _dir, _) = decide_test_state();
+        let mut queue = state.queue.lock().unwrap();
+        let live = DryRun::new(false);
+        queue.lock_entry("grad-pkg", "worker", 123, &live).unwrap();
+        queue.save(&live).unwrap();
+        queue.unlock_entry("grad-pkg", &live).unwrap();
+        queue.load().unwrap();
+        state.mark_cycle_started(123);
+        state.watch_cycle(&mut queue, true);
+        assert_eq!(
+            state.read_published().unwrap().snapshot.entries,
+            queue.entries()
+        );
+        queue.unlock_entry("grad-pkg", &live).unwrap();
+        queue.save(&live).unwrap();
+        assert_eq!(
+            state.read_published().unwrap().snapshot.entries,
+            queue.entries()
+        );
+    }
+
+    #[test]
+    #[ignore = "uv run --with playwright cargo test --lib dashboard_browser -- --ignored"]
+    fn dashboard_browser() {
+        let (state, dir, _) = decide_test_state();
+        let config = live_config();
+        let request = HttpRequest {
+            method: "GET".into(),
+            path: "/api/queue".into(),
+            query: parse_query("q=pkg&page=1"),
+            body: Vec::new(),
+            content_type: None,
+        };
+        let snapshot = state.read_published().unwrap().snapshot;
+        let html = render_dashboard(
+            &snapshot,
+            &canned_panel(&snapshot, &config),
+            &config,
+            &ListQuery::from_query(&request.query),
+            Some(&HashSet::new()),
+            &CycleStatus::default(),
+            None,
+        );
+        std::fs::write(dir.path().join("index.html"), html).unwrap();
+        let mut paged = canned_snapshot();
+        paged.reviews.clear();
+        paged.entries = (0..240)
+            .map(|i| test_entry(&format!("pkg-{i:03}"), UpdateKind::Routine))
+            .collect();
+        for (name, query) in [
+            ("encoded", "state=pending&q=pkg%2D&page=2"),
+            ("reordered", "q=pkg&state=pending&page=2"),
+            ("explicit", "state=pending&q=pkg&page=2&tab=queue"),
+            (
+                "duplicate",
+                "q=zzz&q=pkg&state=pending&page=2&tab=queue&tab=cycle",
+            ),
+        ] {
+            for (endpoint, ext) in [("/", "html"), ("/api/queue", "json")] {
+                let response = route_test(&get(&format!("{endpoint}?{query}")), &paged, &config);
+                assert_eq!(response.status, 200);
+                std::fs::write(dir.path().join(format!("{name}.{ext}")), response.body).unwrap();
+            }
+            std::fs::write(dir.path().join(format!("{name}.query")), query).unwrap();
+        }
+        for (name, query) in [
+            ("queue", "tab=queue"),
+            ("filtered", "tab=queue&progress=1"),
+            ("cycle", "tab=cycle"),
+            ("budget", "tab=budget"),
+            ("held", "tab=held"),
+            ("escalated", "tab=escalated"),
+            ("in-progress", "tab=in-progress"),
+            ("parked", "tab=parked"),
+            ("orphaned", "tab=orphaned"),
+        ] {
+            let html = route_test(&get(&format!("/?{query}")), &snapshot, &config).body;
+            std::fs::write(dir.path().join(format!("{name}.html")), html).unwrap();
+        }
+        let capture = |name| {
+            let response =
+                route_decide_published_test(&request, &state, &config, None, Some(loopback_addr()));
+            assert_eq!(response.status, 200);
+            std::fs::write(dir.path().join(format!("{name}.json")), response.body).unwrap();
+        };
+        state.publish(
+            &state.queue.lock().unwrap(),
+            &state.observer.lock().unwrap(),
+            Some(PollSummary {
+                items: 17,
+                polled_forges: 1,
+                ..Default::default()
+            }),
+            CycleStatus::default(),
+        );
+        let live = DryRun::new(false);
+        state.mark_cycle_started(123);
+        {
+            let mut queue = state.queue.lock().unwrap();
+            state.watch_cycle(&mut queue, false);
+            queue.lock_entry("grad-pkg", "worker", 123, &live).unwrap();
+            queue
+                .set_status_for("grad-pkg", "", "in_progress", &live)
+                .unwrap();
+            queue.save(&live).unwrap();
+            capture("start");
+            queue.set_status_for("grad-pkg", "", "done", &live).unwrap();
+            queue.save(&live).unwrap();
+            capture("done");
+            queue.on_progress = None;
+            state.publish(
+                &queue,
+                &state.observer.lock().unwrap(),
+                None,
+                CycleStatus::default(),
+            );
+        }
+        let response = route_decide_published_test(
+            &post_decide(
+                "/api/decide",
+                r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+            ),
+            &state,
+            &config,
+            None,
+            Some(loopback_addr()),
+        );
+        assert_eq!(response.status, 200);
+        capture("decision");
+        assert!(std::process::Command::new("python3")
+            .arg("tests/dashboard_browser.py")
+            .arg(dir.path())
+            .status()
+            .unwrap()
+            .success());
+    }
+
+    #[test]
+    fn worker_progress_preserves_cycle_budget_and_poll() {
+        let (state, _dir, _path) = decide_test_state();
+        let mut queue = state.queue.lock().unwrap();
+        let observer = state.observer.lock().unwrap();
+        state.publish(
+            &queue,
+            &observer,
+            Some(PollSummary {
+                items: 7,
+                ..Default::default()
+            }),
+            CycleStatus::default(),
+        );
+        let before = state.read_published().unwrap();
+        state.mark_cycle_started(123);
+        state.watch_cycle(&mut queue, false);
+        let live = DryRun::new(false);
+        queue.lock_entry("grad-pkg", "worker", 123, &live).unwrap();
+        queue
+            .heartbeat_entry_for(
+                "grad-pkg",
+                "",
+                Some("build".into()),
+                HandoffProgress::default(),
+                124,
+                &live,
+            )
+            .unwrap();
+        let during = state.read_published().unwrap();
+        assert!(during.cycle.in_progress);
+        assert_eq!(during.cycle.started_at, Some(123));
+        assert!(Arc::ptr_eq(&before.budget, &during.budget));
+        assert_eq!(during.poll.unwrap().items, 7);
+        let entry = during
+            .snapshot
+            .entries
+            .iter()
+            .find(|e| e.package == "grad-pkg")
+            .unwrap();
+        assert_eq!(entry.lock.as_ref().unwrap().step.as_deref(), Some("build"));
     }
 
     /// The row for one handle in a `GET /api/queue` body: the

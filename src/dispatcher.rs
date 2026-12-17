@@ -1155,6 +1155,9 @@ impl<'a> Dispatcher<'a> {
         });
         if skip.persist {
             self.record_outcome(queue, report.outcomes.last().expect("outcome just pushed"))?;
+        } else if self.dry_run.live() {
+            // Even without a filing, the clear resets testing and stamps updated_at.
+            queue.report_progress();
         }
         Ok(())
     }
@@ -1209,6 +1212,7 @@ impl<'a> Dispatcher<'a> {
         let recovered = queue.reset_stale_in_progress(self.dry_run)?;
         if recovered > 0 && self.dry_run.live() {
             eprintln!("recovered {recovered} stranded in_progress queue entries");
+            queue.report_progress();
         }
         // Dispatch order comes from Queue::pending_prioritized():
         // the config's effective priority rank — an override for a
@@ -2053,6 +2057,7 @@ impl<'a> Dispatcher<'a> {
             // completion uncollected.
             let mut refused_spawn: Option<SpawnRecord> = None;
             let outcome_result: Result<(), QueueError> = (|| {
+                queue.report_progress();
                 match self.worker.run(&entry, queue) {
                     WorkerOutcome::Skipped { reason } => {
                         // Already handled (devel already new, or an open SR
@@ -2431,6 +2436,8 @@ impl<'a> Dispatcher<'a> {
                         );
                     }
                 }
+                // Both the unlock and a retained-lock spawn rollback bypass the final save.
+                queue.report_progress();
                 return Err(e);
             }
             // Commit the reservation: the unit finished and its
@@ -2476,6 +2483,7 @@ impl<'a> Dispatcher<'a> {
             // collect step finishes it, so the lock is kept here.
             if !keep_lock {
                 queue.unlock_entry_for(&entry.package, &entry.instance, self.dry_run)?;
+                queue.report_progress();
             }
             // LLM-backend outage stop-gap (see `outage_check`): the
             // probe clears the outage only by completing cleanly.
@@ -3271,29 +3279,52 @@ mod tests {
         assert_eq!(queue.decisions().len(), 1);
         // Deferred skip: the same clear, count, and outcome — but
         // no decision, so no per-entry save ran.
+        let mut testing = self::entry("bar", UpdateKind::Routine);
+        testing.testing = true;
+        testing.updated_at = "1".into();
+        queue
+            .add(testing.clone(), DedupChecks::none(), &live)
+            .unwrap();
         queue
             .record_pending_filing("foo", pending_filing("foo"), &live)
             .unwrap();
-        dispatcher
-            .skip_entry(
-                &mut queue,
-                &mut report,
-                &entry,
-                Skip {
-                    forge: ForgeKind::Obs.as_str(),
-                    instance: &entry.instance,
-                    outcome: "skipped",
-                    reason: "forge down".to_string(),
-                    persist: false,
-                },
-            )
-            .unwrap();
+        queue.save(&live).unwrap();
+        let state = crate::webui::watch_test_cycle(queue, std::path::Path::new(&path));
+        let mut queue = state.queue.lock().unwrap();
+        let persisted = fs::read(&path).unwrap();
+        assert!(state.read_published().unwrap().snapshot.entries[0]
+            .pending_filing
+            .is_some());
+        for skipped in [&entry, &testing] {
+            dispatcher
+                .skip_entry(
+                    &mut queue,
+                    &mut report,
+                    skipped,
+                    Skip {
+                        forge: ForgeKind::Obs.as_str(),
+                        instance: &skipped.instance,
+                        outcome: "skipped",
+                        reason: "forge down".to_string(),
+                        persist: false,
+                    },
+                )
+                .unwrap();
+            assert_eq!(
+                state.read_published().unwrap().snapshot.entries,
+                queue.entries()
+            );
+        }
         assert!(
             queue.find("foo").unwrap().pending_filing.is_none(),
             "a deferred skip still drops the filing in memory"
         );
-        assert_eq!(report.skipped, 2);
-        assert_eq!(report.outcomes.len(), 2);
+        let bar = queue.find("bar").unwrap();
+        assert!(!bar.testing);
+        assert_ne!(bar.updated_at, testing.updated_at);
+        assert_eq!(fs::read(&path).unwrap(), persisted);
+        assert_eq!(report.skipped, 3);
+        assert_eq!(report.outcomes.len(), 3);
         assert_eq!(queue.decisions().len(), 1);
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(format!("{path}.lock"));
@@ -7574,7 +7605,9 @@ mod tests {
         let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
         let live = DryRun::new(false);
         let path = dir.path().join("queue.json");
-        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let state = crate::webui::watch_test_cycle(queue, &path);
+        let mut queue = state.queue.lock().unwrap();
         // Break the queue file after the queue is open: the
         // outcome save cannot land. The file becomes a
         // directory, so the atomic write fails.
@@ -7597,6 +7630,16 @@ mod tests {
             !handover.exists(),
             "orphan handover file was not removed: {err}"
         );
+        let published = state.read_published().unwrap();
+        let parked = published
+            .snapshot
+            .entries
+            .iter()
+            .find(|e| e.lock.is_some())
+            .unwrap();
+        assert_eq!(parked.status, "in_progress");
+        assert!(parked.spawn_record.is_none());
+        assert_eq!(published.snapshot.entries, queue.entries());
         // The in-memory spawn record is rolled back with the file:
         // a rescue save must not persist a parked entry pointing
         // at a deleted file.
@@ -7643,7 +7686,73 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_publishes_stale_recovery_and_unlock_before_gate_reads() {
+        struct Plan;
+        impl WorkerRunner for Plan {
+            fn run(&self, _: &QueueEntry, _: &mut Queue) -> WorkerOutcome {
+                WorkerOutcome::Planned {
+                    plan: collect_plan(),
+                    payload: None,
+                }
+            }
+        }
+
+        struct WatchingGate<'a>(&'a crate::webui::UiState);
+        impl GateSource for WatchingGate<'_> {
+            fn gate_input(
+                &self,
+                queue: &Queue,
+                package: &str,
+                entry: &QueueEntry,
+            ) -> Result<GateInput, GateError> {
+                let published = self.0.read_published().unwrap();
+                assert!(published.snapshot.entries.iter().all(|e| e.lock.is_none()));
+                assert!(published
+                    .snapshot
+                    .entries
+                    .iter()
+                    .all(|e| e.status == "pending"));
+                allow_gate().gate_input(queue, package, entry)
+            }
+
+            fn build_results(
+                &self,
+                entry: &QueueEntry,
+            ) -> Result<(BuildResults, String), GeectlError> {
+                allow_gate().build_results(entry)
+            }
+        }
+
+        let dir = observer_dir();
+        queue_with_two(dir.path());
+        let path = dir.path().join("queue.json");
+        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let live = DryRun::new(false);
+        queue.set_status("foo", "in_progress", &live).unwrap();
+        queue.lock_entry("foo", "crashed", 1000, &live).unwrap();
+        queue.save(&live).unwrap();
+        let state = crate::webui::watch_test_cycle(queue, &path);
+        let mut queue = state.queue.lock().unwrap();
+        let report = Dispatcher::new(&Plan, &config(4, None), &live, false, &WatchingGate(&state))
+            .dispatch(&mut queue, None)
+            .unwrap();
+        assert_eq!(report.planned, 2);
+    }
+
+    #[test]
     fn dispatch_started_outcome_parks_the_entry_in_progress() {
+        struct WatchingWorker<'a>(&'a crate::webui::UiState);
+        impl WorkerRunner for WatchingWorker<'_> {
+            fn run(&self, entry: &QueueEntry, queue: &mut Queue) -> WorkerOutcome {
+                let during = self.0.read_published().unwrap();
+                assert!(during.cycle.in_progress);
+                assert_eq!(during.snapshot.entries, queue.entries());
+                let running = queue.find(&entry.package).unwrap();
+                assert!(running.lock.is_some());
+                assert!(running.spawn_record.is_none());
+                OpencodeStartedWorker.run(entry, queue)
+            }
+        }
         // A Started outcome parks the entry in_progress with its
         // lock held and its spawn recorded: the agent runs the
         // steps asynchronously and the collect step finishes it.
@@ -7654,8 +7763,10 @@ mod tests {
         let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
         let live = DryRun::new(false);
         let path = dir.path().join("queue.json");
-        let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
-        let worker = OpencodeStartedWorker;
+        let queue = Queue::open(path.to_str().unwrap()).unwrap();
+        let state = crate::webui::watch_test_cycle(queue, &path);
+        let mut queue = state.queue.lock().unwrap();
+        let worker = WatchingWorker(&state);
         let cfg = config(4, Some(20));
         let gate = allow_gate();
         let dispatcher = Dispatcher::new(&worker, &cfg, &live, false, &gate);
@@ -7814,7 +7925,9 @@ mod tests {
         drop(queue);
 
         let mut observer = observer_in(dir.path(), 300_000, 3_000_000_000, 20, 10);
-        let mut queue = Queue::open(&qpath_str).unwrap();
+        let queue = Queue::open(&qpath_str).unwrap();
+        let state = crate::webui::watch_test_cycle(queue, &qpath);
+        let mut queue = state.queue.lock().unwrap();
         let mut gateway = gateway_for_foo("1.9", false);
         pin_changelog(&mut gateway, "foo");
         gateway.file_submit = Ok(Some(("1400001".to_string(), Vec::new())));
@@ -7846,6 +7959,10 @@ mod tests {
         assert!(found.lock.is_none());
         assert_eq!(found.status, "pending");
         assert!(found.handoff.is_some());
+        assert_eq!(
+            state.read_published().unwrap().snapshot.entries,
+            queue.entries()
+        );
         assert!(found.pending_filing.is_none());
         assert_eq!(found.sr_id, None);
     }
