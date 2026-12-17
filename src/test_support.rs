@@ -180,6 +180,20 @@ fn resolve_test_tmp_root_for(worktree: &Path) -> (std::path::PathBuf, bool) {
     );
 }
 
+/// Remove `path` when it is an empty directory this process just
+/// created: a dir created through a symlinked ancestor lands in the
+/// linked tree, so an untrusted one is removed instead of left
+/// there. Only an empty dir is removed, so a raced creation by
+/// another process loses nothing.
+fn remove_stray_empty_dir(path: &Path) {
+    if std::fs::read_dir(path)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false)
+    {
+        let _ = std::fs::remove_dir(path);
+    }
+}
+
 /// Whether the worktree root can be the trusted test-temp root:
 /// it must be creatable through verified handles and writable, with
 /// no symlinked component. Unix creates it through the anchored
@@ -205,15 +219,8 @@ fn worktree_root_is_usable(worktree: &Path) -> bool {
             // We created the dir but it is not trusted (an ancestor
             // was swapped to a link between the check and the
             // creation): remove the stray empty dir instead of
-            // leaving it in the linked tree. Only an empty dir is
-            // removed, so a raced creation by another process loses
-            // nothing.
-            if std::fs::read_dir(worktree)
-                .map(|mut entries| entries.next().is_none())
-                .unwrap_or(false)
-            {
-                let _ = std::fs::remove_dir(worktree);
-            }
+            // leaving it in the linked tree.
+            remove_stray_empty_dir(worktree);
         }
         usable
     }
@@ -239,12 +246,7 @@ fn test_tmp_fallback_base(fallback: &Path) -> std::path::PathBuf {
             // was swapped to a link between the check and the
             // creation): remove the stray empty dir instead of
             // leaving it in the linked tree.
-            if std::fs::read_dir(fallback)
-                .map(|mut entries| entries.next().is_none())
-                .unwrap_or(false)
-            {
-                let _ = std::fs::remove_dir(fallback);
-            }
+            remove_stray_empty_dir(fallback);
         }
     }
     system_temp
@@ -358,8 +360,10 @@ static HELD_TEST_TMP_LOCKS: std::sync::Mutex<Vec<(std::path::PathBuf, HeldTestTm
 /// file, and a directory with a marker but no lock file is a creator
 /// paused mid-creation — never reaped. Fails when the lock file
 /// already exists, the lock cannot be taken, or the marker cannot
-/// be created; the caller drops the dir instead of handing out one
-/// the sweep cannot prove dead.
+/// be created; the caller leaves the dir in place instead of
+/// handing out one the sweep cannot prove dead — a later sweep
+/// reaps it once its lock is acquirable and the age rules are met,
+/// when its marker is a regular file.
 fn mark_test_tmp_dir_owned_locked(dir: &Path) -> std::io::Result<HeldTestTmpLock> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -1776,8 +1780,9 @@ pub(crate) fn run_child_test(test: &str) -> std::process::Output {
 
 /// Run one test in a child process (the test binary itself) with the
 /// given environment variables set in the child, and return its
-/// output: same run-count guard as `run_child_test`. A child that
-/// needs its own working directory sets it itself — the parent's
+/// output: the child must run exactly one test, so a filter matching
+/// nothing fails instead of passing vacuously. A child that needs
+/// its own working directory sets it itself — the parent's
 /// working directory is never changed.
 #[cfg(test)]
 pub(crate) fn run_child_test_with_env(
@@ -2033,8 +2038,11 @@ pub fn test_tempdir() -> std::io::Result<TestTempDir> {
 /// test-temp root and mark it owned: the name is unique per call and
 /// the creation is exclusive (`create_dir`, not `create_dir_all`), so
 /// a leftover from a previous run can never be adopted and marked
-/// for recursive deletion. A failed marking removes the fresh dir
-/// again, so a half-marked dir is never handed out.
+/// for recursive deletion. A failed marking leaves the fresh dir in
+/// place — removing it by path could strip a live fixture swapped
+/// in at the name — so a half-marked dir is never handed out, and
+/// a later sweep reaps it once its lock is acquirable and the age
+/// rules are met, when its marker is a regular file.
 pub fn test_tmp_fixture_dir(prefix: &str) -> std::io::Result<std::path::PathBuf> {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     for _ in 0..100 {
@@ -2055,8 +2063,8 @@ pub fn test_tmp_fixture_dir(prefix: &str) -> std::io::Result<std::path::PathBuf>
                 // ownership files out from under its owner.
                 // Leave the directory alone — a later sweep reaps
                 // it once its lock is acquirable and the age rules
-                // are met, and a live fixture's held lock vetoes
-                // the reap.
+                // are met, when its marker is a regular file, and
+                // a live fixture's held lock vetoes the reap.
                 Err(e) => return Err(e),
             },
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -4515,9 +4523,9 @@ mod tests {
 
     /// Age alone reaps a marked pid subdir older than any test
     /// process can live, even when its pid still answers (a recycled
-    /// pid) — but only for a directory from before ownership locks:
-    /// a locked dir whose owner still holds the lock is never reaped
-    /// by age (see `sweep_keeps_an_aged_dir_whose_ownership_lock_is_held`).
+    /// pid) — but only when its lock is free: a dir whose owner
+    /// still holds the lock is never reaped by age (see
+    /// `sweep_keeps_an_aged_dir_whose_ownership_lock_is_held`).
     /// A subdir named with this process's own pid is a recycled pid
     /// from a previous run, not the current run's dir — the current
     /// run's dir survives because its lock is held — so it is reaped
@@ -4896,12 +4904,13 @@ mod tests {
         assert!(!aged.exists(), "aged dir with a free lock was not reaped");
     }
 
-    /// A half-created directory is never reaped: a marker visible
-    /// before the lock file exists is a creator paused between
-    /// publishing the marker and taking the lock, and a lock file
-    /// without a marker is the other half of the same creation — a
-    /// name alone never qualifies it either. Both would otherwise
-    /// qualify: dead pid, far past every threshold.
+    /// A half-created directory is never reaped: a lock file without
+    /// a marker is a creator paused between taking the lock and
+    /// publishing the marker — the lock is created before the marker
+    /// is published — and a marker without a lock file means a
+    /// creator that has not finished, or a planted entry. A name
+    /// alone never qualifies either. Both would otherwise qualify:
+    /// dead pid, far past every threshold.
     #[test]
     #[cfg(unix)]
     fn sweep_leaves_a_half_created_dir_alone() {
@@ -5769,6 +5778,9 @@ mod tests {
     }
 
     /// A subdir named with this process's own pid is a recycled pid
+    /// from a previous run, not the current run's dir — the current
+    /// run's dir survives because its lock is held — so the stale
+    /// one is reaped and the locked one is kept.
     #[test]
     #[cfg(unix)]
     fn sweep_reaps_a_recycled_own_pid_subdir_and_keeps_the_current_locked_one() {
