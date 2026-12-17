@@ -3035,14 +3035,15 @@ fn scmsync_owner_repo(url: &str) -> Option<(String, String)> {
 /// The path of a scmsync URL, parsed by `gix-url` — git's own URL
 /// grammar — so the scheme, userinfo, host, port and scp-like
 /// `user@host:path` forms are the library's job, not string
-/// splits. For a schemed URL a query or fragment never reaches
-/// the repo name: the library drops them, where the old splits
-/// kept `foo.git?x=1` as the repo. An scp-like path travels
-/// verbatim after the colon, query included — no real scmsync URL
-/// carries one, and the schemed form is the pinned case. An
-/// scp-like IPv6 literal fails closed the same way (gix-url splits
-/// at the first colon); git itself requires `ssh://` for IPv6, and
-/// OBS emits DNS hostnames.
+/// splits. A query or fragment never reaches the repo name, in
+/// any form: the first `?` or `#` ends the path before
+/// classification and parsing, so the same URL spells the same
+/// owner/repo whichever form it arrives in — the library never
+/// sees a suffix, and a URL-valued suffix never masquerades as a
+/// scheme. An scp-like IPv6
+/// literal fails closed the same way (gix-url splits at the first
+/// colon); git itself requires `ssh://` for IPv6, and OBS emits
+/// DNS hostnames.
 ///
 /// One form never reaches the library: a bare `devel:foo/foo`.
 /// Git reads `devel` as a host there (`git ls-remote devel:foo/foo`
@@ -3055,11 +3056,24 @@ fn scmsync_owner_repo(url: &str) -> Option<(String, String)> {
 /// parsing: everything with a scheme or a host goes through the
 /// library. A non-UTF-8 path fails closed.
 fn scmsync_path(url: &str) -> Option<Cow<'_, str>> {
+    // A query or fragment never reaches classification or parsing:
+    // `?` and `#` cannot appear in an OBS project or package name,
+    // so the first of either ends the path. Stripping first matters
+    // because a URL-valued suffix carries its own `://`: classifying
+    // the whole input reads that as a scheme delimiter, so
+    // `devel:foo/foo.git?next=https://example.org/x` falls through
+    // to the library and misparses instead of staying the bare path
+    // `devel:foo/foo.git`.
+    let url = match url.find(['?', '#']) {
+        Some(at) => &url[..at],
+        None => url,
+    };
     if is_bare_obs_path(url) {
-        return Some(Cow::Borrowed(url));
+        Some(Cow::Borrowed(url))
+    } else {
+        let parsed = gix_url::parse(bstr::BStr::new(url.as_bytes())).ok()?;
+        Some(Cow::Owned(parsed.path.to_str().ok()?.to_string()))
     }
-    let parsed = gix_url::parse(bstr::BStr::new(url.as_bytes())).ok()?;
-    Some(Cow::Owned(parsed.path.to_str().ok()?.to_string()))
 }
 
 /// True when `url` is a bare OBS path, not a git URL: no scheme,
@@ -8292,14 +8306,66 @@ mod tests {
             scmsync_owner_repo("https://src.opensuse.org/pool/foo.git#frag"),
             Some(("pool".to_string(), "foo".to_string()))
         );
-        // An scp-like path travels verbatim after the colon, so a
-        // query there stays part of the repo name — the library
-        // drops query/fragment only for schemed URLs. No real
-        // scmsync URL carries one; this pins the library's actual
-        // behaviour rather than the old splits'.
+        // A query or fragment never reaches the repo name, in
+        // any URL form: `scmsync_path` strips it before
+        // classification and parsing — the same URL spells the
+        // same owner/repo whichever form it arrives in. No real
+        // scmsync URL carries one.
         assert_eq!(
             scmsync_owner_repo("git@src.opensuse.org:pool/foo.git?x=1"),
-            Some(("pool".to_string(), "foo.git?x=1".to_string()))
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("git@src.opensuse.org:pool/foo.git#frag"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("git@src.opensuse.org:pool/foo?x=1"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("devel:foo/foo.git?x=1"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("devel:foo/foo#frag"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        // A URL-valued query or fragment must not change the
+        // classification: `?next=https://...` carries a `://`
+        // inside the suffix, and classifying the whole input
+        // first reads it as a scheme delimiter — the bare form
+        // falls through to the library and misparses. The strip
+        // runs before classification, so the owner/repo stay
+        // `devel:foo` / `foo` (or `pool` / `foo`) whatever the
+        // suffix spells, in every URL form.
+        assert_eq!(
+            scmsync_owner_repo("devel:foo/foo.git?next=https://example.org/x"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("devel:foo/foo.git#frag=https://example.org/x"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("devel:foo/foo?next=https://example.org/x"),
+            Some(("devel:foo".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("pool/foo.git?next=https://example.org/x"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("git@src.opensuse.org:pool/foo.git?next=https://example.org/x"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("git@src.opensuse.org:pool/foo.git#frag=https://example.org/x"),
+            Some(("pool".to_string(), "foo".to_string()))
+        );
+        assert_eq!(
+            scmsync_owner_repo("https://src.opensuse.org/pool/foo.git?next=https://example.org/x"),
+            Some(("pool".to_string(), "foo".to_string()))
         );
     }
 
