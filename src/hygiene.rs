@@ -1205,7 +1205,7 @@ fn git_maintained_packages_for_group(
     // parses them through the bare-path rule), so the endpoint is
     // stored as the tri-state and refused here, before any read.
     // A named URL reads only through a client that proves the
-    // same endpoint: a missing client identity defers the leg,
+    // same endpoint: an unprovable client endpoint defers the leg,
     // exactly like a proven mismatch -- the binding is proven,
     // never assumed.
     match &group.endpoint {
@@ -1238,7 +1238,7 @@ fn git_maintained_packages_for_group(
                     outcome.partial_failures.push(partial(
                         group_packages.clone(),
                         format!(
-                            "no Gitea client endpoint to match scmsync URL endpoint {url_endpoint} for {}/{}",
+                            "no provable Gitea client endpoint to match scmsync URL endpoint {url_endpoint} for {}/{}",
                             group.owner, group.repo
                         ),
                     ));
