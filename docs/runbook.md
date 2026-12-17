@@ -350,7 +350,9 @@ github_repos:
 # Empty (the default) names no host: with one buildable Gitea
 # instance the arm uses it, with more than one it refuses with a
 # named log rather than guessing. When set, the arm uses the named
-# instance when its client builds and refuses otherwise.
+# instance when its client builds and refuses otherwise. The
+# maintainer scope reads through the same selection, so the CLI
+# and the daemon agree on the instance.
 
 # The cleanup timer interval in hours. 168 (the default) runs it
 # weekly; 0 disables the timer; the threshold trigger still works.
