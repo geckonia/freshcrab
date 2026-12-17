@@ -2557,6 +2557,10 @@ impl<'a> Worker<'a> {
         }
     }
 
+    fn fresh_pool_entry(queue: &Queue, entry: &QueueEntry) -> Option<QueueEntry> {
+        queue.find_for(&entry.package, &entry.instance).cloned()
+    }
+
     /// The maintenance finish (the `Completed` tail of
     /// `run_maintenance`): resolve the changelog target, record
     /// the gate run, pass the exact-tree pool gate on the Gitea
@@ -2701,12 +2705,7 @@ impl<'a> Worker<'a> {
             // The stamp was just recorded on the queue's entry, not
             // on the passed batch clone: read it fresh, or the bind
             // below reads no stamp.
-            let Some(fresh) = queue
-                .entries()
-                .iter()
-                .find(|e| e.package == entry.package)
-                .cloned()
-            else {
+            let Some(fresh) = Self::fresh_pool_entry(queue, entry) else {
                 return self.escalate(
                     entry,
                     "pool-gate",
@@ -3337,6 +3336,8 @@ impl<'a> Worker<'a> {
                 (devel, devel)
             }
         };
+        queue.staged_comparison = None;
+        let mut comparison = None;
         let (files, changelog, local_snapshot) = match maintenance_target {
             Some(MaintenanceTarget::Gitea { repo, options, .. }) => {
                 let Some((login, branch)) = options.head.split_once(':') else {
@@ -3378,7 +3379,10 @@ impl<'a> Worker<'a> {
                             format!("gate tree read failed for {}: {e}", plan.package),
                         )
                     })?;
-                let (changelog, local_snapshot) = self.changelog_outcome(
+                let baseline = maintenance_target.is_none().then(|| {
+                    crate::filing_diff::pin(gateway, plan, changelog_target, branch_package)
+                });
+                let (changelog, local_snapshot, target_snapshot) = self.changelog_outcome(
                     plan,
                     gateway,
                     branch_project,
@@ -3386,6 +3390,7 @@ impl<'a> Worker<'a> {
                     local_stem,
                     changelog_target,
                 )?;
+                comparison = baseline.map(|pin| (pin, target_snapshot));
                 (files, changelog, local_snapshot)
             }
         };
@@ -3407,8 +3412,9 @@ impl<'a> Worker<'a> {
         });
         let outcomes = Self::completed_gate_outcomes(steps, changelog, branch_entry_matches);
         let run = evaluate_gate(outcomes);
-        let record = queue.stamp_gate_run(
+        let record = queue.stamp_gate_run_for(
             &plan.package,
+            &plan.instance,
             files,
             &run,
             &audit_sha_for_plan(plan),
@@ -3416,12 +3422,20 @@ impl<'a> Worker<'a> {
         );
         match record {
             GateRecord::Stamped => {
-                let tree = queue
-                    .entries()
-                    .iter()
-                    .find(|e| e.package == plan.package)
+                let entry = queue.find_for(&plan.package, &plan.instance);
+                let tree = entry
                     .and_then(|e| e.gate_stamp.as_ref())
                     .map(|stamp| stamp.tree.clone());
+                if let (Some((pin, target)), Some(entry)) = (comparison, entry) {
+                    queue.staged_comparison = crate::filing_diff::capture(
+                        gateway,
+                        entry,
+                        plan,
+                        pin,
+                        target.as_ref(),
+                        local_snapshot.as_ref(),
+                    );
+                }
                 tree.ok_or_else(|| {
                     GeectlError::new(
                         ErrorKind::InternalError,
@@ -3539,7 +3553,14 @@ impl<'a> Worker<'a> {
         branch_package: &str,
         file_stem: &str,
         target: Option<(&str, &str)>,
-    ) -> Result<(CheckOutcome, Option<PackageSnapshot>), GeectlError> {
+    ) -> Result<
+        (
+            CheckOutcome,
+            Option<PackageSnapshot>,
+            Option<PackageSnapshot>,
+        ),
+        GeectlError,
+    > {
         let local = match self.read_changelog_snapshot(
             gateway,
             branch_project,
@@ -3552,6 +3573,7 @@ impl<'a> Worker<'a> {
                     CheckOutcome::Unknown {
                         reason: format!("no .changes file on the branch for {}", plan.package),
                     },
+                    None,
                     None,
                 ));
             }
@@ -3570,6 +3592,7 @@ impl<'a> Worker<'a> {
                 Self::planned_spec_version(plan),
             ),
             Some(local),
+            target_snapshot,
         ))
     }
 
@@ -4352,6 +4375,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let y = if m <= 2 { y + 1 } else { y };
     (y, m, d)
 }
+
+#[cfg(test)]
+pub(crate) use tests::factory_gateway;
 
 #[cfg(test)]
 mod tests {
@@ -6216,6 +6242,29 @@ mod tests {
     }
 
     #[test]
+    fn pool_gate_reads_the_fresh_stamp_for_the_planned_instance() {
+        let dry = DryRun::new(false);
+        let mut queue = test_queue();
+        let mut other = leap_16_entry("foo");
+        other.instance = "other".into();
+        queue.add(other.clone(), DedupChecks::none(), &dry).unwrap();
+        let mut stamped = stamped_leap_16_entry("foo");
+        stamped.instance = "planned".into();
+        let mut batch = stamped.clone();
+        batch.gate_stamp = None;
+        queue.add(stamped, DedupChecks::none(), &dry).unwrap();
+        let fresh = Worker::fresh_pool_entry(&queue, &batch).unwrap();
+        assert!(crate::gates::record_pool_stamp_from_gate(
+            &mut queue, &fresh, "slfo-1.2", &dry
+        ));
+        assert!(crate::gates::pool_gate_input(&queue, &fresh, "slfo-1.2", false).is_some());
+        assert!(Worker::fresh_pool_entry(&queue, &other)
+            .unwrap()
+            .gate_stamp
+            .is_none());
+    }
+
+    #[test]
     fn build_plan_leap_has_no_devel_project() {
         let dry = DryRun::new(true);
         let gateway = FakeObsGateway::new();
@@ -7756,8 +7805,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn collect_round_trips_a_completed_factory_run() {
+    pub(crate) fn factory_gateway() -> FakeObsGateway {
         let mut gateway = gateway_for_foo("1.9", false);
         gateway.source_files = Ok(gate_tree_files());
         gateway.source_file_by_key.insert(
@@ -7792,6 +7840,12 @@ mod tests {
             ),
             changelog_target_changes(),
         );
+        gateway
+    }
+
+    #[test]
+    fn collect_round_trips_a_completed_factory_run() {
+        let gateway = factory_gateway();
         let dry = DryRun::new(false);
         let executor = CompletedExecutor;
         let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);

@@ -461,6 +461,7 @@ dependencies = [
  "gix-url",
  "html5ever",
  "libc",
+ "md5",
  "noyalib",
  "percent-encoding",
  "regex",

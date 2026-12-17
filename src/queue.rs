@@ -1690,6 +1690,10 @@ pub struct QueueEntry {
     /// separate record the daemon core owns (see `src/gates.rs`).
     #[serde(default)]
     pub gate_stamp: Option<GateStamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) comparison_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) comparison: Option<std::sync::Arc<crate::filing_diff::Record>>,
     /// The OCR verdict recorded beside the filing:
     /// the independent verdict on the exact final diff, bound to
     /// the gate-stamp tree key it judged. None until the dispatcher
@@ -2034,6 +2038,8 @@ impl QueueEntry {
             handoff_decision: None,
             graduation_decision: None,
             gate_stamp: None,
+            comparison_id: None,
+            comparison: None,
             ocr_verdict: None,
             blocked_ocr: None,
             pending_filing: None,
@@ -2353,6 +2359,10 @@ impl QueueEntry {
             return false;
         }
         let tree = Self::gate_tree_key(&files);
+        if self.gate_stamp.as_ref().is_none_or(|old| old.tree != tree) {
+            self.comparison_id = None;
+            self.comparison = None;
+        }
         let now = now_iso();
         match &self.gate_stamp {
             Some(old) if old.tree == tree => {
@@ -2497,6 +2507,8 @@ impl QueueEntry {
             return false;
         }
         self.gate_stamp = None;
+        self.comparison_id = None;
+        self.comparison = None;
         self.ocr_verdict = None;
         self.blocked_ocr = None;
         self.updated_at = now_iso();
@@ -2918,6 +2930,9 @@ pub struct LastCycleDispatch {
 pub struct Queue {
     pub(crate) on_progress: Option<ProgressHook>,
     path: String,
+    pub(crate) staged_comparison: Option<crate::filing_diff::Record>,
+    // Queue snapshots advance even when their display sidecar could not be written.
+    comparisons_dirty: bool,
     /// The target file's mtime as loaded: the optimistic-concurrency stamp for
     /// the heartbeat's guarded save (`save_if_unmodified`). `None` when the
     /// file did not exist at load. Kept in step by `load` and by a successful
@@ -3233,6 +3248,8 @@ impl Queue {
         Queue {
             on_progress: None,
             path: path.to_string(),
+            staged_comparison: None,
+            comparisons_dirty: false,
             loaded_mtime: None,
             loaded_hash: None,
             loaded_entries: std::collections::HashMap::new(),
@@ -3350,6 +3367,23 @@ impl Queue {
         // drop the rest, so the file converges to one entry per work
         // item on the next save.
         self.entries = compact(store.entries);
+        self.staged_comparison = None;
+        self.comparisons_dirty |= crate::filing_diff::restore(&self.path, text, &mut self.entries);
+        if self.comparisons_dirty {
+            // A reload between retries must not lose the only copy of a pending patch.
+            for old in self.loaded_entries.values() {
+                let Some(record) = &old.comparison else {
+                    continue;
+                };
+                if self.entries.iter().any(|e| {
+                    e.comparison.is_none()
+                        && e.comparison_id == old.comparison_id
+                        && record.matches(e)
+                }) {
+                    crate::filing_diff::publish(&mut self.entries, (**record).clone());
+                }
+            }
+        }
         // Migrate lock-carried action intents (older files): the
         // intent moved onto the entry, but an old file's lock may
         // still carry one — a crashed mid-filing entry's guard.
@@ -3508,6 +3542,7 @@ impl Queue {
             );
             return Ok((false, None));
         }
+        self.comparisons_dirty |= disk.comparisons_dirty;
         let mut merged = false;
         // One clock reading for the whole merge: staleness is
         // judged at the same instant for every entry and record.
@@ -3831,6 +3866,15 @@ impl Queue {
         adopted = adopted || lock_adopted;
         let mut merged_entry: QueueEntry = serde_json::from_value(merged_v)
             .map_err(|e| QueueError(format!("cannot deserialize merged queue entry: {e}")))?;
+        // The serialized merge carries the digest, never the display bytes.
+        merged_entry.comparison = [&*entry, disk]
+            .into_iter()
+            .filter_map(|candidate| candidate.comparison.as_ref())
+            .find(|record| {
+                record.matches(&merged_entry)
+                    && merged_entry.comparison_id.as_ref() == Some(&record.id())
+            })
+            .cloned();
         merged_entry.events = journal;
         merged_entry.lock = merged_lock;
         if adopted {
@@ -4005,6 +4049,11 @@ impl Queue {
         // overwritten by the blind rename below (see
         // `merge_disk_changes`).
         let (_, disk) = self.merge_disk_state()?;
+        let comparisons = crate::filing_diff::cache_update(
+            &mut self.entries,
+            self.loaded_entries.values(),
+            self.comparisons_dirty,
+        );
         let text = self.serialize_for_save()?;
 
         // Compare the final bytes under the guard, including pruning and migrations.
@@ -4012,7 +4061,19 @@ impl Queue {
         if disk.as_deref() != Some(text.as_str())
             || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
         {
+            if comparisons {
+                crate::filing_diff::stage(
+                    &self.path,
+                    disk.as_deref().map(str::as_bytes),
+                    &text,
+                    &mut self.entries,
+                );
+            }
             write(Path::new(&self.path), &text).map_err(QueueError)?;
+        }
+        if comparisons {
+            self.comparisons_dirty =
+                !crate::filing_diff::store(&self.path, &text, &mut self.entries);
         }
 
         // Even an identical file may contain a CLI edit just adopted above.
@@ -4098,16 +4159,31 @@ impl Queue {
         // `save`): the guarded save writes the delivered
         // markers, not the pending ones.
         self.promote_delivered_notifications();
+        let comparisons = crate::filing_diff::cache_update(
+            &mut self.entries,
+            self.loaded_entries.values(),
+            self.comparisons_dirty,
+        );
         let text = self.serialize_for_save()?;
-        let written = crate::atomic::atomic_write_if_unchanged(
+        let written = crate::atomic::atomic_write_if_unchanged_with_hooks(
             Path::new(&self.path),
             &text,
             self.loaded_mtime,
             self.loaded_hash,
             None,
+            crate::atomic::guard_lock,
+            |current| {
+                if comparisons {
+                    crate::filing_diff::stage(&self.path, current, &text, &mut self.entries);
+                }
+            },
         )
         .map_err(QueueError)?;
         if written {
+            if comparisons {
+                self.comparisons_dirty =
+                    !crate::filing_diff::store_if_current(&self.path, &text, &mut self.entries);
+            }
             self.loaded_mtime = std::fs::metadata(&self.path)
                 .and_then(|m| m.modified())
                 .ok();
@@ -5784,6 +5860,13 @@ impl Queue {
         entry.status = "pending".to_string();
         entry.lock = None;
         entry.updated_at = now_iso();
+        if fresh_filing {
+            entry.comparison_id = None;
+            entry.comparison = None;
+            if let Some(record) = self.staged_comparison.take_if(|r| r.matches(entry)) {
+                crate::filing_diff::publish(&mut self.entries, record);
+            }
+        }
         Ok(())
     }
 
@@ -8880,7 +8963,7 @@ impl Queue {
         self.pool_stamps.iter().find(|s| s.key == key)
     }
 
-    /// Record a gate run on the entry for `package` and, when the
+    /// Record a gate run on the unlabeled entry for `package` and, when the
     /// run is GREEN, bind the build and review sub-records for the
     /// stamped tree: the build kind is `obs` (the executor's OBS
     /// build of the branch tree was green) and the review is the
@@ -8903,10 +8986,26 @@ impl Queue {
         review_sha256: &str,
         dry_run: &DryRun,
     ) -> GateRecord {
+        self.stamp_gate_run_for(package, "", files, run, review_sha256, dry_run)
+    }
+
+    pub(crate) fn stamp_gate_run_for(
+        &mut self,
+        package: &str,
+        instance: &str,
+        files: BTreeMap<String, String>,
+        run: &GateRun,
+        review_sha256: &str,
+        dry_run: &DryRun,
+    ) -> GateRecord {
         if !dry_run.allow(&format!("record gate run for {package}")) {
             return GateRecord::LeftUntouched;
         }
-        let Some(entry) = self.entries.iter_mut().find(|e| e.package == package) else {
+        let Some(entry) = self
+            .entries
+            .iter_mut()
+            .find(|e| e.matches_identity(package, instance))
+        else {
             return GateRecord::LeftUntouched;
         };
         let record = record_gate_run(entry, files, run);

@@ -3076,6 +3076,202 @@ mod tests {
     }
 
     #[test]
+    fn factory_comparison_follows_the_gated_filing_without_get_time_reads() {
+        use crate::webui::{get_for_test, QueueSnapshot};
+        use geectl::obs::{DirectoryListing, SourceFile};
+
+        struct Graded(String);
+        impl UpdateExecutor for Graded {
+            fn execute(
+                &self,
+                _: &UpdatePlan,
+                _: &dyn ObsGateway,
+                _: &DryRun,
+                _: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+                _: Option<&HandoffRecord>,
+                _: Option<&HandoffDecision>,
+            ) -> Result<Execution, String> {
+                Ok(Execution::Completed(
+                    CompletedSteps::all(),
+                    go_verdict(&self.0),
+                ))
+            }
+        }
+
+        for case in [
+            "public",
+            "private",
+            "denied",
+            "baseline",
+            "branch",
+            "generated.spec",
+            "generated.changes",
+        ] {
+            let mut gateway = crate::worker::factory_gateway();
+            gateway.default_alias = Some("obs".into());
+            if case == "private" {
+                gateway.obs_url = "https://private.invalid".into();
+            }
+            let mut gated = std::collections::BTreeMap::new();
+            for ((project, package, name), validated) in &gateway.source_file_by_key {
+                let branch = project.starts_with("home:");
+                let rev = if branch { "b" } else { "a" }.repeat(32);
+                let body = if case == "baseline" && !branch && name.ends_with(".spec") {
+                    "drifted private marker"
+                } else {
+                    validated.as_str()
+                };
+                let hash = format!("{:x}", md5::compute(body));
+                if branch {
+                    gated.insert(name.clone(), hash.clone());
+                }
+                let listing = gateway
+                    .display_listings
+                    .entry((project.clone(), package.clone()))
+                    .or_insert_with(|| DirectoryListing {
+                        entries: vec![],
+                        linkinfo: None,
+                        link_error: None,
+                        serviceinfo: None,
+                        srcmd5: Some(rev.clone()),
+                    });
+                listing.entries.push(SourceFile {
+                    name: name.clone(),
+                    md5: Some(hash),
+                    size: Some(body.len() as u64),
+                    mtime: None,
+                });
+                if case != "denied" {
+                    gateway.public_files.insert(
+                        format!("https://api.opensuse.org/public/source/{project}/{package}/{name}?rev={rev}"),
+                        body.as_bytes().to_vec(),
+                    );
+                }
+                if branch
+                    && name.ends_with(".spec")
+                    && (case == "branch" || case.starts_with("generated"))
+                {
+                    listing.entries.push(SourceFile {
+                        name: if case == "branch" {
+                            "unexpected.tar".into()
+                        } else {
+                            format!("_service:generate:{case}")
+                        },
+                        md5: Some("c".repeat(32)),
+                        size: Some(0),
+                        mtime: None,
+                    });
+                }
+            }
+            let tree = QueueEntry::gate_tree_key(&gated);
+            gateway.source_files = Ok(gated);
+            let executor = Graded(tree.clone());
+            let dry = DryRun::new(false);
+            let dir = crate::test_support::test_tempdir().unwrap();
+            let path = dir.path().join("queue");
+            let mut queue = Queue::open(path.to_str().unwrap()).unwrap();
+            if case == "public" {
+                let mut other = entry("foo", UpdateKind::Routine);
+                other.instance = "other".into();
+                queue.add(other, DedupChecks::none(), &dry).unwrap();
+                queue
+                    .set_status_for("foo", "other", "blocked", &dry)
+                    .unwrap();
+            }
+            let mut item = entry("foo", UpdateKind::Routine);
+            item.instance = "obs".into();
+            queue.add(item, DedupChecks::none(), &dry).unwrap();
+            queue.save(&dry).unwrap();
+            let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", &dry);
+            let report = Dispatcher::new(&worker, &config(1, None), &dry, true, &allow_gate())
+                .dispatch(&mut queue, None)
+                .unwrap();
+            let item = queue.find_for("foo", "obs").unwrap();
+            if case == "public" {
+                let other = queue.find_for("foo", "other").unwrap();
+                assert!(other.gate_stamp.is_none());
+                assert!(other.comparison_id.is_none());
+            }
+            assert!(item.testing, "{case}: {report:?}");
+            assert_eq!(item.pending_filing.as_ref().unwrap().tree, tree);
+            assert_eq!(item.gate_stamp.as_ref().unwrap().tree, tree);
+            let snapshot = QueueSnapshot::from_queue_at(&queue, 1_800_000_000);
+            let calls = gateway.display_calls.get();
+            assert_eq!(
+                calls,
+                match case {
+                    "private" => 0,
+                    "denied" => 3,
+                    "baseline" => 4,
+                    _ => 6,
+                },
+                "{case}"
+            );
+            for _ in 0..2 {
+                let html = get_for_test("/item?kind=updater&package=foo&instance=obs", &snapshot);
+                let api =
+                    get_for_test("/api/item?kind=updater&package=foo&instance=obs", &snapshot);
+                let json: serde_json::Value = serde_json::from_str(&api).unwrap();
+                let diff = &json["comparison"];
+                if case == "public" {
+                    assert_eq!(diff["tree"], tree, "{diff}");
+                    assert_eq!(diff["baseline"], "a".repeat(32));
+                    assert_eq!(diff["revision"], "b".repeat(32));
+                    for line in [
+                        "-Version:        1.9",
+                        "+Version:        2.0",
+                        "+- Update to version 2.0.",
+                    ] {
+                        assert!(diff["patch"].as_str().unwrap().contains(line), "{diff}");
+                        assert!(html.contains(line));
+                    }
+                } else {
+                    assert_eq!(diff["status"], "unavailable", "{case}");
+                    let reason = diff["reason"].as_str().unwrap();
+                    assert!(html.contains(reason));
+                    if case.starts_with("generated") {
+                        assert!(reason.contains("Generated"));
+                    }
+                    assert!(!html.contains("No spec or changelog edits"));
+                    assert!(diff.get("patch").is_none());
+                    let cache = fs::read_to_string(dir.path().join("queue.comparisons")).unwrap();
+                    for value in [&html, &api, &cache] {
+                        assert!(!value.contains("drifted private marker"));
+                        assert!(!value.contains("Version:        1.9"));
+                    }
+                }
+            }
+            assert_eq!(gateway.display_calls.get(), calls, "{case}");
+            let cache = dir.path().join("queue.comparisons");
+            if case == "public" {
+                assert!(fs::read_to_string(&cache)
+                    .unwrap()
+                    .contains("Version:        1.9"));
+                queue
+                    .set_status_for("foo", "obs", "escalated", &dry)
+                    .unwrap();
+                let mut next = entry("foo", UpdateKind::Routine);
+                next.instance = "obs".into();
+                next.upstream_version = "3.0".into();
+                queue.add(next, DedupChecks::none(), &dry).unwrap().unwrap();
+                queue.save(&dry).unwrap();
+            } else {
+                assert!(queue.clear_pending_filing_for("foo", "obs", &dry));
+                assert!(matches!(
+                    queue.save_if_unmodified(&dry).unwrap(),
+                    crate::queue::GuardedSave::Written
+                ));
+            }
+            assert_eq!(fs::read_to_string(cache).unwrap(), "[]", "{case}");
+            assert!(queue
+                .find_for("foo", "obs")
+                .unwrap()
+                .comparison_id
+                .is_none());
+        }
+    }
+
+    #[test]
     fn dispatch_dry_run_plans_and_changes_nothing() {
         let path = tmp_path();
         let mut queue = Queue::open(&path).unwrap();
