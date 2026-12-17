@@ -192,7 +192,11 @@ everything; the login is never written into the error. A failed
 git read does not fail the run: it is recorded as a partial
 failure (one stderr line, and the coverage degrades to
 `partial` with the git-maintainership source lost) while the
-OBS packages still resolve. A maintainer with no maintained
+OBS packages still resolve. The git leg reads through the same
+named Gitea instance as the poll (`maintenance_gitea_host`):
+the named pool host when set, else the one buildable
+instance — the CLI and the daemon never read through
+different instances. A maintainer with no maintained
 packages in Factory is a genuine empty scope. Packages whose
 meta read 404s are skipped, one stderr line each — a vanished
 package is visible, never silently missing from the scope.

@@ -333,7 +333,23 @@ fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: 
 }
 
 /// Choose the Gitea client for the maintenance Gitea arm from an
-/// instance scan: the pool host named in config when it is set and
+/// The outcome of selecting the Gitea client the maintainer scope
+/// and the maintenance arm read through: the client with its
+/// instance alias, or None with the reason the selection failed.
+/// The reason tells a configuration error (a named pool host that
+/// matches nothing, an unusable token, a client that would not
+/// build, several buildable instances with no name) from a missing
+/// token (`error` None — no Gitea credentials anywhere, so the
+/// caller reports the no-token wording instead). The CLI
+/// `--maintainer` path selects the same way (see
+/// [`maintenance_gitea_client`]).
+pub struct MaintenanceGiteaSelection<'a> {
+    pub client: Option<(String, geectl::gitea::GiteaClient<'a>)>,
+    pub error: Option<String>,
+}
+
+/// The Gitea client for the maintenance arm, from the instance
+/// scan: the pool host named in config when it is set and
 /// buildable (matched case-insensitively: a miscased name still
 /// selects the instance, since config validation only rejects
 /// whitespace), else the one instance whose Gitea client builds.
@@ -349,15 +365,34 @@ fn record_coverage_states(queue: &mut Queue, coverage: &WatchCoverage, dry_run: 
 /// pool host whose client does not build is None the same way,
 /// with the name in the log. Returns the instance alias with the
 /// client: the down-skip matches Gitea-routed entries against it.
+/// The `error` tells a configuration error from a missing token
+/// (see [`MaintenanceGiteaSelection`]).
 fn select_maintenance_gitea_client<'a>(
     scan: &InstanceScan,
     geectl_http: &'a dyn geectl::http::HttpClient,
     pool_host: Option<&str>,
-) -> Option<(String, geectl::gitea::GiteaClient<'a>)> {
+) -> MaintenanceGiteaSelection<'a> {
+    let none = |error: Option<String>| MaintenanceGiteaSelection {
+        client: None,
+        error,
+    };
     let mut buildable: Vec<(&Instance, geectl::gitea::GiteaClient<'a>)> = Vec::new();
     let mut failed = 0usize;
+    let mut named_build_error: Option<String> = None;
+    let mut unusable_tokens: Vec<String> = Vec::new();
     for instance in &scan.instances {
         if instance.gitea_credentials.is_none() {
+            // A token that failed to resolve is a configuration
+            // failure, not a missing token: keep its reason, so
+            // the no-buildable fall-through below reports it
+            // instead of reading as no token at all.
+            if let Some(error) = &instance.gitea_error {
+                unusable_tokens.push(format!(
+                    "Gitea token unusable for {}: {}",
+                    strip_newlines(&instance.alias),
+                    strip_newlines(error)
+                ));
+            }
             continue;
         }
         let clients = instance_clients(geectl_http, instance);
@@ -365,6 +400,9 @@ fn select_maintenance_gitea_client<'a>(
             Some(gitea) => buildable.push((instance, gitea)),
             None => {
                 failed += 1;
+                if pool_host.is_some_and(|name| instance.alias.eq_ignore_ascii_case(name)) {
+                    named_build_error = clients.gitea_error.as_deref().map(strip_newlines);
+                }
                 eprintln!(
                     "maintenance Gitea client: instance {} ({}) carries Gitea credentials but no client could be built{}",
                     strip_newlines(&instance.alias),
@@ -388,36 +426,107 @@ fn select_maintenance_gitea_client<'a>(
                 strip_newlines(&instance.alias),
                 strip_newlines(&instance.url)
             );
-            return Some((instance.alias.clone(), gitea));
+            return MaintenanceGiteaSelection {
+                client: Some((instance.alias.clone(), gitea)),
+                error: None,
+            };
         }
-        match scan.instances.iter().find(|instance| instance.alias.eq_ignore_ascii_case(name)) {
-            None => eprintln!(
-                "maintenance Gitea client: pool host {} matches no configured instance; the maintenance Gitea arm is unavailable",
-                strip_newlines(name)
-            ),
-            Some(instance) if instance.gitea_credentials.is_none() => eprintln!(
-                "maintenance Gitea client: pool host {} ({}) carries no Gitea credentials; the maintenance Gitea arm is unavailable",
-                strip_newlines(&instance.alias),
-                strip_newlines(&instance.url)
-            ),
-            Some(instance) => eprintln!(
-                "maintenance Gitea client: pool host {} ({}) carries Gitea credentials but no client could be built; the maintenance Gitea arm is unavailable",
-                strip_newlines(&instance.alias),
-                strip_newlines(&instance.url)
-            ),
-        }
-        return None;
+        let error = match scan
+            .instances
+            .iter()
+            .find(|instance| instance.alias.eq_ignore_ascii_case(name))
+        {
+            None => {
+                // An unscannable instance is still configured: a
+                // pool host naming one carries its diagnostic
+                // instead of reading as an unknown host.
+                if let Some((alias, reason)) = scan
+                    .unscannable
+                    .iter()
+                    .find(|(alias, _)| alias.eq_ignore_ascii_case(name))
+                {
+                    let reason = format!(
+                        "instance {} unscannable: {}",
+                        strip_newlines(alias),
+                        strip_newlines(reason)
+                    );
+                    eprintln!(
+                        "maintenance Gitea client: pool host {} is unscannable: {reason}; the maintenance Gitea arm is unavailable",
+                        strip_newlines(name)
+                    );
+                    Some(reason)
+                } else {
+                    eprintln!(
+                        "maintenance Gitea client: pool host {} matches no configured instance; the maintenance Gitea arm is unavailable",
+                        strip_newlines(name)
+                    );
+                    Some(format!("pool host {name} matches no configured instance"))
+                }
+            }
+            Some(instance) if instance.gitea_credentials.is_none() => {
+                eprintln!(
+                    "maintenance Gitea client: pool host {} ({}) carries no Gitea credentials; the maintenance Gitea arm is unavailable",
+                    strip_newlines(&instance.alias),
+                    strip_newlines(&instance.url)
+                );
+                // A misconfigured token is a configuration error,
+                // not a missing one: the enumeration kept the
+                // reason on the instance, so the leg-level failure
+                // names it instead of reading as no token.
+                instance.gitea_error.as_ref().map(|e| {
+                    format!(
+                        "Gitea token unusable for pool host {}: {}",
+                        strip_newlines(&instance.alias),
+                        strip_newlines(e)
+                    )
+                })
+            }
+            Some(instance) => {
+                eprintln!(
+                    "maintenance Gitea client: pool host {} ({}) carries Gitea credentials but no client could be built; the maintenance Gitea arm is unavailable",
+                    strip_newlines(&instance.alias),
+                    strip_newlines(&instance.url)
+                );
+                Some(
+                    named_build_error
+                        .unwrap_or_else(|| "Gitea client could not be built".to_string()),
+                )
+            }
+        };
+        return none(error);
     }
     match buildable.len() {
         0 => {
-            if failed > 0 {
+            // An unscannable instance is still configured: its
+            // diagnostic is a configuration error, not a missing
+            // token — a Gitea-only instance with an unusable token
+            // and no OBS credentials lands there, and this
+            // fall-through would otherwise report a missing token.
+            // The reasons are sanitized before they are logged or
+            // carried, like the status view does for the same data.
+            let mut reasons = unusable_tokens;
+            reasons.extend(scan.unscannable.iter().map(|(alias, reason)| {
+                format!(
+                    "instance {} unscannable: {}",
+                    strip_newlines(alias),
+                    strip_newlines(reason)
+                )
+            }));
+            if failed > 0 || !reasons.is_empty() {
+                if failed > 0 {
+                    reasons.push(format!(
+                        "{failed} Gitea instance(s) failed to build a client"
+                    ));
+                }
+                let error = reasons.join("; ");
                 eprintln!(
-                    "maintenance Gitea client: all {failed} Gitea instance(s) failed to build a client; the maintenance Gitea arm is unavailable"
+                    "maintenance Gitea client: {error}; the maintenance Gitea arm is unavailable"
                 );
+                none(Some(error))
             } else {
                 eprintln!("maintenance Gitea client: no Gitea instance configured; the maintenance Gitea arm is unavailable");
+                none(None)
             }
-            None
         }
         1 => {
             let (instance, gitea) = buildable
@@ -429,7 +538,10 @@ fn select_maintenance_gitea_client<'a>(
                 strip_newlines(&instance.alias),
                 strip_newlines(&instance.url)
             );
-            Some((instance.alias.clone(), gitea))
+            MaintenanceGiteaSelection {
+                client: Some((instance.alias.clone(), gitea)),
+                error: None,
+            }
         }
         n => {
             eprintln!(
@@ -444,27 +556,36 @@ fn select_maintenance_gitea_client<'a>(
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            None
+            none(Some(format!(
+                "{n} Gitea instances are buildable; refusing to pick one — set maintenance_gitea_host to name the pool host"
+            )))
         }
     }
 }
 
-/// The Gitea client for the maintenance Gitea arm: from the same
-/// instance scan the review queue uses (see
-/// [`select_maintenance_gitea_client`]), for the pool host named
-/// in config (`None` when it is unset). Returns the instance alias
-/// with the client, for the down-skip's Gitea match. None
-/// when the scan fails — the gateway then stays OBS-only and the
-/// Gitea arm fails closed.
-fn maintenance_gitea_client<'a>(
+/// The Gitea client for the maintenance Gitea arm — and for the
+/// CLI `--maintainer` scope, which selects the same way (see
+/// [`select_maintenance_gitea_client`]): from the same instance
+/// scan the review queue uses, for the pool host named in config
+/// (`None` when it is unset). Returns the instance alias with the
+/// client, for the down-skip's Gitea match, plus the reason the
+/// selection failed when there is none — so a configuration error
+/// reads as one, not as a missing token. None when the scan fails
+/// — the gateway then stays OBS-only and the Gitea arm fails
+/// closed.
+pub fn maintenance_gitea_client<'a>(
     geectl_http: &'a dyn geectl::http::HttpClient,
     pool_host: Option<&str>,
-) -> Option<(String, geectl::gitea::GiteaClient<'a>)> {
+) -> MaintenanceGiteaSelection<'a> {
     let scan = match enumerate_instances() {
         Ok(scan) => scan,
         Err(e) => {
-            eprintln!("maintenance Gitea client: cannot enumerate geectl instances: {e}");
-            return None;
+            let error = format!("cannot enumerate geectl instances: {e}");
+            eprintln!("maintenance Gitea client: {error}");
+            return MaintenanceGiteaSelection {
+                client: None,
+                error: Some(error),
+            };
         }
     };
     select_maintenance_gitea_client(&scan, geectl_http, pool_host)
@@ -2588,11 +2709,14 @@ pub fn run_pipeline_once(
     // "" matches nothing.
     let pool_host = (!config.maintenance_gitea_host.is_empty())
         .then_some(config.maintenance_gitea_host.as_str());
-    let (maintenance_gitea_alias, gitea_client) =
-        match maintenance_gitea_client(geectl_http, pool_host) {
-            Some((alias, client)) => (Some(alias), Some(client)),
-            None => (None, None),
-        };
+    let MaintenanceGiteaSelection {
+        client,
+        error: gitea_error,
+    } = maintenance_gitea_client(geectl_http, pool_host);
+    let (maintenance_gitea_alias, gitea_client) = match client {
+        Some((alias, client)) => (Some(alias), Some(client)),
+        None => (None, None),
+    };
     let gitea_url = gitea_client
         .as_ref()
         .map(|c| c.base_url().to_string())
@@ -2605,6 +2729,7 @@ pub fn run_pipeline_once(
         factory,
         obs,
         gitea_client.as_ref(),
+        gitea_error.as_deref(),
         config,
         packages,
     )?;
@@ -2653,7 +2778,7 @@ pub fn run_pipeline_once(
                     }
                 };
                 let candidates: Vec<&str> = all.iter().map(|s| s.as_str()).collect();
-                let in_scope = poll_in_scope(&candidates, config, maintained.as_ref());
+                let in_scope = poll_in_scope(&candidates, config, maintained);
                 watcher.check_packages(&in_scope, &config.package_overrides)
             }
         }
@@ -2860,7 +2985,11 @@ pub fn run_pipeline_once(
                 report.unresolved
             );
             for (alias, reason) in &report.unscannable {
-                eprintln!("review queue: instance {alias} unscannable: {reason}");
+                eprintln!(
+                    "review queue: instance {} unscannable: {}",
+                    strip_newlines(alias),
+                    strip_newlines(reason)
+                );
             }
             for instance in &report.instances {
                 if let Some(error) = &instance.error {
@@ -6217,11 +6346,15 @@ struct PollMaintainedScope {
 /// The Factory list the scope fetched is returned so the
 /// candidate build reuses it — one Factory read per pass.
 /// `gitea` None (no Gitea client) records one leg-level git
-/// failure the same way.
+/// failure the same way. Pass the client-build error as
+/// `gitea_error` when the caller could not build a client, so
+/// the failure names the build error instead of the missing
+/// token — the same threading as the CLI `--maintainer` path.
 fn resolve_poll_maintained_packages_for_obs(
     factory: &FactoryClient<'_>,
     obs: &geectl::obs::ObsClient<'_>,
     gitea: Option<&geectl::gitea::GiteaClient<'_>>,
+    gitea_error: Option<&str>,
     config: &Config,
     packages: Option<&[String]>,
 ) -> Result<PollMaintainedScope, String> {
@@ -6238,17 +6371,21 @@ fn resolve_poll_maintained_packages_for_obs(
     // `crate::feed::resolve_maintainer_scope`). A failed OBS
     // lookup maps to the static failure; a failed Factory list
     // passes through (it names no login).
-    // The daemon path wires the client at startup and carries
-    // no build error here: a genuinely absent client keeps the
+    // The selection's build error rides as `gitea_error`: a
+    // configured token whose client failed to build is a
+    // configuration error, not a missing token — the leg-level
+    // failure names it. A genuinely absent client keeps the
     // no-token wording.
-    let (scope, all) = crate::feed::resolve_maintainer_scope(factory, obs, gitea, None, &login)
-        .map_err(|e| {
-            if e == "maintainer scope lookup failed" {
-                MAINTAINED_PACKAGES_LOOKUP_FAILED.to_string()
-            } else {
-                e
-            }
-        })?;
+    let (scope, all) =
+        crate::feed::resolve_maintainer_scope(factory, obs, gitea, gitea_error, &login).map_err(
+            |e| {
+                if e == "maintainer scope lookup failed" {
+                    MAINTAINED_PACKAGES_LOOKUP_FAILED.to_string()
+                } else {
+                    e
+                }
+            },
+        )?;
     Ok(PollMaintainedScope {
         maintained: Some(scope.packages.into_iter().collect()),
         git_failures: scope.git_failures,
@@ -10915,8 +11052,9 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        let (alias, client) = select_maintenance_gitea_client(&scan, &http, None)
-            .expect("one buildable Gitea instance");
+        let selection = select_maintenance_gitea_client(&scan, &http, None);
+        assert!(selection.error.is_none(), "error: {:?}", selection.error);
+        let (alias, client) = selection.client.expect("one buildable Gitea instance");
         assert_eq!(alias, "default");
         assert_eq!(client.base_url(), "https://src.opensuse.org");
     }
@@ -10928,7 +11066,12 @@ mod discovery_tests {
             instances: vec![obs_only_instance("default", "https://api.opensuse.org")],
             unscannable: Vec::new(),
         };
-        assert!(select_maintenance_gitea_client(&scan, &http, None).is_none());
+        let selection = select_maintenance_gitea_client(&scan, &http, None);
+        assert!(selection.client.is_none());
+        // No Gitea instance at all is a missing token, not a
+        // configuration error: the leg reports the no-token
+        // wording.
+        assert!(selection.error.is_none());
     }
 
     #[test]
@@ -10944,7 +11087,18 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        assert!(select_maintenance_gitea_client(&scan, &http, None).is_none());
+        let selection = select_maintenance_gitea_client(&scan, &http, None);
+        assert!(selection.client.is_none());
+        // Several buildable instances with no name is a
+        // configuration error: the leg names the refusal.
+        assert!(
+            selection
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("maintenance_gitea_host")),
+            "error: {:?}",
+            selection.error
+        );
     }
 
     #[test]
@@ -10959,8 +11113,9 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        let (alias, client) = select_maintenance_gitea_client(&scan, &http, Some("other"))
-            .expect("named pool host is buildable");
+        let selection = select_maintenance_gitea_client(&scan, &http, Some("other"));
+        assert!(selection.error.is_none(), "error: {:?}", selection.error);
+        let (alias, client) = selection.client.expect("named pool host is buildable");
         assert_eq!(alias, "other");
         assert_eq!(client.base_url(), "https://gitea.example.com");
     }
@@ -10978,7 +11133,10 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        let (alias, client) = select_maintenance_gitea_client(&scan, &http, Some("OTHER"))
+        let selection = select_maintenance_gitea_client(&scan, &http, Some("OTHER"));
+        assert!(selection.error.is_none(), "error: {:?}", selection.error);
+        let (alias, client) = selection
+            .client
             .expect("miscased pool host still matches the instance");
         assert_eq!(alias, "other");
         assert_eq!(client.base_url(), "https://gitea.example.com");
@@ -10997,7 +11155,11 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        assert!(select_maintenance_gitea_client(&scan, &http, Some("pool")).is_none());
+        let selection = select_maintenance_gitea_client(&scan, &http, Some("pool"));
+        assert!(selection.client.is_none());
+        // The named instance carries no token: a missing token,
+        // not a configuration error.
+        assert!(selection.error.is_none());
     }
 
     #[test]
@@ -11009,7 +11171,16 @@ mod discovery_tests {
             instances: vec![gitea_instance("other", "https://gitea.example.com")],
             unscannable: Vec::new(),
         };
-        assert!(select_maintenance_gitea_client(&scan, &http, Some("missing")).is_none());
+        let selection = select_maintenance_gitea_client(&scan, &http, Some("missing"));
+        assert!(selection.client.is_none());
+        assert!(
+            selection
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("matches no configured instance")),
+            "error: {:?}",
+            selection.error
+        );
     }
 
     #[test]
@@ -11025,7 +11196,251 @@ mod discovery_tests {
             ],
             unscannable: Vec::new(),
         };
-        assert!(select_maintenance_gitea_client(&scan, &http, Some("bad")).is_none());
+        let selection = select_maintenance_gitea_client(&scan, &http, Some("bad"));
+        assert!(selection.client.is_none());
+        // A client that would not build is a configuration
+        // error, not a missing token.
+        assert!(
+            selection.error.is_some(),
+            "a build failure must carry its reason"
+        );
+    }
+
+    #[test]
+    fn maintenance_gitea_client_names_an_unusable_token_on_the_named_pool_host() {
+        // The pool host names an instance whose Gitea token is
+        // misconfigured: the selection refuses, and the reason
+        // names the token problem instead of reading as no token.
+        let http = FakeHttpClient::new();
+        let mut broken = gitea_instance("bad", "https://gitea.example.com");
+        broken.gitea_credentials = None;
+        broken.gitea_error = Some("token file unreadable".to_string());
+        let scan = InstanceScan {
+            instances: vec![broken, gitea_instance("other", "https://other.example.com")],
+            unscannable: Vec::new(),
+        };
+        let selection = select_maintenance_gitea_client(&scan, &http, Some("bad"));
+        assert!(selection.client.is_none());
+        assert!(
+            selection
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("token file unreadable")),
+            "error: {:?}",
+            selection.error
+        );
+    }
+
+    #[test]
+    fn maintenance_gitea_client_names_failed_builds_without_a_pool_host() {
+        // No pool host named and the only Gitea instance would
+        // not build: a configuration error, not a missing token.
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![gitea_instance("bad", "not-a-url")],
+            unscannable: Vec::new(),
+        };
+        let selection = select_maintenance_gitea_client(&scan, &http, None);
+        assert!(selection.client.is_none());
+        assert!(
+            selection
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("failed to build a client")),
+            "error: {:?}",
+            selection.error
+        );
+    }
+
+    #[test]
+    fn maintenance_gitea_client_names_an_unusable_token_without_a_pool_host() {
+        // No pool host named and the sole Gitea instance's token
+        // is unusable: a configuration error, not a missing
+        // token. No repository lookup runs here.
+        let http = FakeHttpClient::new();
+        let mut broken = gitea_instance("bad", "https://gitea.example.com");
+        broken.gitea_credentials = None;
+        broken.gitea_error = Some("token file unreadable".to_string());
+        let scan = InstanceScan {
+            instances: vec![broken],
+            unscannable: Vec::new(),
+        };
+        let selection = select_maintenance_gitea_client(&scan, &http, None);
+        assert!(selection.client.is_none());
+        assert!(
+            selection
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("token file unreadable")),
+            "error: {:?}",
+            selection.error
+        );
+    }
+
+    #[test]
+    fn maintenance_gitea_client_names_an_unusable_token_on_the_sole_named_pool_host() {
+        // The pool host names the sole instance and its token is
+        // unusable: the named path preserves the reason too. No
+        // repository lookup runs here.
+        let http = FakeHttpClient::new();
+        let mut broken = gitea_instance("bad", "https://gitea.example.com");
+        broken.gitea_credentials = None;
+        broken.gitea_error = Some("token file unreadable".to_string());
+        let scan = InstanceScan {
+            instances: vec![broken],
+            unscannable: Vec::new(),
+        };
+        let selection = select_maintenance_gitea_client(&scan, &http, Some("bad"));
+        assert!(selection.client.is_none());
+        assert!(
+            selection
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("token file unreadable")),
+            "error: {:?}",
+            selection.error
+        );
+    }
+
+    #[test]
+    fn maintenance_gitea_client_preserves_unscannable_token_reason() {
+        // A Gitea-only instance with an unusable token and no OBS
+        // credentials lands in scan.unscannable, not
+        // scan.instances — the selection must still carry its
+        // diagnostic instead of reporting a missing token.
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![obs_only_instance("default", "https://api.opensuse.org")],
+            unscannable: vec![(
+                "gitea-only".to_string(),
+                "Gitea token unusable: token file unreadable".to_string(),
+            )],
+        };
+        let selection = select_maintenance_gitea_client(&scan, &http, None);
+        assert!(selection.client.is_none());
+        assert!(
+            selection
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Gitea token unusable")),
+            "error: {:?}",
+            selection.error
+        );
+    }
+
+    #[test]
+    fn maintenance_gitea_client_preserves_unscannable_reason_from_enumeration() {
+        // The actual enumeration path: a Gitea-only instance
+        // whose token is unusable and which carries no OBS
+        // credentials lands in scan.unscannable — the selection
+        // carries that diagnostic through, not a missing token.
+        let http = FakeHttpClient::new();
+        let file_config = geectl::config::Config {
+            instances: vec![(
+                "gitea-only".to_string(),
+                "https://src.opensuse.org".to_string(),
+            )],
+            ..geectl::config::Config::default()
+        };
+        let scan = crate::review_queue::enumerate_instances_with(
+            &file_config,
+            "https://api.opensuse.org",
+            "https://src.opensuse.org",
+            &|_| Ok(Credentials::None),
+            &|_| {
+                Err(GeectlError::new(
+                    ErrorKind::ConfigError,
+                    "token file unreadable".to_string(),
+                ))
+            },
+        );
+        assert!(
+            scan.unscannable
+                .iter()
+                .any(|(_, reason)| reason.contains("Gitea token unusable")),
+            "scan: {scan:?}"
+        );
+        let selection = select_maintenance_gitea_client(&scan, &http, None);
+        assert!(selection.client.is_none());
+        assert!(
+            selection
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Gitea token unusable")),
+            "error: {:?}",
+            selection.error
+        );
+    }
+
+    #[test]
+    fn maintenance_gitea_client_reports_unscannable_pool_host_reason() {
+        // The pool host names an unscannable instance: the
+        // selection carries its diagnostic instead of reading as
+        // an unknown host.
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![gitea_instance("other", "https://gitea.example.com")],
+            unscannable: vec![(
+                "pool".to_string(),
+                "Gitea token unusable: token file unreadable".to_string(),
+            )],
+        };
+        let selection = select_maintenance_gitea_client(&scan, &http, Some("pool"));
+        assert!(selection.client.is_none());
+        assert!(
+            selection
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("Gitea token unusable")),
+            "error: {:?}",
+            selection.error
+        );
+    }
+
+    #[test]
+    fn maintenance_gitea_client_reports_unscannable_instance_without_credentials() {
+        // The only configured instance is unscannable with no
+        // credentials anywhere: the diagnostic names the instance
+        // instead of reading as no Gitea instance configured.
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![],
+            unscannable: vec![(
+                "only".to_string(),
+                "no OBS credentials and no Gitea token configured for this instance".to_string(),
+            )],
+        };
+        let selection = select_maintenance_gitea_client(&scan, &http, None);
+        assert!(selection.client.is_none());
+        assert!(
+            selection.error.as_deref().is_some_and(|e| e
+                .contains("no OBS credentials and no Gitea token configured for this instance")),
+            "error: {:?}",
+            selection.error
+        );
+    }
+
+    #[test]
+    fn maintenance_gitea_client_sanitizes_unscannable_reason() {
+        // The carried diagnostic is sanitized before it is logged
+        // or returned: a reason carrying newlines must not inject
+        // extra log lines.
+        let http = FakeHttpClient::new();
+        let scan = InstanceScan {
+            instances: vec![],
+            unscannable: vec![(
+                "gitea-only\nINJECTED".to_string(),
+                "Gitea token unusable: bad\nINJECTED".to_string(),
+            )],
+        };
+        let selection = select_maintenance_gitea_client(&scan, &http, None);
+        assert!(selection.client.is_none());
+        let error = selection.error.expect("unscannable reason is carried");
+        assert!(!error.contains('\n'), "error: {error:?}");
+        assert!(
+            error.contains("Gitea token unusable: badINJECTED"),
+            "error: {error:?}"
+        );
     }
 
     #[test]
@@ -22931,8 +23346,9 @@ mod tests {
         let obs = crate::test_support::test_obs_client(&http);
         let factory = crate::factory::FactoryClient::new(&obs);
         let config = Config::default();
-        let err = resolve_poll_maintained_packages_for_obs(&factory, &obs, None, &config, None)
-            .unwrap_err();
+        let err =
+            resolve_poll_maintained_packages_for_obs(&factory, &obs, None, None, &config, None)
+                .unwrap_err();
         assert_eq!(err, MAINTAINED_PACKAGES_LOOKUP_FAILED);
     }
 
@@ -22980,13 +23396,72 @@ mod tests {
         )
         .unwrap();
         let config = Config::default();
-        let scope =
-            resolve_poll_maintained_packages_for_obs(&factory, &obs, Some(&gitea), &config, None)
-                .unwrap();
+        let scope = resolve_poll_maintained_packages_for_obs(
+            &factory,
+            &obs,
+            Some(&gitea),
+            None,
+            &config,
+            None,
+        )
+        .unwrap();
         assert!(scope.maintained.unwrap().is_empty());
         assert_eq!(scope.git_failures.len(), 1);
         assert_eq!(scope.git_failures[0].project, "devel:bar");
         assert_eq!(scope.factory_packages, Some(vec!["bar".to_string()]));
+    }
+
+    #[test]
+    fn poll_maintained_scope_for_obs_names_a_client_build_error_not_a_missing_token() {
+        // A configured token whose client failed to build is a
+        // configuration error: the leg-level failure names the
+        // build error instead of reading as "no Gitea token
+        // configured".
+        let http = crate::http::FakeHttpClient::new()
+            .with(
+                "https://api.opensuse.org/group",
+                "<directory></directory>",
+            )
+            .with(
+                "https://api.opensuse.org/search/package?match=person%2F%40userid%3D%27test%27&limit=1000&offset=0",
+                "<collection matches=\"0\"></collection>",
+            )
+            .with(
+                "https://api.opensuse.org/source/openSUSE:Factory",
+                "<directory><entry name=\"bar\"/></directory>",
+            );
+        let obs = crate::test_support::test_obs_client(&http);
+        let factory = crate::factory::FactoryClient::new(&obs);
+        let config = Config::default();
+        let scope = resolve_poll_maintained_packages_for_obs(
+            &factory,
+            &obs,
+            None,
+            Some("cannot build the Gitea client: bad base URL"),
+            &config,
+            None,
+        )
+        .unwrap();
+        assert!(scope.maintained.unwrap().is_empty());
+        assert_eq!(scope.git_failures.len(), 1);
+        assert_eq!(
+            scope.git_failures[0].project,
+            "git maintainership (no Gitea client)"
+        );
+        assert!(
+            scope.git_failures[0]
+                .error
+                .contains("cannot build the Gitea client"),
+            "failure must name the build error: {}",
+            scope.git_failures[0].error
+        );
+        assert!(
+            !scope.git_failures[0]
+                .error
+                .contains("no Gitea token configured"),
+            "a build error must not read as a missing token: {}",
+            scope.git_failures[0].error
+        );
     }
 
     #[test]
