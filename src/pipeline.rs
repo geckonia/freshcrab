@@ -7243,7 +7243,10 @@ impl GateSource for PipelineGateSource<'_, '_> {
 mod delta_watch_tests {
     use super::*;
     use crate::http::FakeHttpClient;
+    use crate::obs_gateway::ObsGateway;
+    use crate::queue::HandoffDecision;
     use crate::review_queue::{ReviewBinding, ReviewRecord};
+    use crate::worker::{CompletedSteps, Execution, OcrVerdict, UpdatePlan};
     use geectl::auth::Credentials;
     use std::collections::BTreeMap;
 
@@ -10133,6 +10136,220 @@ mod delta_watch_tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A gate source that lets everything through: the re-file
+    /// test drives the dispatcher for its skip and routing
+    /// decisions, not for the gate itself — the gate is covered
+    /// by the dispatcher's own tests.
+    struct AllowGate;
+
+    impl GateSource for AllowGate {
+        fn gate_input(
+            &self,
+            _queue: &Queue,
+            package: &str,
+            _entry: &QueueEntry,
+        ) -> Result<GateInput, GateError> {
+            Ok(GateInput {
+                package: package.to_string(),
+                devel_scmsync: Some(false),
+                ..GateInput::default()
+            })
+        }
+
+        fn build_results(&self, entry: &QueueEntry) -> Result<(BuildResults, String), GeectlError> {
+            // An empty matrix: the wait judge reads NoAnswer and
+            // the dispatcher proceeds.
+            Ok((
+                BuildResults {
+                    state: None,
+                    results: Vec::new(),
+                },
+                entry.package.clone(),
+            ))
+        }
+    }
+
+    /// The two-file tree the gate stamps read (mirrors the
+    /// dispatcher's own fixture).
+    fn gate_tree_files(package: &str) -> std::collections::BTreeMap<String, String> {
+        std::collections::BTreeMap::from([
+            (
+                format!("{package}.spec"),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+            (
+                format!("{package}.changes"),
+                "d41d8cd98f00b204e9800998ecf8427e".to_string(),
+            ),
+        ])
+    }
+
+    fn go_verdict(tree: &str) -> OcrVerdict {
+        OcrVerdict::go(
+            tree.to_string(),
+            "ocr-run-1".to_string(),
+            None,
+            "2026-12-09T17:30:00Z".to_string(),
+        )
+        .expect("a GO builds")
+    }
+
+    /// An executor that reports the update as completed: the
+    /// worker runs live to a filing without a real agent backend.
+    /// Mirrors the dispatcher's own `CompletedExecutor` — the
+    /// verdict tree is the gate tree the worker stamps for this
+    /// plan's branch listing, so the dispatcher binds the verdict
+    /// to the filing's tree instead of escalating.
+    struct CompletedExecutor;
+
+    impl UpdateExecutor for CompletedExecutor {
+        fn execute(
+            &self,
+            plan: &UpdatePlan,
+            _gateway: &dyn ObsGateway,
+            _dry_run: &DryRun,
+            _report: &mut dyn FnMut(&str, HandoffProgress) -> Result<(), String>,
+            _handoff: Option<&HandoffRecord>,
+            _handoff_decision: Option<&HandoffDecision>,
+        ) -> Result<Execution, String> {
+            Ok(Execution::Completed(
+                CompletedSteps::all(),
+                go_verdict(&QueueEntry::gate_tree_key(&gate_tree_files(&plan.package))),
+            ))
+        }
+    }
+
+    /// A spec that passes geectl's changelog validation, at the
+    /// given version: the shape the `gates` fixtures use.
+    fn changelog_spec(package: &str, version: &str) -> String {
+        format!(
+            "Name:           {package}\nVersion:        {version}\nRelease:        0\nSummary:        {package} test package\nLicense:        MIT\nSource0:        {package}-{version}.tar.gz\n\n%description\n{package} test package.\n\n%changelog\n"
+        )
+    }
+
+    /// A `.changes` file with one entry for the target version.
+    fn changelog_target_changes() -> String {
+        "-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n"
+            .to_string()
+    }
+
+    /// A `.changes` file with one new entry for 2.0 on top of the
+    /// target's entry. The new entry is the plan's generated entry
+    /// verbatim (see `changes_entry_for`): the gate's
+    /// changes-guard and changes-entry checks compare the branch
+    /// entry against the plan entry semantically, so a detail line
+    /// the plan entry lacks leaves both unproven — the branch
+    /// entry carries the plan's own second line, which is the
+    /// detail the changelog validation needs.
+    fn changelog_branch_changes() -> String {
+        "-------------------------------------------------------------------\nSun Dec  6 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to version 2.0.\n- Update foo from 1.9 to 2.0.\n\n-------------------------------------------------------------------\nTue Dec  1 12:00:00 UTC 2026 - Tomas Chvatal <tomas.chvatal@gmail.com>\n\n- Update to 1.9.\n"
+            .to_string()
+    }
+
+    /// Pin the changelog content the worker's gate recording reads
+    /// for a live dispatch of `package`: the branch snapshot (2.0)
+    /// and the devel snapshot (1.9), plus the branch tree.
+    /// The branch files live under the plan's per-submission branch
+    /// project, never the home project itself (see
+    /// `Worker::resolve_branch_project`).
+    fn pin_changelog(
+        gateway: &mut crate::test_support::FakeObsGateway,
+        branch_project: &str,
+        package: &str,
+    ) {
+        gateway.source_files = Ok(gate_tree_files(package));
+        gateway.source_file_by_key.insert(
+            (
+                branch_project.to_string(),
+                package.to_string(),
+                format!("{package}.spec"),
+            ),
+            changelog_spec(package, "2.0"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                branch_project.to_string(),
+                package.to_string(),
+                format!("{package}.changes"),
+            ),
+            changelog_branch_changes(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                package.to_string(),
+                format!("{package}.spec"),
+            ),
+            changelog_spec(package, "1.9"),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                "devel:languages:python".to_string(),
+                package.to_string(),
+                format!("{package}.changes"),
+            ),
+            changelog_target_changes(),
+        );
+    }
+
+    fn dispatch_config() -> Config {
+        Config {
+            concurrency: 4,
+            daily_sr_cap: Some(20),
+            ..Config::default()
+        }
+    }
+
+    /// Drive one filing through the dispatcher and the submitter
+    /// end-to-end: the dispatcher runs its real skip, gate and cap
+    /// decisions and hands the worker's filing to the submitter,
+    /// which files it through the fake gateway and records it
+    /// under the filing alias it ran under. `filing_alias` is
+    /// `None` for the unresolvable-alias cycle (the submitter
+    /// records no instance) and `Some("api")` once the alias
+    /// resolves.
+    fn file_via_dispatcher_and_submitter(
+        queue: &mut Queue,
+        filing_alias: Option<&str>,
+        sr_id: &str,
+        dry_run: &DryRun,
+    ) {
+        let mut gateway = crate::test_support::gateway_for_foo("1.9", false);
+        // The plan's per-submission branch project for the foo 2.0
+        // entry: `{home}:branches:{package}-{version}`.
+        pin_changelog(&mut gateway, "home:scarabeus_iv:branches:foo-2.0", "foo");
+        // A canned filing, armed: the submitter files this id.
+        gateway.file_submit = Ok(Some((sr_id.to_string(), Vec::new())));
+        let executor = CompletedExecutor;
+        let worker = Worker::new(&gateway, &executor, "home:scarabeus_iv", dry_run);
+        let cfg = dispatch_config();
+        let gate = AllowGate;
+        let dispatcher = Dispatcher::new(&worker, &cfg, dry_run, false, &gate)
+            .with_filing_alias(filing_alias.map(str::to_string));
+        let report = dispatcher.dispatch(queue, None).expect("dispatch runs");
+        assert_eq!(report.dispatched, 1, "the filing dispatches: {report:?}");
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(
+            report.outcomes[0].outcome, "pending-filing",
+            "the worker hands the filing over: {:?}",
+            report.outcomes[0]
+        );
+        assert!(
+            queue.find("foo").unwrap().pending_filing.is_some(),
+            "the dispatcher records the pending filing"
+        );
+        let submitter_report =
+            crate::submitter::run_submitter(queue, &gateway, &cfg, filing_alias, dry_run, false)
+                .expect("submitter runs");
+        assert_eq!(
+            submitter_report.direct_filed, 1,
+            "the submitter files once: {submitter_report:?}"
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "done");
+        assert_eq!(entry.sr_id.as_deref(), Some(sr_id));
+    }
+
     /// A filing whose alias cannot be resolved records no baseline
     /// handle — and that is the bound, not the gap (#766, OCR nit
     /// on 061a9ee): no instance names the filing, so no handle can
@@ -10147,7 +10364,9 @@ mod delta_watch_tests {
     /// unresolved handle — see
     /// `dispatch_skips_entry_with_unresolved_prior_filing` and
     /// `submitter_defers_filing_with_unresolved_prior_filing`);
-    /// this test pins the tracking side of the bound.
+    /// this test drives that path end-to-end instead of
+    /// simulating it with a direct `mark_filed_for` (#815, OCR
+    /// nit on 97621a9).
     #[test]
     fn delta_watch_unresolvable_alias_filing_refiles_once_then_tracks() {
         let path = tmp_path();
@@ -10168,12 +10387,12 @@ mod delta_watch_tests {
             )
             .unwrap();
         assert_eq!(queue.submission_baseline(), None);
-        // The filing alias is unresolvable: no handle is recorded
-        // and no baseline is established — there is no instance
-        // to track the filing under.
-        queue
-            .mark_filed_for("foo", "", "1400001", "", "foo", &dry_run)
-            .unwrap();
+        // The filing alias is unresolvable: the dispatcher files
+        // the entry and the submitter records the filing with no
+        // instance — no handle is recorded and no baseline is
+        // established, because there is no instance to track the
+        // filing under.
+        file_via_dispatcher_and_submitter(&mut queue, None, "1400001", &dry_run);
         assert_eq!(queue.submission_baseline(), None);
         // The poll refreshes the done entry to pending; nothing
         // defers the re-file, so the next cycle files again — the
@@ -10194,9 +10413,7 @@ mod delta_watch_tests {
                 &dry_run,
             )
             .unwrap();
-        queue
-            .mark_filed_for("foo", "", "1400002", "api", "foo", &dry_run)
-            .unwrap();
+        file_via_dispatcher_and_submitter(&mut queue, Some("api"), "1400002", &dry_run);
         assert!(queue
             .submission_baseline()
             .unwrap()
