@@ -159,6 +159,53 @@ impl FilingError {
     }
 }
 
+/// A bounded anonymous source read. Callers cannot supply an origin or a raw URL.
+pub struct PublicDisplayFile {
+    url: String,
+    limit: usize,
+}
+
+impl PublicDisplayFile {
+    pub(crate) const MAX_BYTES: usize = 256 * 1024;
+
+    pub(crate) fn new(
+        project: &str,
+        package: &str,
+        name: &str,
+        revision: &str,
+        limit: usize,
+    ) -> Option<Self> {
+        if !(1..=Self::MAX_BYTES).contains(&limit)
+            || revision.len() != 32
+            || !revision.bytes().all(|b| b.is_ascii_hexdigit())
+            || [project, package, name].iter().any(|s| {
+                matches!(*s, "" | "." | "..")
+                    || s.contains(['/', '\\', '%', '#'])
+                    || s.chars().any(char::is_control)
+            })
+        {
+            return None;
+        }
+        let url = geectl::url::UrlBuilder::new(geectl::obs::OBS_API_BASE)
+            .ok()?
+            .segment("public")
+            .segment("source")
+            .segment(project)
+            .segment(package)
+            .segment(name)
+            .query("rev", revision)
+            .build();
+        Some(Self { url, limit })
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+    pub fn limit(&self) -> usize {
+        self.limit
+    }
+}
+
 pub trait ObsGateway {
     /// The gateway view for one instance alias: filings and
     /// reads for work tagged with that instance go through its
@@ -313,6 +360,21 @@ pub trait ObsGateway {
     /// forward evaluation reads it for new-to-Factory packages
     /// only.
     fn package_log(&self, project: &str, package: &str) -> Result<Vec<HistoryEntry>, GeectlError>;
+    /// Current, authenticated listing, not proof of public visibility. Resolve
+    /// the public instance first and pin subsequent reads to this listing's srcmd5.
+    fn display_listing(
+        &self,
+        _project: &str,
+        _package: &str,
+    ) -> Option<geectl::obs::DirectoryListing> {
+        None
+    }
+    /// Fetch only the pinned public file, anonymously, without redirects and
+    /// within its limit. The caller must check size and MD5 against the listing,
+    /// validated bytes against both snapshots, and branch files against the gate.
+    fn public_display_bytes(&self, _file: &PublicDisplayFile) -> Option<Vec<u8>> {
+        None
+    }
     /// One source file's content, at a revision when given
     /// (`None` reads the current files). The submitter reads the
     /// latest `.changes` entry from the reviewed revision.
@@ -472,6 +534,7 @@ pub trait ObsGateway {
 /// every Gitea operation fails closed (see `with_gitea`).
 pub struct GeectlObsGateway<'a> {
     obs: &'a ObsClient<'a>,
+    display_client: std::sync::OnceLock<Option<geectl::http::UreqClient>>,
     gitea: Option<&'a GiteaClient<'a>>,
     /// One gateway view per scannable instance, keyed by instance
     /// alias: each view files and reads through that instance's
@@ -507,6 +570,7 @@ impl<'a> GeectlObsGateway<'a> {
     pub fn new(obs: &'a ObsClient<'a>) -> Self {
         GeectlObsGateway {
             obs,
+            display_client: Default::default(),
             gitea: None,
             by_instance: BTreeMap::new(),
             default_alias: None,
@@ -556,6 +620,7 @@ impl<'a> GeectlObsGateway<'a> {
         }
         GeectlObsGateway {
             obs: default_obs,
+            display_client: Default::default(),
             gitea,
             by_instance,
             default_alias,
@@ -1360,6 +1425,36 @@ impl ObsGateway for GeectlObsGateway<'_> {
     ) -> Result<String, GeectlError> {
         self.obs.cat(project, package, file, rev)
     }
+    fn display_listing(
+        &self,
+        project: &str,
+        package: &str,
+    ) -> Option<geectl::obs::DirectoryListing> {
+        self.obs.list_files(project, package, None, false).ok()
+    }
+    fn public_display_bytes(&self, file: &PublicDisplayFile) -> Option<Vec<u8>> {
+        use geectl::http::{HttpClient, Timeout, UreqClient};
+        use std::time::Duration;
+
+        self.display_client
+            .get_or_init(|| {
+                let timeout = Timeout::new(
+                    Duration::from_secs(2),
+                    Duration::from_secs(3),
+                    Duration::from_secs(5),
+                )
+                .ok()?;
+                UreqClient::new(timeout).ok()
+            })
+            .as_ref()?
+            .get_bytes_with_headers(
+                file.url(),
+                &geectl::auth::Credentials::None,
+                &[],
+                file.limit(),
+            )
+            .ok()
+    }
 
     fn source_files(
         &self,
@@ -2072,6 +2167,87 @@ mod tests {
     use crate::http::FakeHttpClient;
     use geectl::gitea::PrCreateOptions;
     use geectl::obs::{MaintenanceIncidentPayload, ObsClient};
+
+    #[test]
+    fn display_reads_fix_the_origin_revision_and_limit() {
+        let rev = "a".repeat(32);
+        let request =
+            PublicDisplayFile::new("devel:tools", "foo", "a?rev=other.spec", &rev, 42).unwrap();
+        assert_eq!(request.url(), format!("https://api.opensuse.org/public/source/devel:tools/foo/a%3Frev%3Dother.spec?rev={rev}"));
+        assert_eq!(request.limit(), 42);
+        for project in [
+            "https://private.invalid",
+            "//private.invalid",
+            "..",
+            "a\\b",
+            "%2e%2e",
+            "x%2Fy",
+            "a#b",
+        ] {
+            assert!(PublicDisplayFile::new(project, "foo", "a.spec", &rev, 42).is_none());
+            assert!(PublicDisplayFile::new("devel", project, "a.spec", &rev, 42).is_none());
+            assert!(PublicDisplayFile::new("devel", "foo", project, &rev, 42).is_none());
+        }
+        for (revision, limit) in [
+            ("latest", 42),
+            (rev.as_str(), 0),
+            (rev.as_str(), 256 * 1024 + 1),
+        ] {
+            assert!(PublicDisplayFile::new("devel", "foo", "a.spec", revision, limit).is_none());
+        }
+    }
+
+    #[test]
+    fn public_display_transport_is_anonymous_bounded_and_does_not_redirect() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::time::Duration;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for path in ["ok", "large", "redirect"] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut lines = BufReader::new(&socket).lines().map(Result::unwrap);
+                assert!(lines.next().unwrap().starts_with(&format!("GET /{path} ")));
+                for header in lines.take_while(|line| !line.is_empty()) {
+                    let name = header.split(':').next().unwrap().to_ascii_lowercase();
+                    assert!(!matches!(
+                        name.as_str(),
+                        "authorization" | "cookie" | "proxy-authorization"
+                    ));
+                }
+                let status = if path == "redirect" {
+                    "302 Found"
+                } else {
+                    "200 OK"
+                };
+                write!(socket, "HTTP/1.1 {status}\r\nLocation: http://{addr}/follow\r\nContent-Length: 3\r\nConnection: close\r\n\r\nabc").unwrap();
+            }
+            listener
+        });
+        let http = FakeHttpClient::new();
+        let obs = crate::test_support::test_obs_client(&http);
+        let gateway = GeectlObsGateway::new(&obs);
+        let read = |path, limit| {
+            gateway.public_display_bytes(&PublicDisplayFile {
+                url: format!("http://{addr}/{path}"),
+                limit,
+            })
+        };
+        assert_eq!(read("ok", 3).as_deref(), Some(b"abc".as_slice()));
+        assert!(read("large", 2).is_none());
+        assert!(read("redirect", 3).is_none());
+        let listener = server.join().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
 
     #[test]
     fn for_instance_routes_reads_through_the_instance_client() {
