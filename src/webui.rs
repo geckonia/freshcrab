@@ -1767,6 +1767,7 @@ fn handle_decide(
     if !decidable {
         return Response::not_found(true);
     }
+    let rollback = (!dry_run.enabled()).then(|| locked.decision_rollback());
     // The CLI decide sequence, verbatim: a graduation fingerprint
     // takes the graduation branch, anything else the handoff
     // branch — including the forward fallback inside the
@@ -1837,6 +1838,9 @@ fn handle_decide(
     // in dry-run the save is a no-op, so the would-do writes
     // nothing.
     if let Err(e) = locked.save(&dry_run) {
+        if let Some(rollback) = rollback {
+            rollback(&mut locked);
+        }
         eprintln!(
             "freshcrab-ui: decide save failed for {}: {}",
             sanitize_for_log(&body.package),
@@ -1982,6 +1986,7 @@ fn handle_review_decide(
             "next_cycle_within_secs": config.planner.poll_interval_seconds,
         }));
     }
+    let rollback = locked.decision_rollback();
     let mut records = ReviewQueue::new(&mut locked);
     match records.record_human_decision(&instance, &reference, &decision) {
         Ok(true) => {
@@ -1992,6 +1997,7 @@ fn handle_review_decide(
             let saved = records.save(&dry_run);
             drop(records);
             if let Err(e) = saved {
+                rollback(&mut locked);
                 eprintln!(
                     "freshcrab-ui: review-decide save failed for {} on {}: {}",
                     sanitize_for_log(&reference),
@@ -6742,6 +6748,89 @@ mod tests {
             .iter()
             .find(|row| row["handle"] == handle)
             .unwrap_or_else(|| panic!("no row for {handle}"))
+    }
+
+    #[test]
+    fn failed_decision_stays_out_of_later_saves_and_publications() {
+        let handoff = post_decide(
+            "/api/decide",
+            r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#,
+        );
+        let review = post_decide(
+            "/api/review-decide",
+            r#"{"instance":"default","reference":"obs:9","decision":"approved"}"#,
+        );
+        for (failed, succeeded, handoff_won) in
+            [(&handoff, &review, false), (&review, &handoff, true)]
+        {
+            let (state, _dir, path) = decide_test_state();
+            let before = state.read_published().unwrap();
+            // A dirty cycle may have work that isn't on disk or published yet.
+            state
+                .queue
+                .lock()
+                .unwrap()
+                .add(
+                    test_entry("unsaved", UpdateKind::Routine),
+                    DedupChecks::none(),
+                    &DryRun::new(false),
+                )
+                .unwrap();
+            let post = |request| {
+                route_decide_published_test(
+                    request,
+                    &state,
+                    &live_config(),
+                    None,
+                    Some(loopback_addr()),
+                )
+                .status
+            };
+            let backup = path.with_extension("backup");
+            std::fs::rename(&path, &backup).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            assert_eq!(post(failed), 500);
+            std::fs::remove_dir(&path).unwrap();
+            std::fs::rename(backup, &path).unwrap();
+            assert_eq!(post(succeeded), 200);
+
+            let check = || {
+                let published = state.read_published().unwrap();
+                let entries = &published.snapshot.entries;
+                assert!(entries.iter().any(|e| e.package == "unsaved"));
+                let entry = entries.iter().find(|e| e.package == "esc-pkg").unwrap();
+                if handoff_won {
+                    assert_eq!(entry.status, "pending");
+                    assert!(entry.handoff_decision.is_some());
+                    assert_eq!(published.snapshot.reviews, before.snapshot.reviews);
+                } else {
+                    assert_eq!(
+                        entry,
+                        before
+                            .snapshot
+                            .entries
+                            .iter()
+                            .find(|e| e.package == "esc-pkg")
+                            .unwrap()
+                    );
+                    assert_eq!(
+                        published.snapshot.reviews[0].human_decision.as_deref(),
+                        Some("approved")
+                    );
+                }
+            };
+            check();
+            let mut queue = state.queue.lock().unwrap();
+            queue.load().unwrap();
+            queue.save(&DryRun::new(false)).unwrap();
+            state.publish(
+                &queue,
+                &state.observer.lock().unwrap(),
+                None,
+                CycleStatus::default(),
+            );
+            check();
+        }
     }
 
     #[test]

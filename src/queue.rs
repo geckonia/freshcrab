@@ -3936,6 +3936,14 @@ impl Queue {
     /// like the skill's prune keeps a FIXABLE stamp while it may
     /// hold the forward.
     pub fn save(&mut self, dry_run: &DryRun) -> Result<(), QueueError> {
+        self.save_with_writer(dry_run, crate::atomic::atomic_write)
+    }
+
+    fn save_with_writer(
+        &mut self,
+        dry_run: &DryRun,
+        write: impl FnOnce(&Path, &str) -> Result<(), String>,
+    ) -> Result<(), QueueError> {
         // A read-only queue (`open_read`) holds no lock: refusing
         // the save keeps a read from racing a writer's
         // read-modify-write. The guarded save (`save_if_unmodified`)
@@ -3974,7 +3982,7 @@ impl Queue {
         if disk.as_deref() != Some(text.as_str())
             || !fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_file())
         {
-            crate::atomic::atomic_write(Path::new(&self.path), &text).map_err(QueueError)?;
+            write(Path::new(&self.path), &text).map_err(QueueError)?;
         }
 
         // Even an identical file may contain a CLI edit just adopted above.
@@ -5295,6 +5303,20 @@ impl Queue {
     /// (`data_dir`).
     pub fn path(&self) -> &str {
         &self.path
+    }
+
+    /// A failed UI decision must not be retried with a dirty daemon cycle.
+    /// Save can merge both collections and advance the disk stamps before
+    /// the write fails; reloading instead would discard unsaved cycle work.
+    pub(crate) fn decision_rollback(&self) -> impl FnOnce(&mut Self) {
+        let entries = self.entries.clone();
+        let reviews = self.reviews.clone();
+        let stamps = (self.loaded_mtime, self.loaded_hash);
+        move |queue| {
+            queue.entries = entries;
+            queue.reviews = reviews;
+            (queue.loaded_mtime, queue.loaded_hash) = stamps;
+        }
     }
 
     /// All entries, in queue order.
@@ -12200,6 +12222,70 @@ mod tests {
         assert!(orphan_tmps(&path).is_empty());
         drop(q);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn decision_rollback_after_merge_preserves_dirty_work_and_baseline() {
+        let dir = crate::test_support::test_tempdir().unwrap();
+        let path = dir.path().join("queue.json");
+        let path = path.to_str().unwrap();
+        let mut queue = Queue::open(path).unwrap();
+        add_foo(&mut queue);
+        queue.escalate("foo", "needs judgment", &live()).unwrap();
+        queue.save(&live()).unwrap();
+        let stamps = (queue.loaded_mtime, queue.loaded_hash);
+        let baseline = queue.loaded_entries.clone();
+        add_entry(&mut queue, "dirty", UpdateKind::Routine);
+
+        let mut cli = Queue::open_read(path).unwrap();
+        cli.entries[0].attempts = 2;
+        assert!(matches!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+
+        let rollback = queue.decision_rollback();
+        queue
+            .record_handoff_decision(
+                "foo",
+                HandoffDecision::new("build:why?", "retry", "tom", None, None),
+                &live(),
+            )
+            .unwrap();
+        let error = queue
+            .save_with_writer(&live(), |_, text| {
+                let mut merged = Queue::empty(path, None);
+                merged.load_from_text(text).unwrap();
+                let foo = merged.find("foo").unwrap();
+                assert_eq!(foo.attempts, 2);
+                assert!(foo.handoff_decision.is_some());
+                assert!(merged.find("dirty").is_some());
+                Err("injected write failure".into())
+            })
+            .unwrap_err();
+        assert_eq!(error.0, "injected write failure");
+        assert_ne!(queue.loaded_hash, stamps.1);
+        rollback(&mut queue);
+        assert_eq!((queue.loaded_mtime, queue.loaded_hash), stamps);
+        assert_eq!(queue.loaded_entries, baseline);
+        assert_eq!(
+            queue.find("foo"),
+            baseline.get(&("foo".into(), String::new()))
+        );
+
+        // A leaked first merge would look like a local edit and win over the newer CLI value.
+        cli.entries[0].attempts = 3;
+        assert!(matches!(
+            cli.save_if_unmodified(&live()).unwrap(),
+            GuardedSave::Written
+        ));
+        queue.save(&live()).unwrap();
+        queue.load().unwrap();
+        let foo = queue.find("foo").unwrap();
+        assert_eq!(foo.attempts, 3);
+        assert_eq!(foo.status, "escalated");
+        assert!(foo.handoff_decision.is_none());
+        assert!(queue.find("dirty").is_some());
     }
 
     #[test]
