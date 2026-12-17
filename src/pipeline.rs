@@ -9485,6 +9485,71 @@ mod delta_watch_tests {
     /// failed arm marks the tracked handle unresolved, so the
     /// pending filing submits nothing; the next healthy poll
     /// reads the decline and escalates exactly once.
+    /// Drive a real submission attempt against the entry's pending
+    /// filing and assert the submitter defers it (#766, OCR nit
+    /// on 061a9ee): the three failed-refresh tests used to assert
+    /// only `filing_unresolved` and claim the pending filing
+    /// submits nothing — the predicate, not the gated behaviour.
+    /// The skip precedes the stamp re-check, so the filing's tree
+    /// is never consulted and no gate stamp is needed; the gateway
+    /// hook proves no submission attempt reaches the server.
+    fn assert_submitter_defers_unresolved_filing(queue: &mut Queue, dry_run: &DryRun) {
+        queue
+            .record_pending_filing(
+                "foo",
+                crate::queue::PendingFiling {
+                    kind: "submit".to_string(),
+                    source_project: "home:alice:branches:devel:languages:python".to_string(),
+                    source_packages: vec!["foo".to_string()],
+                    target_project: "devel:languages:python".to_string(),
+                    target_releaseproject: None,
+                    description: "Update foo to 2.0".to_string(),
+                    changes_entry: "- Update to 2.0".to_string(),
+                    cves: Vec::new(),
+                    tree: "unresolved-test-tree".to_string(),
+                    gitea_owner: None,
+                    gitea_repo: None,
+                    gitea_head: None,
+                    gitea_base: None,
+                    gitea_title: None,
+                    retry_after: None,
+                    validator_refusal_rule: None,
+                    validator_refusal_count: 0,
+                },
+                dry_run,
+            )
+            .expect("record pending filing");
+        let mut gateway = crate::test_support::FakeObsGateway::new();
+        // A canned filing, armed: if the submitter attempted the
+        // filing it would land as 1400002 — the asserts below prove
+        // it never does.
+        gateway.file_submit = Ok(Some(("1400002".to_string(), Vec::new())));
+        let attempted = std::rc::Rc::new(std::cell::Cell::new(false));
+        let flag = attempted.clone();
+        gateway.file_submit_hook =
+            std::cell::RefCell::new(Some(std::rc::Rc::new(move || flag.set(true))));
+        let config = Config {
+            daily_sr_cap: Some(10),
+            ..Config::default()
+        };
+        let report =
+            crate::submitter::run_submitter(queue, &gateway, &config, None, dry_run, false)
+                .expect("submitter run");
+        assert_eq!(report.direct_filed, 0);
+        assert_eq!(report.direct_skipped, 1);
+        assert_eq!(report.outcomes.len(), 1);
+        assert_eq!(report.outcomes[0].outcome, "skipped");
+        assert!(report.outcomes[0].reason.contains("unresolved"));
+        assert!(
+            !attempted.get(),
+            "no submission attempt may reach the gateway while the prior filing is unresolved"
+        );
+        let stored = queue.find("foo").unwrap();
+        assert_eq!(stored.status, "pending");
+        assert!(stored.pending_filing.is_some());
+        assert_eq!(stored.sr_id, None);
+    }
+
     #[test]
     fn delta_watch_failed_obs_refresh_marks_tracked_filing_unresolved_then_escalates_once() {
         let path = tmp_path();
@@ -9544,9 +9609,9 @@ mod delta_watch_tests {
         identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
         // Run 1: the OBS refresh fails for the filing's instance.
         // No final-state read can run; the handle is retained,
-        // and the failed arm marks it unresolved — the pending
-        // filing submits nothing (the dispatcher and submitter
-        // both defer on `filing_unresolved`; see
+        // and the failed arm marks it unresolved — the submitter
+        // defers the pending filing for real below (the
+        // dispatcher half is covered by
         // `dispatch_skips_entry_with_unresolved_prior_filing`).
         let mut failed_obs = std::collections::HashSet::new();
         failed_obs.insert("api".to_string());
@@ -9567,6 +9632,9 @@ mod delta_watch_tests {
         assert_eq!(entry.declined_filing, None);
         assert_eq!(entry.sr_id, None);
         assert_eq!(entry.pending_filing, None);
+        // The pending filing really submits nothing: drive the
+        // submitter and assert the deferral, not just the predicate.
+        assert_submitter_defers_unresolved_filing(&mut queue, &dry_run);
         // Run 2: the healthy retry reads the decline — exactly
         // one escalation, and the handle resolves away.
         let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
@@ -9702,6 +9770,9 @@ mod delta_watch_tests {
         let entry = queue.find("foo").unwrap();
         assert_eq!(entry.status, "pending");
         assert_eq!(entry.declined_filing, None);
+        // The pending filing really submits nothing: drive the
+        // submitter and assert the deferral, not just the predicate.
+        assert_submitter_defers_unresolved_filing(&mut queue, &dry_run);
         // Run 2: the healthy retry — the declined SR left the
         // open listing, so its record is gone and the final-state
         // read records the decline exactly once.
@@ -9832,6 +9903,9 @@ mod delta_watch_tests {
         assert_eq!(entry.declined_filing, None);
         assert_eq!(entry.sr_id, None);
         assert_eq!(entry.pending_filing, None);
+        // The pending filing really submits nothing: drive the
+        // submitter and assert the deferral, not just the predicate.
+        assert_submitter_defers_unresolved_filing(&mut queue, &dry_run);
         // Run 2: the healthy retry reads the decline — exactly
         // one escalation, and the handle resolves away.
         let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
@@ -9870,6 +9944,230 @@ mod delta_watch_tests {
         let baseline = queue.submission_baseline().unwrap();
         assert!(!baseline.incoming.contains_key("api::obs:1400001"));
         assert!(baseline.unresolved_obs.is_empty());
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A filing that lands before any delta watch run still tracks
+    /// its handle (#766, OCR nit on 061a9ee): `mark_filed_for`
+    /// establishes a minimal baseline holding just the handle, so
+    /// a fast decline is observed through the final-state read
+    /// instead of re-filing once blind — and a failed refresh
+    /// defers the pending filing until the outcome is read.
+    #[test]
+    fn delta_watch_filing_without_baseline_tracks_handle_then_escalates_once() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(queue.submission_baseline(), None);
+        queue
+            .mark_filed_for("foo", "", "1400001", "api", "foo", &dry_run)
+            .unwrap();
+        // The filing established the baseline with its handle —
+        // no delta watch had run yet.
+        assert!(queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400001"));
+        // The poll refreshes the done entry to pending (clearing
+        // the SR id) before the delta watch runs in the cycle.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        // Run 1: the OBS refresh fails for the filing's instance.
+        // The handle is retained and the failed arm marks it
+        // unresolved — and the submitter defers the pending
+        // filing for real.
+        let mut failed_obs = std::collections::HashSet::new();
+        failed_obs.insert("api".to_string());
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &failed_obs,
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.contains("api::obs:1400001"));
+        assert!(baseline.filing_unresolved("api", "1400001"));
+        assert_submitter_defers_unresolved_filing(&mut queue, &dry_run);
+        // Run 2: the healthy retry reads the decline — exactly
+        // one escalation, and the handle resolves away.
+        let xml = "<request id=\"1400001\" creator=\"freshcrab\"><action type=\"submit\"><source package=\"foo\" project=\"home:freshcrab\" /><target package=\"foo\" project=\"devel:foo\" /></action><state name=\"declined\" when=\"2010-12-27T01:36:29\" who=\"carol\"><comment>please fix the spec</comment></state></request>";
+        let http: &'static FakeHttpClient = Box::leak(Box::new(FakeHttpClient::new().with(
+            "https://api.opensuse.org/request/1400001?withhistory=1",
+            xml,
+        )));
+        let obs_api = geectl::obs::ObsClient::with_base_and_credentials(
+            http,
+            "https://api.opensuse.org",
+            Credentials::Bearer {
+                token: "test-token".to_string(),
+            },
+        )
+        .unwrap();
+        let mut instance_obs = std::collections::HashMap::new();
+        instance_obs.insert(
+            "api".to_string(),
+            ("https://api.opensuse.org".to_string(), obs_api),
+        );
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &instance_obs,
+            &dry_run,
+        );
+        let entry = queue.find("foo").unwrap();
+        assert_eq!(entry.status, "escalated");
+        let declined = entry.declined_filing.as_ref().unwrap();
+        assert_eq!(declined.sr_id, "1400001");
+        assert_eq!(declined.decliner, "carol");
+        assert_eq!(entry.sr_id, None);
+        assert_eq!(entry.pending_filing, None);
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(!baseline.incoming.contains_key("api::obs:1400001"));
+        assert!(baseline.unresolved_obs.is_empty());
+        drop(queue);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A filing whose alias cannot be resolved records no baseline
+    /// handle — and that is the bound, not the gap (#766, OCR nit
+    /// on 061a9ee): no instance names the filing, so no handle can
+    /// name it. Recording `"::obs:..."` would strand the entry:
+    /// no client can ever read its outcome, so the filing would
+    /// defer forever instead of re-filing once. The cost is
+    /// exactly one redundant re-file: the next cycle files again,
+    /// and once the alias resolves the re-file is tracked — a
+    /// failed refresh then defers it, so no third filing follows.
+    /// The re-file itself is the dispatcher/submitter's normal
+    /// path when nothing defers it (both skip only on an
+    /// unresolved handle — see
+    /// `dispatch_skips_entry_with_unresolved_prior_filing` and
+    /// `submitter_defers_filing_with_unresolved_prior_filing`);
+    /// this test pins the tracking side of the bound.
+    #[test]
+    fn delta_watch_unresolvable_alias_filing_refiles_once_then_tracks() {
+        let path = tmp_path();
+        let mut queue = Queue::open(&path).unwrap();
+        let dry_run = DryRun::new(false);
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        assert_eq!(queue.submission_baseline(), None);
+        // The filing alias is unresolvable: no handle is recorded
+        // and no baseline is established — there is no instance
+        // to track the filing under.
+        queue
+            .mark_filed_for("foo", "", "1400001", "", "foo", &dry_run)
+            .unwrap();
+        assert_eq!(queue.submission_baseline(), None);
+        // The poll refreshes the done entry to pending; nothing
+        // defers the re-file, so the next cycle files again — the
+        // one redundant re-file. Once the alias resolves, the
+        // re-file is tracked: it establishes the baseline with
+        // its handle, like any first filing on a named instance.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        queue
+            .mark_filed_for("foo", "", "1400002", "api", "foo", &dry_run)
+            .unwrap();
+        assert!(queue
+            .submission_baseline()
+            .unwrap()
+            .incoming
+            .contains_key("api::obs:1400002"));
+        // The poll refreshes the done entry to pending again.
+        queue
+            .add(
+                QueueEntry::new(
+                    "foo",
+                    "1.9",
+                    "2.0",
+                    "repology",
+                    &crate::target::Target::Factory,
+                    crate::queue::UpdateKind::Routine,
+                ),
+                DedupChecks::none(),
+                &dry_run,
+            )
+            .unwrap();
+        let mut identities = InstanceIdentities::new();
+        identities.insert("api".to_string(), (Some("freshcrab".to_string()), None));
+        // The refresh fails for the filing's instance: the handle
+        // is retained and the failed arm marks it unresolved.
+        let mut failed_obs = std::collections::HashSet::new();
+        failed_obs.insert("api".to_string());
+        run_delta_watch(
+            &mut queue,
+            &identities,
+            &failed_obs,
+            &std::collections::HashSet::new(),
+            &std::collections::HashMap::new(),
+            &dry_run,
+        );
+        let baseline = queue.submission_baseline().unwrap();
+        assert!(baseline.incoming.contains_key("api::obs:1400002"));
+        assert!(baseline.unresolved_obs.contains("api::obs:1400002"));
+        assert!(baseline.filing_unresolved("api", "1400002"));
+        // No third filing: the submitter defers the pending filing
+        // for real while the re-file's outcome is unresolved.
+        assert_submitter_defers_unresolved_filing(&mut queue, &dry_run);
         drop(queue);
         let _ = std::fs::remove_file(&path);
     }

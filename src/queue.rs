@@ -5488,9 +5488,14 @@ impl Queue {
         // alias ("") names no instance the delta watch observes.
         // No baseline yet means the delta watch has not
         // established one — it runs before the submitter, so
-        // this fires only outside a normal cycle; the filing
-        // stays untracked and the open listing may still adopt
-        // it.
+        // this fires only outside a normal cycle. Establish a
+        // minimal baseline holding just this handle instead of
+        // leaving the filing untracked: the next poll diffs
+        // against it, so a fast decline is observed through
+        // the final-state read instead of re-filing once blind
+        // (#766, OCR nit on 061a9ee). The first real poll logs
+        // NEW for the open requests it already holds — the
+        // price of a baseline the watch did not establish.
         if !obs_instance.is_empty() && sr_id.parse::<u64>().is_ok() {
             match self.submission_baseline.as_mut() {
                 Some(baseline) => {
@@ -5500,8 +5505,18 @@ impl Queue {
                     );
                 }
                 None => {
-                    eprintln!(
-                        "delta watch: no submission baseline yet; filed SR {sr_id} untracked until the next poll adopts it"
+                    let mut incoming = std::collections::BTreeMap::new();
+                    incoming.insert(
+                        SubmissionBaseline::obs_handle(obs_instance, sr_id),
+                        "open".to_string(),
+                    );
+                    self.set_submission_baseline(
+                        SubmissionBaseline {
+                            incoming,
+                            updated_at: now_iso(),
+                            ..Default::default()
+                        },
+                        dry_run,
                     );
                 }
             }
@@ -16623,8 +16638,10 @@ mod tests {
         q.mark_filed_for("baz", "", "1400002", "", "baz", &live())
             .unwrap();
         assert_eq!(q.submission_baseline().unwrap().incoming.len(), 1);
-        // No baseline yet: the filing records (the evidence is
-        // there) but tracks no handle — and never panics.
+        // No baseline yet: the filing establishes a minimal one
+        // holding just its handle (#766, OCR nit on 061a9ee) —
+        // a fast decline is observed instead of re-filing once
+        // blind. The evidence is recorded alongside it.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         assert_eq!(q.submission_baseline(), None);
@@ -16643,7 +16660,14 @@ mod tests {
         .unwrap();
         q.mark_filed_for("foo", "", "1400001", "api", "foo", &live())
             .unwrap();
-        assert_eq!(q.submission_baseline(), None);
+        assert_eq!(
+            q.submission_baseline()
+                .unwrap()
+                .incoming
+                .get("api::obs:1400001")
+                .map(String::as_str),
+            Some("open")
+        );
         assert!(q
             .find("foo")
             .unwrap()
