@@ -2987,8 +2987,9 @@ mod tests {
         // passing as a body timeout. The first request's client
         // carries no such deadline — and its headers arrive
         // deliberately late, 500 ms in, past the 300 ms bound —
-        // so Ok there proves the probe call is not time-boxed
-        // by it either: a probe bound by 300 ms would fail here
+        // so Ok there, after waiting out the delay, shows a
+        // client without the bound waits for late headers: a
+        // client carrying the 300 ms bound would fail here
         // instead of establishing the response. The server thread
         // is scoped: an early assertion failure still joins it
         // instead of leaving it stalled behind — and the
@@ -3055,11 +3056,12 @@ mod tests {
                 }
                 std::thread::sleep(std::time::Duration::from_secs(3));
             });
-            // Two clients, one bound each: the probe client
-            // carries only the 1 s global timeout, so the first
-            // direct call() below is not time-boxed by the
-            // 300 ms header deadline — it proves the headers
-            // arrived even when they are slow. The stalled-body
+            // Two clients, only one with the header bound:
+            // the probe client carries only the 1 s global
+            // timeout, so the first direct call() below is not
+            // time-boxed by the 300 ms header deadline — it
+            // proves the headers arrived even when they are
+            // slow. The stalled-body
             // client carries that distinct shorter header
             // deadline on top of the same 1 s global budget:
             // the body read runs against the 1 s global, but
@@ -3093,8 +3095,10 @@ mod tests {
             // on the deadline-free client and is timed: its
             // headers arrive 500 ms in, past the 300 ms bound
             // the stalled-body client carries — so an elapsed
-            // time at or past 300 ms is what proves this call
-            // was not cut short by that bound.
+            // time at or past 300 ms is what proves the delay
+            // was real. Without it, fast headers would make the
+            // probe's Ok prove nothing: even a bound client
+            // would have succeeded.
             let probe_start = std::time::Instant::now();
             let response = probe_client
                 .agent
@@ -3105,7 +3109,7 @@ mod tests {
             let probe_elapsed = probe_start.elapsed();
             assert!(
                 probe_elapsed >= std::time::Duration::from_millis(300),
-                "first direct call took {probe_elapsed:?}, expected at least the 300 ms header deadline it must outlast"
+                "first direct call took {probe_elapsed:?}, expected at least 300 ms: the headers arrive 500 ms in, so a shorter wait would mean the delay never happened"
             );
             assert_eq!(response.status(), 200);
             assert_eq!(
