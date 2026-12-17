@@ -23234,7 +23234,7 @@ pub(crate) mod tests {
         second.instance = "second".to_string();
         second.status = "in_progress".to_string();
         second.lock = Some(ItemLock::new("worker", now_unix()));
-        assert!(crate::worker_log::listen(&workdir2, "cap-held-run"));
+        assert!(crate::worker_log::listen(workdir2, "cap-held-run"));
         second.spawn_record = Some(SpawnRecord::new(
             "cap-held-run",
             "c2",
@@ -23246,7 +23246,7 @@ pub(crate) mod tests {
             .expect("queue add");
         let mut completion2 = completion.clone();
         completion2.run_id = "cap-held-run".to_string();
-        write_completion(&workdir2, &completion2);
+        write_completion(workdir2, &completion2);
         let queue_path = dir.join("queue.json");
         let mut settings = ObserverSettings {
             action_unit_model: "anthropic/claude-opus-4-1".to_string(),
