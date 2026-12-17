@@ -21331,11 +21331,11 @@ pub(crate) mod tests {
         let (receiver, sender) = std::os::unix::net::UnixDatagram::pair().unwrap();
         receiver.set_nonblocking(true).unwrap();
         assert!(crate::worker_log::register(
-            "run-1",
+            "route-rollback-run",
             crate::worker_log::ReportSockets::test(receiver)
         ));
         entry.spawn_record = Some(SpawnRecord::new(
-            "run-1",
+            "route-rollback-run",
             "c1",
             "c1",
             workdir.to_str().unwrap(),
@@ -21442,7 +21442,7 @@ pub(crate) mod tests {
         assert_eq!(stored, &entry);
         assert!(crate::worker_log::samples()
             .iter()
-            .any(|(id, s)| id == "run-1" && !s.stopped && s.finished_for.is_none()));
+            .any(|(id, s)| id == "route-rollback-run" && !s.stopped && s.finished_for.is_none()));
         // The restored receiver must still accept reports until the definitive clear.
         sender.send(b"build").unwrap();
         route_and_clear_spawn(
@@ -21464,12 +21464,12 @@ pub(crate) mod tests {
         assert!(queue.find("foo").unwrap().revoked_at.is_none());
         let (_, sample) = crate::worker_log::samples()
             .into_iter()
-            .find(|(id, _)| id == "run-1")
+            .find(|(id, _)| id == "route-rollback-run")
             .unwrap();
         assert!(sample.stopped);
         assert!(sample.finished_for.is_some());
         assert_eq!(sample.events.back().map(|e| e.step), Some("build"));
-        crate::worker_log::abandon("run-1");
+        crate::worker_log::abandon("route-rollback-run");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
