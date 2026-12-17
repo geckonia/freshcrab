@@ -3081,7 +3081,7 @@ fn build_forward_input_with_role(
             devel_package,
             declined_own_source_rev.as_deref(),
             devel_exists,
-        )
+        )?
     } else {
         false
     };
@@ -3196,27 +3196,29 @@ fn newest_declined_own_source_rev(
 /// Whether the newest declined own forward's revision still
 /// carries the current tree: a revision that no longer carries
 /// means the package changed since the decline, so the decline
-/// is fixed. A missing revision, an absent devel package, a read
-/// failure, or a revision that still carries all read unfixed
-/// (fail-closed): the gateway reports an absent package as not
-/// carried (Ok(false)), which is not a change, so the existence
-/// the caller already established decides it.
+/// is fixed. A missing revision or an absent devel package reads
+/// unfixed: the gateway reports an absent package as not carried
+/// (Ok(false)), which is not a change, so the existence the
+/// caller already established decides it. A revision that still
+/// carries reads unfixed too. A failed carries read is an error,
+/// never unfixed: the caller fails closed on it instead of
+/// stamping MINE-DECLINED over a decline whose fixed-ness was
+/// never read.
 fn declined_own_fixed(
     gateway: &dyn ObsGateway,
     devel_project: &str,
     package: &str,
     declined_own_source_rev: Option<&str>,
     devel_exists: bool,
-) -> bool {
+) -> Result<bool, GeectlError> {
     if !devel_exists {
-        return false;
+        return Ok(false);
     }
     match declined_own_source_rev {
-        Some(rev) => matches!(
-            gateway.source_revision_carries_current(devel_project, package, Some(rev),),
-            Ok(false)
-        ),
-        None => false,
+        Some(rev) => {
+            Ok(!gateway.source_revision_carries_current(devel_project, package, Some(rev))?)
+        }
+        None => Ok(false),
     }
 }
 
@@ -3361,6 +3363,13 @@ fn search_requests(
     let found = found
         .into_iter()
         .filter(|request| {
+            // The server filters by the requested states; narrow
+            // client-side too, so a gateway returning unfiltered
+            // rows cannot let a declined forward also read as
+            // accepted (or the reverse).
+            if !states.contains(&request.state.name) {
+                return false;
+            }
             request.actions.iter().any(|action| match action {
                 RequestAction::Submit {
                     source_project,
@@ -5469,7 +5478,8 @@ mod tests {
             "foo",
             Some("abc123"),
             true
-        ));
+        )
+        .expect("carries read"));
         // An absent devel package never reads fixed: the gateway
         // reports an absent package as not carried (Ok(false)),
         // which is not a change — the decline stands.
@@ -5479,7 +5489,8 @@ mod tests {
             "foo",
             Some("abc123"),
             false
-        ));
+        )
+        .expect("carries read"));
         // The tree is unchanged: the decline is not fixed.
         gateway.source_revision_carries_current = Ok(true);
         assert!(!declined_own_fixed(
@@ -5488,25 +5499,52 @@ mod tests {
             "foo",
             Some("abc123"),
             true
-        ));
-        // A failed carries read fails closed to unfixed.
+        )
+        .expect("carries read"));
+        // A failed carries read is an error, never unfixed: the
+        // caller fails closed on it.
         gateway.source_revision_carries_current =
             Err(GeectlError::new(ErrorKind::ServerError, "boom"));
-        assert!(!declined_own_fixed(
+        assert!(declined_own_fixed(
             &gateway,
             "devel:languages:python",
             "foo",
             Some("abc123"),
             true
-        ));
+        )
+        .is_err());
         // No pinned revision: unfixed without asking.
-        assert!(!declined_own_fixed(
-            &gateway,
-            "devel:languages:python",
-            "foo",
-            None,
-            true
-        ));
+        assert!(
+            !declined_own_fixed(&gateway, "devel:languages:python", "foo", None, true)
+                .expect("carries read")
+        );
+    }
+
+    #[test]
+    fn forward_input_errors_on_a_failed_carries_read() {
+        // The carries failure propagates out of the shared input
+        // core instead of stamping MINE-DECLINED: the CLI reads
+        // UNREADABLE on it, and the submitter defers the candidate
+        // instead of filing.
+        let mut gateway = FakeObsGateway::new();
+        gateway.acting_login = Some("alice".to_string());
+        gateway.devel_project = Ok(Some((
+            "devel:languages:python".to_string(),
+            "foo".to_string(),
+        )));
+        gateway.source_files_err_by_key.insert(
+            ("openSUSE:Factory".to_string(), "foo".to_string()),
+            GeectlError::new(ErrorKind::NotFound, "no such package"),
+        );
+        gateway.search_requests = Ok(vec![
+            parse_request(declined_request_xml()).expect("parse request")
+        ]);
+        gateway.source_revision_carries_current =
+            Err(GeectlError::new(ErrorKind::ServerError, "boom"));
+        let err =
+            forward_input_for_package(&gateway, "devel:languages:python", "foo", "foo", "alice")
+                .expect_err("carries failure is an error");
+        assert_eq!(err.kind(), ErrorKind::ServerError);
     }
 
     #[test]

@@ -425,6 +425,76 @@ mod tests {
         assert!(report.forward_reason.contains("older files"));
     }
 
+    fn declined_own_request_xml() -> &'static str {
+        r#"<request id="1002" creator="alice">
+  <action type="submit">
+    <source project="home:alice:branches:devel:languages:python" package="foo" rev="abc123" />
+    <target project="openSUSE:Factory" package="foo" />
+  </action>
+  <state name="declined" who="bob" when="2026-12-01T00:00:00" />
+  <description>Update foo to 2.0</description>
+</request>"#
+    }
+
+    /// The older-files fixture with the caller's own declined
+    /// forward to Factory, pinned at the revision the decline
+    /// judged, and no accepted or open forward in play.
+    fn older_files_declined_gateway() -> FakeObsGateway {
+        let mut gateway = due_gateway();
+        // Factory holds the package: drop the NotFound pin, and pin
+        // both specs so the version comparison reads 2.0 over 1.0.
+        gateway.source_files_err_by_key.clear();
+        gateway.source_file_by_key.insert(
+            (
+                FACTORY_PROJECT.to_string(),
+                PACKAGE.to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 1.0\n".to_string(),
+        );
+        gateway.source_file_by_key.insert(
+            (
+                PROJECT.to_string(),
+                PACKAGE.to_string(),
+                "foo.spec".to_string(),
+            ),
+            "Name: foo\nVersion: 2.0\n".to_string(),
+        );
+        gateway.search_requests = Ok(vec![
+            parse_request(declined_own_request_xml()).expect("parse request")
+        ]);
+        gateway
+    }
+
+    #[test]
+    fn failed_carries_read_on_own_declined_forward_reads_unreadable() {
+        // An OBS 500 on the pinned-revision read must not stamp
+        // MINE-DECLINED under an ELIGIBLE gate: the decline's
+        // fixed-ness was never read, so the check is UNREADABLE.
+        let mut gateway = older_files_declined_gateway();
+        gateway.source_revision_carries_current =
+            Err(GeectlError::new(ErrorKind::ServerError, "boom"));
+        let report = check_forward(&gateway, PACKAGE, "default");
+        assert_eq!(report.gate, AutoforwardVerdict::Unreadable);
+        assert_eq!(report.forward, ForwardVerdict::Unknown);
+        assert_eq!(report.exit_code(), 5);
+        assert!(report.gate_reason.contains("cannot read the forward state"));
+    }
+
+    #[test]
+    fn unchanged_tree_on_own_declined_forward_reads_mine_declined() {
+        // The control: a successful read that still carries the
+        // current tree leaves the decline standing — MINE-DECLINED
+        // under an ELIGIBLE gate, exit 0. Only the failed read is
+        // UNREADABLE.
+        let mut gateway = older_files_declined_gateway();
+        gateway.source_revision_carries_current = Ok(true);
+        let report = check_forward(&gateway, PACKAGE, "default");
+        assert_eq!(report.gate, AutoforwardVerdict::Eligible);
+        assert_eq!(report.forward, ForwardVerdict::MineDeclined);
+        assert_eq!(report.exit_code(), 0);
+    }
+
     #[test]
     fn gone_devel_package_reads_gone() {
         let mut gateway = due_gateway();
