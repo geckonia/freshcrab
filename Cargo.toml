@@ -58,6 +58,18 @@ base64 = "0.23"
 # the hand-rolled loops are replaced by the crate's encode sets
 # (2.3.2 is already in the lock via ureq; no new transitive deps).
 percent-encoding = "2"
+# Git URL parsing for the scmsync owner/repo (src/submitter.rs):
+# gix-url is git's own URL grammar (scp-like, ssh://, https://,
+# userinfo, ports), so the scheme/authority split is the library's
+# job, not string splits. bstr is its input type (`&BStr`); it is
+# already in the tree via gix-url, the direct dependency pins it.
+# Footprint: gix-url depends on the `url` crate directly, so the
+# lock gains 33 crates (gix-* plus the url/idna/ICU stack) — all
+# MIT OR Apache-2.0 / Unicode-3.0, already allowed by deny.toml,
+# and no existing crate version moves. That is the price of git's
+# own URL grammar instead of hand-rolled splits.
+gix-url = "0.31"
+bstr = "1"
 # open(2) flags for the completion-file read (O_NOFOLLOW,
 # O_NONBLOCK): the read refuses symlinks and never blocks on a
 # swapped-in FIFO. Already in the lock via geectl, so this adds
