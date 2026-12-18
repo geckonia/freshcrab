@@ -873,15 +873,16 @@ fn acquire_test_tmp_ownership_lock_at(dirfd: &rustix::fd::OwnedFd) -> TestTmpLoc
 /// does, but retry a failed attempt briefly: a forked child
 /// inherits the lock file until it execs, so a try_lock that fails
 /// may be a transient hold, not a live owner — retry briefly
-/// (100ms budget, 1ms apart — the measured fork-to-exec window is
-/// ~1ms, longer under load) and only then report Held. For explicit
+/// (1s budget, 1ms apart — the measured fork-to-exec window is
+/// ~1ms, but under load the holder may not be scheduled to exec
+/// for far longer, and a 100ms budget sits inside one scheduling
+/// pause on a slow runner) and only then report Held. For explicit
 /// cleanup of one directory, where a transient hold must not fail
 /// the operation outright; the best-effort sweep uses the single
 /// attempt instead, so the budget is never paid per live sibling.
-/// The budget matches the old loop: 100 sleeps around 101 attempts.
 #[cfg(unix)]
 fn acquire_test_tmp_ownership_lock_at_with_retry(dirfd: &rustix::fd::OwnedFd) -> TestTmpLock {
-    for _ in 0..100 {
+    for _ in 0..1000 {
         match acquire_test_tmp_ownership_lock_at(dirfd) {
             TestTmpLock::Acquired(file) => return TestTmpLock::Acquired(file),
             TestTmpLock::Held => std::thread::sleep(std::time::Duration::from_millis(1)),
@@ -4922,8 +4923,8 @@ mod tests {
 
     /// Fifty live siblings must not stall the sweep: a held lock
     /// is skipped with one nonblocking attempt, never retried to
-    /// the fork/exec budget — fifty retries at 100ms each would
-    /// add five seconds to first use in each new test binary.
+    /// the fork/exec budget — fifty retries at 1s each would
+    /// add fifty seconds to first use in each new test binary.
     /// One eligible stale sibling is still reaped in the same pass.
     #[test]
     #[cfg(unix)]

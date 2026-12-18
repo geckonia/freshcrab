@@ -2263,16 +2263,20 @@ mod tests {
         // budget: a body that keeps progressing — each chunk inside
         // the stall cap — completes even past the agent's deadline.
         // The agent timeout is 1 s here so the test need not wait
-        // out the production 30 s; the drip takes ~2 s.
+        // out the production 30 s; the drip takes ~1.25 s. The
+        // 250ms gaps keep ~750ms of margin against the 1s stall
+        // cap: scheduling delay only lengthens the total past the
+        // agent deadline, so the margin belongs on the gaps, not
+        // on the separation.
         use std::io::Read;
         let head = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\nConnection: close\r\n\r\n";
         let chunks: &[(&[u8], std::time::Duration)] = &[
             (b"aa", std::time::Duration::from_millis(0)),
-            (b"bb", std::time::Duration::from_millis(350)),
-            (b"cc", std::time::Duration::from_millis(350)),
-            (b"dd", std::time::Duration::from_millis(350)),
-            (b"ee", std::time::Duration::from_millis(350)),
-            (b"ff", std::time::Duration::from_millis(350)),
+            (b"bb", std::time::Duration::from_millis(250)),
+            (b"cc", std::time::Duration::from_millis(250)),
+            (b"dd", std::time::Duration::from_millis(250)),
+            (b"ee", std::time::Duration::from_millis(250)),
+            (b"ff", std::time::Duration::from_millis(250)),
         ];
         scripted_drip_get(
             head,
@@ -2566,19 +2570,27 @@ mod tests {
         // and each leg carries its own global timeout. There is no
         // combined deadline: the retry leg gets a fresh timeout after
         // the conditional leg has already consumed most of one. The
-        // proof is a success, not an error classification: the
-        // conditional leg answers 412 after 200ms and the retry leg
-        // answers 200 after a further 250ms, so the second call
-        // takes ~450ms and still succeeds — past a hypothetical
-        // combined 400ms deadline — because each leg gets its own
-        // 400ms timeout. The retry leg keeps 150ms of margin
-        // against its fresh timeout (its reply arrives 250ms in),
-        // and the ~450ms total stays past the 400ms single-leg
-        // deadline, so the proof still holds. The timer starts
-        // immediately before the second call, so listener setup
-        // and the warm-up GET cannot pad it, and no error variant
-        // is read as a timeout.
-        let timeout = std::time::Duration::from_millis(400);
+        // proof is a success, not an error classification: each leg
+        // answers after 1020ms against a 2s per-leg timeout, so the
+        // second call takes ~2.04s and still succeeds — past a
+        // hypothetical combined 2s deadline — because each leg gets
+        // its own fresh 2s. The delays sit just past half the
+        // timeout, which maximises the smaller per-leg margin
+        // (~980ms each): scheduling delay only ever adds to the
+        // total, so the separation past a combined deadline needs
+        // far less room than the legs need against their own
+        // timeouts. The earlier 400ms/200ms/250ms shape left the
+        // retry leg 150ms of margin, and a scheduling pause on the
+        // macOS CI runner consumed it — the leg timed out with
+        // `timeout: global` even though the retry correctly carried
+        // a fresh budget. The proof must stay on the real clock:
+        // the deadline lives inside the ureq agent, which exposes
+        // no clock injection, so a virtual-clock or fake-transport
+        // version would stop pinning the real agent behaviour. The
+        // timer starts immediately before the second call, so
+        // listener setup and the warm-up GET cannot pad it, and no
+        // error variant is read as a timeout.
+        let timeout = std::time::Duration::from_secs(2);
         let requests = scripted_gets_timed(
             &[
                 (
@@ -2587,11 +2599,11 @@ mod tests {
                 ),
                 (
                     "412 Precondition Failed\r\n\r\n",
-                    std::time::Duration::from_millis(200),
+                    std::time::Duration::from_millis(1020),
                 ),
                 (
                     "200 OK\r\nETag: \"a\"\r\n\r\none",
-                    std::time::Duration::from_millis(250),
+                    std::time::Duration::from_millis(1020),
                 ),
             ],
             Some(timeout),
@@ -2599,7 +2611,7 @@ mod tests {
                 assert_eq!(client.get_pypi(url).unwrap(), "one");
                 let start = std::time::Instant::now();
                 assert_eq!(client.get_pypi(url).unwrap(), "one");
-                assert!(start.elapsed() >= std::time::Duration::from_millis(450));
+                assert!(start.elapsed() > timeout);
                 let stats = client.pypi_cache_stats();
                 assert_eq!(stats.requests, 2);
                 assert_eq!(stats.retries, 1);
@@ -3002,9 +3014,10 @@ mod tests {
         // stalls: the body never arrives, so the client's read
         // must time out — and the timeout must keep its Timeout
         // classification, not become Other. The client carries
-        // a 1 s global timeout so the pin stays fast; the elapsed
-        // time proves the timeout fired (around 1 s), not a hang.
-        // The server stalls 3 s past it, then closes.
+        // a 2 s global timeout so the pin stays fast; the elapsed
+        // time proves the timeout fired (around 2 s), not a hang.
+        // The server holds the sockets 3 s after the headers, past
+        // the client's timeout, then closes.
         // The two phases are proven separately, client-side, on
         // two connections: the first request calls the agent
         // directly, so Ok there — with status 200 and the
@@ -3017,15 +3030,15 @@ mod tests {
         // on the public GET itself, not the two requests
         // combined. A server that never sends the first
         // headers fails the first assertion, not the body one;
-        // the second request's headers have their own 300 ms
-        // deadline, shorter than the 1 s global budget, so
+        // the second request's headers have their own 600 ms
+        // deadline, shorter than the 2 s global budget, so
         // withholding them fails the elapsed floor instead of
         // passing as a body timeout. The first request's client
         // carries no such deadline — and its headers arrive
-        // deliberately late, 500 ms in, past the 300 ms bound —
+        // deliberately late, 1 s in, past the 600 ms bound —
         // so Ok there, after waiting out the delay, shows a
         // client without the bound waits for late headers: a
-        // client carrying the 300 ms bound would fail here
+        // client carrying the 600 ms bound would fail here
         // instead of establishing the response. The server thread
         // is scoped: an early assertion failure still joins it
         // instead of leaving it stalled behind — and the
@@ -3045,7 +3058,7 @@ mod tests {
                 // public get. Each answers headers promising 100
                 // bytes and then stalls: the sockets stay open
                 // through the 3 s sleep, so the body read on each
-                // times out on the client's 1 s global timeout
+                // times out on the client's 2 s global timeout
                 // instead of ending at EOF.
                 let mut sockets = Vec::new();
                 for connection in 0..2 {
@@ -3067,14 +3080,14 @@ mod tests {
                     let deadline = std::time::Instant::now() + ACCEPTED_SOCKET_TIMEOUT;
                     let _request = read_request_headers(&socket, deadline, ACCEPTED_SOCKET_TIMEOUT);
                     // The first response's headers arrive
-                    // deliberately late: 500 ms is past the
-                    // 300 ms header deadline the stalled-body
-                    // client carries, but inside the 1 s global
+                    // deliberately late: 1 s is past the
+                    // 600 ms header deadline the stalled-body
+                    // client carries, but inside the 2 s global
                     // budget — so the first direct call() below
                     // only succeeds when it is not bound by
                     // that deadline.
                     if connection == 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        std::thread::sleep(std::time::Duration::from_secs(1));
                     }
                     // The header write must succeed: a synchronous
                     // write failure (the client already gone) is a loud
@@ -3093,23 +3106,26 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_secs(3));
             });
             // Two clients, only one with the header bound:
-            // the probe client carries only the 1 s global
+            // the probe client carries only the 2 s global
             // timeout, so the first direct call() below is not
-            // time-boxed by the 300 ms header deadline — it
+            // time-boxed by the 600 ms header deadline — it
             // proves the headers arrived even when they are
             // slow. The stalled-body
             // client carries that distinct shorter header
-            // deadline on top of the same 1 s global budget:
-            // the body read runs against the 1 s global, but
-            // the headers must arrive within 300 ms. A server
+            // deadline on top of the same 2 s global budget:
+            // the body read runs against the 2 s global, but
+            // the headers must arrive within 600 ms. A server
             // that withholds the second response's headers
-            // then fails at ~300 ms — below the 900 ms floor
+            // then fails at ~600 ms — below the 1.8 s floor
             // below — instead of passing as a body timeout
-            // at ~1 s.
+            // at ~2 s. The doubled scale keeps ~600ms of
+            // scheduling margin on the immediate second headers
+            // and ~1s on the late first headers; the earlier
+            // 300ms bound left the second headers only 300ms.
             let probe_client = UreqClient {
                 agent: ureq::Agent::config_builder()
                     .proxy(None)
-                    .timeout_global(Some(std::time::Duration::from_secs(1)))
+                    .timeout_global(Some(std::time::Duration::from_secs(2)))
                     .build()
                     .into(),
                 ..UreqClient::new()
@@ -3117,8 +3133,8 @@ mod tests {
             let client = UreqClient {
                 agent: ureq::Agent::config_builder()
                     .proxy(None)
-                    .timeout_global(Some(std::time::Duration::from_secs(1)))
-                    .timeout_recv_response(Some(std::time::Duration::from_millis(300)))
+                    .timeout_global(Some(std::time::Duration::from_secs(2)))
+                    .timeout_recv_response(Some(std::time::Duration::from_millis(600)))
                     .build()
                     .into(),
                 ..UreqClient::new()
@@ -3129,9 +3145,9 @@ mod tests {
             // (A server that never sends headers fails here, with
             // a timeout from call(), not below.) The probe runs
             // on the deadline-free client and is timed: its
-            // headers arrive 500 ms in, past the 300 ms bound
+            // headers arrive 1 s in, past the 600 ms bound
             // the stalled-body client carries — so an elapsed
-            // time at or past 300 ms is what proves the delay
+            // time at or past 600 ms is what proves the delay
             // was real. Without it, fast headers would make the
             // probe's Ok prove nothing: even a bound client
             // would have succeeded.
@@ -3144,8 +3160,8 @@ mod tests {
                 .expect("response headers not received");
             let probe_elapsed = probe_start.elapsed();
             assert!(
-                probe_elapsed >= std::time::Duration::from_millis(300),
-                "first direct call took {probe_elapsed:?}, expected at least 300 ms: the headers arrive 500 ms in, so a shorter wait would mean the delay never happened"
+                probe_elapsed >= std::time::Duration::from_millis(600),
+                "first direct call took {probe_elapsed:?}, expected at least 600 ms: the headers arrive 1 s in, so a shorter wait would mean the delay never happened"
             );
             assert_eq!(response.status(), 200);
             assert_eq!(
@@ -3164,21 +3180,21 @@ mod tests {
             // the two requests combined. The header phase is NOT
             // proven by the first call() above — that proves
             // headers only for the first connection. This
-            // request's header phase has its own 300 ms deadline
+            // request's header phase has its own 600 ms deadline
             // (timeout_recv_response on this client), distinct
-            // from the 1 s global budget the body read runs
+            // from the 2 s global budget the body read runs
             // against: a server that withholds these headers
-            // fails at ~300 ms, below the 900 ms floor, while a
-            // stalled body fails at ~1 s. The variant alone
+            // fails at ~600 ms, below the 1.8 s floor, while a
+            // stalled body fails at ~2 s. The variant alone
             // cannot tell them apart — both map to is_timeout().
             let get_start = std::time::Instant::now();
             let err = client.get(&url).unwrap_err();
             let get_elapsed = get_start.elapsed();
             assert!(err.is_timeout(), "stalled body failed as: {err}");
             assert!(
-                get_elapsed >= std::time::Duration::from_millis(900)
+                get_elapsed >= std::time::Duration::from_millis(1800)
                     && get_elapsed < std::time::Duration::from_secs(5),
-                "public GET stalled body took {get_elapsed:?}, expected around the 1 s global timeout"
+                "public GET stalled body took {get_elapsed:?}, expected around the 2 s global timeout"
             );
             server.join().unwrap()
         });

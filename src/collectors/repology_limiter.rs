@@ -409,7 +409,10 @@ mod tests {
         let start = Instant::now();
         limiter.acquire().unwrap();
         limiter.acquire().unwrap();
-        assert!(start.elapsed() < Duration::from_millis(50));
+        // Well under the 1s MIN_INTERVAL pacing this guards
+        // against, with room for a scheduling pause on a slow
+        // runner: 50ms was inside one pause.
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
