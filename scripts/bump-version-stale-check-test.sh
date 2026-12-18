@@ -41,9 +41,10 @@
 # fails under every markdown extension and case spelling and in
 # extensionless changelog-style files, a concrete image tag fails
 # in its ui, bare and partial-precision forms and a digest pin
-# fails in its ui, sha512, uppercase-hex and truncated forms on
-# any surface outside source and test trees, and an extra bump
-# argument is a usage error that edits nothing.
+# fails in its ui, sha512, uppercase-hex and truncated forms and
+# beside a floating or placeholder tag on any surface outside
+# source and test trees, and an extra bump argument is a usage
+# error that edits nothing.
 #
 # The fixtures use the synthetic version 9.9.9, not the repo's own:
 # this file lives in the tree the real bump greps, so fixture literals
@@ -978,12 +979,52 @@ printf 'podman pull %s@sha256:%s\n' "$(image_tag 9.9.7)" "$digest64" >> "$dir/RE
 plant "$dir" "tag and digest pin"
 run_case "tag and digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
 
+# A digest beside a non-concrete tag is still a pin: floating and
+# placeholder tags stay allowed only without one, so each of them
+# carrying a digest fails like a concrete tag. The ui and worker
+# images, a sha512 or sha384 digest, an uppercase algorithm
+# spelling and a hyphenated, dotted tag are the same shape.
+for digest_tag in latest ci vX.Y.Z X.Y.Z vX edge ci-2026.01; do
+  dir="${TMP}/digest-beside-${digest_tag}"
+  make_fixture "$dir"
+  printf 'podman pull ghcr.io/geckonia/freshcrab:%s@sha256:%s\n' "$digest_tag" "$digest64" >> "$dir/README.md"
+  plant "$dir" "digest beside ${digest_tag} tag"
+  run_case "digest beside ${digest_tag} tag fails" fail "$dir" "concrete freshcrab image tag still appears in"
+done
+
+dir="${TMP}/ui-floating-digest-pin"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab-ui:latest@sha512:%s\n' "$digest128" >> "$dir/README.md"
+plant "$dir" "ui floating tag and digest pin"
+run_case "ui floating tag and digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/worker-floating-digest-pin"
+make_fixture "$dir"
+printf 'podman pull localhost/freshcrab-worker:latest@sha256:%s\n' "$digest64" >> "$dir/README.md"
+plant "$dir" "worker floating tag and digest pin"
+run_case "worker floating tag and digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/uppercase-algo-digest-pin"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab:latest@SHA256:%s\n' "$digest64" >> "$dir/README.md"
+plant "$dir" "uppercase algorithm digest pin"
+run_case "uppercase algorithm digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
+dir="${TMP}/sha384-digest-pin"
+make_fixture "$dir"
+printf 'podman pull ghcr.io/geckonia/freshcrab:ci@sha384:%s\n' "$digest64" >> "$dir/README.md"
+plant "$dir" "sha384 digest pin"
+run_case "sha384 digest pin fails" fail "$dir" "concrete freshcrab image tag still appears in"
+
 # Floating tags are not version copies: the quadlet units and CI
 # name the locally built image that way, so they pass.
 dir="${TMP}/floating-tags"
 make_fixture "$dir"
-printf 'Image=localhost/freshcrab:latest\n' >> "$dir/README.md"
-printf 'tags="--tag freshcrab:ci"\n' >> "$dir/README.md"
+{
+  printf 'Image=localhost/freshcrab:latest\n'
+  printf 'tags="--tag freshcrab:ci"\n'
+  printf 'podman build -t localhost/freshcrab-worker:latest .\n'
+} >> "$dir/README.md"
 plant "$dir" "floating tags"
 run_case "floating image tags pass" pass "$dir"
 assert_bumped "$dir"
@@ -1032,8 +1073,9 @@ plant "$dir" "stale version in mdx file"
 run_case "stale version in mdx file fails" fail "$dir"
 
 # The remaining markdown extensions are the same surface: a stale
-# copy does not escape by spelling the extension .mdown or .mkd.
-for ext in mdown mkd mkdn mdwn mkdown mdtxt mdtext mdc ronn qmd rmd workbook; do
+# copy does not escape by spelling the extension .mdown, .livemd
+# or .scd.
+for ext in mdown mkd mkdn mdwn mkdown mdtxt mdtext mdc livemd ronn scd qmd rmd workbook; do
   dir="${TMP}/worker-stale-${ext}"
   make_fixture "$dir"
   mkdir -p "$dir/worker"
@@ -1048,6 +1090,13 @@ mkdir -p "$dir/worker"
 printf 'pinned at 9.9.9\n' > "$dir/worker/notes.MDOWN"
 plant "$dir" "stale version in uppercase .MDOWN file"
 run_case "stale version in uppercase .MDOWN file fails" fail "$dir"
+
+dir="${TMP}/worker-stale-upper-livemd"
+make_fixture "$dir"
+mkdir -p "$dir/worker"
+printf 'pinned at 9.9.9\n' > "$dir/worker/notes.LIVEMD"
+plant "$dir" "stale version in uppercase .LIVEMD file"
+run_case "stale version in uppercase .LIVEMD file fails" fail "$dir"
 
 # Extensionless changelog-style files are markdown surfaces too,
 # at the root and anywhere else, in any case spelling, and with a
