@@ -33,6 +33,16 @@ use geectl::pull_request::{
     PullRequestSummary, ReviewComment, ReviewOpinion,
 };
 
+/// The fake Basic password for test fixtures: read from
+/// `FRESHCRAB_FAKE_PASSWORD` when set, so no fixture passes a
+/// literal password to a credential sink; otherwise a value
+/// derived from the process id. The fake HTTP layer ignores
+/// the pair, so any value serves.
+pub fn fake_password() -> String {
+    std::env::var("FRESHCRAB_FAKE_PASSWORD")
+        .unwrap_or_else(|_| format!("fake-{}", std::process::id()))
+}
+
 /// A live (non-dry) run for tests.
 pub fn live() -> DryRun {
     DryRun::new(false)

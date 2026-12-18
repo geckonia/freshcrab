@@ -1784,27 +1784,26 @@ mod tests {
     fn devel_gitea_bearer_injection_lets_the_index_read_resolve() {
         use crate::http::FakeHttpClient;
         use geectl::auth::Credentials;
-        // A plain OBS client with no injected token would refuse
-        // the index read with MissingCredentials (or resolve the
-        // developer environment); the injected instance Bearer
-        // token is what the read presents, so the lookup resolves
-        // against the canned index with no ambient credential.
-        let http = FakeHttpClient::new().with(
+        // The injected instance Bearer <redacted> is what the
+        // index read presents; the canned index serves only
+        // that token.
+        let http = FakeHttpClient::new().with_bearer(
             "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+            "instance-token",
             "foo devel:bar\n",
         );
         let obs = geectl::obs::ObsClient::with_credentials(
             &http,
             Credentials::Basic {
                 username: "bob".to_string(),
-                password: "secret".to_string(),
+                password: crate::test_support::fake_password(),
             },
         )
         .unwrap();
         let obs = super::with_devel_gitea_credentials(
             obs,
             Some(&Credentials::Bearer {
-                token: "t".to_string(),
+                token: "instance-token".to_string(),
             }),
         )
         .unwrap();
@@ -1828,7 +1827,7 @@ mod tests {
             None,
             Some(Credentials::Basic {
                 username: "bob".to_string(),
-                password: "secret".to_string(),
+                password: crate::test_support::fake_password(),
             }),
             Some(Credentials::None),
         ] {
@@ -1836,7 +1835,7 @@ mod tests {
                 &http,
                 Credentials::Basic {
                     username: "bob".to_string(),
-                    password: "secret".to_string(),
+                    password: crate::test_support::fake_password(),
                 },
             )
             .unwrap();
@@ -3565,12 +3564,12 @@ mod tests {
             vec!["alice", "bob", "@pkg1-maintainers"]
         );
         assert!(
-            http.gets().contains(
+            http.bearer_gets().contains(
                 &"https://src.opensuse.org/api/v1/repos/devel:foo/foo/raw/_maintainership.json"
                     .to_string()
             ),
             "expected a GET to the literal-colon URL, got {:?}",
-            http.gets()
+            http.bearer_gets()
         );
     }
 
@@ -3602,12 +3601,12 @@ mod tests {
             vec!["alice".to_string(), "bob".to_string()]
         );
         assert!(
-            http.gets().contains(
+            http.bearer_gets().contains(
                 &"https://src.opensuse.org/api/v1/repos/devel:foo/foo/raw/workflow.config"
                     .to_string()
             ),
             "expected a GET to the literal-colon URL, got {:?}",
-            http.gets()
+            http.bearer_gets()
         );
     }
 
@@ -3643,10 +3642,10 @@ mod tests {
             Vec::<String>::new()
         );
         assert!(
-            http.gets()
+            http.bearer_gets()
                 .contains(&"https://src.opensuse.org/api/v1/repos/devel:foo/foo".to_string()),
             "expected the fallback repo GET, got {:?}",
-            http.gets()
+            http.bearer_gets()
         );
     }
 }

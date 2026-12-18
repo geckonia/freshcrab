@@ -3228,16 +3228,17 @@ mod tests {
         // injected, so the index read resolves against the
         // canned index with no ambient credential — the same
         // injection the daemon poll and review-queue arms
-        // apply. Dropping the recorded token here left this
-        // arm resolving the developer environment and config
-        // file at consult time instead.
-        let http = freshcrab::http::FakeHttpClient::new().with(
+        // apply. The canned index serves only the recorded
+        // token: with no recorded devel credentials the raw
+        // Gitea token stays uninjected and the read fails.
+        let http = freshcrab::http::FakeHttpClient::new().with_bearer(
             "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+            "alias-token",
             "foo devel:bar\n",
         );
         let credentials = Credentials::Basic {
             username: "alice".to_string(),
-            password: "secret".to_string(),
+            password: freshcrab::test_support::fake_password(),
         };
         let instance = Instance {
             alias: "dual".to_string(),
@@ -3259,6 +3260,13 @@ mod tests {
             obs.devel_packages_lookup("foo").unwrap(),
             Some(("devel:bar".to_string(), "foo".to_string()))
         );
+        let unrecorded = Instance {
+            devel_gitea_credentials: None,
+            ..instance
+        };
+        let obs = forward_check_obs_client(&http, &unrecorded, &credentials)
+            .expect("the OBS client builds");
+        assert!(obs.devel_packages_lookup("foo").is_err());
     }
 
     #[test]

@@ -8810,7 +8810,7 @@ mod delta_watch_tests {
         // The decline was recorded on the filed evidence despite
         // the missing login, and the entry escalated once.
         assert_eq!(
-            http.gets(),
+            http.bearer_gets(),
             vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
         );
         let entry = queue.find("foo").unwrap();
@@ -8842,7 +8842,7 @@ mod delta_watch_tests {
             &dry_run,
         );
         assert_eq!(
-            http.gets(),
+            http.bearer_gets(),
             vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
         );
         let entry = queue.find("foo").unwrap();
@@ -8948,7 +8948,7 @@ mod delta_watch_tests {
         );
         // The foreign decline was read once and recorded nowhere.
         assert_eq!(
-            http.gets(),
+            http.bearer_gets(),
             vec!["https://api.opensuse.org/request/1400002?withhistory=1".to_string()]
         );
         let entry = queue.find("foo").unwrap();
@@ -8965,7 +8965,7 @@ mod delta_watch_tests {
             &dry_run,
         );
         assert_eq!(
-            http.gets(),
+            http.bearer_gets(),
             vec!["https://api.opensuse.org/request/1400002?withhistory=1".to_string()]
         );
         drop(queue);
@@ -9088,7 +9088,7 @@ mod delta_watch_tests {
         // busy. The handle is retained and the filing deferred,
         // so the worker's completion cannot re-file it blind.
         assert_eq!(
-            http.gets(),
+            http.bearer_gets(),
             vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
         );
         let entry = queue.find("foo").unwrap();
@@ -9111,7 +9111,7 @@ mod delta_watch_tests {
             &dry_run,
         );
         assert_eq!(
-            http.gets(),
+            http.bearer_gets(),
             vec![
                 "https://api.opensuse.org/request/1400001?withhistory=1".to_string(),
                 "https://api.opensuse.org/request/1400001?withhistory=1".to_string(),
@@ -9255,7 +9255,7 @@ mod delta_watch_tests {
         // One final-state read; the decline records nowhere and
         // the handle resolves away — no wasted re-read per poll.
         assert_eq!(
-            http.gets(),
+            http.bearer_gets(),
             vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
         );
         let entry = queue.find("foo").unwrap();
@@ -9284,7 +9284,7 @@ mod delta_watch_tests {
             &dry_run,
         );
         assert_eq!(
-            http.gets(),
+            http.bearer_gets(),
             vec!["https://api.opensuse.org/request/1400001?withhistory=1".to_string()]
         );
         drop(queue);
@@ -12249,7 +12249,7 @@ mod discovery_tests {
         assert!(!crate::error::auth_rejection_noted());
         assert_eq!(queue.update_checks[affected].outcome, expected);
         let authed = http.authed_gets();
-        let gets = http.gets();
+        let gets = http.bearer_gets();
         if package == "bar" {
             assert!(
                 gets.last().unwrap().ends_with("/_maintainership.json"),
