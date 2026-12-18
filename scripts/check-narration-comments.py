@@ -43,7 +43,8 @@ the declared extension sets below; a file whose name or
 extension is not declared (Makefile.am, a *.yaml.j2 template)
 is not scanned. Prose files and generated assets (man pages,
 shell completions) are out of scope, as are JSX text,
-script/style bodies embedded in HTML, HTML bogus comments and
+raw-text and RCDATA element bodies in HTML (script, style,
+textarea, title), HTML bogus comments and
 processing instructions, embedded shell in YAML block scalars,
 string-interpolation and command-substitution bodies outside
 JS template literals (comments inside a Python f-string
@@ -66,11 +67,15 @@ literal text. A Ruby heredoc after a
 method name outside the common output, raise, and return
 forms, and a make heredoc in a plain recipe, are read as host
 syntax. Dockerfile, systemd unit, gitignore, ini, and spec
-comments are full-line only, matching those parsers; a spec
-comment line scans wherever it sits, %description included.
-Extensionless files are read by their shebang.
+comments are full-line only, matching those parsers; a comment
+line inside a systemd or ini continuation is a comment and the
+continuation persists past it. A spec comment line scans
+wherever it sits, %description included.
+Extensionless files are read by their shebang, and shell
+dotfiles (.bashrc, .zshrc, .profile) by name.
 """
 
+import bisect
 import os
 import re
 import subprocess
@@ -141,7 +146,7 @@ PATTERNS = [
     ("process story",
      re.compile(r"\b(?:this|next|previous|follow[ -]up) "
                 r"(?:PR|pull[ -]request)\b"
-                r"|\b(?:PR|pull[ -]request) #?[0-9]+\b"
+                r"|\b(?:PR|pull[ -]request)\s*#?\s*[0-9]+\b"
                 r"|\bstop[ -]?gap (?:fix|measure|solution|unit|pin|hack"
                 r"|workaround|branch|change)\b"
                 r"|\b(?:is|as) a stop[ -]?gap\b", re.I)),
@@ -191,7 +196,8 @@ _PROCESS_WORDS = re.compile(r"\b(?:" + _PROCESS + r")\b", re.I)
 _PRONOUN_SPAN = re.compile(
     r"^\s*(?:it|this|that|one)?\s*(?:is|are|was|were|gets)?\s*$",
     re.I)
-_RUNTIME_SHIPS = re.compile(r"\b(?:order|shipment)\b", re.I)
+_RUNTIME_SHIPS = re.compile(
+    r"\b(?:order|shipment|parcel|delivery)\b", re.I)
 # A bare condition (`keep both once merged`) is narration
 # only with process context before it; a runtime subject
 # (`the head blocks verification once merged`) states
@@ -200,6 +206,18 @@ _PROCESS_CONTEXT = re.compile(
     r"\b(?:keep|keeps|hold|holds|drop|remove|delete|revert"
     r"|pin|pinned|gate|check|red|green|stay|stays|remain"
     r"|remains|both|temporary|interim|workaround)\b", re.I)
+_SENTENCE_SPLIT = re.compile(r"[.;]")
+_TRIGGER_SPLIT = re.compile(r"\b(?:once|when|after)\b", re.I)
+_AUX_END = re.compile(r"\b(?:is|are|gets|get|be|been)\s*$")
+_PAST_AUX_END = re.compile(r"\b(?:was|were|has|have|had)\s*$")
+_PRONOUN_WORD = re.compile(r"\b(?:it|this|that|one)\b", re.I)
+_RUNTIME_WAIT = re.compile(
+    r"\b(?:blocks|waits|wakes|sleeps|pauses)\b", re.I)
+_TRANSITIVE_AFTER = re.compile(r"\s+(?:it|them|the|a|an)\b")
+_INTO_AFTER = re.compile(r"\s+into\s+(\w+)")
+_BARE_PROCESS_AFTER = re.compile(
+    r"\b(?:remove|drop|delete|revert|keep|pin|pinned|gate"
+    r"|red|green)\b", re.I)
 _RUNTIME_BY_VERB = {
     "released": _RUNTIME_RELEASED,
     "lands": _RUNTIME_LANDS, "merges": _RUNTIME_LANDS,
@@ -220,17 +238,21 @@ def pattern_matches(text):
                     or groups.get("bare") or "").lower()
             before = text[max(0, match.start() - 80):
                           match.start()]
-            before = re.split(r"[.;]", before)[-1]
+            before = _SENTENCE_SPLIT.split(before)[-1]
             if groups.get("bare") \
                     and not label.startswith("green"):
-                # Sentence-initial published/merged is the
-                # narration shape; released there is runtime
-                # (`once released, the waiters wake`), and a
-                # mid-sentence bare form needs process context.
-                if verb == "released" and not before.strip():
-                    continue
-                if before.strip() and not _PROCESS_CONTEXT.search(
-                        before):
+                # A sentence-initial bare verb is runtime
+                # (`once released, the waiters wake`; `when
+                # published, subscribers wake`) unless the
+                # following clause carries process context
+                # (`once published, keep both`); a mid-sentence
+                # bare form needs process context before it.
+                if not before.strip():
+                    after = _SENTENCE_SPLIT.split(
+                        text[match.end():match.end() + 80])[0]
+                    if not _BARE_PROCESS_AFTER.search(after):
+                        continue
+                elif not _PROCESS_CONTEXT.search(before):
                     continue
             if verb in _RUNTIME_BY_VERB \
                     and _PRONOUN_SPAN.match(span):
@@ -238,9 +260,8 @@ def pattern_matches(text):
                 # `drop the request once it lands`.
                 subject = before
                 if label == "removal condition":
-                    subject = re.split(
-                        r"\b(?:once|when|after)\b",
-                        match.group(0), flags=re.I)[0]
+                    subject = _TRIGGER_SPLIT.split(
+                        match.group(0))[0]
                 if _RUNTIME_BY_VERB[verb].search(subject) \
                         and not _PROCESS_WORDS.search(subject):
                     continue
@@ -248,21 +269,31 @@ def pattern_matches(text):
                         "released") \
                     and span.strip() \
                     and not label.startswith("green") \
-                    and not re.search(
-                        r"\b(?:is|are|gets|get|be|been)\s*$", span):
+                    and not _AUX_END.search(span):
                 # Adjective and active senses ("the released
                 # version", "the hook has released it", "when
                 # the release was published") state a fact; the
-                # narration shape is the passive condition.
-                continue
+                # narration shape is the passive condition. A
+                # process subject without a past auxiliary
+                # (`until the fix published`), a pronoun
+                # subject (`once it merged`), and single-letter
+                # split tokens (`until a b c published`) are
+                # that shape without the auxiliary.
+                tokens = span.split()
+                if not ((_PROCESS_WORDS.search(span)
+                         and not _PAST_AUX_END.search(span))
+                        or _PRONOUN_SPAN.match(span)
+                        or (len(tokens) > 1 and all(
+                            len(token) == 1
+                            for token in tokens))):
+                    continue
             if verb == "released":
-                if not span.strip() and re.search(
-                        r"\b(?:blocks|waits|wakes|sleeps|pauses)\b",
-                        before, re.I) \
+                if not span.strip() and _RUNTIME_WAIT.search(
+                        before) \
                         and not _PROCESS_CONTEXT.search(before):
                     continue
-                if _PRONOUN_SPAN.match(span) and re.search(
-                        r"\b(?:it|this|that|one)\b", span, re.I):
+                if _PRONOUN_SPAN.match(span) and \
+                        _PRONOUN_WORD.search(span):
                     continue
                 if _RUNTIME_RELEASED.search(span) \
                         and not _PROCESS_WORDS.search(span):
@@ -280,15 +311,14 @@ def pattern_matches(text):
                     # The landing clause is the short subject
                     # span; a long span crossed other clauses.
                     continue
-                if re.match(r"\s+(?:it|them|the|a|an)\b",
-                            text[match.end():]):
+                if _TRANSITIVE_AFTER.match(
+                        text[match.end():match.end() + 32]):
                     # Transitive landing is runtime arrival
                     # ("classification lands it in the tier").
                     continue
                 if not (_PROCESS_WORDS.search(span)
-                        or re.search(r"\b(?:it|this|that)\b",
-                                     span, re.I)
-                        or re.search(r"\d", span)):
+                        or _PRONOUN_WORD.search(span)
+                        or any(char.isdigit() for char in span)):
                     continue
                 if _RUNTIME_LANDS.search(span) \
                         and not _PROCESS_WORDS.search(span):
@@ -300,8 +330,8 @@ def pattern_matches(text):
             elif verb in ("merged", "landed"):
                 # Merging into a data structure is runtime;
                 # merging into main/upstream is a process event.
-                after = re.match(r"\s+into\s+(\w+)",
-                                 text[match.end():])
+                after = _INTO_AFTER.match(
+                    text[match.end():match.end() + 32])
                 if after and after.group(1).lower() not in (
                         "main", "master", "upstream", "trunk"):
                     continue
@@ -309,9 +339,8 @@ def pattern_matches(text):
                 # A version or fix shipping is a process event;
                 # an order shipping is domain vocabulary.
                 if not (_PROCESS_WORDS.search(span)
-                        or re.search(r"\d", span)
-                        or re.search(r"\b(?:it|this|that)\b",
-                                     span, re.I)):
+                        or any(char.isdigit() for char in span)
+                        or _PRONOUN_WORD.search(span)):
                     continue
             yield label, match
 
@@ -320,13 +349,16 @@ def pattern_matches(text):
 # files each family reads.
 SLASH_EXTS = {
     "rs": "rust", "c": "c", "h": "c", "cc": "c", "cpp": "c",
-    "cxx": "c", "hpp": "c", "js": "js", "mjs": "js", "ts": "js",
+    "cxx": "c", "hpp": "c", "hh": "c", "hxx": "c",
+    "js": "js", "mjs": "js", "cjs": "js", "ts": "js",
+    "mts": "js", "cts": "js",
     "go": "go", "java": "java", "kt": "kotlin", "kts": "kotlin",
     "scala": "kotlin", "swift": "swift", "proto": "slash",
     "jsonc": "slash", "scss": "scss", "less": "scss",
 }
 HASH_EXTS = {
-    "py": "python", "toml": "toml", "rb": "ruby",
+    "py": "python", "pyi": "python", "toml": "toml",
+    "rb": "ruby", "pl": "perl", "pm": "perl",
     "awk": "awk", "spec": "spec",
 }
 SHELL_EXTS = {"sh", "bash", "zsh", "fish"}
@@ -339,11 +371,24 @@ SYSTEMD_EXTS = {
 }
 INI_EXTS = {"conf", "cfg", "ini"}
 BLOCK_ONLY_EXTS = {"css"}
-HTML_EXTS = {"html": "html", "xml": "xml",
-             "svg": "xml", "xhtml": "xml"}
+HTML_EXTS = {"html": "html", "htm": "html",
+             "xml": "xml", "svg": "xml",
+             "xhtml": "xml"}
 SKIP_EXTS = {"md", "txt", "lock", "json", "rst", "adoc", "jsx",
              "tsx"}
 SKIP_PREFIXES = ("man/", "completions/")
+
+
+_DOTFILE_KINDS = {
+    ".bashrc": "shell-bash", ".bash_profile": "shell-bash",
+    ".bash_login": "shell-bash", ".bash_logout": "shell-bash",
+    ".envrc": "shell-bash",
+    ".zshrc": "shell-zsh", ".zprofile": "shell-zsh",
+    ".zlogin": "shell-zsh", ".zlogout": "shell-zsh",
+    ".zshenv": "shell-zsh",
+    ".profile": "shell-sh", ".kshrc": "shell-sh",
+    ".mkshrc": "shell-sh",
+}
 
 
 def comment_kind(path):
@@ -359,6 +404,8 @@ def comment_kind(path):
         return "make"
     if lower in (".gitignore", ".dockerignore"):
         return "gitignore"
+    if lower in _DOTFILE_KINDS:
+        return _DOTFILE_KINDS[lower]
     ext = name.rsplit(".", 1)[-1].lower() if "." in name[1:] else ""
     if ext in SKIP_EXTS or ext.isdigit():
         return None
@@ -391,8 +438,15 @@ def shebang_kind(line):
         return None
     prog = words[0].rsplit("/", 1)[-1]
     if prog == "env":
-        rest = [w for w in words[1:] if not w.startswith("-")
-                and "=" not in w]
+        rest = words[1:]
+        while rest:
+            word = rest[0]
+            if word in ("-u", "--unset", "-C", "--chdir"):
+                rest = rest[2:]
+            elif word.startswith("-") or "=" in word:
+                rest = rest[1:]
+            else:
+                break
         if not rest:
             return None
         prog = rest[0].rsplit("/", 1)[-1]
@@ -403,6 +457,10 @@ def shebang_kind(line):
         return "python"
     if prog == "ruby":
         return "ruby"
+    if prog == "perl":
+        return "perl"
+    if prog in ("node", "nodejs", "deno", "bun"):
+        return "js"
     if prog in ("awk", "gawk", "mawk"):
         return "awk"
     return None
@@ -448,9 +506,13 @@ def _continues(line, escape):
 _MULTILINE_TERMINATORS = {'"""', "'''", "`"}
 
 
-def _open_string(line, i, terminator, escape, multiline=False):
-    end = _string_end(line, i + len(terminator), terminator,
-                      escape)
+def _open_string(line, i, terminator, escape, multiline=False,
+                 start=None):
+    # start is where the content begins when the opener is
+    # not the terminator (a raw string's prefix and quote).
+    end = _string_end(
+        line, i + len(terminator) if start is None else start,
+        terminator, escape)
     if end is not None:
         return end, None
     if multiline or terminator in _MULTILINE_TERMINATORS \
@@ -505,10 +567,27 @@ def _regex_end(line, i):
 _REGEX_PREV = set("(,=:[!&|?{};+-*%<>^~")
 
 
+def _word_before(line, i):
+    # The identifier ending at i, from a bounded suffix: a
+    # longer run is not a keyword the lexer knows, so the
+    # scan stops and the run's tail is the answer's shape.
+    j = i
+    while j > 0 and i - j < 32 and (line[j - 1] == "_"
+                                    or line[j - 1].isalnum()):
+        j -= 1
+    return line[j:i]
+
+
+def _ident_char_before(line, i):
+    return i > 0 and (line[i - 1] in "_$"
+                      or line[i - 1].isalnum())
+
+
 def _regex_allowed(line, i, extra=()):
     # A slash opens a regex literal only where a value is
     # expected: after an operator or a keyword, not after a
-    # value (division).
+    # value (division). The lookbehind is a bounded suffix,
+    # so a string-dense line scans in linear time.
     j = i - 1
     while j >= 0 and line[j].isspace():
         j -= 1
@@ -517,15 +596,16 @@ def _regex_allowed(line, i, extra=()):
     if line[j] in "+-" and j > 0 and line[j - 1] == line[j]:
         # Postfix ++/-- is a value: x++ / 2 is division.
         return False
-    if line[:j + 1].endswith("..."):
+    if j >= 2 and line[j - 2:j + 1] == "...":
         return True
     if line[j] == ")":
         # Statement position after a control paren takes a
         # regex (if (x) /re/.test(y)); a call result divided
-        # by a value does not.
+        # by a value does not. The matching paren search is
+        # bounded; a longer condition reads as a call result.
         depth = 0
         k = j
-        while k >= 0:
+        while k >= 0 and j - k < 1024:
             if line[k] == ")":
                 depth += 1
             elif line[k] == "(":
@@ -533,25 +613,30 @@ def _regex_allowed(line, i, extra=()):
                 if depth == 0:
                     break
             k -= 1
-        if k < 0:
+        if k < 0 or j - k >= 1024:
             return False
-        word = re.search(r"([A-Za-z_$][\w$]*)\s*$", line[:k])
-        return bool(word) and word.group(1) in (
+        return _word_before(line, _skip_space_back(line, k)) in (
             "if", "while", "for", "with")
     if line[j] in _REGEX_PREV:
         return True
-    word = re.search(r"([A-Za-z_$][\w$]*)$", line[:j + 1])
-    return bool(word) and word.group(1) in (
+    return _word_before(line, j + 1) in (
         "return", "case", "typeof", "instanceof", "throw",
         "default", "in", "of", "new", "delete",
         "void", "yield", "await", "else", "do", *extra)
 
 
-_RUST_RAW = re.compile(r'(?:br|cr|r)(#+)"')
+def _skip_space_back(line, i):
+    while i > 0 and line[i - 1].isspace():
+        i -= 1
+    return i
+
+
+_RUST_RAW = re.compile(r'(?:br|cr|r)(#*)"')
+_SWIFT_RAW = re.compile(r'(#+)("""|")')
+_SWIFT_RAW_REGEX = re.compile(r"(#+)/")
+_RUST_CHAR = re.compile(r"'(?:\\.|[^'\\])'")
 _RUST_STRING = re.compile(r'(?:b|c)?"')
 _C_RAW = re.compile(r'(?:u8|u|U|L)?R"([^()\s\\]{0,16})\(')
-_IDENT_BEFORE = re.compile(r"[\w$]$")
-_WORD_BEFORE = re.compile(r"([A-Za-z_]\w*)$")
 
 
 def _ident_before(line, i, keywords=()):
@@ -559,10 +644,9 @@ def _ident_before(line, i, keywords=()):
     # opener part of that identifier (a prefix the lexer does
     # not know, or juxtaposition), unless the identifier is a
     # keyword: return"..." opens a string.
-    if not _IDENT_BEFORE.search(line[:i]):
+    if not _ident_char_before(line, i):
         return False
-    word = _WORD_BEFORE.search(line[:i])
-    return not (word and word.group(1) in keywords)
+    return _word_before(line, i) not in keywords
 
 
 _RUST_KEYWORDS = {"return", "match", "if", "else", "while",
@@ -574,101 +658,103 @@ _PYTHON_KEYWORDS = {"return", "yield", "assert", "raise",
 
 def _slash_string(kind, line, i):
     # If a string or char literal starts at i, return
-    # (next_index, state); else None.
-    rest = line[i:]
+    # (next_index, state); else None. Matches read at i
+    # directly: copying line[i:] per position is quadratic
+    # on a string-dense line.
     if kind == "rust":
-        match = _RUST_RAW.match(rest)
+        match = _RUST_RAW.match(line, i)
         if match and not _ident_before(line, i, _RUST_KEYWORDS):
             terminator = '"' + match.group(1)
-            return _open_string(
-                line, i + match.end() - len(terminator),
-                terminator, False, multiline=True)
-        match = _RUST_STRING.match(rest)
+            return _open_string(line, i, terminator, False,
+                                multiline=True,
+                                start=match.end())
+        match = _RUST_STRING.match(line, i)
         if match and not _ident_before(line, i, _RUST_KEYWORDS):
-            return _open_string(line, i + match.end() - 1, '"',
+            return _open_string(line, match.end() - 1, '"',
                                 True, multiline=True)
-        if rest.startswith("'"):
-            char = re.match(r"'(?:\\.|[^'\\])'", rest)
+        if line.startswith("'", i):
+            char = _RUST_CHAR.match(line, i)
             if char:
-                return i + char.end(), None
+                return char.end(), None
         return None
     if kind == "c":
-        match = _C_RAW.match(rest)
-        if match and not _IDENT_BEFORE.search(line[:i]):
+        match = _C_RAW.match(line, i)
+        if match and not _ident_char_before(line, i):
             terminator = ")" + match.group(1) + '"'
-            return _open_string(
-                line, i + match.end() - len(terminator),
-                terminator, False, multiline=True)
-        if rest.startswith(('"', "'")):
-            if rest[0] == "'" and re.search(r"\d$", line[:i]):
+            return _open_string(line, i, terminator, False,
+                                multiline=True,
+                                start=match.end())
+        if line.startswith(('"', "'"), i):
+            if line[i] == "'" and i > 0 and line[i - 1].isdigit():
                 return None  # digit separator
-            return _open_string(line, i, rest[0], True)
+            return _open_string(line, i, line[i], True)
         return None
     if kind == "go":
-        if rest.startswith("`"):
+        if line.startswith("`", i):
             return _open_string(line, i, "`", False,
                                 multiline=True)
-        if rest.startswith(('"', "'")):
-            return _open_string(line, i, rest[0], True)
+        if line.startswith(('"', "'"), i):
+            return _open_string(line, i, line[i], True)
         return None
     if kind == "java":
-        if rest.startswith('"""'):
+        if line.startswith('"""', i):
             return _open_string(line, i, '"""', True,
                                 multiline=True)
-        if rest.startswith(('"', "'")):
-            return _open_string(line, i, rest[0], True)
+        if line.startswith(('"', "'"), i):
+            return _open_string(line, i, line[i], True)
         return None
     if kind == "swift":
         # Raw strings carry their hash count in the
         # terminator: #"..."#, ##"..."##, #"""..."""#.
         # Extended regex literals do the same: #/.../#.
-        match = re.match(r'(#+)("""|")', rest)
+        match = _SWIFT_RAW.match(line, i)
         if match:
-            terminator = match.group(2) + match.group(1)
+            hashes, quotes = match.groups()
             return _open_string(
-                line, i, terminator, False,
-                multiline=match.group(2) == '"""')
-        match = re.match(r"(#+)/", rest)
+                line, i, quotes + hashes, False,
+                multiline=True, start=match.end())
+        match = _SWIFT_RAW_REGEX.match(line, i)
         if match:
             terminator = "/" + match.group(1)
             return _open_string(line, i, terminator, True,
-                                multiline=True)
-        if rest.startswith('"""'):
+                                multiline=True,
+                                start=match.end())
+        if line.startswith('"""', i):
             return _open_string(line, i, '"""', True,
                                 multiline=True)
-        if rest.startswith('"'):
+        if line.startswith('"', i):
             return _open_string(line, i, '"', True)
-        if rest.startswith("/") and not rest.startswith(
-                ("//", "/*")) and _regex_allowed(
+        if line.startswith("/", i) and not line.startswith(
+                ("//", "/*"), i) and _regex_allowed(
                     line, i, extra=("guard", "where")):
             end = _regex_end(line, i)
             if end is not None:
                 return end, None
         return None
     if kind == "kotlin":
-        if rest.startswith('"""'):
+        if line.startswith('"""', i):
             return _open_string(line, i, '"""', False,
                                 multiline=True)
-        if rest.startswith(('"', "'")):
-            return _open_string(line, i, rest[0], True)
+        if line.startswith(('"', "'"), i):
+            return _open_string(line, i, line[i], True)
         return None
     if kind == "js":
-        if rest.startswith("`"):
+        if line.startswith("`", i):
             return _scan_template(line, i + 1, [0])
-        if rest.startswith(('"', "'")):
-            return _open_string(line, i, rest[0], True)
-        if rest.startswith("/") and not rest.startswith(
-                ("//", "/*")) and _regex_allowed(line, i):
+        if line.startswith(('"', "'"), i):
+            return _open_string(line, i, line[i], True)
+        if line.startswith("/", i) and not line.startswith(
+                ("//", "/*"), i) and _regex_allowed(line, i):
             end = _regex_end(line, i)
             if end is not None:
                 return end, None
         return None
     if kind == "scss":
-        if rest.startswith(('"', "'")):
-            return _open_string(line, i, rest[0], True)
+        if line.startswith(('"', "'"), i):
+            return _open_string(line, i, line[i], True)
         return None
     # Plain slash kinds (proto, jsonc): double-quoted strings.
-    if rest.startswith('"'):
+    if line.startswith('"', i):
         return _open_string(line, i, '"', True)
     return None
 
@@ -791,7 +877,7 @@ def _scan_slash(kind, line, state, context_free=False):
     while i < len(line):
         if kind in ("scss", "css") \
                 and line[i:i + 4].lower() == "url(" \
-                and not _IDENT_BEFORE.search(line[:i]):
+                and not _ident_char_before(line, i):
             # An unquoted url(...) is one token: a // or /*
             # inside it is address text, not a comment. A
             # quoted address goes through the string rule.
@@ -1568,6 +1654,12 @@ def _scan_shell(kind, line, state):
                 pending.append((delimiter, strip))
                 assign_ok, declare_ok = saved
                 continue
+            if len(stripped) - i > 4096:
+                # A split opener sits at the line end; a
+                # fragment this long is not one, and slicing
+                # it per << is quadratic.
+                i += 2
+                continue
             fragment = stripped[i:]
             if continuation and fragment.endswith("\\"):
                 # The opener or its delimiter is split by
@@ -1841,13 +1933,19 @@ def _yaml_scalar_start(line, i):
     # or after an anchor/tag. Mid-plain-scalar ("don't",
     # 'say "hi') the quote is scalar text and a later # is
     # the comment.
-    prefix = line[:i].rstrip()
-    if not prefix:
+    j = _skip_space_back(line, i)
+    if j == 0:
         return True
-    if prefix[-1] in ":[{,-?":
+    if line[j - 1] in ":[{,-?":
         return True
-    return bool(re.search(r"(?:^|[\s:[{,\-?])[&!][^\s]*$",
-                          prefix))
+    # An anchor or tag token directly before the quote.
+    k = j
+    while k > 0 and j - k < 256 and not line[k - 1].isspace():
+        k -= 1
+    if line[k:k + 1] not in ("&", "!"):
+        return False
+    return k == 0 or line[_skip_space_back(line, k) - 1] in \
+        ":[{,-?" if _skip_space_back(line, k) else True
 
 
 def _scan_yaml(line, state):
@@ -1912,6 +2010,8 @@ def _scan_yaml(line, state):
     return comments, None, bool(comments)
 
 
+_RUBY_PERCENT = re.compile(
+    r"%(?:([wWiIqQrsx])([^\w\s])|([([{<|!]))")
 _RUBY_HEREDOC = re.compile(
     r"<<([-~])?(['\"`]?)([A-Za-z_][A-Za-z0-9_]*)\2")
 _RUBY_VALUE_WORDS = {
@@ -1932,16 +2032,16 @@ def _ruby_heredoc_at(line, i):
     match = _RUBY_HEREDOC.match(line, i)
     if not match:
         return None
-    before = line[:i].rstrip()
-    if before and before[-1] not in "=(,[{;:?+-*/%<>&|^!~":
-        word = re.search(r"([A-Za-z_][A-Za-z0-9_]*)$", before)
-        if not word or word.group(1) not in _RUBY_VALUE_WORDS:
+    j = _skip_space_back(line, i)
+    if j and line[j - 1] not in "=(,[{;:?+-*/%<>&|^!~":
+        word = _word_before(line, j)
+        if word not in _RUBY_VALUE_WORDS:
             return None
         # A receiver makes it a call on a value, not the
         # bare form: obj.puts <<EOS appends to the result
         # or passes a heredoc, and the scanner cannot tell.
-        head = before[:word.start()].rstrip()
-        if head.endswith("."):
+        head = _skip_space_back(line, j - len(word))
+        if head and line[head - 1] == ".":
             return None
     modifier, _quote, delimiter = match.groups()
     strip = "indent" if modifier else None
@@ -2024,12 +2124,7 @@ def _scan_ruby(line, state):
                 while i < len(line) and line[i].islower():
                     i += 1
                 continue
-        # Percent literals: %w %W %i %I %q %Q %r %s %x with
-        # any punctuation delimiter, and the bare string
-        # form with a paired or |/! delimiter.
-        percent = re.match(
-            r"%(?:([wWiIqQrsx])([^\w\s])|([([{<|!]))",
-            line[i:])
+        percent = _RUBY_PERCENT.match(line, i)
         if percent:
             letter = percent.group(1)
             opener = percent.group(2) or percent.group(3)
@@ -2063,6 +2158,156 @@ def _scan_ruby(line, state):
     return [], _queue_state(pending), False
 
 
+_PERL_HEREDOC = re.compile(
+    r"<<([-~])?(?:(['\"])([A-Za-z_][A-Za-z0-9_]*)\2"
+    r"|\\([A-Za-z_][A-Za-z0-9_]*)"
+    r"|([A-Za-z_][A-Za-z0-9_]*))")
+_PERL_VALUE_WORDS = {
+    "print", "say", "return", "die", "warn", "my", "local",
+    "our", "state", "given", "when", "if", "unless", "while",
+    "until", "and", "or", "not", "split", "grep", "map",
+}
+_PERL_QUOTE_OP = re.compile(r"(qq|qw|qx|qr|q|m|s|tr|y)(?=[^A-Za-z0-9_\s])")
+_PERL_PAIRS = {"(": ")", "[": "]", "{": "}", "<": ">"}
+
+
+def _perl_heredoc_at(line, i):
+    # A Perl heredoc opener at i as (delimiter, strip, end),
+    # or None. After a value << shifts, so an opener counts
+    # only in a value position: after an operator or opening
+    # bracket, at the line start, or after a common keyword.
+    match = _PERL_HEREDOC.match(line, i)
+    if not match:
+        return None
+    j = _skip_space_back(line, i)
+    if j and line[j - 1] not in "=(,[{;:?+-*/%<>&|^!~":
+        if _word_before(line, j) not in _PERL_VALUE_WORDS:
+            return None
+    modifier = match.group(1)
+    delimiter = match.group(3) or match.group(4) \
+        or match.group(5)
+    strip = "indent" if modifier else None
+    return delimiter, strip, match.end()
+
+
+def _perl_delimited(line, i):
+    # End of a delimited section starting at the delimiter
+    # character i (paired delimiters nest), or None.
+    opener = line[i]
+    closer = _PERL_PAIRS.get(opener, opener)
+    depth = 0
+    j = i + 1
+    while j < len(line):
+        if line[j] == "\\":
+            j += 2
+            continue
+        if closer != opener and line[j] == opener:
+            depth += 1
+        elif line[j] == closer:
+            if depth == 0:
+                return j + 1
+            depth -= 1
+        j += 1
+    return None
+
+
+def _scan_perl(line, state):
+    # Hash comments; single, double, and backtick strings;
+    # q/qq/qw/qx/qr and m/s/tr/y delimited forms; regex
+    # literals in value positions; heredoc bodies and POD
+    # are literal text. $#name is the last-index operator,
+    # not a comment.
+    body = _heredoc_body(line, state)
+    if body is not None:
+        return body
+    if state and state.get("mode") in ("perl-end",):
+        return [], state, False
+    if state and state.get("mode") == "perl-pod":
+        if line.startswith("=cut"):
+            return [], None, False
+        return [], state, False
+    if line.rstrip() in ("__END__", "__DATA__"):
+        return [], {"mode": "perl-end"}, False
+    if re.match(r"=[A-Za-z]", line):
+        return [], {"mode": "perl-pod"}, False
+    i = 0
+    pending = []
+    if state and state.get("mode") == "string":
+        end = _string_end(line, 0, state["terminator"],
+                          state["escape"])
+        if end is None:
+            return [], state, False
+        i = end
+        pending = state.get("queue", [])
+    while i < len(line):
+        if line[i] == "#":
+            if i > 0 and line[i - 1] == "$" and i + 1 < len(line) \
+                    and (line[i + 1].isalpha()
+                         or line[i + 1] in "_{"):
+                i += 1
+                continue
+            return [(line[i:], i, len(line))], \
+                _queue_state(pending), True
+        if line.startswith("<<", i):
+            opener = _perl_heredoc_at(line, i)
+            if opener is not None:
+                delimiter, strip, i = opener
+                pending.append((delimiter, strip))
+                continue
+        if line[i] in "\"'`":
+            end, new_state = _open_string(
+                line, i, line[i], True, multiline=True)
+            if new_state is not None:
+                if pending:
+                    new_state = {**new_state, "queue": pending}
+                return [], new_state, False
+            i = end
+            continue
+        quote = _PERL_QUOTE_OP.match(line, i)
+        if quote and not _ident_char_before(line, i) and not (
+                i >= 2 and line[i - 2:i] in ("->", "::")):
+            # A quote operator in a value position: after an
+            # operator, bracket, or keyword, not after a
+            # value (a sub or method named q, a hash key).
+            j = _skip_space_back(line, i)
+            if j == 0 or line[j - 1] in "=(,[{;:?+-*/%<>&|^!~" \
+                    or _word_before(line, j) in \
+                    _PERL_VALUE_WORDS:
+                end = _perl_delimited(line, quote.end())
+                if end is not None:
+                    if quote.group(1) in ("s", "tr", "y"):
+                        # The replacement section follows,
+                        # with its own delimiter when the
+                        # first section was paired.
+                        k = end
+                        if line[quote.end()] in _PERL_PAIRS:
+                            if k < len(line) and line[k] in \
+                                    _PERL_PAIRS:
+                                second = _perl_delimited(
+                                    line, k)
+                                if second is not None:
+                                    end = second
+                        else:
+                            second = _perl_delimited(
+                                line, end - 1)
+                            if second is not None:
+                                end = second
+                    i = end
+                    while i < len(line) and line[i].isalpha():
+                        i += 1
+                    continue
+        if line[i] == "/" and _regex_allowed(
+                line, i, extra=tuple(_PERL_VALUE_WORDS)):
+            end = _regex_end(line, i)
+            if end is not None:
+                i = end
+                while i < len(line) and line[i].isalpha():
+                    i += 1
+                continue
+        i += 1
+    return [], _queue_state(pending), False
+
+
 def _scan_awk(line, state):
     i = 0
     if state and state.get("mode") == "string":
@@ -2088,6 +2333,27 @@ def _scan_awk(line, state):
                 i = end
                 continue
         i += 1
+    return [], None, False
+
+
+def _scan_continuation(line, state, markers):
+    # Full-line comments with backslash continuation: a
+    # comment line inside a continuation is a comment and
+    # the continuation persists past it (the value line
+    # after it still joins); a comment line itself does not
+    # continue. An even run of trailing backslashes is an
+    # escaped backslash, not a continuation.
+    stripped = line.rstrip("\r")
+    backslashes = len(stripped) - len(stripped.rstrip("\\"))
+    continues = backslashes % 2 == 1
+    comment, _state, comment_line = _scan_full_line(
+        line, markers)
+    if comment_line:
+        return comment, state, True
+    if not line.strip():
+        return [], None, False
+    if continues:
+        return [], {"mode": "continuation"}, False
     return [], None, False
 
 
@@ -2219,16 +2485,58 @@ def _scan_spec(line, state):
     return [], resume, False
 
 
+def _make_ref_step(line, i, stack):
+    # One step of make reference tracking at i: $( and ${
+    # open a reference, plain parentheses nest inside a
+    # $( ), plain braces inside a ${ }, and $$ is an escaped
+    # dollar. Returns (next_index, stack); a # inside a
+    # reference is literal text, not a comment.
+    if line.startswith("$$", i):
+        return i + 2, stack
+    if line.startswith(("$(", "${"), i):
+        return i + 2, stack + [")" if line[i + 1] == "("
+                               else "}"]
+    if stack:
+        if line[i] == stack[-1]:
+            return i + 1, stack[:-1]
+        if line[i] in "({" and (
+                (stack[-1] == ")" and line[i] == "(")
+                or (stack[-1] == "}" and line[i] == "{")):
+            return i + 1, stack + [stack[-1]]
+    return i + 1, stack
+
+
+def _blank_make_refs(line, stack=()):
+    # The recipe line with make references blanked to
+    # spaces, offsets preserved: make expands a reference
+    # before the shell reads the recipe, so a # inside one
+    # is not a shell comment. The stack carries a reference
+    # split over a joined recipe line.
+    chars = list(line)
+    stack = list(stack)
+    i = 0
+    while i < len(line):
+        start = i
+        was_open = bool(stack)
+        i, stack = _make_ref_step(line, i, stack)
+        if was_open or stack:
+            for j in range(start, i):
+                chars[j] = " "
+    return "".join(chars), stack
+
+
 def _scan_make(line, state):
     # A recipe line goes to the shell; its comment rules are
     # the shell's. A recipe heredoc body is literal only
     # where make joins the recipe into one shell invocation:
     # .ONESHELL, or a backslash-joined logical line. A plain
     # recipe queues nothing. Outside recipes # is a comment
-    # unless escaped, with no string state, and a define
-    # body is literal text.
+    # unless escaped or inside a $( ) / ${ } reference, where
+    # it is literal text; a define body is literal text.
     oneshell = bool(state and state.get("oneshell"))
     resume = {"mode": "make", "oneshell": oneshell}
+    ref_stack = list(state.get("ref_stack", [])) \
+        if state and state.get("mode") == "make" else []
     body = _heredoc_body(line, state)
     if body is not None:
         return body
@@ -2258,14 +2566,18 @@ def _scan_make(line, state):
         # open expansions drop at the line end.
         shell_state = state.get("shell_state") \
             if state and state.get("mode") == "make" else None
+        blanked, ref_stack = _blank_make_refs(recipe, ref_stack)
         comments, shell_state, comment_line = _scan_shell(
-            "shell-bash", recipe, shell_state)
+            "shell-bash", blanked, shell_state)
         offset = len(line) - len(recipe)
-        comments = [(text, start + offset, end + offset)
-                    for text, start, end in comments]
+        comments = [(recipe[start:end], start + offset,
+                     end + offset)
+                    for _text, start, end in comments]
         stripped = line.rstrip("\r")
         joined = (len(stripped)
                   - len(stripped.rstrip("\\"))) % 2 == 1
+        if ref_stack and (oneshell or joined):
+            resume = {**resume, "ref_stack": ref_stack}
         if shell_state is None:
             return comments, resume, comment_line
         if shell_state.get("mode") == "heredoc":
@@ -2300,12 +2612,19 @@ def _scan_make(line, state):
         return comments, resume, comment_line
     i = 0
     while i < len(line):
-        if line[i] == "#":
-            backslashes = len(line[:i]) - len(
-                line[:i].rstrip("\\"))
+        if line[i] == "#" and not ref_stack:
+            backslashes = 0
+            j = i - 1
+            while j >= 0 and line[j] == "\\":
+                backslashes += 1
+                j -= 1
             if backslashes % 2 == 0:
                 return [(line[i:], i, len(line))], resume, True
-        i += 1
+            i += 1
+            continue
+        i, ref_stack = _make_ref_step(line, i, ref_stack)
+    if ref_stack:
+        resume = {**resume, "ref_stack": ref_stack}
     return [], resume, False
 
 
@@ -2329,21 +2648,38 @@ def scan_line(kind, line, state, context_free=False):
         return _scan_yaml(line, state)
     if kind == "ruby":
         return _scan_ruby(line, state)
+    if kind == "perl":
+        return _scan_perl(line, state)
     if kind == "awk":
         return _scan_awk(line, state)
     if kind == "docker":
         return _scan_docker(line, state)
     if kind == "systemd":
-        return _scan_full_line(line, {"#", ";"})
+        return _scan_continuation(line, state, {"#", ";"})
     if kind == "gitignore":
         return _scan_full_line(line, {"#"}, leading_space=False)
     if kind == "ini":
-        return _scan_full_line(line, {"#", ";"})
+        return _scan_continuation(line, state, {"#", ";"})
     if kind == "make":
         return _scan_make(line, state)
     if kind == "spec":
         return _scan_spec(line, state)
     return [], None, False
+
+
+_BODY_NUMBERED = re.compile(r"^(?:\d{1,3}[.):]|\(\d{1,3}\))\s+")
+_BODY_BULLET = re.compile(r"^[\u2022\u00b7]\s*")
+_BODY_DECORATION = re.compile(r"^[_=~*]+")
+_BODY_MARKER = re.compile(r"^[+\-><|/\\#;:]+(?=\s|$)")
+_BODY_TRAILING_DECORATION = re.compile(r"\s*[_=~*]+$")
+_BODY_TRAILING_MARKER = re.compile(r"\s+[-+>]+$")
+_BODY_INLINE_CODE = re.compile(r"`[^`]*`")
+_BODY_DELIMITERS = re.compile(r"<!--|-->|/\*|\*/|//")
+_BODY_INNER_MARKER = re.compile(r"(?<=\s)[#*;](?=\s)")
+_BODY_SPACE = re.compile(r"\s+")
+_BODY_SLASH_PREFIX = re.compile(r"^/+!?")
+_BODY_HASH_PREFIX = re.compile(r"^#+")
+_BODY_SEMICOLON_PREFIX = re.compile(r"^;+")
 
 
 def comment_body(comment):
@@ -2360,35 +2696,35 @@ def comment_body(comment):
     if text.startswith("/*"):
         text = text[2:].lstrip("*!")
     elif text.startswith("//"):
-        text = re.sub(r"^/+!?", "", text)
+        text = _BODY_SLASH_PREFIX.sub("", text)
     elif text.startswith("#"):
-        text = re.sub(r"^#+", "", text)
+        text = _BODY_HASH_PREFIX.sub("", text)
     elif text.startswith(";"):
-        text = re.sub(r"^;+", "", text)
+        text = _BODY_SEMICOLON_PREFIX.sub("", text)
     elif text.startswith("*"):
         text = text[1:]
     # An en/em dash is a hyphen for pattern and wrap purposes.
     text = text.replace("\u2013", "-").replace("\u2014", "-")
     text = text.lstrip()
-    while True:
+    # A bounded number of marker layers; an unbounded loop
+    # over a marker-dense comment is quadratic.
+    for _layer in range(16):
         # Bullet, numbered, and decoration markers on a comment
         # line are not prose: "* ", "1. ", "_ ", "== ", "**".
-        stripped = re.sub(
-            r"^(?:\d{1,3}[.):]|\(\d{1,3}\))\s+", "", text)
-        stripped = re.sub(r"^[\u2022\u00b7]\s*", "", stripped)
-        stripped = re.sub(r"^[_=~*]+", "", stripped)
-        stripped = re.sub(r"^[+\-><|/\\#;:]+(?=\s|$)", "",
-                          stripped)
+        stripped = _BODY_NUMBERED.sub("", text)
+        stripped = _BODY_BULLET.sub("", stripped)
+        stripped = _BODY_DECORATION.sub("", stripped)
+        stripped = _BODY_MARKER.sub("", stripped)
         stripped = stripped.lstrip()
         if stripped == text:
             break
         text = stripped
     # Trailing decoration likewise; a single trailing hyphen
     # stays, it is the wrap marker the join variants read.
-    text = re.sub(r"\s*[_=~*]+$", "", text)
-    text = re.sub(r"\s+[-+>]+$", "", text)
+    text = _BODY_TRAILING_DECORATION.sub("", text)
+    text = _BODY_TRAILING_MARKER.sub("", text)
     # Inline code is an identifier, not prose.
-    text = re.sub(r"`[^`]*`", " ", text)
+    text = _BODY_INLINE_CODE.sub(" ", text)
     # A URL or path token is a name, not prose: a pattern
     # word in its path segments states no narration. The
     # prose around the token still counts.
@@ -2426,9 +2762,9 @@ def comment_body(comment):
     text = re.sub(r"\b(?:" + naming + r")-$", "name-", text,
                   flags=re.I)
     # Delimiter tokens inside a comment are not prose either.
-    text = re.sub(r"<!--|-->|/\*|\*/|//", " ", text)
-    text = re.sub(r"(?<=\s)[#*;](?=\s)", " ", text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = _BODY_DELIMITERS.sub(" ", text)
+    text = _BODY_INNER_MARKER.sub(" ", text)
+    return _BODY_SPACE.sub(" ", text).strip()
 
 
 def scan_file(path, lines, context_free=False):
@@ -2468,7 +2804,8 @@ def scan_file(path, lines, context_free=False):
                 state and state.get("mode") in (
                     "string", "heredoc", "yaml-block", "template",
                     "shell-depth", "shell-cont", "percent",
-                    "cdata", "rcdata", "rawtext", "pi")):
+                    "cdata", "rcdata", "rawtext", "pi",
+                    "continuation")):
             # A blank line does not break a comment run; inside
             # a block comment it is comment content.
             continue
@@ -2502,13 +2839,19 @@ def scan_file(path, lines, context_free=False):
 
 def check_entries(by_file):
     findings = []
+    # Each comment body is read once, for the single-entry
+    # check and for every joined variant of its run.
+    bodies_by_file = {
+        path: [comment_body(entry[1]) for entry in entries]
+        for path, entries in by_file.items()}
     for path, entries in by_file.items():
-        for number, comment, added, _join in entries:
+        for index, (number, comment, added, _join) in \
+                enumerate(entries):
             if not added:
                 continue
             labels = []
             for label, _match in pattern_matches(
-                    comment_body(comment)):
+                    bodies_by_file[path][index]):
                 if label not in labels:
                     labels.append(label)
             for label in labels:
@@ -2528,7 +2871,7 @@ def check_entries(by_file):
         for run in runs:
             if len(run) < 2:
                 continue
-            bodies = [(index, comment_body(entries[index][1]))
+            bodies = [(index, bodies_by_file[path][index])
                       for index in run]
             bodies = [(index, body) for index, body in bodies
                       if body]
@@ -2537,8 +2880,13 @@ def check_entries(by_file):
             # Three joins: spaced, dehyphenated (a word
             # wrapped with a trailing hyphen rejoins whole),
             # and hyphen-as-space (a phrase wrapped there).
+            # The dehyphenated variants differ from the
+            # spaced join only where a body ends in a hyphen.
+            modes = (False, True, "space") if any(
+                body.endswith("-") for _index, body in bodies) \
+                else (False,)
             variants = []
-            for dehyphenate in (False, True, "space"):
+            for dehyphenate in modes:
                 parts = []
                 segments = []
                 offset = 0
@@ -2564,9 +2912,18 @@ def check_entries(by_file):
                     offset += len(body)
                 variants.append(("".join(parts), segments))
             for joined, segments in variants:
+                starts = [segment[0] for segment in segments]
                 for label, match in pattern_matches(joined):
-                    span = [index for seg_start, seg_end, index
-                            in segments
+                    # The segments a match touches, by bisect:
+                    # scanning every segment per match is
+                    # quadratic on a long comment run.
+                    first = max(bisect.bisect_right(
+                        starts, match.start()) - 1, 0)
+                    last = bisect.bisect_left(
+                        starts, match.end())
+                    span = [index
+                            for seg_start, seg_end, index
+                            in segments[first:last]
                             if seg_start < match.end()
                             and match.start() < seg_end]
                     if len(span) < 2:
@@ -2646,6 +3003,7 @@ def parse_diff(text):
     # malformed or truncated hunk is malformed input.
     by_file = {}
     path = None
+    new_mode = None
     new_line = None
     old_left = 0
     new_left = 0
@@ -2680,7 +3038,12 @@ def parse_diff(text):
         if raw.startswith("diff --git "):
             saw_diff = True
             path = None
+            new_mode = None
             pending_old = False
+        elif raw.startswith(("new file mode ", "new mode ")):
+            # A symlink target or gitlink is not file
+            # content, in stdin mode as in git mode.
+            new_mode = raw.rsplit(" ", 1)[-1].strip()
         elif raw.startswith("--- "):
             pending_old = True
         elif raw.startswith("+++ ") and pending_old:
@@ -2700,7 +3063,8 @@ def parse_diff(text):
                 target = _unquote_path(target[:end + 1])
             else:
                 target = target.split("\t")[0]
-            if target == "/dev/null":
+            if target == "/dev/null" or new_mode in (
+                    "120000", "160000"):
                 path = None
             else:
                 path = target[2:] if target.startswith("b/") \

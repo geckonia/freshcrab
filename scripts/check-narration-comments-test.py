@@ -1248,6 +1248,188 @@ def main():
             ["// A temporary-fix for the parser."])
     flagged("compound removal condition", "src/lib.rs",
             ["// Remove the interim-cache once merged."])
+    # Zero-hash Rust raw strings and Swift raw strings are
+    # literal content; a real comment after one still counts.
+    clean("rust zero-hash raw", "src/lib.rs",
+          [r'let s = r" / // for now / ";'])
+    clean("rust zero-hash byte raw", "src/lib.rs",
+          [r'let s = br"// for now";'])
+    clean("rust zero-hash c raw", "src/lib.rs",
+          [r'let s = cr"// for now";'])
+    flagged("rust zero-hash raw comment", "src/lib.rs",
+            [r'let s = r"// x"; // interim'])
+    flagged("rust empty raw comment", "src/lib.rs",
+            [r'let s = r#""#; // interim'])
+    flagged("c empty raw comment", "src/lib.cpp",
+            [r'auto s = R"()"; // interim'])
+    clean("swift raw string", "src/App.swift",
+          [r'let s = #"a " // for now "#'])
+    clean("swift raw string two hashes", "src/App.swift",
+          [r'let s = ##"a "# // for now "##'])
+    clean("swift raw multiline", "src/App.swift",
+          ['let s = #"""', "// for now", '"""#'])
+    clean("swift raw interior", "src/App.swift",
+          ['let s = #"a', "// for now", '"#'])
+    flagged("swift raw comment", "src/App.swift",
+            [r'let s = #"a"# // interim'])
+    flagged("swift nested block", "src/App.swift",
+            ["/* outer /* inner */ interim pin */"])
+    # YAML anchor and tag properties before a block scalar
+    # header keep the body literal; the header comment and
+    # the comment after the body still count.
+    for header in ("x: &a |", "x: !!str |", "x: &a !!str |",
+                   "x: !!str &a |", "- &a |", "x: &a >",
+                   "x: !<tag:example> |", "? &a |"):
+        clean("yaml property block " + header, "config.yaml",
+              [header, "  # for now", "other: 1"])
+    flagged("yaml block header comment", "config.yaml",
+            ["x: &a | # interim", "  body", "other: 1"])
+    result = run_stdin(diff("config.yaml", [
+        "x: &a |", "  body", "# interim"]))
+    expect("yaml block then comment", result, 1)
+    assert "config.yaml:3:" in result.stdout, result.stdout
+    assert "config.yaml:2:" not in result.stdout, result.stdout
+    # HTML raw-text and RCDATA bodies are literal content;
+    # a comment after the element still counts, and XML
+    # reads no raw text.
+    for element in ("textarea", "title", "script", "style"):
+        clean("html raw " + element, "templates/page.html",
+              [f"<{element}><!-- for now --></{element}>"])
+    clean("html textarea multiline", "templates/page.html",
+          ["<textarea>", "<!-- for now -->", "</textarea>"])
+    clean("html raw uppercase", "templates/page.html",
+          ["<TEXTAREA><!-- for now --></TEXTAREA>"])
+    clean("html raw partial end", "templates/page.html",
+          ["<textarea><!-- for now --></textareax></textarea>"])
+    flagged("html raw then comment", "templates/page.html",
+            ["<textarea>x</textarea><!-- interim -->"])
+    flagged("xml title comment", "templates/page.xml",
+            ["<title><!-- interim --></title>"])
+    # Bare published and pronoun ships runtime senses pass;
+    # the process shapes still fail.
+    clean("when published subscribers", "src/lib.rs",
+          ["// When published, subscribers wake."])
+    clean("once merged rows", "src/lib.rs",
+          ["// Once merged, the rows combine."])
+    flagged("once published keep", "src/lib.rs",
+            ["// Once published, keep both."])
+    flagged("once released keep", "src/lib.rs",
+            ["// Once released, keep both."])
+    clean("parcel ships", "src/lib.rs",
+          ["// The parcel waits until it ships."])
+    clean("drop parcel ships", "src/lib.rs",
+          ["// Drop the parcel once it ships."])
+    flagged("until it ships", "src/lib.rs",
+            ["// Keep both until it ships."])
+    flagged("pr hash reference", "src/lib.rs",
+            ["// PR#846 wires it."])
+    flagged("pull request hash reference", "src/lib.rs",
+            ["// Added in pull request#846."])
+    flagged("split until single letters", "src/lib.rs",
+            ["// Keep until"]
+            + [f"// {letter}" for letter in "abcdefghijk"]
+            + ["// published"])
+    flagged("until fix published", "src/lib.rs",
+            ["// Keep both until the fix published."])
+    clean("release was published", "src/lib.rs",
+          ["// The hook runs when the release was published."])
+    flagged("once it merged", "src/lib.rs",
+            ["// Drop it once it merged."])
+    # A # inside a make reference is literal text, in an
+    # assignment and in a recipe; the comment after the
+    # reference still counts.
+    clean("make shell reference hash", "Makefile",
+          ["X := $(shell echo '# for now')"])
+    clean("make info reference hash", "Makefile",
+          ["$(info # for now)"])
+    clean("make brace reference hash", "Makefile",
+          ["X := ${shell echo '# for now'}"])
+    clean("make nested reference hash", "Makefile",
+          ["X := $(if x,$(info # for now),y)"])
+    flagged("make reference then comment", "Makefile",
+            ["X := $(shell echo hi) # interim"])
+    clean("make recipe reference hash", "Makefile",
+          ["all:", "\techo $(info # for now)"])
+    flagged("make recipe reference comment", "Makefile",
+            ["all:", "\techo $(info hi) # interim"])
+    clean("make reference continuation", "Makefile",
+          ["X := $(shell echo \\",
+           "  '# for now')", "Y := 1"])
+    # A comment line inside a systemd or ini continuation
+    # is a comment, and the continuation persists past it:
+    # the value line after it still joins, and the next
+    # comment counts too.
+    result = run_stdin(diff("contrib/freshcrab.service", [
+        "ExecStart=/bin/echo \\", "  # interim", "  arg",
+        "# temporary fix"]))
+    expect("systemd continuation comment", result, 1)
+    assert "freshcrab.service:2:" in result.stdout, result.stdout
+    assert "freshcrab.service:4:" in result.stdout, result.stdout
+    flagged("ini continuation comment", "config.ini",
+            ["key = value \\", "  # interim"])
+    clean("systemd continuation value", "contrib/x.service",
+          ["ExecStart=/bin/echo \\", "  arg # for now"])
+    # A stdin diff adding a symlink or gitlink scans no
+    # content, as in git mode.
+    expect("stdin symlink", run_stdin(
+        "diff --git a/link.rs b/link.rs\n"
+        "new file mode 120000\n"
+        "--- /dev/null\n+++ b/link.rs\n"
+        "@@ -0,0 +1,1 @@\n+// for now\n"), 0)
+    expect("stdin gitlink", run_stdin(
+        "diff --git a/sub b/sub\n"
+        "new file mode 160000\n"
+        "--- /dev/null\n+++ b/sub\n"
+        "@@ -0,0 +1,1 @@\n+// for now\n"), 0)
+    expect("stdin mode change to symlink", run_stdin(
+        "diff --git a/link.rs b/link.rs\n"
+        "old mode 100644\nnew mode 120000\n"
+        "--- a/link.rs\n+++ b/link.rs\n"
+        "@@ -1,1 +1,1 @@\n-// pin\n+// for now\n"), 0)
+    # Adjacent kinds of the declared families scan: Perl,
+    # Python stubs, node and perl shebangs, shell dotfiles.
+    flagged("perl script", "tool.pl", ["# Interim."])
+    flagged("perl module", "Tool.pm", ["# Interim."])
+    clean("perl string", "tool.pl", ['my $s = "# for now";'])
+    clean("perl quote operator", "tool.pl",
+          ["my $s = q{# for now};"])
+    clean("perl regex", "tool.pl", ["$s =~ /# for now/;"])
+    clean("perl substitution", "tool.pl",
+          ["$s =~ s/# for now/x/;"])
+    clean("perl last index", "tool.pl",
+          ["my $n = $#items; # The count."])
+    flagged("perl division comment", "tool.pl",
+            ["my $x = $a / $b; # interim"])
+    result = run_stdin(diff("tool.pl", [
+        "print <<EOF;", "# for now", "EOF", "# interim"]))
+    expect("perl heredoc", result, 1)
+    assert "tool.pl:4:" in result.stdout, result.stdout
+    assert "tool.pl:2:" not in result.stdout, result.stdout
+    clean("perl pod", "tool.pl",
+          ["=head1 NAME", "Interim for now.", "=cut"])
+    flagged("python stub", "tool.pyi", ["# Interim."])
+    flagged("node shebang", "tool",
+            ["#!/usr/bin/env node", "// Interim."])
+    flagged("node env option shebang", "tool",
+            ["#!/usr/bin/env -S node --flag", "// Interim."])
+    flagged("perl shebang", "tool",
+            ["#!/usr/bin/perl", "# Interim."])
+    for name in (".bashrc", ".zshrc", ".profile",
+                 ".bash_profile", ".zprofile"):
+        flagged("shell dotfile " + name, name, ["# Interim."])
+    flagged("cjs file", "app.cjs", ["// Interim."])
+    flagged("mts file", "app.mts", ["// Interim."])
+    flagged("htm file", "page.htm", ["<!-- Interim. -->"])
+    # A string-dense line and a long comment run scan in
+    # linear time; the run still reports each line once.
+    clean("string dense line", "src/lib.rs",
+          ['let s = "x"; ' * 10000])
+    result = run_stdin(diff(
+        "src/lib.rs",
+        ["// until the fix is published."] * 2000))
+    expect("long until run", result, 1)
+    assert result.stdout.count("until published:") == 2000, \
+        result.stdout[:200]
 
     # Malformed stdin is an error, empty stdin is clean.
     expect("stdin garbage", run_stdin("not a diff\n+// Interim\n"),
