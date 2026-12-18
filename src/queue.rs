@@ -614,8 +614,7 @@ pub struct StoredUnknownItem {
 }
 
 impl StoredUnknownItem {
-    /// Render the item the way the old string form spelled it,
-    /// for log lines: `"<handle>: <reason>"`, or the bare reason
+    /// Render the item for log lines: `"<handle>: <reason>"`, or the bare reason
     /// when the item carries no handle (an instance-level
     /// unknown).
     pub fn render(&self) -> String {
@@ -717,14 +716,14 @@ impl UnknownItemRecord {
     /// the same instance's same item — so the status view never
     /// shows two records under one key and a refresh never
     /// pins another instance's record. Records written before
-    /// the escaping carry the old unescaped key; a refresh
-    /// builds the new key and lists the item again under it.
-    /// The old record retires on the next complete poll for
+    /// the escaping carry an unescaped key; a refresh builds
+    /// the escaped key and lists the item again under it. The
+    /// unescaped record retires on the next complete poll for
     /// its instance when it already carries its owner. A record
     /// with no stored owner is never retired by a poll (see
-    /// `Queue::merge_unknown_items`): it lingers under its old
-    /// key until a refresh spells that key and pins it to its
-    /// instance.
+    /// `Queue::merge_unknown_items`): it lingers under its
+    /// unescaped key until a refresh spells that key and pins
+    /// it to its instance.
     pub fn key_for(alias: &str, handle: &str) -> String {
         format!(
             "{}:{}",
@@ -777,7 +776,7 @@ pub struct SubmissionBaseline {
     /// fails after establishment keeps its old entries through
     /// the per-instance carry-forward instead, never re-entering
     /// the set. Queue files without these fields load with empty
-    /// sets: a pre-fix baseline established every leg.
+    /// sets: such a baseline established every leg.
     #[serde(default)]
     pub deferred_obs: BTreeSet<String>,
     #[serde(default)]
@@ -2787,7 +2786,7 @@ where
         .collect())
 }
 
-/// A declared LLM-backend outage (the stop-gap): the backend was
+/// A declared LLM-backend outage (the outage guard): the backend was
 /// seen failing across distinct packages, so LLM dispatch is
 /// paused until a probe run completes cleanly.
 /// Persisted in the queue store, so the pause and the single
@@ -2864,7 +2863,7 @@ struct QueueStoreFile<Entries = Vec<QueueEntry>, Reviews = Vec<ReviewRecord>> {
     /// outage declaration or clear (see
     /// `Queue::note_llm_outage_package`): the detector accumulates
     /// them across runs, so a batch smaller than the threshold
-    /// still trips the stop-gap. Queue files without the field load
+    /// still trips the guard. Queue files without the field load
     /// with none.
     #[serde(default)]
     llm_outage_packages: std::collections::HashSet<String>,
@@ -5464,7 +5463,7 @@ impl Queue {
 
     /// Note one package with an LLM-kind handoff for the outage
     /// detector: the set accumulates across runs, so a batch
-    /// smaller than the threshold still trips the stop-gap once
+    /// smaller than the threshold still trips the guard once
     /// enough distinct packages have been seen. A package already
     /// in the set changes nothing — one item failing repeatedly is
     /// the per-fingerprint cap's job, never the detector's. The
@@ -10183,8 +10182,8 @@ mod tests {
 
     #[test]
     fn open_sr_check_falls_back_to_factory_name_without_devel_name() {
-        // Without a devel name the Factory name is queried, as
-        // before: the lookup returning None keeps the old behaviour.
+        // Without a devel name the Factory name is queried: a
+        // lookup returning None falls back to it.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let devel_package = |_pkg: &str| None;
@@ -10968,12 +10967,13 @@ mod tests {
 
     #[test]
     fn unknown_items_refresh_matches_owner_not_key() {
-        // Aliases containing `:` used to spell the same key as
+        // Aliases containing `:` must not spell the same key as
         // another instance's pair: `a` plus handle `b:obs:1`
-        // and `a:b` plus handle `obs:1` both keyed `a:b:obs:1`.
-        // The key escapes `:` in the alias, so the two records
-        // key differently. A refresh from `a` must not touch
-        // `a:b`'s record — it lists its own.
+        // and `a:b` plus handle `obs:1` would both key
+        // `a:b:obs:1` unescaped. The key escapes `:` in the
+        // alias, so the two records key differently. A refresh
+        // from `a` must not touch `a:b`'s record — it lists its
+        // own.
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
         let (added, removed) = q.merge_unknown_items(
@@ -10990,8 +10990,8 @@ mod tests {
         );
         assert_eq!((added, removed), (1, 0));
         assert_eq!(q.unknown_items().len(), 1);
-        // `a` reports the handle that used to collide: a second
-        // record under its own key — `a:b`'s entry keeps its
+        // `a` reports the colliding handle shape: a second record
+        // under its own key — `a:b`'s entry keeps its
         // first_seen and target.
         let (added, removed) = q.merge_unknown_items(
             "a",
@@ -13110,8 +13110,8 @@ mod tests {
     #[test]
     fn cap_remaining_counts_reservations() {
         // The one remaining-cap read is slot-aware: a reserved slot
-        // shrinks it, where the old filed-only fold formula would
-        // have read the full cap, ignoring the reservations.
+        // shrinks it; a filed-only fold formula would read the
+        // full cap, ignoring the reservations.
         let _clock = crate::observer::PinnedToday::pin();
         let path = tmp_path();
         let mut q = Queue::open(&path).unwrap();
@@ -22824,7 +22824,7 @@ third"
         let mut q = Queue::open(&path).unwrap();
         add_entry(&mut q, "foo", UpdateKind::Routine);
         q.lock_entry("foo", "worker-1", 1000, &live()).unwrap();
-        // Pad one entry past the old 64 MiB cap: the serialized
+        // Pad one entry past 64 MiB: the serialized
         // store is a legitimate queue the daemon wrote, not a
         // runaway file.
         let entry = q.entries.iter_mut().find(|e| e.package == "foo").unwrap();

@@ -311,7 +311,8 @@ mod tests {
         );
         // The `url` crate backs the check: a non-numeric or
         // out-of-range port, an unclosed bracket, and a backslash
-        // path are not bare hosts — the old split accepted them.
+        // path are not bare hosts; a hand split would accept
+        // them.
         assert_eq!(
             validate_https_base("https://example.atlassian.net:abc"),
             Err(HttpsBaseError::NotBareHost)

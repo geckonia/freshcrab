@@ -1779,7 +1779,7 @@ mod tests {
 
     #[test]
     fn npm_404_still_falls_back_to_repology_candidate() {
-        // The real 404 keeps its old meaning: the registry says "no
+        // The real 404 keeps its meaning: the registry says "no
         // such package there", so the normal confirmation flow runs
         // and a newer multi-source Repology version queues. Only
         // present-but-no-stable vetoes.
@@ -3205,11 +3205,11 @@ mod tests {
 
     #[test]
     fn registry_track_keeps_other_collectors_for_confirmation() {
-        // Plusky CR on #775: a registry-only track used to discard
-        // every other collector, so a single-source PyPI candidate
-        // could never confirm — PyPI has no upstream checker and
-        // nothing left to agree with it. The track selects the
-        // candidate; the other collectors still corroborate it.
+        // A registry-only track must not discard every other
+        // collector: a single-source PyPI candidate could never
+        // confirm — PyPI has no upstream checker and nothing left
+        // to agree with it. The track selects the candidate; the
+        // other collectors still corroborate it.
         let http = sweep_http(&[("python3-requests", "1.9", "2.0")]).with(
             "https://pypi.org/pypi/requests/json",
             r#"{"info": {"version": "2.0"}}"#,

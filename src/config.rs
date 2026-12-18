@@ -23,20 +23,21 @@
 //! The parsed tree is then validated by `validate` —
 //! the domain rules (OBS names, forges, prices, priority overrides,
 //! package overrides)
-//! are unchanged. Quoted escapes now follow YAML (double-quoted
-//! escapes unescape and single-quoted `''` doubling unquotes — the
-//! old parser kept the backslash and both quotes), and a bare `null`
-//! or float is no longer read as a string (it was never a string in
-//! the subset). A few shapes the old parser read as literal strings
-//! are now rejected instead: non-decimal integers (`0x10`),
-//! `+`-signed integers, YAML 1.1 booleans (`True`) and unbalanced
-//! quotes. The booleans are rejected even for string fields — the
-//! library reads them as booleans, so quote one (`"True"`) to load it
+//! are unchanged. Quoted escapes follow YAML (double-quoted
+//! escapes unescape and single-quoted `''` doubling unquotes),
+//! and a bare `null` or float is not read as a string (it is
+//! never a string in the subset). Shapes a lenient parser reads
+//! as literal strings are rejected instead: non-decimal
+//! integers (`0x10`), `+`-signed integers, YAML 1.1 booleans
+//! (`True`) and unbalanced quotes. The booleans are rejected
+//! even for string fields — the library reads them as
+//! booleans, so quote one (`"True"`) to load it
 //! as a string. An invalid non-decimal spelling (`0xZZ`) is not an
 //! integer, so it still loads as a string.
-//! A leading-zero integer (`010`) was read as the integer 10 by the
-//! old parser; the pre-pass refuses it now. They fail fast like any
-//! other invalid value.
+//! A leading-zero integer (`010`) is refused by the pre-pass in
+//! every position: YAML reads it as a string, and the subset
+//! allows neither reading. Such values fail fast like any other
+//! invalid value.
 
 use crate::ident::last_segment_package;
 use crate::sources::ForgeKind;
@@ -489,7 +490,7 @@ pub const DEFAULT_MAX_ACCEPT_ACTIONS_PER_DAY: u32 = 60;
 pub const DEFAULT_REVIEW_CANARY_SIZE: u32 = 3;
 
 /// The legacy web UI bind address and port defaults, retained
-/// only so an old daemon config still loads during the split
+/// only so a legacy daemon config still loads during the split
 /// migration. The dashboard is the separate `freshcrab-ui`
 /// process now; these values do not describe a daemon listener.
 /// One home for the numbers: the
@@ -560,7 +561,7 @@ pub struct Config {
     /// unknown after a decision gets its own budget.
     pub handoff_max_respawns: u32,
     /// Distinct packages with LLM-kind handoffs that declare the
-    /// LLM backend down (the outage stop-gap): 3 by default — the
+    /// LLM backend down (the outage guard): 3 by default — the
     /// whole default batch failing. Lower it when the batch is
     /// smaller than the threshold, raise it when the batch is larger.
     pub llm_outage_packages: usize,
@@ -838,7 +839,7 @@ impl Default for Config {
 impl Config {
     /// The one startup warning for explicitly configured legacy
     /// dashboard keys, or `None` when the config has migrated.
-    /// Presence is what matters: writing the old defaults out
+    /// Presence is what matters: writing the legacy defaults out
     /// explicitly still names keys the daemon no longer owns.
     pub fn legacy_ui_warning(&self) -> Option<String> {
         if self.deprecated_ui_keys.is_empty() {
@@ -1106,10 +1107,9 @@ fn strip_comment(line: &str) -> &str {
 /// after the colon, `key:value` shapes inside list items of lists
 /// whose entries cannot contain a colon, and indented lines outside a
 /// section would otherwise load silently. Duplicate and spaced keys
-/// are rejected here too, with the line number, as the old parser
-/// rejected them.
-/// The check is lexical — quote- and comment-aware — and mirrors
-/// the old hand-rolled parser's state machine: a `key:` with no
+/// are rejected here too, with the line number.
+/// The check is lexical — quote- and comment-aware — and tracks
+/// the subset's state machine: a `key:` with no
 /// value opens a list (or, for `observer:`/`planner:`/`agent:`/
 /// `package_overrides:`, a section),
 /// a `key: value` line closes it, and a list item belongs to the
@@ -1512,7 +1512,7 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
     }
     // A `+` sign is only an integer spelling when every character
     // after it is a digit (`+3`); `+3abc` is a string in YAML 1.2
-    // and the old parser read it as one too.
+    // and in the subset.
     if let Some(rest) = raw.strip_prefix('+')
         && !rest.is_empty()
         && rest.chars().all(|c| c.is_ascii_digit())
@@ -1525,8 +1525,8 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
     // the parser would read them as numbers; the subset reads them
     // as strings, so they must be refused here. Only genuinely
     // numeric spellings trip this: an invalid spelling (`0xZZ`,
-    // `0o89`, `0b102`) is a plain string in YAML and the old parser
-    // read it as one too, so it falls through to `validate`.
+    // `0o89`, `0b102`) is a plain string in YAML and in the
+    // subset, so it falls through to `validate`.
     // Underscores are not digits in YAML 1.2 — the library reads
     // `0x1_2` as a string — so a spelling with one never trips this.
     let digits = raw.strip_prefix(['-', '+']).unwrap_or(raw);
@@ -1549,10 +1549,10 @@ fn check_subset_scalar(raw: &str, lineno: usize) -> Result<(), ConfigError> {
             )));
         }
     }
-    // Leading-zero integers (`010`, `-010`): the old parser read them
-    // as the integer (Rust's parser accepts leading zeros) and the
-    // new parser would read them as the string, so string fields and
-    // list items would silently load them. A lone `0` and a scalar
+    // Leading-zero integers (`010`, `-010`): YAML reads them as
+    // strings, so without this refusal string fields and list
+    // items would silently load them; the subset allows neither
+    // the string nor the integer reading. A lone `0` and a scalar
     // that merely starts with `0` (`0.5`, `010abc`) are untouched.
     if digits.len() >= 2
         && digits.starts_with('0')
@@ -1984,7 +1984,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
 /// Validate the deprecated `ui_bind` value at config load:
 /// empty means the legacy default; otherwise an IP literal
 /// (v4 or v6). The daemon ignores the value after validation,
-/// but retaining the old validation keeps a malformed legacy
+/// but retaining the validation keeps a malformed legacy
 /// config from silently looking migrated.
 fn validate_ui_bind(value: String) -> Result<String, ConfigError> {
     validate_bind(value, "ui_bind", DEFAULT_UI_BIND)
@@ -2028,8 +2028,8 @@ fn validate_ui_base_url(raw: String) -> Result<Option<String>, ConfigError> {
         )));
     };
     // The authority structure comes from the `url` crate: a
-    // non-numeric port is not a host, where the old split
-    // accepted it. WHATWG skips extra slashes after the scheme,
+    // non-numeric port is not a host; a hand split would
+    // accept it. WHATWG skips extra slashes after the scheme,
     // so the authority must be non-empty on the raw spelling:
     // `https:///evil` has no host, and the link line would point
     // at a path the scheme only pretends to name.
@@ -4054,8 +4054,8 @@ mod tests {
         assert!(cfg.deprecated_ui_keys.is_empty());
         assert_eq!(cfg.legacy_ui_warning(), None);
 
-        // The exact upgrade shape from the split review: the old
-        // dashboard port now equals the daemon API default. The
+        // The exact upgrade shape from the split review: the
+        // legacy dashboard port equals the daemon API default. The
         // legacy key is accepted for migration, but it does not
         // describe a second daemon listener.
         let cfg = load_config_text("ui_port: 8081\n").unwrap();
@@ -4158,7 +4158,7 @@ mod tests {
         assert!(load_config_text("ui_base_url: https://host.example/<x>\n").is_err());
         assert!(load_config_text("ui_base_url: 'https://host.example/\"q\"'\n").is_err());
         // A non-numeric port is not a host: the `url` crate
-        // rejects it where the old split accepted it.
+        // rejects it; a hand split would accept it.
         assert!(load_config_text("ui_base_url: https://host.example:abc\n").is_err());
         // A `://` in the path is not a scheme delimiter: the
         // retained raw prefix check rejects it before the
@@ -4994,9 +4994,9 @@ mod tests {
 
     #[test]
     fn hygiene_projects_rejects_dot_segments() {
-        // A dot segment fails at config load:
-        // `hygiene_projects: [".."]` used to load and fail deep in
-        // the run at the first OBS call.
+        // A dot segment is rejected at config load, before any
+        // run or OBS call: `hygiene_projects: [".."]` never
+        // reaches the first OBS call.
         assert!(load_config_text("hygiene_projects:\n  - ..\n").is_err());
         assert!(load_config_text("hygiene_projects:\n  - .\n").is_err());
         // A dotted project name is fine.
@@ -5618,11 +5618,11 @@ mod tests {
 
     #[test]
     fn package_overrides_in_the_middle_of_the_config_loads() {
-        // Regression: the section used to swallow every top-level
-        // key after it -- the section state never reset on an
-        // indent-0 line, so `package_overrides:` anywhere but last
-        // failed the whole config load, including the runbook
-        // example (which puts `concurrency:` after the section).
+        // The section must not swallow top-level keys after it:
+        // the section state resets on an indent-0 line, so
+        // `package_overrides:` anywhere but last still loads,
+        // including the runbook example (which puts
+        // `concurrency:` after the section).
         // The runbook's own shape: packages, exclusions, the
         // section, then top-level keys.
         let cfg = load_config_text(
@@ -6100,8 +6100,8 @@ mod tests {
         assert!(load_config_text(&out).is_ok());
     }
 
-    /// Inputs the old parser rejects, pinned before the noyalib
-    /// swap: the new parser must reject them too.
+    /// Inputs outside the subset are rejected: the pre-pass and
+    /// the parser together refuse them.
     #[test]
     fn subset_rejects_yaml_beyond_the_subset() {
         // Inline flow syntax is not in the subset (runbook).
@@ -6138,9 +6138,8 @@ mod tests {
         assert!(load_config_text("packages:\n  - 42\n").is_err());
     }
 
-    /// Continuations and misplaced list items are rejected, as the
-    /// old parser rejected them — a plain scalar never folds onto
-    /// the next line.
+    /// Continuations and misplaced list items are rejected: a
+    /// plain scalar never folds onto the next line.
     #[test]
     fn subset_rejects_continuations_and_misplaced_items() {
         // A plain scalar does not fold onto the next line, inside a
@@ -6198,9 +6197,9 @@ mod tests {
     }
 
     /// Leading-zero integers are refused by the pre-pass in every
-    /// position: the old parser read `010` as the integer 10 and the
-    /// new parser would read it as the string, so string fields and
-    /// list items would silently load it.
+    /// position: YAML would read `010` as a string, so string
+    /// fields and list items would silently load it without the
+    /// refusal.
     #[test]
     fn subset_rejects_leading_zero_integers() {
         assert!(load_config_text("concurrency: 010\n").is_err());
@@ -6231,8 +6230,8 @@ mod tests {
         assert!(err.to_string().contains("empty key"), "got: {err}");
     }
 
-    /// An unbalanced quote is a parse error under the new parser; the
-    /// old parser read it as a literal string.
+    /// An unbalanced quote is a parse error, never a literal
+    /// string.
     #[test]
     fn subset_rejects_unbalanced_quotes() {
         assert!(load_config_text("bugzilla_search: \"abc\n").is_err());
@@ -6242,10 +6241,10 @@ mod tests {
     /// Round-2 review (plusky): YAML 1.1 booleans are rejected even
     /// for string fields — the library reads them as booleans, so the
     /// pre-pass refuses them and a string field must quote them.
-    /// (Dropping the branch was tried first: `True` then loaded as a
-    /// boolean, so `kill_switch: True` was accepted and
-    /// `bugzilla_search: True` failed with `expected a string` — the
-    /// opposite of the old parser.)
+    /// (Without the branch, `True` would load as a boolean, so
+    /// `kill_switch: True` would be accepted and
+    /// `bugzilla_search: True` would fail with `expected a
+    /// string` — the opposite of the subset rule.)
     #[test]
     fn subset_yaml11_booleans_must_be_quoted_for_strings() {
         let err = load_config_text("bugzilla_search: True\n").unwrap_err();

@@ -109,11 +109,11 @@ diff --git a/Cargo.lock b/Cargo.lock
 EOF
 check "package removed" "${TMP}/removed.diff" "- baz 3.0.0 (removed)"
 
-# Regression: a top-level `version = N` change (the lockfile format
-# version, outside any [[package]] block) must not bleed into the
-# next package as a bogus line. The old flush() early-returned on
-# an empty name without clearing old/new, so this fixture used to
-# emit a spurious "- qux 3 -> 4" line before the real foo line.
+# A top-level `version = N` change (the lockfile format
+# version, outside any [[package]] block) must not bleed into
+# the next package as a bogus line: flush() must clear old/new
+# even on an empty name, or this fixture emits a spurious
+# "- qux 3 -> 4" line before the real foo line.
 cat > "${TMP}/stale.diff" <<'EOF'
 diff --git a/Cargo.lock b/Cargo.lock
 --- a/Cargo.lock

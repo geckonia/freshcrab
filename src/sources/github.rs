@@ -4625,7 +4625,7 @@ mod tests {
         // Six repos share the ten-page budget: the exact split
         // (the first four get two pages, the last two get one)
         // sums to the cap, so every repo is read at least once.
-        // With the old ceil share (two pages each) the first five
+        // With a ceil share (two pages each) the first five
         // repos would spend all ten pages and the sixth would
         // never be read. All six repos are in scope and answer
         // full pages; the limit is raised so the item cap does
@@ -4697,11 +4697,12 @@ mod tests {
     fn poll_reads_past_trailing_out_of_scope_repos() {
         // Trailing out-of-scope repos must not reserve shares: a
         // single in-scope repo gets the whole ten-page budget.
-        // The in-scope repo needs five pages — more than its old
-        // three-repo share of four — and exhausts on the fifth, so
-        // the poll is complete, not truncated. With the old share
-        // math the repo would stop after four full pages and
-        // report truncated while the trailing repos' pages sat
+        // The in-scope repo needs five pages — more than a
+        // three-repo share of four — and exhausts on the fifth,
+        // so the poll is complete, not truncated. Reserving
+        // shares for the trailing repos would stop it after
+        // four full pages and report truncated while the
+        // trailing repos' pages sat
         // idle. The limit is raised so the item cap does not trip
         // before the page budget does.
         let scope = PollScope {

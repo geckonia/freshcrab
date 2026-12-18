@@ -37,12 +37,11 @@ jobs:
           # — plain LGPL-3.0 text, no "or later" grant, verified
           # against the repo's LICENSE) does not affect the Apache-2.0
           # project, so exclude it from license checks. NOTE: this
-          # input takes bare PURLs only — the action (v5.0.0) splits
-          # on commas and parses each entry as a PURL, so a
-          # `purl, SPDX` qualifier fails config parsing (proven by
-          # the CI failure on the qualified form). The allow is
-          # therefore per-package, not per-licence; that is accepted
-          # because the action is CI-only and never linked.
+          # input takes bare PURLs only — the action splits on commas
+          # and parses each entry as a PURL, so a `purl, SPDX`
+          # qualifier fails config parsing. The allow is therefore
+          # per-package, not per-licence; that is accepted because
+          # the action is CI-only and never linked.
           # r-efi is MIT OR Apache-2.0 OR LGPL-2.1-or-later: usable
           # under MIT or Apache-2.0, so the LGPL arm never binds — but
           # the action's matcher trips on it anyway. It arrives only as

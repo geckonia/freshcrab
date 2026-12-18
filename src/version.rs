@@ -79,10 +79,9 @@ pub fn is_newer(candidate: &str, current: &str) -> bool {
 /// The `Version:` field of one spec line, when the line sets it.
 /// A trailing comment is not part of the version: the value is the
 /// first whitespace token after the tag. This is the one reader both
-/// the Factory path and the review-queue bump classifier use — the
-/// two readers used to disagree on comments (the Factory reader
-/// kept the whole rest of the line, so `Version: 1.1 # comment`
-/// read as newer than `Version: 1.1` through rpmvercmp).
+/// the Factory path and the review-queue bump classifier use, so
+/// both read comments the same way: `Version: 1.1 # comment` reads
+/// as `1.1`, never as newer than `Version: 1.1` through rpmvercmp.
 /// A value that names the `version` macro (`%{version}` /
 /// `%version`) is returned as-is: it is not a version on its own,
 /// and callers that need a concrete version resolve it through
@@ -375,9 +374,9 @@ mod tests {
 
     #[test]
     fn spec_version_line_strips_trailing_comment() {
-        // The Factory reader used to keep the whole rest of the
-        // line, so a commented `Version:` read as newer than the
-        // same uncommented one through rpmvercmp.
+        // A commented `Version:` reads as the bare version, never
+        // as newer than the same uncommented one through
+        // rpmvercmp: the trailing comment is stripped.
         assert_eq!(
             spec_version_line("Version:        1.1 # comment").as_deref(),
             Some("1.1")

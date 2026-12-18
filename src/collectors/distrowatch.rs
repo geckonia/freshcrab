@@ -47,10 +47,9 @@ pub const DISTROWATCH_URL: &str = "https://distrowatch.com/table.php?distributio
 
 /// One open table's state: whether its current row is open and
 /// the row's cells so far. One stack serves both the shape check
-/// and the row extraction — the two used to be separate sinks
-/// tokenizing the page twice per package, but `Token` is not
-/// `Clone`, so one token cannot feed two sinks; the single sink
-/// below does both jobs in one pass.
+/// and the row extraction: `Token` is not `Clone`, so one token
+/// cannot feed two sinks; the single sink below does both jobs
+/// in one pass.
 #[derive(Default)]
 struct TableFrame {
     in_row: bool,
@@ -325,11 +324,10 @@ impl TokenSink for PageSink {
     }
 }
 
-/// The completeness verdicts for a finished sink, in the order
-/// the old scanner reported them — no table at all, then no
-/// complete row, then the first structural error, then a table
-/// that never closed — so a truncated page reads Lost with the
-/// same verdicts as before. Completeness is proved, not assumed:
+/// The completeness verdicts for a finished sink, in verdict
+/// order — no table at all, then no complete row, then the
+/// first structural error, then a table that never closed — so
+/// a truncated page reads Lost. Completeness is proved, not assumed:
 /// a row that opens inside another row of the same table and a
 /// row that never closes before its own table closes are both a
 /// missing `</tr>`; a cut after the last complete row (a trailing
@@ -567,10 +565,10 @@ mod tests {
     fn script_inside_open_table_before_a_real_row_is_not_a_row() {
         // A '<tr>' quoted inside a <script> block inside an open
         // table must not open a row — and the real row after the
-        // script must still parse. The old footer test placed the
-        // script after </table>, where no table is open so the
+        // script must still parse. A script after </table> would
+        // not exercise this: no table is open there, so the
         // '<tr>' start tag is ignored regardless of script
-        // handling; this one exercises the path: a phantom row
+        // handling. This placement exercises the path: a phantom row
         // would read Lost (missing </tr>) instead of the real
         // row's version.
         let page = "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n<script>var s='<tr>';</script>\n<tr><td class=\"pkg\">bar</td><td>3.0</td></tr>\n</table>";
@@ -827,10 +825,9 @@ mod tests {
     #[test]
     fn truncated_close_tag_at_end_of_string_is_an_error_not_a_panic() {
         // A page ending in `</tr` (no `>`) is truncated, not
-        // closed: the old code accepted the EOS-truncated close
-        // and panicked advancing a fixed 5-byte stride past the
-        // end. The same cut inside a cell's close tag must not
-        // panic either.
+        // closed: accepting the EOS-truncated close would panic
+        // advancing a fixed 5-byte stride past the end. The same
+        // cut inside a cell's close tag must not panic either.
         assert!(parse_distrowatch_page(
             "<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n<tr><td class=\"pkg\">bar</td><td>1.0</td></tr",
             "qux"
@@ -848,9 +845,9 @@ mod tests {
     #[test]
     fn table_close_with_whitespace_before_the_bracket_is_complete() {
         // A spec-valid `</table >` or `</TABLE\n>` footer still
-        // closes the table: the old completeness check demanded
-        // exactly `>` right after `</table` and read these as
-        // truncated-after-complete, flipping Complete to Partial.
+        // closes the table: demanding exactly `>` right after
+        // `</table` would read these as truncated-after-complete,
+        // flipping Complete to Partial.
         for footer in ["</table >", "</TABLE\n>", "</table\t>"] {
             let html =
                 format!("<table>\n<tr><td class=\"pkg\">foo</td><td>2.0</td></tr>\n{footer}");

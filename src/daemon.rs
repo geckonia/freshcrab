@@ -2990,7 +2990,7 @@ mod tests {
 
     #[test]
     fn legacy_ui_listener_config_binds_only_the_daemon_api() {
-        // Every overlap shape that used to make the embedded UI
+        // Every overlap shape that would make the embedded UI
         // and daemon API fight for one address: identical binds,
         // legacy wildcard over API loopback, API wildcard over
         // legacy loopback, and IPv6 loopback.

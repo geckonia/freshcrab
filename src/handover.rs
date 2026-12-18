@@ -1671,13 +1671,13 @@ fn render_ocr_delegate_brief_template(
         // plain names are the raw values for the literal lines;
         // the `_quoted` names are the single-quote escaping
         // for the shell commands (`mkdir`/`cd`/`diff`, `mv`/`ln`,
-        // `package-meta`, `checkout`). The double quotes the
-        // templates used to carry do not stop `$` or backtick
-        // expansion — a literal dollar in the data dir, or a
-        // metacharacter in a completion value, would change the
-        // command. The branch project and package come from the
-        // worker-written completion file, so they get the same
-        // `_quoted` treatment as the daemon paths.
+        // `package-meta`, `checkout`). Double quotes do not stop
+        // `$` or backtick expansion — a literal dollar in the
+        // data dir, or a metacharacter in a completion value,
+        // would change the command. The branch project and
+        // package come from the worker-written completion file,
+        // so they get the same `_quoted` treatment as the daemon
+        // paths.
         (
             "verdict_path_quoted",
             escape_shell_single_quotes(&brief.verdict_path),
@@ -3615,8 +3615,8 @@ fn sweep_revoke_trash(dir: &Path) {
 /// would clobber it. The trash name is unlinked after the link
 /// lands; the file then lives only at its recorded path.
 fn restore_removed_handover(trash: &Path, live: &Path) -> Result<RevokeAttempt, RevokeError> {
-    // No stat pre-check: any non-NotFound stat error used to read
-    // as "path taken", even when the path was not taken at all.
+    // No stat pre-check: a non-NotFound stat error must not read
+    // as "path taken" when the path is not taken at all.
     // The link attempt itself is the check — `hard_link` fails
     // with EEXIST exactly when the recorded path is taken again.
     if let Err(e) = std::fs::hard_link(trash, live) {
@@ -5211,8 +5211,8 @@ always `null`
                 rendered.contains(&format!("diff -ruN '{quoted_data_dir}/worktrees/")),
                 "{rendered}"
             );
-            // The old double-quoted form is gone: a dollar inside
-            // it would have expanded.
+            // No double-quoted form remains: a dollar inside one
+            // would expand.
             assert!(
                 !rendered.contains(&format!("mv <temp> \"{raw_verdict}\"")),
                 "{rendered}"
@@ -5284,8 +5284,8 @@ always `null`
                 rendered.contains(&format!("<branch project, : as %3A>/{quoted_package}'")),
                 "{rendered}"
             );
-            // The old double-quoted form is gone: a dollar or
-            // backtick inside it would have expanded.
+            // No double-quoted form remains: a dollar or
+            // backtick inside one would expand.
             assert!(
                 !rendered.contains("geectl remote package-meta \""),
                 "{rendered}"
@@ -6037,14 +6037,14 @@ always `null`
 
     #[test]
     fn render_muse_brief_ignores_inline_external_variant_mention() {
-        // #725 (plusky CR on #725): in a Muse-only brief, an
-        // inline mention of `## External variant` in the Muse
-        // appendix must not become a second range ending at EOF.
-        // The old code deleted from the mention to EOF, then the
-        // appendix drop reused the original outer end and
-        // panicked in replace_range. The mention sits in the
-        // appendix intro prose — dropped with the appendix,
-        // never spliced — so the rendered brief must not carry it.
+        // In a Muse-only brief, an inline mention of
+        // `## External variant` in the Muse appendix must not
+        // become a second range ending at EOF: deleting from the
+        // mention to EOF and reusing the original outer end for
+        // the appendix drop panics in replace_range. The mention
+        // sits in the appendix intro prose — dropped with the
+        // appendix, never spliced — so the rendered brief must
+        // not carry it.
         let brief = strip_external_variant_appendix(WORKER_BRIEF_MD);
         let brief = brief.replacen(
             "## Muse variant (Muse backend only)\n",
@@ -6303,8 +6303,8 @@ always `null`
     fn render_muse_brief_skips_a_similarly_named_section_before_the_appendix() {
         // #737: a `## Muse variant notes` section before the real
         // `## Muse variant (Muse backend only)` appendix must not
-        // be mistaken for the appendix - the old prefix match
-        // resolved the notes section as the appendix and failed
+        // be mistaken for the appendix: a prefix match would
+        // resolve the notes section as the appendix and fail
         // closed on the missing Tools subsection.
         let brief = WORKER_BRIEF_MD.replacen(
             "## Muse variant (Muse backend only)\n",
@@ -6673,9 +6673,9 @@ always `null`
         // the section, so it must survive the splice.
         assert!(rendered.contains("See ## Tools in the container for the tools."));
         assert!(rendered.contains("## Tools via SSH"));
-        // The genuine Tools section body must be gone: on the
-        // old code the splice only covered up to the genuine
-        // heading, leaving the container Tools section behind.
+        // The genuine Tools section body must be gone: a splice
+        // ending at the genuine heading would leave the
+        // container Tools section behind.
         // (The mention line itself is base-brief prose before
         // the section, so it survives — only the section goes.)
         assert!(!rendered.contains("pinned to defined versions"));
@@ -6707,9 +6707,9 @@ always `null`
         // the section, so it must survive the splice.
         assert!(rendered.contains("See ## Tools in the container for the tools."));
         assert!(rendered.contains("## Tools on PATH"));
-        // The genuine Tools section body must be gone: on the
-        // old code the splice only covered up to the genuine
-        // heading, leaving the container Tools section behind.
+        // The genuine Tools section body must be gone: a splice
+        // ending at the genuine heading would leave the
+        // container Tools section behind.
         // (The mention line itself is base-brief prose before
         // the section, so it survives — only the section goes.)
         assert!(!rendered.contains("pinned to defined versions"));
@@ -7273,10 +7273,9 @@ always `null`
         // The claimed path is a symlink loop: a probe-based
         // resolution stats it, fails, and falls through to
         // the recorded file (removing it), while read attempts
-        // surface the loop as an error — so this test fails on
-        // the pre-fix code and passes on the fix. A directory
-        // at the claimed path would not discriminate: the old
-        // code errored on it too.
+        // surface the loop as an error. A directory at the
+        // claimed path would not discriminate: it errors under
+        // either resolution.
         let dir = crate::test_support::test_tempdir().unwrap();
         let recorded = write_handover_file(dir.path(), "run-1.json", HANDOVER_STATE_REQUESTED);
         std::os::unix::fs::symlink("run-1.claimed.json", dir.path().join("run-1.claimed.json"))

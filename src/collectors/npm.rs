@@ -254,9 +254,9 @@ mod tests {
 
     #[test]
     fn empty_object_is_err() {
-        // `{}` used to default every field: it read as a miss and
-        // let the watcher fall back to another source instead of
-        // reporting the registry Lost.
+        // `{}` must not default every field: reading it as a miss
+        // would let the watcher fall back to another source
+        // instead of reporting the registry Lost.
         assert!(parse_npm_response("{}").is_err());
     }
 

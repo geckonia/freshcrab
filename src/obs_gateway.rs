@@ -2025,7 +2025,7 @@ mod tests {
         assert_eq!(scmsync_owner_repo("devel:foo/bar:baz"), None);
         // The library owns the grammar: an explicit port, a
         // multi-colon project, and a leading-slash scp-like path
-        // all parse to the same owner/repo as the old splits.
+        // all parse to the same owner/repo.
         assert_eq!(
             scmsync_owner_repo("ssh://git@src.opensuse.org:22/devel:foo/foo.git"),
             Some(("devel:foo".to_string(), "foo".to_string()))
@@ -2038,11 +2038,10 @@ mod tests {
             scmsync_owner_repo("git@src.opensuse.org:/pool/foo.git"),
             Some(("pool".to_string(), "foo".to_string()))
         );
-        // Deliberate divergence from the old splits, pinned: a
-        // query or fragment never reached a real scmsync URL, and
-        // the old parser kept it as part of the repo name
-        // (`foo.git?x=1`); the library drops it, so the repo is
-        // `foo`.
+        // Deliberate divergence, pinned: a query or fragment
+        // never reaches a real scmsync URL, and keeping it as
+        // part of the repo name (`foo.git?x=1`) would be wrong;
+        // the library drops it, so the repo is `foo`.
         assert_eq!(
             scmsync_owner_repo("https://src.opensuse.org/pool/foo.git?x=1"),
             Some(("pool".to_string(), "foo".to_string()))

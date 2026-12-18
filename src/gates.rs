@@ -36,22 +36,21 @@
 //! `adversarial-audit`, which keep the executor's branch and
 //! adversarial-audit attestations mandatory independently of
 //! template text (see below). Sixteen red-able checks in all.
-//! Four checks the old 18-check inventory carried are gone, and the
-//! inventory is pinned to the merged skill state: `changes-patches` left
-//! — the patch-mention rule is now rule V4 (`patches-mentioned-in-changelog`)
+//! Four checks are absent from the inventory, and the inventory
+//! is pinned to the merged skill state: `changes-patches` is
+//! not a gate check — the patch-mention rule is rule V4
+//! (`patches-mentioned-in-changelog`)
 //! of `geectl changelog validate`, judged by that leaf with target
-//! args (see [`validate_changelog`]) — and `source-binaries` left
-//! in skill commit `69f0708` with the gate's `--rpms` flow: a
-//! shipped prebuilt binary is refused by the RPM check over the
-//! built RPMs, which is the stamp's separable RPM-check
-//! sub-record, not a gate check. `changes-guard` and
-//! `changes-entry` left too: they demanded the branch `.changes`
-//! entry match the plan's generated template entry, but the
-//! executor generates the real entry from upstream (`geectl
-//! changelog generate`, TODO filled in), so the two can never
-//! match — `geectl changelog validate` over the branch snapshot
-//! is the only changelog gate. Their attestation half did not
-//! leave with them: `branch-attestation` and `adversarial-audit`
+//! args (see [`validate_changelog`]) — and `source-binaries` is
+//! covered by the RPM check over the built RPMs: a shipped
+//! prebuilt binary is refused there, which is the stamp's
+//! separable RPM-check sub-record, not a gate check.
+//! `changes-guard` and `changes-entry` have no plan-entry match
+//! to judge: the executor generates the real `.changes` entry
+//! from upstream (`geectl changelog generate`, TODO filled in),
+//! so it cannot match a generated template entry — `geectl
+//! changelog validate` over the branch snapshot is the only
+//! changelog gate. `branch-attestation` and `adversarial-audit`
 //! read Pass only on the executor's attested branch and
 //! adversarial-audit steps, so a run no executor audited stays
 //! NOT-PROVEN and stamps nothing, however clean the changelog
@@ -1204,13 +1203,13 @@ mod tests {
                 .unwrap()
                 + 3
         );
-        // The four checks the old inventory carried are gone:
-        // `changes-patches` is rule V4 of `changelog-validate`
-        // now, `source-binaries` left with the gate's --rpms
-        // flow, and `changes-guard` / `changes-entry` left with
-        // the plan-entry match — `geectl changelog validate` is
-        // the only changelog gate. None of the names survives
-        // in the list.
+        // Four checks are absent from the inventory:
+        // `changes-patches` is rule V4 of `changelog-validate`,
+        // `source-binaries` is covered by the RPM check over the
+        // built RPMs, and `changes-guard` / `changes-entry` have
+        // no plan-entry match to judge — `geectl changelog
+        // validate` is the only changelog gate. None of the
+        // names is in the list.
         assert!(!all.iter().any(|c| c.name() == "changes-patches"));
         assert!(!all.iter().any(|c| c.name() == "source-binaries"));
         assert!(!all.iter().any(|c| c.name() == "changes-guard"));

@@ -101,9 +101,9 @@ fn exclusions_win_over_package_list() {
 
 #[test]
 fn int_values_above_u32_max_are_rejected_not_wrapped() {
-    // `require_int` used to check only the lower bound: a value
-    // above u32::MAX wrapped silently through the `as u32` cast
-    // (4294967296 became 0). The upper bound fails the load.
+    // `require_int` checks both bounds: a value above u32::MAX
+    // must not wrap silently through the `as u32` cast
+    // (4294967296 becoming 0). The upper bound fails the load.
     assert!(load_config_text("concurrency: 4294967296\n").is_err());
     assert!(load_config_text("daily_sr_cap: 4294967296\n").is_err());
     assert!(load_config_text("max_review_actions_per_run: 4294967296\n").is_err());

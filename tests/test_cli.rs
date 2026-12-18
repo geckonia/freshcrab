@@ -2205,7 +2205,7 @@ fn record_verdict_invalid_role_exits_one() {
 
 #[test]
 fn hygiene_refuses_packages_before_queue() {
-    // The refusal order is the old hand-written order: with both
+    // The refusal order is pinned: with both
     // --packages and --queue passed to report-only hygiene,
     // --packages is refused first.
     let out = freshcrab()
@@ -2422,11 +2422,11 @@ fn decide_graduation_refuses_ineligible_package() {
 
 #[test]
 fn record_verdict_succeeds_while_the_daemon_holds_the_queue() {
-    // The CR case: the daemon holds Queue::open for its whole
-    // run, so the exclusive lock the record-verdict path used to
-    // take always failed while the daemon ran. The test holds
-    // the lock exactly the way the daemon does and spawns the
-    // real binary: the grade must land.
+    // The daemon holds Queue::open for its whole run, so an
+    // exclusive lock on the record-verdict path would always
+    // fail while the daemon runs. The test holds the lock
+    // exactly the way the daemon does and spawns the real
+    // binary: the grade must land.
     let dir = freshcrab::test_support::test_tmp_root().join(format!(
         "freshcrab-test-cli-record-verdict-locked-{}.d",
         std::process::id()

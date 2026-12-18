@@ -111,7 +111,7 @@ jobs:
           if [ "${{ github.event_name }}" = "push" ]; then
             # Two calls, not one stringified pair: a jq string result
             # is JSON-quoted ("0 0"), which would never equal 0, while
-            # the bare numbers print raw, as the old ahead_by call did.
+            # the bare numbers print raw.
             ahead=$(gh api "repos/${{ github.repository }}/compare/main...$GITHUB_SHA" --jq .ahead_by)
             behind=$(gh api "repos/${{ github.repository }}/compare/main...$GITHUB_SHA" --jq .behind_by)
             if [ "$ahead" != "0" ] || [ "$behind" != "0" ]; then

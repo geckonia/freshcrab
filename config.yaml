@@ -3,7 +3,7 @@
 # Defaults: with an empty `packages` list the poll watches only the
 # packages the acting user maintains on OBS (direct or through a
 # group), except the exclusions. Set `watch_all_packages: true` to
-# restore the old default of all of Factory except the exclusions.
+# watch all of Factory except the exclusions.
 # To watch only a specific set, list packages under `packages`.
 
 # Distributions to watch. Only `factory` is implemented. A Leap target

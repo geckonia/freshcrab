@@ -1,11 +1,12 @@
 //! Repository identity: one split, one package read, one
 //! nested-path policy.
 //!
-//! "Split a repository into project + package" used to live in
-//! several spellings that disagreed on nested paths: the strict
-//! split read `group/sub/project` as UNKNOWN while the
-//! last-segment split read it as project `group/sub`, package
-//! `project`. The policy, stated once here:
+//! "Split a repository into project + package" has one
+//! spelling here: several spellings would disagree on nested
+//! paths — the strict split reads `group/sub/project` as
+//! UNKNOWN while the last-segment split reads it as project
+//! `group/sub`, package `project`. The policy, stated once
+//! here:
 //!
 //! - OBS, Gitea, and GitHub name `project/package` with exactly
 //!   one `/`: a second slash, an empty half, whitespace anywhere,

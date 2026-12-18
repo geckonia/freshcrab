@@ -912,8 +912,9 @@ mod tests {
         let hash = hash_bytes(b"one\n");
         // The target is a directory, so reading it fails with a
         // non-NotFound error: that is a real error, not a change —
-        // only a missing target counts as changed. The old `.ok()`
-        // mapping returned `Changed` here and the caller retried.
+        // only a missing target counts as changed. An `.ok()`
+        // mapping would return `Changed` here and the caller
+        // would retry.
         let subdir = dir.path().join("unreadable");
         std::fs::create_dir(&subdir).unwrap();
         assert!(
@@ -977,7 +978,7 @@ mod tests {
         // A FIFO reports length 0 yet blocks forever on a plain
         // read: the guard read refuses non-regular files before
         // opening, and opens nonblocking, so it errors instead of
-        // hanging. This test would hang on the pre-fix code.
+        // hanging. Without the guard this test would hang.
         let dir = crate::test_support::test_tempdir().unwrap();
         let path = dir.path().join("queue.json");
         // `mkfifo` has no safe std wrapper; the coreutils
