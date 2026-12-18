@@ -77,7 +77,7 @@ unit's `Exec=` (`--bind`/`--port`/`--daemon-url`); to move the
 API, set `api_bind`/`api_port` in the daemon config and point
 `--daemon-url` at it. `ui_bind`/`ui_port` in an existing daemon
 config are accepted and ignored for one release, with one
-startup warning when non-default — remove them. The network is
+startup warning naming them — remove them. The network is
 the units' choice, not the image's: the image alone runs on its
 own loopback. Daemon down, the dashboard serves its last
 snapshot under a stale banner; proxied `/api/*` answers 503.

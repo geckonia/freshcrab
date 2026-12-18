@@ -488,15 +488,10 @@ pub const DEFAULT_MAX_ACCEPT_ACTIONS_PER_RUN: u32 = 15;
 pub const DEFAULT_MAX_ACCEPT_ACTIONS_PER_DAY: u32 = 60;
 pub const DEFAULT_REVIEW_CANARY_SIZE: u32 = 3;
 
-/// The web UI bind address and port: the
-/// dashboard listens on loopback by default. Host-local
-/// reachability assumes that default: the image alone does not
-/// choose the network — the container reaches the host's
-/// loopback only when run on the host network (`--network
-/// host`, or `Network=host` in the shipped Quadlet unit), and a
-/// specific non-loopback `ui_bind` is reachable at that address,
-/// while a wildcard (`0.0.0.0` or `::`) listens on all interfaces
-/// and is reached at a host address with the configured `ui_port`.
+/// The legacy web UI bind address and port defaults, retained
+/// only so an old daemon config still loads during the split
+/// migration. The dashboard is the separate `freshcrab-ui`
+/// process now; these values do not describe a daemon listener.
 /// One home for the numbers: the
 /// `Config::default` values and the `require_int` absent-key
 /// defaults below both read these.
@@ -733,16 +728,25 @@ pub struct Config {
     /// package is overridden. Applied by the watcher sweep, not
     /// by the scope predicates — see `PackageOverride`.
     pub package_overrides: Vec<PackageOverride>,
-    /// Deprecated: the dashboard is the standalone
-    /// `freshcrab-ui` process now, configured by its own
-    /// `--bind`/`--port` flags. Accepted and ignored for one
-    /// release so an existing config keeps loading; a
-    /// non-default value earns one startup warning naming the
-    /// new home. Still validated as an IP literal at load.
+    /// Deprecated legacy dashboard bind address. Accepted so
+    /// an existing daemon config still loads, then ignored:
+    /// the dashboard is the separate `freshcrab-ui` process,
+    /// configured with its `--bind` flag. Explicit presence is
+    /// recorded in `deprecated_ui_keys` for the one startup
+    /// warning. The value is still validated as an IP literal,
+    /// exactly as it was when the daemon owned the listener.
     pub ui_bind: String,
-    /// Deprecated with `ui_bind`: accepted and ignored; the
-    /// dashboard port is `freshcrab-ui --port`.
+    /// Deprecated legacy dashboard port. Accepted and ignored
+    /// like `ui_bind`; configure `freshcrab-ui --port` instead.
+    /// In particular, a legacy `ui_port: 8081` does not make
+    /// the daemon bind 8081 twice: the only daemon HTTP
+    /// listener is `api_bind:api_port`.
     pub ui_port: u16,
+    /// Which deprecated legacy UI keys were explicitly present
+    /// in the loaded config (`ui_bind`, `ui_port`, in that
+    /// order). Empty for a migrated config and for
+    /// `Config::default`; not itself a config key.
+    pub deprecated_ui_keys: Vec<&'static str>,
     /// The daemon API bind address: the JSON/mutation listener
     /// the `freshcrab-ui` process talks to. Default `127.0.0.1`
     /// (loopback). An IP literal only. Read at
@@ -822,6 +826,7 @@ impl Default for Config {
             package_overrides: Vec::new(),
             ui_bind: DEFAULT_UI_BIND.to_string(),
             ui_port: DEFAULT_UI_PORT,
+            deprecated_ui_keys: Vec::new(),
             api_bind: DEFAULT_API_BIND.to_string(),
             api_port: DEFAULT_API_PORT,
             ui_base_url: None,
@@ -831,6 +836,36 @@ impl Default for Config {
 }
 
 impl Config {
+    /// The one startup warning for explicitly configured legacy
+    /// dashboard keys, or `None` when the config has migrated.
+    /// Presence is what matters: writing the old defaults out
+    /// explicitly still names keys the daemon no longer owns.
+    pub fn legacy_ui_warning(&self) -> Option<String> {
+        if self.deprecated_ui_keys.is_empty() {
+            return None;
+        }
+        let configured = self
+            .deprecated_ui_keys
+            .iter()
+            .map(|key| match *key {
+                "ui_bind" => format!("ui_bind: {}", self.ui_bind),
+                "ui_port" => format!("ui_port: {}", self.ui_port),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(format!(
+            "freshcrab: WARNING: daemon config {configured} {} deprecated and ignored; \
+             the dashboard is the separate freshcrab-ui process (configure it with \
+             --bind/--port), and the daemon API listener is api_bind:api_port",
+            if self.deprecated_ui_keys.len() == 1 {
+                "is"
+            } else {
+                "are"
+            }
+        ))
+    }
+
     /// The priority override for `handle`, if one is configured.
     pub fn priority_override(&self, handle: &str) -> Option<Priority> {
         self.priority_overrides
@@ -1823,6 +1858,10 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     let packages = validate_packages(require_list(map, "packages")?)?;
     let exclusions = require_list(map, "exclusions")?;
     let package_overrides = validate_package_overrides(map, &packages, &exclusions)?;
+    let deprecated_ui_keys = ["ui_bind", "ui_port"]
+        .into_iter()
+        .filter(|key| map.contains_key(key))
+        .collect();
 
     Ok(Config {
         packages,
@@ -1929,6 +1968,7 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
         package_overrides,
         ui_bind: validate_ui_bind(require_string(map, "ui_bind")?)?,
         ui_port: require_int(map, "ui_port", 1, 65535)? as u16,
+        deprecated_ui_keys,
         api_bind: validate_bind(
             require_string(map, "api_bind")?,
             "api_bind",
@@ -1940,38 +1980,20 @@ fn validate(map: &serde_yaml::Mapping) -> Result<Config, ConfigError> {
     })
 }
 
-/// Validate the `ui_bind` value at config load: empty means the
-/// default loopback bind; otherwise an IP literal (v4 or v6).
-/// A hostname is a config error — the bind is resolved once at
-/// startup, and a name that failed to resolve must not silently
-/// bind somewhere else.
+/// Validate the deprecated `ui_bind` value at config load:
+/// empty means the legacy default; otherwise an IP literal
+/// (v4 or v6). The daemon ignores the value after validation,
+/// but retaining the old validation keeps a malformed legacy
+/// config from silently looking migrated.
 fn validate_ui_bind(value: String) -> Result<String, ConfigError> {
     validate_bind(value, "ui_bind", DEFAULT_UI_BIND)
 }
 
-/// The one startup warning for the deprecated dashboard keys,
-/// or `None` when both sit at their defaults (an explicit
-/// default is indistinguishable from absence and stays
-/// silent). The daemon prints it once at startup; the keys
-/// themselves are ignored — the dashboard is the standalone
-/// `freshcrab-ui` process, configured by its own flags.
-pub fn deprecated_ui_keys_warning(config: &Config) -> Option<String> {
-    if config.ui_bind == DEFAULT_UI_BIND && config.ui_port == DEFAULT_UI_PORT {
-        return None;
-    }
-    Some(format!(
-        "warning: ui_bind/ui_port are deprecated and ignored (ui_bind: {}, ui_port: {}); \
-         the dashboard is the standalone freshcrab-ui process — configure it with \
-         freshcrab-ui --bind/--port and remove ui_bind/ui_port from this config",
-        config.ui_bind, config.ui_port
-    ))
-}
-
 /// Validate a bind value at config load: empty means the
 /// default loopback bind; otherwise an IP literal (v4 or v6).
-/// A hostname is a config error — the bind is resolved once at
-/// startup, and a name that failed to resolve must not silently
-/// bind somewhere else.
+/// A hostname is a config error — the API bind is resolved once
+/// at startup, and a name that failed to resolve must not
+/// silently bind somewhere else.
 fn validate_bind(value: String, key: &str, default: &str) -> Result<String, ConfigError> {
     if value.is_empty() {
         return Ok(default.to_string());
@@ -4026,22 +4048,39 @@ mod tests {
     }
 
     #[test]
-    fn deprecated_ui_keys_warn_only_when_non_default() {
+    fn legacy_ui_keys_are_deprecated_and_ignored() {
         let cfg = load_config_text("").unwrap();
-        assert_eq!(deprecated_ui_keys_warning(&cfg), None);
-        let cfg = load_config_text("ui_bind: 127.0.0.1\nui_port: 8080\n").unwrap();
-        assert_eq!(deprecated_ui_keys_warning(&cfg), None);
+        assert!(cfg.deprecated_ui_keys.is_empty());
+        assert_eq!(cfg.legacy_ui_warning(), None);
+
+        // The exact upgrade shape from the split review: the old
+        // dashboard port now equals the daemon API default. The
+        // legacy key is accepted for migration, but it does not
+        // describe a second daemon listener.
+        let cfg = load_config_text("ui_port: 8081\n").unwrap();
+        assert_eq!(cfg.ui_port, 8081);
+        assert_eq!(cfg.api_bind, "127.0.0.1");
+        assert_eq!(cfg.api_port, 8081);
+        assert_eq!(cfg.deprecated_ui_keys, ["ui_port"]);
+        let warning = cfg.legacy_ui_warning().unwrap();
+        assert!(warning.contains("ui_port: 8081"), "{warning}");
+        assert!(warning.contains("deprecated and ignored"), "{warning}");
+        assert!(warning.contains("freshcrab-ui"), "{warning}");
+        assert!(warning.contains("--bind/--port"), "{warning}");
+
         // The live shape: an off-loopback dashboard bind from
         // before the split keeps loading and warns once.
         let cfg = load_config_text("ui_bind: 0.0.0.0\n").unwrap();
-        let warning = deprecated_ui_keys_warning(&cfg).unwrap();
-        assert!(
-            warning.contains("ui_bind/ui_port are deprecated"),
-            "{warning}"
-        );
-        assert!(warning.contains("freshcrab-ui --bind/--port"), "{warning}");
-        let cfg = load_config_text("ui_port: 9000\n").unwrap();
-        assert!(deprecated_ui_keys_warning(&cfg).is_some());
+        assert_eq!(cfg.deprecated_ui_keys, ["ui_bind"]);
+        assert!(cfg.legacy_ui_warning().is_some());
+
+        // Presence matters, not whether the values differ from
+        // the defaults: an explicit legacy pair still warns.
+        let cfg = load_config_text("ui_bind: 127.0.0.1\nui_port: 8080\n").unwrap();
+        assert_eq!(cfg.deprecated_ui_keys, ["ui_bind", "ui_port"]);
+        let warning = cfg.legacy_ui_warning().unwrap();
+        assert!(warning.contains("ui_bind: 127.0.0.1"), "{warning}");
+        assert!(warning.contains("ui_port: 8080"), "{warning}");
     }
 
     #[test]

@@ -95,7 +95,7 @@ serves its last snapshot under a stale banner (or a 503
 unreachable page when it never fetched one) and proxied `/api/*`
 answers 503 JSON. `ui_bind`/`ui_port` in an existing daemon
 config are accepted and ignored for one release, with one
-startup warning when non-default — remove them; the dashboard
+startup warning naming them — remove them; the dashboard
 bind is the UI's `--bind`/`--port` now. A bind failure on
 `api_port` is fatal to the daemon when the API is enabled.
 
@@ -337,7 +337,7 @@ dry_run: true
 # a headless daemon. The dashboard itself is configured by the
 # freshcrab-ui flags (--bind/--port/--daemon-url), not here;
 # ui_bind/ui_port from older configs are accepted and ignored
-# for one release, with a startup warning when non-default.
+# for one release, with a startup warning naming them.
 # The base URL is reloaded each cycle; empty means notifications
 # carry no dashboard link.
 api_bind: 127.0.0.1
