@@ -26,14 +26,16 @@ use freshcrab::factory::FactoryClient;
 use freshcrab::http::UreqClient;
 use freshcrab::metrics::Metrics;
 use freshcrab::notify::Notifier;
-use freshcrab::obs_gateway::{GeectlObsGateway, OBS_CREDENTIAL_SOURCES};
+use freshcrab::obs_gateway::{
+    with_devel_gitea_credentials, GeectlObsGateway, OBS_CREDENTIAL_SOURCES,
+};
 use freshcrab::observer::{Observer, TokenSplit};
 use freshcrab::queue::{
     now_unix, testing_graduation_fingerprint_for, ExternalEvent, GuardedSave, HandoffDecision,
     HandoffProgress, Queue, HEARTBEAT_SAVE_ATTEMPTS, HEARTBEAT_SAVE_RETRY_DELAY,
 };
 use freshcrab::review_queue::{
-    enumerate_instances, InstanceScan, PendingGrade, ReviewQueue, VerdictFinding,
+    enumerate_instances, Instance, InstanceScan, PendingGrade, ReviewQueue, VerdictFinding,
 };
 use freshcrab::sources::registry::DownSet;
 use freshcrab::testing::resolve as resolve_testing;
@@ -2343,19 +2345,30 @@ fn forward_check_gateway<'a>(
     gateway
 }
 
+/// The OBS client for a named forward-check instance: the
+/// instance's OBS credentials on its own URL, plus the
+/// devel-packages credentials enumeration recorded for it —
+/// the same injection the daemon poll and the review-queue
+/// arms apply, so the index read presents the recorded token
+/// on every instance-built client. Without a recorded token
+/// the client stays uninjected and the index read resolves
+/// strictly at consult time in geectl.
+fn forward_check_obs_client<'a>(
+    http: &'a dyn geectl::http::HttpClient,
+    instance: &Instance,
+    credentials: &Credentials,
+) -> Result<geectl::obs::ObsClient<'a>, GeectlError> {
+    obs_client(http, &instance.url, &Some(credentials.clone())).and_then(|obs| {
+        with_devel_gitea_credentials(obs, instance.devel_gitea_credentials.as_ref())
+    })
+}
+
 /// The maintenance Gitea client for the forward-check gateway:
 /// the daemon's scan-wide selection over the enumerated
-/// instances, with no pool host named. The checked OBS instance
-/// never carries Gitea credentials on its own — geectl never
-/// forwards the plain Gitea token to another URL — so asking
-/// the OBS entry for its own client always came back empty on
-/// the plain-credentials setup; the scan finds the Gitea
-/// instance instead. Exactly one buildable Gitea instance
-/// selects it; zero or ambiguous stays OBS-only and the Gitea
-/// arm fails closed, exactly as on the daemon path. The
-/// selection names the client; the scmsync URL still binds
-/// each read to its own server at read time, so the selected
-/// client never answers for another server's repos.
+/// instances, with no pool host named. Exactly one buildable
+/// Gitea instance selects it; zero or ambiguous stays OBS-only
+/// and the Gitea arm fails closed. Each read still binds to
+/// the scmsync URL's server at read time.
 fn maintenance_client_for_scan<'a>(
     scan: &InstanceScan,
     http: &'a dyn geectl::http::HttpClient,
@@ -2409,7 +2422,7 @@ fn run_forward_check_cli(package: String, instance: Option<String>, json: bool) 
             if let Some(found) = scan.instances.iter().find(|found| found.alias == *alias) {
                 match &found.obs_credentials {
                     Some(credentials) => {
-                        match obs_client(&geectl_http, &found.url, &Some(credentials.clone())) {
+                        match forward_check_obs_client(&geectl_http, found, credentials) {
                             Ok(obs) => (found.alias.clone(), obs),
                             Err(e) => {
                                 eprintln!("cannot build the OBS client for {alias}: {e}");
@@ -3159,6 +3172,7 @@ mod tests {
                     }),
                     gitea_credentials: None,
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
                 Instance {
@@ -3170,6 +3184,7 @@ mod tests {
                         token: "token".to_string(),
                     }),
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
             ],
@@ -3200,6 +3215,47 @@ mod tests {
     }
 
     #[test]
+    fn forward_check_named_instance_client_injects_the_devel_credentials() {
+        // The named-instance arm builds its OBS client through
+        // forward_check_obs_client: the devel-packages
+        // credentials enumeration recorded for the instance are
+        // injected, so the index read resolves against the
+        // canned index with no ambient credential — the same
+        // injection the daemon poll and review-queue arms
+        // apply. Dropping the recorded token here left this
+        // arm resolving the developer environment and config
+        // file at consult time instead.
+        let http = freshcrab::http::FakeHttpClient::new().with(
+            "https://src.opensuse.org/api/v1/repos/openSUSE/Factory/raw/pkgs/_meta/devel_packages",
+            "foo devel:bar\n",
+        );
+        let credentials = Credentials::Basic {
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+        };
+        let instance = Instance {
+            alias: "dual".to_string(),
+            alias_configured: true,
+            url: "https://api.opensuse.org".to_string(),
+            obs_credentials: Some(credentials.clone()),
+            gitea_credentials: Some(Credentials::Bearer {
+                token: "alias-token".to_string(),
+            }),
+            obs_error: None,
+            devel_gitea_credentials: Some(Credentials::Bearer {
+                token: "alias-token".to_string(),
+            }),
+            gitea_error: None,
+        };
+        let obs = forward_check_obs_client(&http, &instance, &credentials)
+            .expect("the OBS client builds");
+        assert_eq!(
+            obs.devel_packages_lookup("foo").unwrap(),
+            Some(("devel:bar".to_string(), "foo".to_string()))
+        );
+    }
+
+    #[test]
     fn forward_check_maintenance_client_is_none_without_a_gitea_instance() {
         use freshcrab::obs_gateway::ObsGateway;
 
@@ -3215,6 +3271,7 @@ mod tests {
                 }),
                 gitea_credentials: None,
                 obs_error: None,
+                devel_gitea_credentials: None,
                 gitea_error: None,
             }],
             unscannable: Vec::new(),
@@ -3258,6 +3315,7 @@ mod tests {
                         token: "token".to_string(),
                     }),
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
                 Instance {
@@ -3269,6 +3327,7 @@ mod tests {
                         token: "token".to_string(),
                     }),
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
             ],

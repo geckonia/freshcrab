@@ -396,6 +396,7 @@ fn validator_live_proof() {
         obs_credentials: Some(creds),
         gitea_credentials: None,
         obs_error: None,
+        devel_gitea_credentials: None,
         gitea_error: None,
     };
     let mut queue = ReviewQueue::new(&mut store);

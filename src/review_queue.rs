@@ -6405,6 +6405,19 @@ pub struct Instance {
     pub url: String,
     pub obs_credentials: Option<Credentials>,
     pub gitea_credentials: Option<Credentials>,
+    /// The Gitea credentials that may be presented to the
+    /// Factory devel-packages index on src.opensuse.org, when
+    /// enumeration can prove the token belongs there: the
+    /// dual-host account (this instance is the production OBS
+    /// host and the configured Gitea default is
+    /// src.opensuse.org, so the alias token pairs with that
+    /// host). None otherwise — a token resolved for another
+    /// Gitea host is never forwarded to the index, and the
+    /// index read then resolves strictly at consult time in
+    /// geectl. Decided once at enumeration, where the
+    /// configured Gitea default is known; client construction
+    /// only injects what is recorded here.
+    pub devel_gitea_credentials: Option<Credentials>,
     /// A real credential misconfiguration for the OBS arm (a
     /// half-configured pair, both credential types set, an
     /// unreadable file). None when the arm has no credentials, or
@@ -6547,6 +6560,25 @@ pub fn enumerate_instances_with(
                 None
             }
         };
+        // The devel-packages index token: recorded only for
+        // the dual-host account — this instance is the
+        // production OBS host and the configured Gitea default
+        // is src.opensuse.org, so the alias token pairs with
+        // the index host (the pairing geectl's consult-time
+        // resolution uses). Any other shape leaves it None: a
+        // token resolved for another Gitea host is never
+        // forwarded to src.opensuse.org, and a foreign OBS
+        // instance never fetches the index at all.
+        let devel_gitea_credentials = match &gitea_credentials {
+            Some(Credentials::Bearer { .. })
+                if same_api_url(&url, OBS_API_BASE).unwrap_or(false)
+                    && same_api_url(gitea_default, geectl_config::DEFAULT_GITEA_URL)
+                        .unwrap_or(false) =>
+            {
+                gitea_credentials.clone()
+            }
+            _ => None,
+        };
         if obs_credentials.is_none() && gitea_credentials.is_none() {
             if reasons.is_empty() {
                 reasons.push(
@@ -6562,6 +6594,7 @@ pub fn enumerate_instances_with(
                 alias_configured,
                 obs_credentials,
                 gitea_credentials,
+                devel_gitea_credentials,
                 obs_error,
                 gitea_error,
             });
@@ -7992,7 +8025,7 @@ fn build_arm_client<'a>(
             .and_then(|obs| {
                 crate::obs_gateway::with_devel_gitea_credentials(
                     obs,
-                    instance.gitea_credentials.as_ref(),
+                    instance.devel_gitea_credentials.as_ref(),
                 )
             })
             .map(|obs| Some(ArmClient::Obs(obs)))
@@ -18550,7 +18583,7 @@ fn follow_up_write_obs(
         .and_then(|obs| {
             crate::obs_gateway::with_devel_gitea_credentials(
                 obs,
-                instance.gitea_credentials.as_ref(),
+                instance.devel_gitea_credentials.as_ref(),
             )
         })
         .map_err(|e| FollowUpWriteError::Commit(format!("cannot build the OBS client: {e}")))?;
@@ -18695,6 +18728,9 @@ mod tests {
                 token: "test".to_string(),
             }),
             obs_error: None,
+            devel_gitea_credentials: Some(Credentials::Bearer {
+                token: "test".to_string(),
+            }),
             gitea_error: None,
         }
     }
@@ -26784,6 +26820,63 @@ mod tests {
     }
 
     #[test]
+    fn enumerate_records_devel_credentials_only_for_the_dual_host_account() {
+        // The devel-packages index lives on src.opensuse.org.
+        // Enumeration records the instance's Gitea token as
+        // presentable to that index only for the dual-host
+        // account: the production OBS host as the instance URL
+        // and src.opensuse.org as the configured Gitea default,
+        // the pairing geectl's consult-time resolution uses.
+        // A different Gitea default means the alias token
+        // belongs to that host and must never be forwarded to
+        // src.opensuse.org; a foreign OBS instance's token
+        // belongs to that instance. Both record None, leaving
+        // the index read to geectl's strict consult-time
+        // resolution.
+        for (alias_url, gitea_default, expect_devel) in [
+            ("https://api.opensuse.org", "https://src.opensuse.org", true),
+            ("https://api.opensuse.org", "https://gitea.example", false),
+            ("https://obs.example", "https://src.opensuse.org", false),
+        ] {
+            let file_config = geectl_config::Config {
+                instances: vec![("dual".to_string(), alias_url.to_string())],
+                ..geectl_config::Config::default()
+            };
+            let scan = enumerate_instances_with(
+                &file_config,
+                "https://api.opensuse.org",
+                gitea_default,
+                &|url| {
+                    if url == alias_url {
+                        Ok(Credentials::Basic {
+                            username: "u".to_string(),
+                            password: "p".to_string(),
+                        })
+                    } else {
+                        Ok(Credentials::None)
+                    }
+                },
+                &|url| {
+                    if url == alias_url {
+                        Ok(Credentials::Bearer {
+                            token: "alias-token".to_string(),
+                        })
+                    } else {
+                        Ok(Credentials::None)
+                    }
+                },
+            );
+            let dual = scan.instances.iter().find(|i| i.alias == "dual").unwrap();
+            assert!(dual.gitea_credentials.is_some(), "{alias_url}");
+            assert_eq!(
+                dual.devel_gitea_credentials.is_some(),
+                expect_devel,
+                "{alias_url} with Gitea default {gitea_default}"
+            );
+        }
+    }
+
+    #[test]
     fn enumerate_dedups_alias_matching_a_default() {
         let file_config = geectl_config::Config {
             instances: vec![(
@@ -28492,6 +28585,7 @@ mod tests {
                     }),
                     gitea_credentials: None,
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
                 Instance {
@@ -28504,6 +28598,7 @@ mod tests {
                     }),
                     gitea_credentials: None,
                     obs_error: None,
+                    devel_gitea_credentials: None,
                     gitea_error: None,
                 },
             ],
@@ -29191,6 +29286,7 @@ mod tests {
                 obs_credentials: None,
                 gitea_credentials: None,
                 obs_error: Some("half-configured OBS pair".to_string()),
+                devel_gitea_credentials: None,
                 gitea_error: None,
             }],
             unscannable: Vec::new(),
