@@ -43,6 +43,7 @@ pub mod notify;
 mod obs_build;
 pub mod obs_gateway;
 pub mod observer;
+mod outcomes;
 pub mod pipeline;
 pub mod queue;
 pub mod review_queue;
