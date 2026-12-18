@@ -1,0 +1,38 @@
+---
+name: narration-comments
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  narration-comments:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      # Pinned to the v7.0.1 tag's commit so the action cannot move
+      # under us; Dependabot tracks SHA pins and proposes updates.
+      # Full history: the check diffs the base and head revisions.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Run the narration-comment check tests
+        run: python3 scripts/check-narration-comments-test.py
+      # Comments state current fact and why; state commentary and
+      # process stories belong in the pull-request body. The check
+      # reads added comment lines in the diff only.
+      - name: Check added comments for narration
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: python3 scripts/check-narration-comments.py "$BASE_SHA" "$HEAD_SHA"
+      - name: Check the tree for narration
+        run: python3 scripts/check-narration-comments.py --tree
