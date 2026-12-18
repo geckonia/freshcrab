@@ -5555,7 +5555,7 @@ impl Queue {
     /// A failed UI decision must not be retried with a dirty daemon cycle.
     /// Save can merge both collections and advance the disk stamps before
     /// the write fails; reloading instead would discard unsaved cycle work.
-    pub(crate) fn decision_rollback(&self) -> impl FnOnce(&mut Self) {
+    pub(crate) fn decision_rollback(&self) -> impl FnOnce(&mut Self) + use<> {
         let entries = self.entries.clone();
         let reviews = self.reviews.clone();
         let stamps = (self.loaded_mtime, self.loaded_hash);
