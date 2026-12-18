@@ -435,7 +435,7 @@ fn dump_identity(path: &Path) -> Option<DumpIdentity> {
 
 /// Open the dump lock file and take it exclusively. The lock
 /// serializes the shared download (`ensure_dump`) and the
-/// corruption cleanup (`invalidate_dump`): both hold it while
+/// corruption cleanup (`invalidate_dump_with_hook`): both hold it while
 /// they decide what the dump paths belong to.
 fn lock_dump(dir: &Path) -> Result<std::fs::File, HttpError> {
     // The lock file is never written, only locked: the open
@@ -465,7 +465,15 @@ fn lock_dump(dir: &Path) -> Result<std::fs::File, HttpError> {
 /// already gone, nothing is removed: a stale meta beside a
 /// missing file is harmless (`fresh_dump` needs the file), and
 /// deleting without the lock is the race this exists to prevent.
-fn invalidate_dump(dir: &Path, scanned: DumpIdentity) {
+///
+/// `on_invalidate` is called once the scan failure is known and
+/// before the publication lock is taken: production passes a no-op
+/// through `candidates`; the stale-reader test injects a signal so
+/// it can publish the replacement only after the reader's scan has
+/// failed, instead of sleeping and hoping the reader was scheduled
+/// inside the window.
+fn invalidate_dump_with_hook(dir: &Path, scanned: DumpIdentity, on_invalidate: &mut dyn FnMut()) {
+    on_invalidate();
     let Ok(_lock) = lock_dump(dir) else {
         return;
     };
@@ -575,6 +583,16 @@ impl<'a> RepologyDump<'a> {
     }
 
     fn candidates(&self) -> Result<Arc<HashMap<String, Candidate>>, HttpError> {
+        self.candidates_with_invalidate_hook(&mut || {})
+    }
+
+    /// `candidates`, forwarding `on_invalidate` to the corruption
+    /// cleanup (see `invalidate_dump_with_hook`): production passes
+    /// a no-op through `candidates`.
+    fn candidates_with_invalidate_hook(
+        &self,
+        on_invalidate: &mut dyn FnMut(),
+    ) -> Result<Arc<HashMap<String, Candidate>>, HttpError> {
         let today = utc_today();
         {
             let cache = self.cache.lock().unwrap();
@@ -617,7 +635,7 @@ impl<'a> RepologyDump<'a> {
                     // block, a bad header or row) cannot be fixed by
                     // re-downloading the same dump, so that file stays.
                     if let (Some(dir), Some(scanned)) = (&self.state_dir, scanned) {
-                        invalidate_dump(dir, scanned);
+                        invalidate_dump_with_hook(dir, scanned, on_invalidate);
                     }
                 } else if let Some(scanned) = scanned {
                     // A structural failure is deterministic for this
@@ -655,7 +673,7 @@ impl<'a> RepologyDump<'a> {
     /// is released before the scan — scanning is read-only — and
     /// the cache publication rechecks under its own mutex. A scan
     /// failure invalidates under the lock again (see
-    /// `invalidate_dump`), so a stale reader can never delete a
+    /// `invalidate_dump_with_hook`), so a stale reader can never delete a
     /// replacement published after its scan.
     fn ensure_dump(&self, today: &str) -> Result<(PathBuf, String), HttpError> {
         let Some(dir) = &self.state_dir else {
@@ -1442,11 +1460,25 @@ mod tests {
             .unwrap();
         lock_file.lock_exclusive().unwrap();
         std::thread::scope(|s| {
-            let stale = s.spawn(|| RepologyDump::new(&http, Some(path.clone())).lookup("tmux"));
-            // The scan of the 64-byte file fails immediately, so a
-            // short sleep leaves the reader parked on the lock; the
-            // assertion proves it is paused, not finished.
-            std::thread::sleep(std::time::Duration::from_millis(300));
+            // The invalidate hook signals once the reader's scan has
+            // failed and it is about to park on the publication lock
+            // held above. Sleeping instead would order the publish
+            // by wall clock: a reader not scheduled inside the sleep
+            // would scan the replacement and succeed, failing the
+            // is_err assertion on correct code.
+            let (scanned_tx, scanned_rx) = std::sync::mpsc::channel::<()>();
+            let stale_path = &path;
+            let stale_http = &http;
+            let stale = s.spawn(move || {
+                RepologyDump::new(stale_http, Some(stale_path.clone()))
+                    .candidates_with_invalidate_hook(&mut || {
+                        let _ = scanned_tx.send(());
+                    })
+            });
+            scanned_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("stale reader never reached invalidation");
+            // Parked on the lock held above: it cannot have finished.
             assert!(!stale.is_finished());
             // Publish a replacement exactly as a retry's download
             // would: write beside the dump and rename over it, so
