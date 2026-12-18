@@ -14,13 +14,13 @@
 # and the reader substitutes the latest release, so there is no doc
 # sentence to rewrite and no doc tag that can lag a release. The
 # stale check below is scoped to the release surfaces — the places
-# this repo publishes its own version (README.md, docs/, contrib/,
-# completions/, man/ and scripts/) — and confirms no old version
-# copy survives there; code, tests and CI configuration carry
+# this repo publishes its own version (markdown anywhere, docs/,
+# contrib/, completions/, man/ and scripts/) — and confirms no old
+# version copy survives there; code, tests and CI configuration carry
 # unrelated versions that can equal this repo's by coincidence, so
 # they are not grepped for the old version. A second check refuses
-# any concrete `freshcrab:v<semver>` image tag on those surfaces plus
-# .github/ and the Dockerfile, at any age: the placeholder is the
+# any concrete freshcrab image tag anywhere outside source and test
+# trees, at any age and precision: the placeholder is the
 # only tag form the docs may carry, so a concrete tag is a pinned
 # copy whether it lags the old version, equals it, or runs ahead.
 # The script rewrites the workspace line
@@ -84,27 +84,43 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Tolerant [workspace.package] version read: spaces around `=` and a
-# trailing comment are allowed. Every match is printed, not just the
-# first: a duplicated version line is a second copy, and the caller
-# refuses anything but exactly one. A version only in [package]
-# yields nothing and fails closed below.
+# Tolerant [workspace.package] version read: spaces around the table
+# name, the dotted key and `=`, either quote style for the key and
+# the value, and a trailing comment are allowed — every form TOML
+# itself accepts (same rule as scripts/check-workspace-version.sh).
+# Every match is printed, not just the first: a duplicated version
+# line is a second copy, and the caller refuses anything but exactly
+# one. A version only in [package] yields nothing and fails closed
+# below.
 workspace_version() {
-  sed -n '/^\[workspace\.package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml
+  sed -n \
+    -e '/^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\.[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+    -e "/^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\.[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*[\"']\{0,1\}version[\"']\{0,1\}[[:space:]]*=[[:space:]]*'\([^']*\)'.*/\1/p" \
+    Cargo.toml
 }
 
 # A manifest inherits exactly when its [package] table carries one
-# `version.workspace = true` and no literal `version = "..."` beside
-# it (same rule as scripts/check-workspace-version.sh).
+# inheritance line — dotted or inline-table — and no other `version`
+# key beside it in any form TOML accepts (quoted key, single-quoted
+# literal, `version.workspace = false`) (same rule as
+# scripts/check-workspace-version.sh).
 inherits_workspace_version() {
-  local file="$1" inherit literal
-  inherit=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version\.workspace[[:space:]]*=[[:space:]]*true[[:space:]]*\(#.*\)\{0,1\}$/yes/p' "$file" | grep -c . || true)
-  literal=$(sed -n '/^\[package\]/,/^\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$file" | grep -c . || true)
-  [ "$inherit" -eq 1 ] && [ "$literal" -eq 0 ]
+  local file="$1" inherit versionish
+  inherit=$(sed -n \
+    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*version[[:space:]]*\.[[:space:]]*workspace[[:space:]]*=[[:space:]]*true[[:space:]]*\(#.*\)\{0,1\}$/yes/p' \
+    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*{[[:space:]]*workspace[[:space:]]*=[[:space:]]*true[[:space:]]*}[[:space:]]*\(#.*\)\{0,1\}$/yes/p' \
+    "$file" | grep -c . || true)
+  versionish=$(sed -n \
+    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*\./yes/p' \
+    -e '/^[[:space:]]*\[[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/s/^[[:space:]]*["'\'']\{0,1\}version["'\'']\{0,1\}[[:space:]]*=/yes/p' \
+    "$file" | grep -c . || true)
+  [ "$inherit" -eq 1 ] && [ "$versionish" -eq 1 ]
 }
 
 old=$(workspace_version)
-if [ "$(printf '%s' "$old" | grep -c . || true)" -ne 1 ] || ! [[ "$old" =~ $semver ]]; then
+# Count lines, empty ones included: a duplicated empty version line
+# beside the real one is still a second copy.
+if [ "$(printf '%s\n' "$old" | grep -c '' || true)" -ne 1 ] || ! [[ "$old" =~ $semver ]]; then
   echo "no single X.Y.Z [workspace.package] version found in Cargo.toml (got '$old')" >&2
   exit 1
 fi
@@ -121,6 +137,17 @@ done
 lock_version() {
   sed -n "/^[[:space:]]*name[[:space:]]*=[[:space:]]*\"$1\"$/,/^[[:space:]]*version[[:space:]]*=/s/^[[:space:]]*version[[:space:]]*=[[:space:]]*\"\([^\"]*\)\".*/\1/p" Cargo.lock | head -1
 }
+# A second lock entry under a workspace crate's name (a registry
+# dependency that happens to share it) would make the first-match
+# read above ambiguous: which entry cargo moves is then not the one
+# verified. Refuse anything but exactly one entry per crate.
+for crate in freshcrab freshcrab-api freshcrab-ui; do
+  entries=$(grep -c "^[[:space:]]*name[[:space:]]*=[[:space:]]*\"$crate\"[[:space:]]*$" Cargo.lock || true)
+  if [ "$entries" -ne 1 ]; then
+    echo "expected exactly one Cargo.lock entry for $crate (got $entries)" >&2
+    exit 1
+  fi
+done
 locked_old=$(lock_version freshcrab)
 api_locked_old=$(lock_version freshcrab-api)
 ui_locked_old=$(lock_version freshcrab-ui)
@@ -129,18 +156,28 @@ if ! [[ "$locked_old" =~ $semver ]] || ! [[ "$api_locked_old" =~ $semver ]] || !
   exit 1
 fi
 
-# Numeric X.Y.Z comparison (10# keeps leading zeros decimal); portable,
-# unlike sort -V. version_gt A B succeeds exactly when A > B.
+# Numeric X.Y.Z comparison, portable unlike sort -V. Components
+# compare by length, then lexically: both sides passed the semver
+# check above (no leading zeros), so that is numeric order at any
+# magnitude, where bash arithmetic would overflow and wrap a huge
+# component negative. version_gt A B succeeds exactly when A > B.
+component_gt() {
+  if [ "${#1}" -ne "${#2}" ]; then
+    [ "${#1}" -gt "${#2}" ]
+  else
+    [[ "$1" > "$2" ]]
+  fi
+}
 version_gt() {
   local a1 a2 a3 b1 b2 b3
   IFS=. read -r a1 a2 a3 <<<"$1"
   IFS=. read -r b1 b2 b3 <<<"$2"
-  if ((10#$a1 != 10#$b1)); then
-    ((10#$a1 > 10#$b1))
-  elif ((10#$a2 != 10#$b2)); then
-    ((10#$a2 > 10#$b2))
+  if [ "$a1" != "$b1" ]; then
+    component_gt "$a1" "$b1"
+  elif [ "$a2" != "$b2" ]; then
+    component_gt "$a2" "$b2"
   else
-    ((10#$a3 > 10#$b3))
+    component_gt "$a3" "$b3"
   fi
 }
 if ! version_gt "$new" "$old"; then
@@ -175,7 +212,10 @@ subst() { # sed-script file
 
 old_re=${old//./\\.}
 
-subst "/^\[workspace\.package\]/,/^\[/s/^\([[:space:]]*version[[:space:]]*=[[:space:]]*\)\"$old_re\"\(.*\)/\1\"$new\"\2/" Cargo.toml
+# Rewrite the one workspace line in whichever quote style it
+# carries; the key's own quoting rides in the captured prefix.
+ws_range='/^[[:space:]]*\[[[:space:]]*workspace[[:space:]]*\.[[:space:]]*package[[:space:]]*\]/,/^[[:space:]]*\[/'
+subst "${ws_range}s/^\([[:space:]]*[\"']\{0,1\}version[\"']\{0,1\}[[:space:]]*=[[:space:]]*\)\"$old_re\"\(.*\)/\1\"$new\"\2/; ${ws_range}s/^\([[:space:]]*[\"']\{0,1\}version[\"']\{0,1\}[[:space:]]*=[[:space:]]*\)'$old_re'\(.*\)/\1'$new'\2/" Cargo.toml
 
 # -p freshcrab -p freshcrab-api -p freshcrab-ui updates only the
 # workspace crates'
@@ -249,9 +289,10 @@ done
 # (its version is the new one, which the surfaces legitimately
 # carry after the bump).
 #
-# The grep is scoped to the release surfaces (root markdown, docs/,
-# contrib/, completions/, man/, scripts/): the places this repo
-# publishes its own version. It is deliberately not repo-wide.
+# The grep is scoped to the release surfaces (markdown anywhere in
+# the tree, worker/ templates included, plus docs/, contrib/,
+# completions/, man/, scripts/): the places this repo publishes
+# its own version. It is deliberately not repo-wide.
 # Source, tests and .github/ carry unrelated version strings — a
 # dependency pin, a fixture, an action version — that can equal
 # this repo's version by coincidence, and grepping them would fail
@@ -277,7 +318,7 @@ check_stale_version() {
   # tag, so an exact `freshcrab:v<old>` reference on a release
   # surface is a stale copy like any other. That exception is what
   # let the docs pin lag two releases unnoticed.
-  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- ':(glob)*.md' docs contrib completions man scripts >"$stale_tmp" || stale_rc=$?
+  git grep -E -n "(^|[^0-9.])$check_old_re([^0-9.]|$)" -- ':(glob)**/*.md' docs contrib completions man scripts >"$stale_tmp" || stale_rc=$?
   if [ "$stale_rc" -gt 1 ]; then
     echo "stale-version check failed (git grep exit $stale_rc)" >&2
     exit 1
@@ -316,17 +357,19 @@ done
 # The old-version grep above cannot see a concrete image tag that
 # lags further than the old version (the docs once pinned a tag two
 # releases behind the tree, and no bump ever grepped for it), nor
-# one that runs ahead of it. So refuse any concrete
-# `freshcrab:v<semver>` tag on the release surfaces, plus .github/
-# and the Dockerfile, where a pinned image reference would likewise
-# be a copy of this repo's version: the placeholder `vX.Y.Z` is the
-# only tag form allowed, at any age. The pattern names this repo's
+# one that runs ahead of it. So refuse any concrete freshcrab image
+# tag — `freshcrab:v<version>` or `freshcrab-ui:v<version>` at any
+# precision (vX.Y pins a release line just as surely), and the
+# bare-semver form without the `v` — anywhere outside source and
+# test trees, where a pinned image reference would likewise be a
+# copy of this repo's version: the placeholder `vX.Y.Z` is the only
+# tag form allowed, at any age. The pattern names this repo's
 # image, so unrelated versions in those files — action pins, tool
 # pins — do not match it. Source and tests stay out of scope: an
 # image-tag string there is a fixture, not a published surface.
 tag_tmp=$(mktemp)
 tag_rc=0
-git grep -E -n 'freshcrab:v[0-9]+\.[0-9]+\.[0-9]+' -- ':(glob)*.md' docs contrib completions man scripts .github Dockerfile >"$tag_tmp" || tag_rc=$?
+git grep -E -n 'freshcrab(-ui)?:(v[0-9]+(\.[0-9]+)+|[0-9]+\.[0-9]+\.[0-9]+)' -- . ':(exclude)src' ':(exclude)tests' ':(exclude,glob)crates/*/src/**' ':(exclude,glob)crates/*/tests/**' >"$tag_tmp" || tag_rc=$?
 if [ "$tag_rc" -gt 1 ]; then
   echo "concrete image-tag check failed (git grep exit $tag_rc)" >&2
   exit 1
