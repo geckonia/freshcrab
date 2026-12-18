@@ -181,20 +181,20 @@ impl NotifyItem {
 /// the §2.2 URL the UI link line points at. The
 /// instance is omitted when empty, so a legacy record with no
 /// instance still resolves by the key alone. Values are encoded
-/// with the dashboard's encoder (`crate::webui::encode_query_value`).
+/// with the dashboard's encoder (`crate::api::encode_query_value`).
 /// The one empty-instance rule: the review and updater builders
 /// both read it, so a change to the rule lands once.
 fn item_page_path(kind: &str, key: &str, value: &str, instance: &str) -> String {
     if instance.is_empty() {
         format!(
             "/item?kind={kind}&{key}={}",
-            crate::webui::encode_query_value(value)
+            crate::api::encode_query_value(value)
         )
     } else {
         format!(
             "/item?kind={kind}&{key}={}&instance={}",
-            crate::webui::encode_query_value(value),
-            crate::webui::encode_query_value(instance)
+            crate::api::encode_query_value(value),
+            crate::api::encode_query_value(instance)
         )
     }
 }

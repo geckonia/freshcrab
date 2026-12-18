@@ -10,7 +10,7 @@ const OVERFLOW: &str = "Unavailable (overflow)";
 const UNKNOWN: &str = "Unknown (legacy data)";
 
 // Keep the dashboard's compact breakdown only when it can show every row safely.
-pub(super) fn inline_breakdown(rows: &[TokenAttribution]) -> bool {
+pub fn inline_breakdown(rows: &[TokenAttribution]) -> bool {
     (1..=5).contains(&rows.len())
         && rows.iter().all(|row| {
             row.overflow_status() == Some(false)
@@ -183,7 +183,7 @@ impl<'a> Query<'a> {
     }
 }
 
-pub(super) fn href(period: &str, package: Option<&str>, page: usize) -> String {
+pub fn href(period: &str, package: Option<&str>, page: usize) -> String {
     let mut url = format!("/budget?period={period}");
     if let Some(name) = package {
         write!(url, "&amp;package={}", encode_query_value(name)).unwrap();
@@ -201,7 +201,7 @@ fn dollars(micros: u64) -> String {
 const COLUMNS: &str = "<th>Cost (USD)</th><th>Input</th><th>Output</th>\
     <th>Cache read</th><th>Cache write</th></tr></thead><tbody>";
 
-pub(super) fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
+pub fn render(panel: &BudgetPanel, params: &[(String, String)]) -> String {
     let query = Query::parse(params);
     let snapshot = &panel.snapshot;
     let data = query.project(if query.period == "today" {

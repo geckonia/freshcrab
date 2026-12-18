@@ -20193,7 +20193,7 @@ pub(crate) mod tests {
     #[test]
     fn collect_muse_completed_valid_files() {
         struct InspectNext<'a> {
-            state: &'a crate::webui::UiState,
+            state: &'a crate::api::ApiState,
             called: std::cell::Cell<bool>,
         }
         impl ContainerInspector for InspectNext<'_> {
@@ -20230,7 +20230,7 @@ pub(crate) mod tests {
             )
             .unwrap();
         queue.lock_entry("bar", "worker", now_unix(), &dry).unwrap();
-        let state = crate::webui::watch_test_cycle(queue, &dir.join("queue.json"));
+        let state = crate::api::watch_test_cycle(queue, &dir.join("queue.json"));
         let mut queue = state.queue.lock().unwrap();
         write_muse_completion(&workdir, &completion);
         write_muse_verdict(&workdir, &verdict);

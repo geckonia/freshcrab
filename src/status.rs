@@ -1925,7 +1925,7 @@ fn orphaned_section(scan: &InstanceScan, data: &StatusData) -> String {
 /// view prints it: RFC 3339 in UTC, or the raw value when it does
 /// not parse (a store written by hand, or a clock that went
 /// backwards).
-pub(crate) fn format_cycle_time(at: &str) -> String {
+pub fn format_cycle_time(at: &str) -> String {
     let Ok(secs) = at.parse::<i64>() else {
         return at.to_string();
     };

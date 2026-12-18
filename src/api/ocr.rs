@@ -19,7 +19,7 @@ fn withhold_evidence(entry: &QueueEntry) -> bool {
         || !entry.stored_stamp_proves_tree(filing)
 }
 
-pub(super) fn reason(entry: &QueueEntry) -> Option<&str> {
+pub fn reason(entry: &QueueEntry) -> Option<&str> {
     entry.escalation_reason.as_deref().map(safe_reason)
 }
 
@@ -71,7 +71,7 @@ fn crash_log_matches(config: &Config, run: &str, evidence: &str) -> bool {
         && !sensitive_evidence(evidence)
 }
 
-pub(super) fn safe_record(entry: &QueueEntry, config: &Config) -> QueueEntry {
+pub(crate) fn safe_record(entry: &QueueEntry, config: &Config) -> QueueEntry {
     let mut record = entry.clone();
     record.ocr_verdict = entry
         .ocr_verdict
@@ -138,17 +138,17 @@ pub(super) fn safe_record(entry: &QueueEntry, config: &Config) -> QueueEntry {
 }
 
 #[derive(Serialize)]
-pub(super) struct View {
-    verdict: &'static str,
-    binding: &'static str,
-    grader: Option<String>,
-    tree: Option<String>,
-    findings: Vec<OcrFinding>,
-    truncated: bool,
+pub struct View {
+    pub verdict: &'static str,
+    pub binding: &'static str,
+    pub grader: Option<String>,
+    pub tree: Option<String>,
+    pub findings: Vec<OcrFinding>,
+    pub truncated: bool,
 }
 
 impl View {
-    pub(super) fn new(entry: &QueueEntry) -> Self {
+    pub fn new(entry: &QueueEntry) -> Self {
         let filing = entry.pending_filing.as_ref();
         let proof = filing.map(|f| entry.ocr_verdict_proof(f));
         let blocked = entry.blocked_ocr.as_ref().filter(|_| filing.is_none());
@@ -215,17 +215,16 @@ impl View {
         }
     }
 
-    pub(super) fn render(&self, out: &mut String) {
+    pub fn render(&self, out: &mut String) {
+        self.render_with(out, self.verdict, self.binding);
+    }
+
+    fn render_with(&self, out: &mut String, verdict: &str, binding: &str) {
         out.push_str(
             r#"<article aria-labelledby="ocr-title">
 <h2 id="ocr-title">OCR Findings</h2>"#,
         );
-        write!(
-            out,
-            "<p><strong>{}</strong> · {}</p>",
-            self.verdict, self.binding
-        )
-        .unwrap();
+        write!(out, "<p><strong>{}</strong> · {}</p>", verdict, binding).unwrap();
         if let Some(grader) = &self.grader {
             write!(out, "<p>Reviewed tree: <code translate=\"no\">{}</code><br>Grader: <code translate=\"no\">{}</code></p>",
                 wrappable(self.tree.as_deref().unwrap_or("Unknown")), wrappable(grader)).unwrap();
@@ -292,4 +291,25 @@ fn wrappable(text: &str) -> String {
     }
     html.push_str(&escape_html(&text[start..]));
     html
+}
+
+impl View {
+    /// The view as the daemon computed it, carried in the state
+    /// DTO: the UI renders this instead of classifying the
+    /// redacted entry it received. The verdict/binding strings
+    /// are leaked to `'static` — one small leak per item-page
+    /// render in a long-lived UI process is not acceptable, so
+    /// this constructor is not used there; see
+    /// `render_dto`.
+    pub fn render_dto(out: &mut String, dto: &crate::api_dto::OcrViewDto) {
+        let view = View {
+            verdict: "",
+            binding: "",
+            grader: dto.grader.clone(),
+            tree: dto.tree.clone(),
+            findings: dto.findings.clone(),
+            truncated: dto.truncated,
+        };
+        view.render_with(out, &dto.verdict, &dto.binding);
+    }
 }
