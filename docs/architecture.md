@@ -1110,9 +1110,9 @@ live in the daemon alone, so the dashboard unit is secret-less.
   `/api/*` to the daemon. Daemon down, it serves the last fetched
   snapshot under a stale banner, or a 503 unreachable page naming
   the daemon URL when nothing was ever fetched; proxied `/api/*`
-  answers 503 JSON. An `api_version` mismatch is treated like
-  an unreachable daemon — stale snapshot under a banner naming
-  the mismatch, or the 503 page when nothing was ever fetched
+  answers 503 JSON. An `api_version` mismatch always renders
+  the 503 page naming the mismatch (with the last snapshot
+  time when one was ever fetched), never the stale snapshot
   — the wire contract is `crates/freshcrab-api`, versioned,
   with no compatibility shim.
   One request per connection, no keep-alive, at both hops. The
