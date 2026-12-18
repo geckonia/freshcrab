@@ -6714,6 +6714,13 @@ mod tests {
         // refused like any other non-loopback request. The header
         // arrives through the real parser, so the test pins the
         // whole path, not just the rule fn.
+        // The token value is the dropped FRESHCRAB_UI_TOKEN's
+        // shape: no code reads that variable (auth is
+        // loopback-only, with no env token path), so a stale
+        // one in the environment grants nothing either. The
+        // test never sets it: mutating the process environment
+        // is `unsafe` in edition 2024 (this crate forbids
+        // `unsafe`) and races the parallel test threads besides.
         let (queue, _dir, _path) = decide_test_queue();
         let body = r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#;
         let raw = format!(
@@ -6724,30 +6731,6 @@ mod tests {
         let request = parse_request(raw.as_bytes()).unwrap();
         let response =
             route_decide_test(&request, &queue, &live_config(), None, Some(remote_addr()));
-        assert_eq!(response.status, 403);
-    }
-
-    #[test]
-    fn decide_auth_refuses_a_remote_client_with_stale_token_env() {
-        // The token is dropped: a stale FRESHCRAB_UI_TOKEN in the
-        // environment grants nothing. The bearer matches the env
-        // var exactly, so a restored bearer-equals-env check would
-        // grant it — the 403 pins the loopback-only rule, not a
-        // bearer mismatch. The header arrives through the real
-        // parser, so the test pins the whole path, not just the
-        // rule fn.
-        std::env::set_var("FRESHCRAB_UI_TOKEN", "stale-token");
-        let (queue, _dir, _path) = decide_test_queue();
-        let body = r#"{"package":"esc-pkg","fingerprint":"build:why?","decision":"retry","decided_by":"tom"}"#;
-        let raw = format!(
-            "POST /api/decide HTTP/1.1\r\nAuthorization: Bearer stale-token\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let request = parse_request(raw.as_bytes()).unwrap();
-        let response =
-            route_decide_test(&request, &queue, &live_config(), None, Some(remote_addr()));
-        std::env::remove_var("FRESHCRAB_UI_TOKEN");
         assert_eq!(response.status, 403);
     }
 
