@@ -19,6 +19,9 @@ def check(browser, fixtures, width):
     assert terminal["terminal"] and terminal["gap"]
 
     def serve(route):
+        if route.request.resource_type == "stylesheet":
+            route.fulfill(status=204)
+            return
         if route.request.url.startswith("http://fixture/item?"):
             route.fulfill(path=fixtures / "item.html")
             return
