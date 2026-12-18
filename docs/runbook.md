@@ -1,5 +1,67 @@
 # Runbook
 
+## Read updater and devel outcomes
+
+Open `/activity?range=30` on `freshcrab-ui` or query the daemon's
+`/api/activity?from=2026-12-01&to=2026-12-07` for inclusive UTC dates.
+The UI requests the same report with `/api/state?include=activity&range=30`;
+ordinary state responses omit history.
+
+Expand **Daily Counts** and select a date to inspect
+the runs started and direct OBS devel submissions filed that day. `page=2`
+selects the next 50 historical rows. Pass `sample=<cohort_sample>` from
+the first JSON response with the same dates to limit each cohort to its
+original prefix count. HTML links do this automatically. This excludes later
+appends, but does not freeze identities: pruning, corrected dates or reordered
+records can change page membership. Outcomes can also change.
+`per_day[].cohort_coverage` distinguishes uncovered, partial and full UTC
+days. Partial days include all recorded evidence, including today so far.
+
+`updater.ready_pct` divides ready-to-file runs by ready plus failed runs.
+Inline results use the dispatch start time and a generated ID. A parked
+worker uses its spawn ID instead. A crash before the inline worker returns
+leaves no result. External workers can supply `claim --run <id>` (up to 300
+characters). An unnamed claim or working event gets a generated ID. Naming
+that work later replaces the ID without starting a second attempt. Activity
+HTML and JSON show longer historical IDs as a prefix and the SHA-256 digest
+of the full UTF-8 ID (unpadded base64url). Repeat claims keep the original UTC
+start. Use a new ID for a retry. A blocked or escalated
+claim counts as failed, as do inline authentication failures and stuck attempts.
+Held work can be ready without a filing. Pending,
+cancelled (including skipped or reclaimed runs) and unknown runs do not
+enter the rate. `outgoing_devel.accepted_pct` divides accepted submissions by
+accepted plus declined: one of each and one open is 50%, not 33%. Open,
+superseded, revoked and unknown submissions do not enter the rate. An empty
+denominator displays as unavailable (`null`). Reviewer decisions are separate.
+
+`coverage_start` (Unix seconds) is bounded by the 90-day UTC lookback.
+Future timestamps survive clock rollback but stay hidden until the sample catches up.
+Old queue journals cannot identify every run or distinguish maintenance
+filings from direct submissions. Verified starts with missing results count
+as unknown. When a legacy claim's start cannot be verified, the lock day
+shows `unknown_run_start` and cannot have full coverage. The marker is not
+an attempt count: there is no reliable start date for the denominator.
+Work without a durable ID and timestamp,
+maintenance requests and forwards are outside the devel figures. Live pipeline
+cycles (including report-only, excluding dry runs) check at most 16
+unresolved submissions, so results can lag. A missing
+or unreadable request is unknown and retried. Later decisions change the
+original filing day, even after the package row has been replaced.
+Each submission pins a fingerprint of its OBS API endpoint. Host case,
+default ports and trailing slashes are normalized. Scheme, nondefault port
+and path remain significant; HTTP and HTTPS are distinct. Older fingerprints
+cannot be reconstructed from their hashes. Reassigning an
+alias cannot transfer decisions between servers. Unresolved legacy filings
+without a fingerprint stay unknown from load, even in dry runs. Match the
+history row's Server value to `cohort_rows[].server_id` in JSON to distinguish
+identical request numbers on different servers. Missing server identity is
+shown as “Server unknown” (`null`). In the API, `instance: ""` means
+“Unlabeled instance” in the history list, distinct from the alias `default`.
+
+Before downgrading, stop all writers and back up the queue. A version
+predating outcome history can discard it on its next save. Upgrading again
+cannot reconstruct lost rows or guarantee coverage across the downgrade.
+
 ## Run the container
 
 Every release publishes the image to `ghcr.io/geckonia/freshcrab`,
